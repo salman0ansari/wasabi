@@ -359,6 +359,8 @@ impl MediaManager {
                 display_name: "sticker.webp".to_string(),
                 mime_type: "image/webp".to_string(),
                 caption: None,
+                voice_note: false,
+                duration_seconds: None,
             },
         })
     }

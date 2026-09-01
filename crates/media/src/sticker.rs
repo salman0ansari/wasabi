@@ -4,8 +4,8 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use image::ExtendedColorType;
 use image::codecs::webp::WebPEncoder;
-use image::{DynamicImage, ExtendedColorType};
 
 use crate::MediaError;
 

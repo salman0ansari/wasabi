@@ -73,6 +73,76 @@ pub(crate) fn media_preview() -> MediaPreview {
             // Repository page order is newest to oldest.
             rows: vec![
                 row(
+                    "PREVIEW-BUTTONS",
+                    13,
+                    MessageDirection::Incoming,
+                    MessageKind::Interactive {
+                        kind: wasabi_domain::InteractiveCardKind::Buttons,
+                        title: Some("Booking".to_string()),
+                        body: Some("Confirm this reservation?".to_string()),
+                        footer: None,
+                        list_button: None,
+                        buttons: vec![
+                            wasabi_domain::InteractiveButton {
+                                label: "Yes".to_string(),
+                                kind: wasabi_domain::InteractiveButtonKind::Reply,
+                                action: None,
+                            },
+                            wasabi_domain::InteractiveButton {
+                                label: "Call".to_string(),
+                                kind: wasabi_domain::InteractiveButtonKind::Call,
+                                action: Some("tel:+15551212".to_string()),
+                            },
+                        ],
+                        sections: Vec::new(),
+                    },
+                ),
+                row(
+                    "PREVIEW-LIST",
+                    12,
+                    MessageDirection::Incoming,
+                    MessageKind::Interactive {
+                        kind: wasabi_domain::InteractiveCardKind::List,
+                        title: Some("Lunch menu".to_string()),
+                        body: Some("Choose one dish".to_string()),
+                        footer: None,
+                        list_button: Some("View menu".to_string()),
+                        buttons: Vec::new(),
+                        sections: vec![wasabi_domain::InteractiveListSection {
+                            title: Some("Mains".to_string()),
+                            rows: vec![wasabi_domain::InteractiveListRow {
+                                title: "Noodles".to_string(),
+                                description: Some("Sesame broth".to_string()),
+                            }],
+                        }],
+                    },
+                ),
+                row(
+                    "PREVIEW-TEMPLATE",
+                    11,
+                    MessageDirection::Incoming,
+                    MessageKind::Interactive {
+                        kind: wasabi_domain::InteractiveCardKind::Template,
+                        title: Some("Order ready".to_string()),
+                        body: Some("Your pickup is at the front desk.".to_string()),
+                        footer: Some("Wasabi Shop".to_string()),
+                        list_button: None,
+                        buttons: vec![
+                            wasabi_domain::InteractiveButton {
+                                label: "Track".to_string(),
+                                kind: wasabi_domain::InteractiveButtonKind::Url,
+                                action: Some("https://example.test/track".to_string()),
+                            },
+                            wasabi_domain::InteractiveButton {
+                                label: "Thanks".to_string(),
+                                kind: wasabi_domain::InteractiveButtonKind::Reply,
+                                action: None,
+                            },
+                        ],
+                        sections: Vec::new(),
+                    },
+                ),
+                row(
                     "PREVIEW-POLL",
                     10,
                     MessageDirection::Incoming,

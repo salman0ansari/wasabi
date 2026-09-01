@@ -43,10 +43,11 @@ pub use media::{
     StagedAttachment, TransferDirection, TransferJob, TransferPayload, TransferState,
 };
 pub use message::{
-    ChatSummary, MESSAGE_EDIT_WINDOW_MS, MediaAvailability, MediaDescriptor, MessageContext,
-    MessageDirection, MessageKind, MessagePage, MessageRow, MessageStatus, PageCursor,
-    QuotedMessage, ReactionActor, ReactionSummary, ReceiptActor, SenderJid,
-    UnavailableMessageReason,
+    ChatSummary, InteractiveButton, InteractiveButtonKind, InteractiveCardKind, InteractiveListRow,
+    InteractiveListSection, InteractiveReplyKind, MESSAGE_EDIT_WINDOW_MS, MediaAvailability,
+    MediaDescriptor, MessageContext, MessageDirection, MessageKind, MessagePage, MessageRow,
+    MessageStatus, PageCursor, QuotedMessage, ReactionActor, ReactionSummary, ReceiptActor,
+    SenderJid, UnavailableMessageReason,
 };
 pub use notification::NotificationCandidate;
 pub use page::{ChatPage, ChatPageCursor, ChatScope};

@@ -96,7 +96,7 @@ pub fn overlay(
     this: &mut MainWindow,
     message: wasabi_domain::MessageId,
     cx: &mut Context<MainWindow>,
-) -> gpui::Div {
+) -> gpui::AnyElement {
     let Some(row) = this
         .messages
         .rows
@@ -111,13 +111,14 @@ pub fn overlay(
             .items_center()
             .justify_center()
             .bg(theme::scrim())
-            .child("This message is no longer available");
+            .child("This message is no longer available")
+            .into_any_element();
     };
     let Some(kind) = lightbox_kind(&row.kind) else {
-        return gpui::div();
+        return gpui::div().into_any_element();
     };
     let Some(media) = conversation::media_descriptor(&row.kind).cloned() else {
-        return gpui::div();
+        return gpui::div().into_any_element();
     };
     let cached = this
         .media_downloads
@@ -345,6 +346,7 @@ pub fn overlay(
                     .child(caption),
             )
         })
+        .into_any_element()
 }
 
 fn viewer_chip(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {

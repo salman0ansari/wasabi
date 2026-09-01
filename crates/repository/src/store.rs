@@ -969,6 +969,16 @@ fn chat_list_preview(kind: Option<&str>, stored: Option<String>) -> Option<Strin
         Some("location") => Some("Location".to_string()),
         Some("contact") => Some("Contact".to_string()),
         Some("poll") => Some("Poll".to_string()),
+        Some("template") => Some("Template".to_string()),
+        Some("buttons") => Some("Buttons".to_string()),
+        Some("list") => Some("List".to_string()),
+        Some("interactive") => Some("Message".to_string()),
+        Some("template_reply" | "buttons_response" | "interactive_response") => {
+            Some("Button reply".to_string())
+        }
+        Some("list_response") => Some("List reply".to_string()),
+        Some("event") => Some("Event".to_string()),
+        Some("group_invite") => Some("Group invite".to_string()),
         _ => stored,
     }
 }
@@ -994,7 +1004,11 @@ mod projection_tests {
         map_quoted_message, notification_preview, project_reaction_actors, project_receipt_actors,
         quoted_preview,
     };
-    use wasabi_domain::{ChatKind, MessageKind, MessageStatus, UnavailableMessageReason};
+    use wasabi_domain::{
+        ChatKind, InteractiveButton, InteractiveButtonKind, InteractiveCardKind,
+        InteractiveListRow, InteractiveListSection, InteractiveReplyKind, MessageKind,
+        MessageStatus, UnavailableMessageReason,
+    };
     use whatsapp_rust::chrono::Utc;
     use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, build_quote_context};
     use whatsapp_rust::waproto::buffa::MessageField;
@@ -1457,6 +1471,301 @@ mod projection_tests {
             Some("Weekend plans?")
         );
         assert_eq!(chat_list_preview(Some("image"), None), None);
+        assert_eq!(
+            chat_list_preview(Some("template"), None).as_deref(),
+            Some("Template")
+        );
+        assert_eq!(
+            chat_list_preview(Some("list"), None).as_deref(),
+            Some("List")
+        );
+        assert_eq!(
+            chat_list_preview(Some("buttons"), Some("Choose".to_string())).as_deref(),
+            Some("Choose")
+        );
+    }
+
+    #[test]
+    fn template_list_and_button_kinds_project_labels_without_ids() {
+        let template = wa::Message {
+            template_message: MessageField::some(wa::message::TemplateMessage {
+                hydrated_template: MessageField::some(
+                    wa::message::template_message::HydratedFourRowTemplate {
+                        hydrated_content_text: Some("Your order is ready".to_string()),
+                        hydrated_footer_text: Some("Wasabi Shop".to_string()),
+                        hydrated_buttons: vec![
+                            wa::HydratedTemplateButton {
+                                hydrated_button: Some(
+                                    wa::hydrated_template_button::HydratedButton::UrlButton(
+                                        Box::new(wa::hydrated_template_button::HydratedURLButton {
+                                            display_text: Some("Track".to_string()),
+                                            url: Some("https://example.test/track".to_string()),
+                                            ..Default::default()
+                                        }),
+                                    ),
+                                ),
+                                ..Default::default()
+                            },
+                            wa::HydratedTemplateButton {
+                                hydrated_button: Some(
+                                    wa::hydrated_template_button::HydratedButton::QuickReplyButton(
+                                        Box::new(
+                                            wa::hydrated_template_button::HydratedQuickReplyButton {
+                                                display_text: Some("Thanks".to_string()),
+                                                id: Some("secret-id".to_string()),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                    ),
+                                ),
+                                ..Default::default()
+                            },
+                        ],
+                        title: Some(
+                            wa::message::template_message::hydrated_four_row_template::Title::HydratedTitleText(
+                                "Ready".to_string(),
+                            ),
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kind = map_kind_fields("M", "template", None, Some(&template));
+        assert_eq!(
+            kind,
+            MessageKind::Interactive {
+                kind: InteractiveCardKind::Template,
+                title: Some("Ready".to_string()),
+                body: Some("Your order is ready".to_string()),
+                footer: Some("Wasabi Shop".to_string()),
+                list_button: None,
+                buttons: vec![
+                    InteractiveButton {
+                        label: "Track".to_string(),
+                        kind: InteractiveButtonKind::Url,
+                        action: Some("https://example.test/track".to_string()),
+                    },
+                    InteractiveButton {
+                        label: "Thanks".to_string(),
+                        kind: InteractiveButtonKind::Reply,
+                        action: None,
+                    },
+                ],
+                sections: Vec::new(),
+            }
+        );
+        assert!(!format!("{kind:?}").contains("secret-id"));
+
+        let list = wa::Message {
+            list_message: MessageField::some(wa::message::ListMessage {
+                title: Some("Menu".to_string()),
+                description: Some("Pick a dish".to_string()),
+                button_text: Some("View menu".to_string()),
+                sections: vec![wa::message::list_message::Section {
+                    title: Some("Mains".to_string()),
+                    rows: vec![wa::message::list_message::Row {
+                        title: Some("Noodles".to_string()),
+                        description: Some("Sesame".to_string()),
+                        row_id: Some("row-secret".to_string()),
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kind = map_kind_fields("M", "list", None, Some(&list));
+        assert_eq!(
+            kind,
+            MessageKind::Interactive {
+                kind: InteractiveCardKind::List,
+                title: Some("Menu".to_string()),
+                body: Some("Pick a dish".to_string()),
+                footer: None,
+                list_button: Some("View menu".to_string()),
+                buttons: Vec::new(),
+                sections: vec![InteractiveListSection {
+                    title: Some("Mains".to_string()),
+                    rows: vec![InteractiveListRow {
+                        title: "Noodles".to_string(),
+                        description: Some("Sesame".to_string()),
+                    }],
+                }],
+            }
+        );
+        assert!(!format!("{kind:?}").contains("row-secret"));
+
+        let buttons = wa::Message {
+            buttons_message: MessageField::some(wa::message::ButtonsMessage {
+                content_text: Some("Confirm?".to_string()),
+                header: Some(wa::message::buttons_message::Header::Text(
+                    "Booking".to_string(),
+                )),
+                buttons: vec![wa::message::buttons_message::Button {
+                    button_id: Some("yes-id".to_string()),
+                    button_text: MessageField::some(
+                        wa::message::buttons_message::button::ButtonText {
+                            display_text: Some("Yes".to_string()),
+                        },
+                    ),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kind = map_kind_fields("M", "buttons", None, Some(&buttons));
+        let MessageKind::Interactive { buttons, body, .. } = kind else {
+            panic!("expected buttons card");
+        };
+        assert_eq!(body.as_deref(), Some("Confirm?"));
+        assert_eq!(buttons[0].label, "Yes");
+        assert_eq!(buttons[0].kind, InteractiveButtonKind::Reply);
+        assert!(!format!("{buttons:?}").contains("yes-id"));
+
+        let reply = wa::Message {
+            buttons_response_message: MessageField::some(wa::message::ButtonsResponseMessage {
+                response: Some(
+                    wa::message::buttons_response_message::Response::SelectedDisplayText(
+                        "Yes".to_string(),
+                    ),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            map_kind_fields("M", "buttons_response", None, Some(&reply)),
+            MessageKind::InteractiveReply {
+                kind: InteractiveReplyKind::Button,
+                label: "Yes".to_string(),
+                detail: None,
+            }
+        );
+
+        let flow = wa::Message {
+            interactive_message: MessageField::some(wa::message::InteractiveMessage {
+                header: MessageField::some(wa::message::interactive_message::Header {
+                    title: Some("Help".to_string()),
+                    ..Default::default()
+                }),
+                body: MessageField::some(wa::message::interactive_message::Body {
+                    text: Some("Need a hand?".to_string()),
+                }),
+                footer: MessageField::some(wa::message::interactive_message::Footer {
+                    text: Some("Support".to_string()),
+                    ..Default::default()
+                }),
+                interactive_message: Some(
+                    wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(
+                        Box::new(wa::message::interactive_message::NativeFlowMessage {
+                            buttons: vec![
+                                wa::message::interactive_message::native_flow_message::NativeFlowButton {
+                                    name: Some("cta_url".to_string()),
+                                    button_params_json: Some(
+                                        r#"{"display_text":"Site","params":{"url":"https://example.test/help"}}"#
+                                            .to_string(),
+                                    ),
+                                },
+                                wa::message::interactive_message::native_flow_message::NativeFlowButton {
+                                    name: Some("cta_url".to_string()),
+                                    button_params_json: Some(
+                                        r#"{"display_text":"Nope","url":"javascript:alert(1)"}"#
+                                            .to_string(),
+                                    ),
+                                },
+                                wa::message::interactive_message::native_flow_message::NativeFlowButton {
+                                    name: Some("cta_call".to_string()),
+                                    button_params_json: Some(
+                                        r#"{"displayText":"Call","phoneNumber":"tel:+15551212"}"#
+                                            .to_string(),
+                                    ),
+                                },
+                                wa::message::interactive_message::native_flow_message::NativeFlowButton {
+                                    name: Some("cta_copy".to_string()),
+                                    button_params_json: Some(
+                                        r#"{"display_text":"Code","copy_code":"WASABI"}"#.to_string(),
+                                    ),
+                                },
+                            ],
+                            ..Default::default()
+                        }),
+                    ),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kind = map_kind_fields("M", "interactive", None, Some(&flow));
+        let MessageKind::Interactive {
+            kind: card_kind,
+            title,
+            body,
+            footer,
+            buttons,
+            ..
+        } = kind
+        else {
+            panic!("expected native-flow card");
+        };
+        assert_eq!(card_kind, InteractiveCardKind::Flow);
+        assert_eq!(title.as_deref(), Some("Help"));
+        assert_eq!(body.as_deref(), Some("Need a hand?"));
+        assert_eq!(footer.as_deref(), Some("Support"));
+        assert_eq!(buttons[0].label, "Site");
+        assert_eq!(buttons[0].kind, InteractiveButtonKind::Url);
+        assert_eq!(
+            buttons[0].action.as_deref(),
+            Some("https://example.test/help")
+        );
+        assert_eq!(buttons[1].label, "Nope");
+        assert_eq!(buttons[1].kind, InteractiveButtonKind::Url);
+        assert_eq!(buttons[1].action, None);
+        assert_eq!(buttons[2].label, "Call");
+        assert_eq!(buttons[2].kind, InteractiveButtonKind::Call);
+        assert_eq!(buttons[2].action.as_deref(), Some("tel:+15551212"));
+        assert_eq!(buttons[3].label, "Code");
+        assert_eq!(buttons[3].kind, InteractiveButtonKind::Copy);
+        assert_eq!(buttons[3].action.as_deref(), Some("WASABI"));
+
+        let event = wa::Message {
+            event_message: MessageField::some(wa::message::EventMessage {
+                name: Some("Office hours".to_string()),
+                description: Some("Bring a laptop".to_string()),
+                is_canceled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            map_kind_fields("M", "event", None, Some(&event)),
+            MessageKind::Event {
+                name: "Office hours".to_string(),
+                description: Some("Bring a laptop".to_string()),
+                canceled: true,
+            }
+        );
+
+        let invite = wa::Message {
+            group_invite_message: MessageField::some(wa::message::GroupInviteMessage {
+                group_name: Some("Wasabi".to_string()),
+                caption: Some("Join us".to_string()),
+                invite_code: Some("secret-invite".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let kind = map_kind_fields("M", "group_invite", None, Some(&invite));
+        assert_eq!(
+            kind,
+            MessageKind::GroupInvite {
+                group_name: "Wasabi".to_string(),
+                caption: Some("Join us".to_string()),
+            }
+        );
+        assert!(!format!("{kind:?}").contains("secret-invite"));
     }
 
     #[test]
@@ -1925,8 +2234,60 @@ fn quoted_preview(message: &wa::Message) -> String {
         preview
     } else if let Some(preview) = quoted_poll_preview(base) {
         preview
+    } else if let Some(preview) = quoted_interactive_preview(base) {
+        preview
     } else {
         "Message".to_string()
+    }
+}
+
+fn quoted_interactive_preview(base: &wa::Message) -> Option<String> {
+    if base.template_message.is_set() {
+        return Some(interactive_kind_preview(&map_template_kind(
+            Some(base),
+            None,
+        )));
+    }
+    if base.buttons_message.is_set() {
+        return Some(interactive_kind_preview(&map_buttons_kind(
+            Some(base),
+            None,
+        )));
+    }
+    if base.list_message.is_set() {
+        return Some(interactive_kind_preview(&map_list_kind(Some(base), None)));
+    }
+    if base.interactive_message.is_set() {
+        return Some(interactive_kind_preview(&map_interactive_kind(
+            Some(base),
+            None,
+        )));
+    }
+    if base.template_button_reply_message.is_set()
+        || base.buttons_response_message.is_set()
+        || base.list_response_message.is_set()
+        || base.interactive_response_message.is_set()
+    {
+        return Some("Reply".to_string());
+    }
+    if base.event_message.is_set() {
+        return Some("Event".to_string());
+    }
+    if base.group_invite_message.is_set() {
+        return Some("Group invite".to_string());
+    }
+    None
+}
+
+fn interactive_kind_preview(kind: &domain::MessageKind) -> String {
+    match kind {
+        domain::MessageKind::Interactive {
+            kind, title, body, ..
+        } => interactive_preview(*kind, title.as_deref(), body.as_deref()),
+        domain::MessageKind::InteractiveReply { label, .. } => label.clone(),
+        domain::MessageKind::Event { name, .. } => name.clone(),
+        domain::MessageKind::GroupInvite { group_name, .. } => group_name.clone(),
+        _ => "Message".to_string(),
     }
 }
 
@@ -2003,6 +2364,22 @@ fn notification_preview(kind: &domain::MessageKind) -> (String, bool) {
         domain::MessageKind::Location { .. } => (location_kind_preview(kind), true),
         domain::MessageKind::Contact { .. } => (contact_kind_preview(kind), true),
         domain::MessageKind::Poll { name, quiz, .. } => (poll_kind_preview(name, *quiz), true),
+        domain::MessageKind::Interactive {
+            kind, title, body, ..
+        } => (
+            interactive_preview(*kind, title.as_deref(), body.as_deref()),
+            true,
+        ),
+        domain::MessageKind::InteractiveReply { label, .. } => (label.clone(), true),
+        domain::MessageKind::Event { name, canceled, .. } => (
+            if *canceled {
+                format!("Cancelled event · {name}")
+            } else {
+                name.clone()
+            },
+            true,
+        ),
+        domain::MessageKind::GroupInvite { group_name, .. } => (group_name.clone(), true),
         domain::MessageKind::Unavailable { reason } => (
             match reason {
                 domain::UnavailableMessageReason::WaitingForDecryption => "Waiting for message",
@@ -2083,6 +2460,22 @@ fn map_kind_fields(
         "location" => map_location_kind(base),
         "contact" => map_contact_kind(base),
         "poll" => map_poll_kind(base),
+        "template" => map_template_kind(base, text),
+        "buttons" => map_buttons_kind(base, text),
+        "list" => map_list_kind(base, text),
+        "interactive" => map_interactive_kind(base, text),
+        "template_reply" => map_interactive_reply(
+            domain::InteractiveReplyKind::Template,
+            base.and_then(|message| message.template_button_reply_message.as_option())
+                .and_then(|reply| nonempty_text(reply.selected_display_text.as_deref())),
+            None,
+            text,
+        ),
+        "buttons_response" => map_buttons_response_kind(base, text),
+        "list_response" => map_list_response_kind(base, text),
+        "interactive_response" => map_interactive_response_kind(base, text),
+        "event" => map_event_kind(base, text),
+        "group_invite" => map_group_invite_kind(base, text),
         "undecryptable" => domain::MessageKind::Unavailable {
             reason: domain::UnavailableMessageReason::WaitingForDecryption,
         },
@@ -2211,6 +2604,419 @@ fn quoted_poll_preview(base: &wa::Message) -> Option<String> {
     let poll = first_poll_creation(Some(base))?;
     let quiz = poll.poll_type == Some(wa::message::PollType::QUIZ);
     Some(nonempty_text(poll.name.as_deref()).unwrap_or_else(|| poll_fallback_name(quiz)))
+}
+
+const MAX_INTERACTIVE_BUTTONS: usize = 8;
+const MAX_LIST_ROWS: usize = 12;
+
+fn interactive_preview(
+    kind: domain::InteractiveCardKind,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> String {
+    if let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) {
+        return title.to_string();
+    }
+    if let Some(body) = body.map(str::trim).filter(|value| !value.is_empty()) {
+        return body.to_string();
+    }
+    match kind {
+        domain::InteractiveCardKind::Template => "Template".to_string(),
+        domain::InteractiveCardKind::Buttons => "Buttons".to_string(),
+        domain::InteractiveCardKind::List => "List".to_string(),
+        domain::InteractiveCardKind::Flow => "Message".to_string(),
+    }
+}
+
+fn map_template_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let Some(template) = base.and_then(|message| message.template_message.as_option()) else {
+        return interactive_fallback(domain::InteractiveCardKind::Template, text);
+    };
+    use wa::message::template_message::Format;
+    if let Some(Format::InteractiveMessageTemplate(interactive)) = template.format.as_ref() {
+        return map_interactive_message(interactive, domain::InteractiveCardKind::Template, text);
+    }
+    let hydrated =
+        template
+            .hydrated_template
+            .as_option()
+            .or_else(|| match template.format.as_ref() {
+                Some(Format::HydratedFourRowTemplate(hydrated)) => Some(hydrated.as_ref()),
+                _ => None,
+            });
+    let Some(hydrated) = hydrated else {
+        return interactive_fallback(domain::InteractiveCardKind::Template, text);
+    };
+    let title = match hydrated.title.as_ref() {
+        Some(
+            wa::message::template_message::hydrated_four_row_template::Title::HydratedTitleText(
+                title,
+            ),
+        ) => nonempty_text(Some(title)),
+        _ => None,
+    };
+    domain::MessageKind::Interactive {
+        kind: domain::InteractiveCardKind::Template,
+        title,
+        body: nonempty_text(hydrated.hydrated_content_text.as_deref()).or(text),
+        footer: nonempty_text(hydrated.hydrated_footer_text.as_deref()),
+        list_button: None,
+        buttons: hydrated
+            .hydrated_buttons
+            .iter()
+            .filter_map(map_hydrated_template_button)
+            .take(MAX_INTERACTIVE_BUTTONS)
+            .collect(),
+        sections: Vec::new(),
+    }
+}
+
+fn map_hydrated_template_button(
+    button: &wa::HydratedTemplateButton,
+) -> Option<domain::InteractiveButton> {
+    use wa::hydrated_template_button::HydratedButton;
+    match button.hydrated_button.as_ref()? {
+        HydratedButton::QuickReplyButton(reply) => Some(domain::InteractiveButton {
+            label: nonempty_text(reply.display_text.as_deref())?,
+            kind: domain::InteractiveButtonKind::Reply,
+            action: None,
+        }),
+        HydratedButton::UrlButton(url) => {
+            let label = nonempty_text(url.display_text.as_deref())?;
+            Some(domain::InteractiveButton {
+                label,
+                kind: domain::InteractiveButtonKind::Url,
+                action: sanitized_http_url(url.url.as_deref()),
+            })
+        }
+        HydratedButton::CallButton(call) => {
+            let label = nonempty_text(call.display_text.as_deref())?;
+            Some(domain::InteractiveButton {
+                label,
+                kind: domain::InteractiveButtonKind::Call,
+                action: sanitized_tel_url(call.phone_number.as_deref()),
+            })
+        }
+    }
+}
+
+fn map_buttons_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let Some(buttons) = base.and_then(|message| message.buttons_message.as_option()) else {
+        return interactive_fallback(domain::InteractiveCardKind::Buttons, text);
+    };
+    use wa::message::buttons_message::Header;
+    let title = match buttons.header.as_ref() {
+        Some(Header::Text(title)) => nonempty_text(Some(title)),
+        _ => None,
+    };
+    domain::MessageKind::Interactive {
+        kind: domain::InteractiveCardKind::Buttons,
+        title,
+        body: nonempty_text(buttons.content_text.as_deref()).or(text),
+        footer: nonempty_text(buttons.footer_text.as_deref()),
+        list_button: None,
+        buttons: buttons
+            .buttons
+            .iter()
+            .filter_map(map_legacy_button)
+            .take(MAX_INTERACTIVE_BUTTONS)
+            .collect(),
+        sections: Vec::new(),
+    }
+}
+
+fn map_legacy_button(
+    button: &wa::message::buttons_message::Button,
+) -> Option<domain::InteractiveButton> {
+    if let Some(flow) = button.native_flow_info.as_option() {
+        return map_native_flow_button(flow.name.as_deref(), flow.params_json.as_deref());
+    }
+    let label = nonempty_text(
+        button
+            .button_text
+            .as_option()
+            .and_then(|text| text.display_text.as_deref()),
+    )?;
+    Some(domain::InteractiveButton {
+        label,
+        kind: domain::InteractiveButtonKind::Reply,
+        action: None,
+    })
+}
+
+fn map_list_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let Some(list) = base.and_then(|message| message.list_message.as_option()) else {
+        return interactive_fallback(domain::InteractiveCardKind::List, text);
+    };
+    let mut remaining = MAX_LIST_ROWS;
+    let mut sections = Vec::new();
+    for section in &list.sections {
+        if remaining == 0 {
+            break;
+        }
+        let mut rows = Vec::new();
+        for row in &section.rows {
+            if remaining == 0 {
+                break;
+            }
+            let Some(title) = nonempty_text(row.title.as_deref()) else {
+                continue;
+            };
+            rows.push(domain::InteractiveListRow {
+                title,
+                description: nonempty_text(row.description.as_deref()),
+            });
+            remaining -= 1;
+        }
+        if !rows.is_empty() || nonempty_text(section.title.as_deref()).is_some() {
+            sections.push(domain::InteractiveListSection {
+                title: nonempty_text(section.title.as_deref()),
+                rows,
+            });
+        }
+    }
+    domain::MessageKind::Interactive {
+        kind: domain::InteractiveCardKind::List,
+        title: nonempty_text(list.title.as_deref()),
+        body: nonempty_text(list.description.as_deref()).or(text),
+        footer: nonempty_text(list.footer_text.as_deref()),
+        list_button: nonempty_text(list.button_text.as_deref()),
+        buttons: Vec::new(),
+        sections,
+    }
+}
+
+fn map_interactive_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let Some(interactive) = base.and_then(|message| message.interactive_message.as_option()) else {
+        return interactive_fallback(domain::InteractiveCardKind::Flow, text);
+    };
+    map_interactive_message(interactive, domain::InteractiveCardKind::Flow, text)
+}
+
+fn map_interactive_message(
+    interactive: &wa::message::InteractiveMessage,
+    kind: domain::InteractiveCardKind,
+    text: Option<String>,
+) -> domain::MessageKind {
+    use wa::message::interactive_message::InteractiveMessage as Payload;
+    let title = interactive
+        .header
+        .as_option()
+        .and_then(|header| nonempty_text(header.title.as_deref()));
+    let body = interactive
+        .body
+        .as_option()
+        .and_then(|body| nonempty_text(body.text.as_deref()))
+        .or(text);
+    let footer = interactive
+        .footer
+        .as_option()
+        .and_then(|footer| nonempty_text(footer.text.as_deref()));
+    let mut buttons = Vec::new();
+    let mut list_button = None;
+    match interactive.interactive_message.as_ref() {
+        Some(Payload::NativeFlowMessage(flow)) => {
+            buttons = flow
+                .buttons
+                .iter()
+                .filter_map(|button| {
+                    map_native_flow_button(
+                        button.name.as_deref(),
+                        button.button_params_json.as_deref(),
+                    )
+                })
+                .take(MAX_INTERACTIVE_BUTTONS)
+                .collect();
+        }
+        Some(Payload::CarouselMessage(carousel)) => {
+            list_button = Some(if carousel.cards.is_empty() {
+                "Carousel".to_string()
+            } else {
+                format!("Carousel · {} cards", carousel.cards.len())
+            });
+        }
+        Some(Payload::ShopStorefrontMessage(_)) => {
+            list_button = Some("Catalog".to_string());
+        }
+        Some(Payload::CollectionMessage(_)) => {
+            list_button = Some("Collection".to_string());
+        }
+        None => {}
+    }
+    domain::MessageKind::Interactive {
+        kind,
+        title,
+        body,
+        footer,
+        list_button,
+        buttons,
+        sections: Vec::new(),
+    }
+}
+
+fn map_native_flow_button(
+    name: Option<&str>,
+    params_json: Option<&str>,
+) -> Option<domain::InteractiveButton> {
+    let params = params_json
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let label = json_string(&params, &["display_text", "displayText"])
+        .or_else(|| nonempty_text(name.map(native_flow_label)));
+    let kind = match name.unwrap_or_default() {
+        "cta_url" => domain::InteractiveButtonKind::Url,
+        "cta_call" => domain::InteractiveButtonKind::Call,
+        "cta_copy" => domain::InteractiveButtonKind::Copy,
+        "quick_reply" => domain::InteractiveButtonKind::Reply,
+        _ => domain::InteractiveButtonKind::Other,
+    };
+    let action = match kind {
+        domain::InteractiveButtonKind::Url => {
+            sanitized_http_url(json_string(&params, &["url", "cta_url", "merchant_url"]).as_deref())
+        }
+        domain::InteractiveButtonKind::Call => {
+            sanitized_tel_url(json_string(&params, &["phone_number", "phoneNumber"]).as_deref())
+        }
+        domain::InteractiveButtonKind::Copy => {
+            json_string(&params, &["copy_code", "copyCode", "code"])
+        }
+        domain::InteractiveButtonKind::Reply | domain::InteractiveButtonKind::Other => None,
+    };
+    Some(domain::InteractiveButton {
+        label: label.unwrap_or_else(|| native_flow_label(name.unwrap_or("Button")).to_string()),
+        kind,
+        action,
+    })
+}
+
+fn native_flow_label(name: &str) -> &str {
+    match name {
+        "quick_reply" => "Reply",
+        "cta_url" => "Open link",
+        "cta_call" => "Call",
+        "cta_copy" => "Copy",
+        other if !other.is_empty() => other,
+        _ => "Button",
+    }
+}
+
+fn json_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let nested = value.get("params");
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .or_else(|| nested.and_then(|params| params.get(*key)))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| nonempty_text(Some(text)))
+    })
+}
+
+fn sanitized_http_url(url: Option<&str>) -> Option<String> {
+    let url = nonempty_text(url)?;
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")).then_some(url)
+}
+
+fn sanitized_tel_url(number: Option<&str>) -> Option<String> {
+    let number = nonempty_text(number)?;
+    let number = number
+        .strip_prefix("tel:")
+        .map(str::to_string)
+        .unwrap_or(number);
+    let cleaned: String = number
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || *ch == '+')
+        .collect();
+    (!cleaned.is_empty()).then(|| format!("tel:{cleaned}"))
+}
+
+fn interactive_fallback(
+    kind: domain::InteractiveCardKind,
+    text: Option<String>,
+) -> domain::MessageKind {
+    domain::MessageKind::Interactive {
+        kind,
+        title: None,
+        body: text.and_then(|value| nonempty_text(Some(&value))),
+        footer: None,
+        list_button: None,
+        buttons: Vec::new(),
+        sections: Vec::new(),
+    }
+}
+
+fn map_interactive_reply(
+    kind: domain::InteractiveReplyKind,
+    label: Option<String>,
+    detail: Option<String>,
+    text: Option<String>,
+) -> domain::MessageKind {
+    domain::MessageKind::InteractiveReply {
+        kind,
+        label: label
+            .or(text)
+            .and_then(|value| nonempty_text(Some(&value)))
+            .unwrap_or_else(|| "Reply".to_string()),
+        detail,
+    }
+}
+
+fn map_buttons_response_kind(
+    base: Option<&wa::Message>,
+    text: Option<String>,
+) -> domain::MessageKind {
+    use wa::message::buttons_response_message::Response;
+    let reply = base.and_then(|message| message.buttons_response_message.as_option());
+    let label = reply.and_then(|reply| match reply.response.as_ref() {
+        Some(Response::SelectedDisplayText(label)) => nonempty_text(Some(label)),
+        None => None,
+    });
+    map_interactive_reply(domain::InteractiveReplyKind::Button, label, None, text)
+}
+
+fn map_list_response_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let reply = base.and_then(|message| message.list_response_message.as_option());
+    map_interactive_reply(
+        domain::InteractiveReplyKind::List,
+        reply.and_then(|reply| nonempty_text(reply.title.as_deref())),
+        reply.and_then(|reply| nonempty_text(reply.description.as_deref())),
+        text,
+    )
+}
+
+fn map_interactive_response_kind(
+    base: Option<&wa::Message>,
+    text: Option<String>,
+) -> domain::MessageKind {
+    let reply = base.and_then(|message| message.interactive_response_message.as_option());
+    let label = reply
+        .and_then(|reply| reply.body.as_option())
+        .and_then(|body| nonempty_text(body.text.as_deref()));
+    map_interactive_reply(domain::InteractiveReplyKind::Flow, label, None, text)
+}
+
+fn map_event_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let event = base.and_then(|message| message.event_message.as_option());
+    domain::MessageKind::Event {
+        name: event
+            .and_then(|event| nonempty_text(event.name.as_deref()))
+            .or(text)
+            .unwrap_or_else(|| "Event".to_string()),
+        description: event.and_then(|event| nonempty_text(event.description.as_deref())),
+        canceled: event.and_then(|event| event.is_canceled).unwrap_or(false),
+    }
+}
+
+fn map_group_invite_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::MessageKind {
+    let invite = base.and_then(|message| message.group_invite_message.as_option());
+    domain::MessageKind::GroupInvite {
+        group_name: invite
+            .and_then(|invite| nonempty_text(invite.group_name.as_deref()))
+            .unwrap_or_else(|| "Group invite".to_string()),
+        caption: invite
+            .and_then(|invite| nonempty_text(invite.caption.as_deref()))
+            .or(text),
+    }
 }
 
 fn poll_kind_preview(name: &str, quiz: bool) -> String {

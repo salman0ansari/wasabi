@@ -226,6 +226,33 @@ pub enum MessageKind {
         selectable_count: u32,
         quiz: bool,
     },
+    /// Received business template, reply-buttons, list, or native-flow card.
+    /// Quick-reply sending is not part of this kind; URL/call/copy actions are
+    /// display-safe strings the UI may open or copy.
+    Interactive {
+        kind: InteractiveCardKind,
+        title: Option<String>,
+        body: Option<String>,
+        footer: Option<String>,
+        list_button: Option<String>,
+        buttons: Vec<InteractiveButton>,
+        sections: Vec<InteractiveListSection>,
+    },
+    /// Reply to a template, button, list, or native-flow choice.
+    InteractiveReply {
+        kind: InteractiveReplyKind,
+        label: String,
+        detail: Option<String>,
+    },
+    Event {
+        name: String,
+        description: Option<String>,
+        canceled: bool,
+    },
+    GroupInvite {
+        group_name: String,
+        caption: Option<String>,
+    },
     Reaction {
         emoji: String,
     },
@@ -236,6 +263,56 @@ pub enum MessageKind {
         reason: UnavailableMessageReason,
     },
     Unknown,
+}
+
+/// Which business card this row came from. Labels stay display-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InteractiveCardKind {
+    Template,
+    Buttons,
+    List,
+    Flow,
+}
+
+/// How a stored reply chose an interactive option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InteractiveReplyKind {
+    Button,
+    List,
+    Template,
+    Flow,
+}
+
+/// What tapping a rendered button may do. Reply sending is not represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InteractiveButtonKind {
+    Reply,
+    Url,
+    Call,
+    Copy,
+    Other,
+}
+
+/// One display-safe button on a template, buttons, or native-flow card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveButton {
+    pub label: String,
+    pub kind: InteractiveButtonKind,
+    /// http(s) URL, `tel:` target, or copy payload. Absent for reply chips.
+    pub action: Option<String>,
+}
+
+/// One section of a list message. Row ids stay behind the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveListSection {
+    pub title: Option<String>,
+    pub rows: Vec<InteractiveListRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveListRow {
+    pub title: String,
+    pub description: Option<String>,
 }
 
 impl MessageKind {
@@ -252,7 +329,11 @@ impl MessageKind {
             | Self::Sticker { .. }
             | Self::Location { .. }
             | Self::Contact { .. }
-            | Self::Poll { .. } => true,
+            | Self::Poll { .. }
+            | Self::Interactive { .. }
+            | Self::InteractiveReply { .. }
+            | Self::Event { .. }
+            | Self::GroupInvite { .. } => true,
             Self::Reaction { .. }
             | Self::System { .. }
             | Self::Unavailable { .. }

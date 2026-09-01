@@ -53,6 +53,7 @@ This page describes the shipped behavior in wasabi `0.3.6`. It is a capability i
 | Done | Open receipt details from outgoing delivery ticks, grouped as Delivered and Read from stored per-user rows. Incoming messages never expose a read-by list. |
 | Done | Render received location and contact cards with a place name, address, and coordinates or a contact display name. Live locations are labeled without tracking; sharing those kinds from the composer is not available yet. |
 | Done | Render received poll and quiz cards with the stored question and option names. Quizzes are labeled without revealing the answer. Voting and poll creation are not available. |
+| Done | Render received template, buttons, list, and native-flow cards with their stored title, body, footer, and option labels. URL, call, and copy buttons complete their action; quick-reply sending is not available. Replies, events, and group invites render as cards instead of “Unsupported message”. |
 
 ## Media
 

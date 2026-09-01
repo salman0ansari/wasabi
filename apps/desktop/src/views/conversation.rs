@@ -311,87 +311,99 @@ fn timeline_row(
     cx: &mut Context<MainWindow>,
 ) -> gpui::AnyElement {
     match this.messages.items.get(ix) {
-        Some(TimelineItem::Date(label)) => gpui::div()
-            .w_full()
-            .flex()
-            .justify_center()
-            .py(px(8.0))
-            .child(
-                gpui::div()
-                    .rounded(px(theme::RADIUS_SM))
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .bg(theme::surface())
-                    .text_size(px(theme::TEXT_SIZE_SM))
-                    .text_color(theme::text_secondary())
-                    .child(label.clone()),
-            )
-            .into_any_element(),
-        Some(TimelineItem::Message(row_ix)) => match this.messages.rows.get(*row_ix) {
-            Some(row) => {
-                let previous_row = ix.checked_sub(1).and_then(|previous_ix| {
-                    match this.messages.items.get(previous_ix) {
-                        Some(TimelineItem::Message(previous_row_ix)) => {
-                            this.messages.rows.get(*previous_row_ix)
-                        }
-                        _ => None,
-                    }
-                });
-                let group_start =
-                    previous_row.is_none_or(|previous| !messages_share_visual_group(previous, row));
-                let highlighted = this.messages.highlighted.as_ref() == Some(&row.id);
-                let media_state = media_descriptor(&row.kind).and_then(|media| {
-                    this.media_downloads
-                        .get(&(row.chat.clone(), media.id.clone()))
-                        .cloned()
-                });
-                let thumb_state = media_descriptor(&row.kind).and_then(|media| {
-                    this.media_thumbs
-                        .get(&(row.chat.clone(), media.id.clone()))
-                        .cloned()
-                });
-                let anim_state = media_descriptor(&row.kind).and_then(|media| {
-                    this.sticker_anims
-                        .get(&(row.chat.clone(), media.id.clone()))
-                        .cloned()
-                });
-                if let (
-                    wasabi_domain::MessageKind::Sticker { animated: true, .. },
-                    Some(crate::views::root::MediaDownloadUi::Ready(path)),
-                    Some(media),
-                ) = (&row.kind, media_state.as_ref(), media_descriptor(&row.kind))
-                    && wasabi_media::play_animated_sticker(true, true, this.settings.reduce_motion)
-                {
-                    this.request_sticker_animation(
-                        (row.chat.clone(), media.id.clone()),
-                        path.clone(),
-                        cx,
-                    );
-                }
-                let retrying = this
-                    .retrying_messages
-                    .contains(&(row.chat.as_str().to_string(), row.id.as_str().to_string()));
-                let audio_playback = audio_playback_view(this, row);
-                bubble(
-                    row.clone(),
-                    *row_ix,
-                    this.settings.text_scale,
-                    BubbleRenderState {
-                        group_start,
-                        highlighted,
-                        media_state,
-                        thumb_state,
-                        anim_state,
-                        reduce_motion: this.settings.reduce_motion,
-                        retrying,
-                        audio_playback,
-                    },
-                    cx,
+        Some(TimelineItem::Date(label)) => {
+            let label = label.clone();
+            gpui::div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .py(px(8.0))
+                .child(
+                    gpui::div()
+                        .rounded(px(theme::RADIUS_SM))
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .bg(theme::surface())
+                        .text_size(px(theme::TEXT_SIZE_SM))
+                        .text_color(theme::text_secondary())
+                        .child(label),
                 )
                 .into_any_element()
+        }
+        Some(TimelineItem::Message(row_ix)) => {
+            let row_ix = *row_ix;
+            let Some(row) = this.messages.rows.get(row_ix).cloned() else {
+                return gpui::div().into_any_element();
+            };
+            let group_start = ix.checked_sub(1).is_none_or(|previous_ix| {
+                match this.messages.items.get(previous_ix) {
+                    Some(TimelineItem::Message(previous_row_ix)) => this
+                        .messages
+                        .rows
+                        .get(*previous_row_ix)
+                        .is_none_or(|previous| !messages_share_visual_group(previous, &row)),
+                    _ => true,
+                }
+            });
+            let highlighted = this.messages.highlighted.as_ref() == Some(&row.id);
+            let media_state = media_descriptor(&row.kind).and_then(|media| {
+                this.media_downloads
+                    .get(&(row.chat.clone(), media.id.clone()))
+                    .cloned()
+            });
+            let thumb_state = media_descriptor(&row.kind).and_then(|media| {
+                this.media_thumbs
+                    .get(&(row.chat.clone(), media.id.clone()))
+                    .cloned()
+            });
+            let anim_state = media_descriptor(&row.kind).and_then(|media| {
+                this.sticker_anims
+                    .get(&(row.chat.clone(), media.id.clone()))
+                    .cloned()
+            });
+            let pending_sticker_anim =
+                match (&row.kind, media_state.as_ref(), media_descriptor(&row.kind)) {
+                    (
+                        wasabi_domain::MessageKind::Sticker { animated: true, .. },
+                        Some(crate::views::root::MediaDownloadUi::Ready(path)),
+                        Some(media),
+                    ) if wasabi_media::play_animated_sticker(
+                        true,
+                        true,
+                        this.settings.reduce_motion,
+                    ) =>
+                    {
+                        Some((row.chat.clone(), media.id.clone(), path.clone()))
+                    }
+                    _ => None,
+                };
+            let retrying = this
+                .retrying_messages
+                .contains(&(row.chat.as_str().to_string(), row.id.as_str().to_string()));
+            let audio_playback = audio_playback_view(this, &row);
+            let text_scale = this.settings.text_scale;
+            let reduce_motion = this.settings.reduce_motion;
+            if let Some((chat, media, path)) = pending_sticker_anim {
+                this.request_sticker_animation((chat, media), path, cx);
             }
-            None => gpui::div().into_any_element(),
-        },
+            bubble(
+                row,
+                row_ix,
+                text_scale,
+                BubbleRenderState {
+                    group_start,
+                    highlighted,
+                    media_state,
+                    thumb_state,
+                    anim_state,
+                    reduce_motion,
+                    retrying,
+                    audio_playback,
+                },
+                cx,
+            )
+            .into_any_element()
+        }
         None => gpui::div().into_any_element(),
     }
 }
@@ -516,6 +528,8 @@ fn bubble(
     } else if let Some(card) = location_contact_card(&row, row_index, text_scale, cx) {
         content = content.child(card);
     } else if let Some(card) = poll_card(&row, text_scale) {
+        content = content.child(card);
+    } else if let Some(card) = interactive_card(&row, row_index, text_scale, cx) {
         content = content.child(card);
     } else if inline_meta {
         let meta_reserve = if outgoing { 58.0 } else { 42.0 }
@@ -1445,6 +1459,241 @@ fn poll_card(row: &wasabi_domain::MessageRow, text_scale: u16) -> Option<gpui::A
     Some(shared_info_card(IconName::Check, title, text_scale, details).into_any_element())
 }
 
+fn interactive_card(
+    row: &wasabi_domain::MessageRow,
+    row_index: usize,
+    text_scale: u16,
+    cx: &mut Context<MainWindow>,
+) -> Option<gpui::AnyElement> {
+    match &row.kind {
+        wasabi_domain::MessageKind::Interactive {
+            kind,
+            title,
+            body,
+            footer,
+            list_button,
+            buttons,
+            sections,
+        } => {
+            let heading = messages::interactive_body_text(*kind, title.as_deref(), body.as_deref());
+            let mut details = Vec::new();
+            let kind_label = messages::interactive_kind_label(*kind);
+            if heading != kind_label {
+                details.push(kind_label.to_string());
+            }
+            if let Some(body) = body
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && Some(body) != title.as_deref().map(str::trim)
+                && body != heading
+            {
+                details.push(body.to_string());
+            }
+            if let Some(footer) = footer
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                details.push(footer.to_string());
+            }
+            let list_button = list_button
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            for section in sections {
+                if let Some(title) = section
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    details.push(title.to_string());
+                }
+                for row in &section.rows {
+                    details.push(match row.description.as_deref().map(str::trim) {
+                        Some(description) if !description.is_empty() => {
+                            format!("· {} — {description}", row.title)
+                        }
+                        _ => format!("· {}", row.title),
+                    });
+                }
+            }
+            if buttons.is_empty() && list_button.is_none() && details.is_empty() {
+                details.push("Options unavailable".to_string());
+            }
+            let mut card = shared_info_card(IconName::Info, heading, text_scale, details);
+            if !buttons.is_empty() || list_button.is_some() {
+                card = card.child(interactive_buttons(
+                    row_index,
+                    buttons,
+                    list_button,
+                    text_scale,
+                    cx,
+                ));
+            }
+            Some(card.into_any_element())
+        }
+        wasabi_domain::MessageKind::InteractiveReply {
+            kind,
+            label,
+            detail,
+        } => {
+            let kind_label = match kind {
+                wasabi_domain::InteractiveReplyKind::List => "List reply",
+                wasabi_domain::InteractiveReplyKind::Template => "Template reply",
+                wasabi_domain::InteractiveReplyKind::Flow => "Reply",
+                wasabi_domain::InteractiveReplyKind::Button => "Button reply",
+            };
+            Some(
+                shared_info_card(
+                    IconName::Check,
+                    label.clone(),
+                    text_scale,
+                    [
+                        Some(kind_label.to_string()),
+                        detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                )
+                .into_any_element(),
+            )
+        }
+        wasabi_domain::MessageKind::Event {
+            name,
+            description,
+            canceled,
+        } => {
+            let title = if *canceled {
+                format!("Cancelled · {name}")
+            } else {
+                name.clone()
+            };
+            Some(
+                shared_info_card(
+                    IconName::Info,
+                    title,
+                    text_scale,
+                    [
+                        (!*canceled).then(|| "Event".to_string()),
+                        description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                )
+                .into_any_element(),
+            )
+        }
+        wasabi_domain::MessageKind::GroupInvite {
+            group_name,
+            caption,
+        } => Some(
+            shared_info_card(
+                IconName::User,
+                group_name.clone(),
+                text_scale,
+                [
+                    Some("Group invite".to_string()),
+                    caption
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                ]
+                .into_iter()
+                .flatten(),
+            )
+            .into_any_element(),
+        ),
+        _ => None,
+    }
+}
+
+fn interactive_buttons(
+    row_index: usize,
+    buttons: &[wasabi_domain::InteractiveButton],
+    list_button: Option<&str>,
+    text_scale: u16,
+    cx: &mut Context<MainWindow>,
+) -> gpui::Div {
+    let mut chips: Vec<(String, wasabi_domain::InteractiveButtonKind, Option<String>)> = buttons
+        .iter()
+        .map(|button| (button.label.clone(), button.kind, button.action.clone()))
+        .collect();
+    if let Some(label) = list_button {
+        chips.insert(
+            0,
+            (
+                label.to_string(),
+                wasabi_domain::InteractiveButtonKind::Other,
+                None,
+            ),
+        );
+    }
+    let mut row = gpui::div()
+        .w_full()
+        .pt(px(6.0))
+        .border_t_1()
+        .border_color(theme::border())
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0));
+    for (index, (label, kind, action)) in chips.into_iter().enumerate() {
+        let actionable = matches!(
+            (kind, action.as_deref()),
+            (
+                wasabi_domain::InteractiveButtonKind::Url
+                    | wasabi_domain::InteractiveButtonKind::Call
+                    | wasabi_domain::InteractiveButtonKind::Copy,
+                Some(_)
+            )
+        );
+        let mut chip = gpui::div()
+            .id(("interactive-button", row_index * 16 + index))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(theme::RADIUS_SM))
+            .border_1()
+            .border_color(theme::border())
+            .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(if actionable {
+                theme::accent_text()
+            } else {
+                theme::text_secondary()
+            })
+            .child(label);
+        if actionable {
+            chip = chip
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover()));
+        }
+        match (kind, action) {
+            (wasabi_domain::InteractiveButtonKind::Url, Some(url))
+            | (wasabi_domain::InteractiveButtonKind::Call, Some(url)) => {
+                chip = chip.on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)));
+            }
+            (wasabi_domain::InteractiveButtonKind::Copy, Some(text)) => {
+                chip = chip.on_click(cx.listener(move |_, _, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                }));
+            }
+            _ => {}
+        }
+        row = row.child(chip);
+    }
+    row
+}
+
 fn shared_info_card(
     icon: IconName,
     title: String,
@@ -1458,42 +1707,48 @@ fn shared_info_card(
         .min_w(px(240.0))
         .rounded(px(theme::RADIUS_SM))
         .flex()
-        .items_start()
-        .gap(px(10.0))
+        .flex_col()
+        .gap(px(6.0))
         .px(px(10.0))
         .py(px(8.0))
         .bg(theme::canvas())
         .child(
             gpui::div()
-                .size(px(34.0))
-                .rounded_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme::row_selected())
-                .text_color(theme::accent_text())
-                .child(Icon::new(icon).size(px(18.0))),
-        )
-        .child(
-            gpui::div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
+                .items_start()
+                .gap(px(10.0))
                 .child(
                     gpui::div()
-                        .text_size(px(theme::scaled_text(theme::TEXT_SIZE, text_scale)))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text_primary())
-                        .child(title),
+                        .size(px(34.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::row_selected())
+                        .text_color(theme::accent_text())
+                        .child(Icon::new(icon).size(px(18.0))),
                 )
-                .children(details.into_iter().map(|detail| {
+                .child(
                     gpui::div()
-                        .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
-                        .text_color(theme::text_secondary())
-                        .child(detail)
-                })),
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            gpui::div()
+                                .text_size(px(theme::scaled_text(theme::TEXT_SIZE, text_scale)))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        )
+                        .children(details.into_iter().map(|detail| {
+                            gpui::div()
+                                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                                .text_color(theme::text_secondary())
+                                .child(detail)
+                        })),
+                ),
         )
 }
 
@@ -1586,10 +1841,10 @@ fn message_actions_button(
         .child(Icon::new(IconName::Ellipsis).size(px(16.0)))
 }
 
-pub fn message_overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
+pub fn message_overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::AnyElement {
     let reduce_motion = this.settings.reduce_motion;
     let Some(overlay) = this.message_overlay.clone() else {
-        return gpui::div();
+        return gpui::div().into_any_element();
     };
     if let crate::views::root::MessageOverlay::MediaViewer(message) = overlay {
         return crate::views::media_viewer::overlay(this, message, cx);
@@ -1626,7 +1881,7 @@ pub fn message_overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> g
             contact_action_confirmation(this, action, cx)
         }
         crate::views::root::MessageOverlay::Forward(target) => {
-            return super::forward::overlay(this, &target, cx);
+            return super::forward::overlay(this, &target, cx).into_any_element();
         }
         crate::views::root::MessageOverlay::ReactionDetails { actors, .. } => {
             crate::views::message_details::reaction_overlay(actors, cx)
@@ -1655,6 +1910,7 @@ pub fn message_overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> g
         .justify_center()
         .bg(theme::scrim())
         .child(card)
+        .into_any_element()
 }
 
 fn leave_group_confirmation(
@@ -2047,6 +2303,10 @@ fn message_action_sheet(
             | wasabi_domain::MessageKind::Location { .. }
             | wasabi_domain::MessageKind::Contact { .. }
             | wasabi_domain::MessageKind::Poll { .. }
+            | wasabi_domain::MessageKind::Interactive { .. }
+            | wasabi_domain::MessageKind::InteractiveReply { .. }
+            | wasabi_domain::MessageKind::Event { .. }
+            | wasabi_domain::MessageKind::GroupInvite { .. }
     );
     let starred = row.starred;
     let star_action = wasabi_domain::MessageAction::Star {
@@ -2490,6 +2750,7 @@ mod tests {
         join_request_confirmation_copy, leave_group_confirmation_copy, maps_url,
         messages_share_visual_group, paints_downloaded_image_thumbnail, suggested_save_name,
     };
+    use wasabi_domain::MessageKind;
 
     fn text_row(
         id: &str,

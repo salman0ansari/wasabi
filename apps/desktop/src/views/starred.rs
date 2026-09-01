@@ -11,7 +11,7 @@ use crate::state::messages;
 use crate::theme;
 use crate::views::root::MainWindow;
 
-pub fn page(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
+pub fn page(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> impl IntoElement {
     gpui::div()
         .id("starred-page")
         .flex_1()
@@ -80,7 +80,7 @@ fn search_bar(this: &mut MainWindow) -> gpui::Div {
     )
 }
 
-fn list(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
+fn list(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> impl IntoElement {
     let query = this
         .starred_search_input
         .read(cx)

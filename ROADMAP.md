@@ -30,7 +30,8 @@ wasabi is being built in public toward a dependable Linux-first replacement for 
 | Done | Render received location and contact cards in the timeline, quotes, chat-list previews, and notifications. Composer sharing and live-location tracking stay planned. |
 | Done | Paint downloaded sticker stills in the timeline. Animated stickers play unless Reduce motion is on. |
 | Done | Render received poll and quiz cards from stored proto fields. Voting and poll creation stay planned. |
-| In progress | Complete content projection/rendering for events, invites, video notes, system, and remaining unsupported messages. |
+| Done | Render received template, buttons, list, and native-flow cards plus their replies. URL/call/copy complete; quick-reply sending stays planned. Events and group invites render as cards. |
+| In progress | Complete content projection/rendering for video notes, system, and remaining unsupported messages. |
 | Done | Forward eligible messages to cached conversations from the message action sheet. |
 | Done | Receipt and reaction detail overlays from stored per-user rows. |
 | Done | Record, send, and play voice notes (16 kHz mono Opus in Ogg) from the composer and timeline. |

@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 
 use wasabi_domain::{
-    ChatSummary, MessageContext, MessageDirection, MessageKind, MessagePage, MessageRow,
-    MessageStatus,
+    ChatSummary, InteractiveCardKind, MessageContext, MessageDirection, MessageKind, MessagePage,
+    MessageRow, MessageStatus,
 };
 
 use crate::state::chats::{fallback_name, is_group};
@@ -319,6 +319,21 @@ pub fn body_text(row: &MessageRow) -> String {
         },
         MessageKind::Contact { display_name, .. } => display_name.clone(),
         MessageKind::Poll { name, quiz, .. } => poll_body_text(name, *quiz),
+        MessageKind::Interactive {
+            kind, title, body, ..
+        } => interactive_body_text(*kind, title.as_deref(), body.as_deref()),
+        MessageKind::InteractiveReply { label, detail, .. } => match detail.as_deref() {
+            Some(detail) if !detail.is_empty() => format!("{label} · {detail}"),
+            _ => label.clone(),
+        },
+        MessageKind::Event { name, canceled, .. } => {
+            if *canceled {
+                format!("Cancelled event · {name}")
+            } else {
+                name.clone()
+            }
+        }
+        MessageKind::GroupInvite { group_name, .. } => group_name.clone(),
         MessageKind::Reaction { emoji } => emoji.clone(),
         MessageKind::System { text } => text.clone(),
         MessageKind::Unavailable { reason } => unavailable_text(*reason).to_string(),
@@ -345,6 +360,29 @@ pub fn poll_body_text(name: &str, quiz: bool) -> String {
     } else {
         name.to_string()
     }
+}
+
+pub fn interactive_kind_label(kind: InteractiveCardKind) -> &'static str {
+    match kind {
+        InteractiveCardKind::Template => "Template",
+        InteractiveCardKind::Buttons => "Buttons",
+        InteractiveCardKind::List => "List",
+        InteractiveCardKind::Flow => "Message",
+    }
+}
+
+pub fn interactive_body_text(
+    kind: InteractiveCardKind,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> String {
+    if let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) {
+        return title.to_string();
+    }
+    if let Some(body) = body.map(str::trim).filter(|value| !value.is_empty()) {
+        return body.to_string();
+    }
+    interactive_kind_label(kind).to_string()
 }
 
 pub fn unavailable_text(reason: wasabi_domain::UnavailableMessageReason) -> &'static str {
@@ -523,6 +561,30 @@ mod tests {
         };
         assert_eq!(body_text(&location), "Quiz");
         assert_eq!(poll_kind_label(false), "Poll");
+
+        location.kind = MessageKind::Interactive {
+            kind: wasabi_domain::InteractiveCardKind::List,
+            title: Some("Menu".to_string()),
+            body: Some("Pick a dish".to_string()),
+            footer: None,
+            list_button: Some("View".to_string()),
+            buttons: Vec::new(),
+            sections: Vec::new(),
+        };
+        assert_eq!(body_text(&location), "Menu");
+        assert_eq!(interactive_kind_label(InteractiveCardKind::List), "List");
+        location.kind = MessageKind::InteractiveReply {
+            kind: wasabi_domain::InteractiveReplyKind::Button,
+            label: "Yes".to_string(),
+            detail: Some("Confirmed".to_string()),
+        };
+        assert_eq!(body_text(&location), "Yes · Confirmed");
+        location.kind = MessageKind::Event {
+            name: "Office hours".to_string(),
+            description: None,
+            canceled: true,
+        };
+        assert_eq!(body_text(&location), "Cancelled event · Office hours");
     }
 
     fn row(id: &str, order: i64) -> MessageRow {

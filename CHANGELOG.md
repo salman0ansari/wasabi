@@ -4,6 +4,14 @@ All notable user-visible changes to wasabi are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Received template, buttons, list, and native-flow messages render as cards
+  with their stored title, body, footer, and option labels instead of
+  “Unsupported message”. URL, call, and copy buttons complete their action;
+  quick-reply sending is not offered. Button and list replies, events, and
+  group invites use the same card treatment.
+
 ## [0.3.8] - 2026-09-01
 
 ### Added

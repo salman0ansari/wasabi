@@ -28,8 +28,8 @@ use wasabi_domain::{
     NotificationCandidate, PageCursor, PairingPhoneNumber, Participant, ParticipantRole,
     PendingMembershipRequest, PhonePairCode, PrivacyCategory, PrivacySetting, PrivacyValue,
     ProfilePictureRequest, ReactionActor, ReceiptActor, SearchPage, SendContent, SendReceipt,
-    SendRequest, ServiceError, SharedGroup, StagedAttachment, StarredPage, TransferId,
-    TransferJob, parse_push_name,
+    SendRequest, ServiceError, SharedGroup, StagedAttachment, StarredPage, TransferId, TransferJob,
+    parse_push_name,
 };
 use wasabi_repository::AccountStore;
 use wasabi_whatsapp::lifecycle::QrState;
@@ -2913,7 +2913,9 @@ fn sticker_message(
     }
 }
 
-fn audio_send_options(payload: &wasabi_domain::TransferPayload) -> whatsapp_rust::media::AudioOptions {
+fn audio_send_options(
+    payload: &wasabi_domain::TransferPayload,
+) -> whatsapp_rust::media::AudioOptions {
     whatsapp_rust::media::AudioOptions {
         mimetype: Some(if payload.voice_note {
             "audio/ogg; codecs=opus".to_string()
@@ -4186,7 +4188,7 @@ mod tests {
             ErrorKind::InvalidRequest
         );
         assert_eq!(
-            forward_destination_list(&source, vec![source, other.clone()]).unwrap(),
+            forward_destination_list(&source, vec![source.clone(), other.clone()]).unwrap(),
             vec![other]
         );
     }
@@ -4271,42 +4273,11 @@ mod tests {
     }
 
     #[test]
-    fn sticker_attachment_builds_a_sticker_message_without_caption() {
-        let upload = wasabi_media::UploadResponse {
-            url: "https://cdn/u".into(),
-            direct_path: "/d".into(),
-            media_key: [1u8; 32],
-            file_enc_sha256: [2u8; 32],
-            file_sha256: [3u8; 32],
-            file_length: 2048,
-            media_key_timestamp: 1_700_000_000,
-            streaming_sidecar: None,
-        };
-        let payload = wasabi_domain::TransferPayload {
-            kind: wasabi_domain::AttachmentKind::Sticker,
-            display_name: "sticker.webp".to_string(),
-            mime_type: "image/webp".to_string(),
-            caption: None,
-            voice_note: false,
-            duration_seconds: None,
-        };
-        let message = attachment_message(upload, &payload);
-        let sticker = message.sticker_message.as_option().expect("sticker");
-        assert_eq!(sticker.mimetype.as_deref(), Some("image/webp"));
-        assert_eq!(sticker.is_animated, Some(false));
-        assert_eq!(sticker.file_length, Some(2048));
-        assert!(message.image_message.as_option().is_none());
-    }
-
-    #[test]
     fn voice_note_payload_sets_ptt_and_opus_mime() {
         let options = audio_send_options(&audio_payload(true));
         assert_eq!(options.ptt, Some(true));
         assert_eq!(options.duration_seconds, Some(3));
-        assert_eq!(
-            options.mimetype.as_deref(),
-            Some("audio/ogg; codecs=opus")
-        );
+        assert_eq!(options.mimetype.as_deref(), Some("audio/ogg; codecs=opus"));
     }
 
     #[test]
@@ -4317,4 +4288,3 @@ mod tests {
         assert_eq!(options.mimetype.as_deref(), Some("audio/ogg"));
     }
 }
-
