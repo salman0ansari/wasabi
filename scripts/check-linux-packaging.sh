@@ -5,6 +5,8 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repository_dir=$(cd -- "$script_dir/.." && pwd)
 desktop_entry="$repository_dir/packaging/linux/wasabi.desktop"
 desktop_manifest="$repository_dir/apps/desktop/Cargo.toml"
+installer="$repository_dir/packaging/linux/install.sh"
+packager="$repository_dir/scripts/package-linux-tarball.sh"
 
 fail() {
     echo "linux packaging check failed: $*" >&2
@@ -12,6 +14,11 @@ fail() {
 }
 
 [[ -f "$desktop_entry" ]] || fail "missing packaging/linux/wasabi.desktop"
+[[ -x "$installer" ]] || fail "packaging/linux/install.sh must exist and be executable"
+[[ -x "$packager" ]] || fail "scripts/package-linux-tarball.sh must exist and be executable"
+
+bash -n "$installer"
+bash -n "$packager"
 
 binary_name=$(awk -F'"' '
     /^\[package\]$/ { in_package=1; next }

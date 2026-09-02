@@ -27,15 +27,16 @@ wasabi is being built in public toward a dependable Linux-first replacement for 
 | Done | Active/archived pagination, filters, pin/mute/archive/read actions, drafts/favorites, FTS search, anchored navigation, and measured rows. |
 | Done | Viewport-preserving prepends, non-jumping incoming messages, reply navigation, reactions, edits, starring, deletes, revoke, and clear. |
 | Done | Browse durable starred messages from the chat list header, open them in context, and unstar them in place. |
-| Done | Render received location and contact cards in the timeline, quotes, chat-list previews, and notifications. Composer sharing and live-location tracking stay planned. |
+| Done | Render received location and contact cards in the timeline, quotes, chat-list previews, and notifications; share cached contacts and manually entered static locations. Live-location tracking stays planned. |
 | Done | Paint downloaded sticker stills in the timeline. Animated stickers play unless Reduce motion is on. |
-| Done | Render received poll and quiz cards from stored proto fields. Voting and poll creation stay planned. |
-| Done | Render received template, buttons, list, and native-flow cards plus their replies. URL/call/copy complete; quick-reply sending stays planned. Events and group invites render as cards. |
+| Done | Render received poll and quiz cards from stored proto fields and submit encrypted single- or multi-option votes. Poll creation stays planned. |
+| Done | Render received template, buttons, list, and native-flow cards plus their replies. URL/call/copy and button/list/native quick replies complete. Events and group invites render as cards. |
 | In progress | Complete content projection/rendering for video notes, system, and remaining unsupported messages. |
 | Done | Forward eligible messages to cached conversations from the message action sheet. |
 | Done | Receipt and reaction detail overlays from stored per-user rows. |
 | Done | Record, send, and play voice notes (16 kHz mono Opus in Ogg) from the composer and timeline. |
-| Planned | Grouped global search, in-chat next/previous, typing transmission, and expiring presence. |
+| Done | In-chat next/previous search, typing transmission, and expiring presence. |
+| Planned | Grouped global search. |
 
 ## Contacts and groups
 
@@ -59,7 +60,8 @@ wasabi is being built in public toward a dependable Linux-first replacement for 
 | Done | Device-local auto-download policy for photos, audio, video, and documents with conservative size caps. |
 | Done | Voice recording from the composer, durable staging/send, and timeline playback of cached audio. |
 | In progress | Live-account interoperability for each media class, metadata fidelity, and visible thumbnail loading. |
-| Planned | Group mentions, contact/location sharing, and poll/event creation. |
+| Done | Group mention suggestions, cached-contact sharing, manual static-location sharing, and poll voting. |
+| Planned | Poll/event creation and live-location sharing/tracking. |
 
 ## Settings and Linux integration
 
@@ -75,9 +77,10 @@ wasabi is being built in public toward a dependable Linux-first replacement for 
 
 | Status | Work |
 | --- | --- |
-| Done | Separate headless/desktop suites, migrations, settings tests, release metadata checks, changelog, SemVer preview convention, reproducible benchmark, and redacted logging policy. |
-| In progress | Deterministic UI fixtures, generation-race coverage, reconnect/outbox/transfer recovery, and lifecycle/descriptor soak expansion. |
-| Planned | 20,000-chat/100,000-message dataset, 60 fps scroll gate, latency budgets, repeated soak tests, AppImage/Flatpak, signed checksums, reproducible artifacts, and update channel. |
+| Done | Separate headless/desktop suites, migrations, settings tests, synchronized release metadata checks, changelog, SemVer beta convention, reproducible benchmark, redacted logging policy, checksummed Linux tarball workflow, and public beta/support documentation. |
+| Done | Fixture-backed history-sync, reconnect, outbox, transfer, lifecycle, and descriptor recovery; startup stale-pending reconciliation cursor-pages every chat. |
+| In progress | Recorded dedicated-account and cross-client media certification using the public reliability matrix. |
+| Planned | 20,000-chat/100,000-message dataset, 60 fps scroll gate, latency budgets, repeated soak tests, AppImage/Flatpak, reproducible artifacts, and update channel. |
 | Planned | Security audit and privacy review before stable 1.0. |
 
 ## Core GA gates

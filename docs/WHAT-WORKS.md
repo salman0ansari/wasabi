@@ -1,6 +1,6 @@
 # What works today
 
-This page describes the shipped behavior in wasabi `0.3.6`. It is a capability inventory, not a promise about unfinished controls. Features without a complete data source, failure state, and usable workflow stay hidden.
+This page describes the shipped behavior in wasabi `0.4.0-beta.1`. It is a capability inventory, not a promise about unfinished controls. Features without a complete data source, failure state, and usable workflow stay hidden.
 
 ## Account and startup
 
@@ -8,6 +8,7 @@ This page describes the shipped behavior in wasabi `0.3.6`. It is a capability i
 | --- | --- |
 | Done | Link an account using a rotating QR code or a short-lived phone-number code. |
 | Done | Reopen cached chats immediately while reconnecting in the background. |
+| Done | Stream and commit history-sync chunks behind a single-account gate; malformed, oversized, and cancelled fixture cases are covered without logging content. |
 | Done | Show pairing expiry, reconnect, and storage failures as specific in-product states. |
 | Done | Surface forced logout, unlink, outdated-client, rate-limit, and temporary-ban states with specific recovery copy while keeping cached chats. |
 | Done | Log out through a confirmation that distinguishes unlinking from local-data removal. |
@@ -23,6 +24,7 @@ This page describes the shipped behavior in wasabi `0.3.6`. It is a capability i
 | Done | Show a disk-cached contact or group photo on chat list rows and search hits when one is already stored; otherwise keep initials. |
 | Done | Preserve protocol ordering: pinned chats first, followed by recent activity. |
 | Done | Search loaded chats and the complete local message FTS index, then open the exact message in context. |
+| Done | Search inside the selected conversation with Ctrl/Cmd-F, move through matches, and open each result in context. |
 | Done | Browse starred messages from the chat list header, open one in context, and unstar it from the viewer. |
 | Done | Search the cached address book, page through deterministic name ordering, and open existing contacts offline. |
 | Done | Verify an international number with the linked account before starting an unknown-number chat. |
@@ -41,8 +43,10 @@ This page describes the shipped behavior in wasabi `0.3.6`. It is a capability i
 | Done | Keep independent, restart-safe drafts for each chat. |
 | Done | Grow the composer to six visible lines; `Enter` follows the preference and `Shift+Enter` inserts a newline. |
 | Done | Insert Unicode emoji from a local categorized composer picker at the caret; Escape, click-outside, or the toggle closes it. |
+| Done | Mention cached group participants from `@` suggestions and send their identities in protocol mention context. |
 | Done | Bind sends and actions to the immutable chat identity captured at submission time. |
 | Done | Keep failed outgoing rows visible and retry them under the same message identity. |
+| Done | Reconcile stale pending sends across the complete cursor-paginated chat set after reconnect, including accounts larger than 500 chats. |
 | Done | Restore composer text when a send fails before durable acceptance. |
 | Done | Reply to text or media, persist reply context, render quotes, and navigate to the original message. |
 | Done | Edit acknowledged outgoing text inside the protocol window with optimistic rollback. |
@@ -51,9 +55,9 @@ This page describes the shipped behavior in wasabi `0.3.6`. It is a capability i
 | Done | Render reaction aggregates with counts and the linked account's own selection. |
 | Done | Open a reaction list from a chip showing each person who reacted, resolved from the contact cache. |
 | Done | Open receipt details from outgoing delivery ticks, grouped as Delivered and Read from stored per-user rows. Incoming messages never expose a read-by list. |
-| Done | Render received location and contact cards with a place name, address, and coordinates or a contact display name. Live locations are labeled without tracking; sharing those kinds from the composer is not available yet. |
-| Done | Render received poll and quiz cards with the stored question and option names. Quizzes are labeled without revealing the answer. Voting and poll creation are not available. |
-| Done | Render received template, buttons, list, and native-flow cards with their stored title, body, footer, and option labels. URL, call, and copy buttons complete their action; quick-reply sending is not available. Replies, events, and group invites render as cards instead of “Unsupported message”. |
+| Done | Render received location and contact cards. Share a cached contact card or a manually entered static location; live-location tracking and sharing remain unavailable. |
+| Done | Render received poll and quiz cards and submit single- or multi-option encrypted votes. Poll creation and result aggregation are not exposed. |
+| Done | Render received template, buttons, list, and native-flow cards. URL, call, copy, quick-reply, and list-selection actions work; replies, events, and group invites render as cards instead of “Unsupported message”. |
 
 ## Media
 

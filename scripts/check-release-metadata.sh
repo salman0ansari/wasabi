@@ -23,4 +23,14 @@ if ! grep -Fq "## [$expected]" "$repository_dir/CHANGELOG.md"; then
     exit 1
 fi
 
+if ! grep -Fq "Current release: $expected" "$repository_dir/README.md"; then
+    echo "README.md current release does not match $expected" >&2
+    exit 1
+fi
+
+if ! grep -Fq "wasabi \`$expected\`" "$repository_dir/docs/WHAT-WORKS.md"; then
+    echo "docs/WHAT-WORKS.md release does not match $expected" >&2
+    exit 1
+fi
+
 echo "Wasabi release metadata is consistent: $expected"

@@ -33,10 +33,10 @@ The root `VERSION` file is authoritative. The root workspace and isolated deskto
 3. Run the root and desktop test suites and checks documented in the main README.
 4. Run `benchmarks/desktop/measure-linux.sh` on the reference Linux machine and review regressions.
 5. Verify light, dark, and system themes at the supported window sizes and text scales.
-6. Verify fresh pairing, cached startup, reconnect, send retry, logout, and local-data retention/removal behavior using a dedicated test account.
+6. Complete and record the dedicated-account and media matrix in `docs/REAL-ACCOUNT-RELIABILITY.md`; unchecked cells must be disclosed in beta notes.
 7. Review logs and exported diagnostics for message content, phone numbers, pairing secrets, media keys, and unredacted account identifiers.
 8. Update screenshots when production UI changed materially.
-9. Commit the release metadata, create a signed `vVERSION` tag, and publish checksums with the release artifacts.
+9. Commit the release metadata and create a signed `vVERSION` tag. The release workflow must publish the versioned Linux tarball and SHA-256 checksum; install the produced tarball on a clean user profile before announcing it.
 10. Start a new `Unreleased` section immediately after release.
 
 No release is called stable merely because it builds. The acceptance gates in the product rebuild plan remain authoritative for the 1.0 decision.

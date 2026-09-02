@@ -4,13 +4,36 @@ All notable user-visible changes to wasabi are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0-beta.1] - 2026-09-02
+
 ### Added
 
-- Received template, buttons, list, and native-flow messages render as cards
-  with their stored title, body, footer, and option labels instead of
-  “Unsupported message”. URL, call, and copy buttons complete their action;
-  quick-reply sending is not offered. Button and list replies, events, and
-  group invites use the same card treatment.
+- Conversation-scoped Ctrl/Cmd-F search with previous/next navigation and
+  exact-message context loading.
+- Cached-contact cards and manually entered static locations can be shared
+  from the composer through the durable outbox.
+- Group `@` suggestions send real participant mention context.
+- Stored single- and multi-select polls can be voted on using the original
+  encrypted poll context.
+- Template, legacy-button, list, and native-flow quick replies retain their
+  required opaque selection ids and send durable response messages. URL,
+  call, and copy actions remain available.
+- A documented public-beta support matrix, media interoperability definition,
+  dedicated-account reliability checklist, user-local Linux installer, and
+  tagged-release workflow producing checksummed x86_64 tarballs.
+
+### Changed
+
+- The emoji picker renders only visible rows and opens without a blocking
+  entrance delay, keeping large local emoji catalogs responsive.
+
+### Fixed
+
+- Startup stale-pending reconciliation now cursor-pages the complete chat
+  list instead of stopping after 500 chats, so older pending sends cannot stay
+  stranded indefinitely on large accounts.
+- Release metadata checks now include the README and shipped capability page,
+  preventing the public version surface from drifting behind Cargo metadata.
 
 ## [0.3.8] - 2026-09-01
 

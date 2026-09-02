@@ -1,10 +1,10 @@
 # wasabi
 
-**Current release: 0.3.6 — developer preview**
+**Current release: 0.4.0-beta.1 — public beta**
 
 wasabi is a fast, native Linux desktop messenger for WhatsApp accounts. It is built in Rust with GPUI and is designed to feel at home on the desktop without shipping an Electron runtime.
 
-> **Developer preview:** wasabi already supports pairing, cached conversations, message history, chat filtering, text and media messaging, responsive contact/group information, privacy-aware Linux notifications, message actions, and persistent desktop settings. Live-account media interoperability, deeper account management, and recovery hardening are still being completed before the first stable release.
+> **Public beta:** wasabi supports linked-account pairing, cache-first startup, durable text/media sends and retries, conversation search, contacts, groups, mentions, poll voting, business quick replies, and native Linux notifications. It is an unofficial client: review the [beta support matrix](docs/BETA.md) and use a dedicated test account before relying on it for important communication.
 
 ## A focused Linux messenger
 
@@ -20,6 +20,7 @@ wasabi is being built around a few straightforward principles:
 
 - [Screenshot gallery](docs/screenshots/README.md) — verified captures kept out of this compact landing page.
 - [What works today](docs/WHAT-WORKS.md) — an honest, release-specific capability inventory.
+- [Public beta guide](docs/BETA.md) — installation, supported systems, media interoperability, and known limitations.
 - [Roadmap](ROADMAP.md) — the complete path from the current preview to core GA and later parity modules.
 - [Desktop benchmarks](benchmarks/desktop/README.md) — methodology, raw samples, limitations, and rerun instructions.
 
@@ -29,15 +30,23 @@ On the current Linux reference machine, five fresh-profile launches of wasabi `0
 
 This is a reproducible runtime-baseline comparison, not a fabricated measurement of the official WhatsApp app. There is no official Linux desktop binary to measure locally, and Meta's current Windows and Mac apps should not be described as the old Electron client. Read the complete methodology, raw results, package-size context, limitations, and rerun instructions in [`benchmarks/desktop`](benchmarks/desktop/README.md).
 
-## Before the stable release
+## Beta scope and the stable release
 
-The stable release is gated on live-account media interoperability testing, remaining group/account controls, expanded recovery/interaction tests, and performance validation on large synchronized histories.
+The beta is intended for deliberate Linux testers. The stable release remains gated on recorded live-account interoperability runs across supported message/media types, wider distro and large-history coverage, and closure of the limitations listed in the [beta guide](docs/BETA.md).
 
 Calls, Status, Channels, and Communities remain hidden until their complete workflows are ready. wasabi does not ship placeholder destinations.
 
-## Run wasabi from source
+## Install or run from source
 
-wasabi currently targets Linux/X11. The repository pins the Rust toolchain it expects.
+Tagged beta releases publish a versioned `linux-x86_64` tarball and SHA-256 checksum. Extract it and install for the current user:
+
+```bash
+tar -xzf wasabi-0.4.0-beta.1-linux-x86_64.tar.gz
+cd wasabi-0.4.0-beta.1-linux-x86_64
+./install.sh
+```
+
+The package installs to `~/.local` by default; set `PREFIX` to choose another location. Binary releases currently target Linux x86_64/X11. The repository pins the Rust toolchain for source builds.
 
 ```bash
 git clone https://github.com/salman0ansari/wasabi.git

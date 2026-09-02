@@ -3,6 +3,7 @@
 apps/desktop/target/
 benchmarks/*/target/
 /third_party/
+/dist/
 
 # Cargo lockfiles: root + nested workspaces commit theirs.
 # (Cargo.lock files are tracked; do not ignore them.)
