@@ -1,9 +1,7 @@
 //! Local Unicode emoji catalog and composer picker.
 
-use std::time::Duration;
-
 use gpui::prelude::*;
-use gpui::{Animation, AnimationExt, ClickEvent, Window, ease_out_quint, px};
+use gpui::{ClickEvent, Window, px, uniform_list};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
 use gpui_component::popover::Popover;
@@ -15,6 +13,10 @@ use crate::views::root::MainWindow;
 const PICKER_W: f32 = 560.0;
 const PICKER_H: f32 = 549.0;
 const EMOJI_CELL: f32 = 40.0;
+// The grid has 544 px after horizontal padding, which fits 13 fixed cells.
+// Virtualizing rows keeps the expensive emoji shaping and hitbox work bounded
+// to the visible viewport instead of eagerly building the whole category.
+const EMOJI_COLUMNS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -278,18 +280,10 @@ fn picker_panel(this: &MainWindow, cx: &mut gpui::Context<MainWindow>) -> gpui::
                 .pb(px(8.0))
                 .child(emoji_grid(active, cx)),
         );
-    if this.settings.reduce_motion {
-        panel.into_any_element()
-    } else {
-        panel
-            .with_animation(
-                "emoji-picker-entrance",
-                Animation::new(Duration::from_millis(theme::MOTION_STANDARD_MS))
-                    .with_easing(ease_out_quint()),
-                |panel, progress| panel.opacity(0.55 + 0.45 * progress),
-            )
-            .into_any_element()
-    }
+    // This is a high-frequency control containing many individually shaped
+    // glyphs. Animating the panel caused the entire subtree to be repainted for
+    // every animation frame, making the picker feel much slower than it was.
+    panel.into_any_element()
 }
 
 fn category_tabs(active: EmojiCategory, cx: &mut gpui::Context<MainWindow>) -> gpui::Div {
@@ -323,25 +317,28 @@ fn category_tabs(active: EmojiCategory, cx: &mut gpui::Context<MainWindow>) -> g
         }))
 }
 
-fn emoji_grid(
-    category: EmojiCategory,
-    cx: &mut gpui::Context<MainWindow>,
-) -> gpui::Stateful<gpui::Div> {
-    gpui::div()
-        .id("emoji-grid")
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .child(
-            gpui::div().flex().flex_wrap().children(
-                category
-                    .emoji()
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(index, emoji)| emoji_cell(category, index, emoji, cx)),
-            ),
-        )
+fn emoji_grid(category: EmojiCategory, cx: &mut gpui::Context<MainWindow>) -> gpui::UniformList {
+    let row_count = category.emoji().len().div_ceil(EMOJI_COLUMNS);
+    uniform_list(
+        ("emoji-grid", category as usize),
+        row_count,
+        cx.processor(
+            move |_this, visible_rows: std::ops::Range<usize>, _window, cx| {
+                visible_rows
+                    .map(|row| {
+                        let start = row * EMOJI_COLUMNS;
+                        let end = (start + EMOJI_COLUMNS).min(category.emoji().len());
+                        gpui::div().h(px(EMOJI_CELL)).flex().children(
+                            (start..end).map(|index| {
+                                emoji_cell(category, index, category.emoji()[index], cx)
+                            }),
+                        )
+                    })
+                    .collect()
+            },
+        ),
+    )
+    .size_full()
 }
 
 fn emoji_cell(
