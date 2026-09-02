@@ -22,7 +22,7 @@ use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Jid, SendError, SendOptions};
 use whatsapp_rust_chat_store::{
-    ChatStore, ChatStoreError, MessageCursor, MessageStatus, types::StoredMessage,
+    ChatCursor, ChatStore, ChatStoreError, MessageCursor, MessageStatus, types::StoredMessage,
 };
 
 /// Confirmation that a message passed the full pipeline.
@@ -292,9 +292,7 @@ async fn record_send_failure(
 }
 
 const RECONCILE_PAGE_SIZE: i64 = 100;
-/// Upper bound on chats inspected per pass; larger accounts simply cover
-/// their remainder on the next scheduled pass.
-const RECONCILE_CHAT_CAP: i64 = 500;
+const RECONCILE_CHAT_PAGE_SIZE: i64 = 100;
 
 /// Add stale outgoing pending rows from one history page and report whether
 /// an older page can still exist.
@@ -353,42 +351,59 @@ pub async fn reconcile_stale_pending(
     // the sweep started, not against a clock drifting under its feet.
     let cutoff: DateTime<Utc> = Utc::now() - stale_after;
 
-    let chat_list = match chats.chats(true, RECONCILE_CHAT_CAP).await {
-        Ok(list) => list,
-        Err(e) => {
-            warn!(error = %e, "outbox: reconcile could not list chats");
-            return;
-        }
-    };
-
     let mut stale: Vec<StoredMessage> = Vec::new();
-    for entry in chat_list {
+    let mut chat_after = None;
+    loop {
         if token.is_cancelled() {
             return;
         }
-        let mut before: Option<MessageCursor> = None;
-        loop {
+        let chat_page = match chats
+            .chats_page(true, chat_after.clone(), RECONCILE_CHAT_PAGE_SIZE)
+            .await
+        {
+            Ok(page) => page,
+            Err(e) => {
+                warn!(error = %e, "outbox: reconcile could not page chats");
+                return;
+            }
+        };
+        if chat_page.is_empty() {
+            break;
+        }
+        let has_more_chats = chat_page.len() == RECONCILE_CHAT_PAGE_SIZE as usize;
+        chat_after = chat_page.last().map(ChatCursor::from);
+
+        for entry in chat_page {
             if token.is_cancelled() {
                 return;
             }
-            let page = match chats
-                .messages(&entry.jid, before.clone(), RECONCILE_PAGE_SIZE)
-                .await
-            {
-                Ok(page) => page,
-                Err(e) => {
-                    warn!(chat = %entry.jid.to_string(), error = %e, "outbox: reconcile page read failed");
+            let mut before: Option<MessageCursor> = None;
+            loop {
+                if token.is_cancelled() {
+                    return;
+                }
+                let page = match chats
+                    .messages(&entry.jid, before.clone(), RECONCILE_PAGE_SIZE)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(e) => {
+                        warn!(chat = %entry.jid.to_string(), error = %e, "outbox: reconcile page read failed");
+                        break;
+                    }
+                };
+                if page.is_empty() {
                     break;
                 }
-            };
-            if page.is_empty() {
-                break;
+                let has_older_page = collect_reconcile_page(&page, cutoff, &mut stale);
+                before = page.last().map(MessageCursor::from);
+                if !has_older_page {
+                    break;
+                }
             }
-            let has_older_page = collect_reconcile_page(&page, cutoff, &mut stale);
-            before = page.last().map(MessageCursor::from);
-            if !has_older_page {
-                break;
-            }
+        }
+        if !has_more_chats {
+            break;
         }
     }
 
