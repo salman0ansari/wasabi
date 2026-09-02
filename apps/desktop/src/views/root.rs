@@ -36,6 +36,7 @@ gpui::actions!(
     wasabi_desktop,
     [
         FocusSearch,
+        FindInConversation,
         OpenSettings,
         CloseInfo,
         MediaViewerPrev,
@@ -92,6 +93,7 @@ pub(crate) enum MessageOverlay {
         actors: MessageDetailsLoad<Vec<wasabi_domain::ReceiptActor>>,
     },
     MediaViewer(wasabi_domain::MessageId),
+    ShareLocation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,6 +216,7 @@ pub(crate) enum PhoneLookupUi {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NewChatMode {
     Direct,
+    ShareContact,
     GroupParticipants,
     AddGroupMembers,
     GroupSubject,
@@ -385,6 +388,7 @@ pub struct MainWindow {
     pub(crate) logout_in_progress: bool,
     pub(crate) send_error: Option<String>,
     pub(crate) active_draft: wasabi_domain::Draft,
+    pub(crate) active_mentions: Vec<(wasabi_domain::ChatId, String)>,
     pub(crate) message_overlay: Option<MessageOverlay>,
     pub(crate) forward_search_input: gpui::Entity<InputState>,
     pub(crate) forward_selected: Vec<wasabi_domain::ChatId>,
@@ -404,6 +408,9 @@ pub struct MainWindow {
     pub(crate) voice_recording: Option<VoiceRecording>,
     pub(crate) voice_playback: VoicePlayback,
     pub(crate) retrying_messages: HashSet<(String, String)>,
+    pub(crate) poll_selections: HashMap<(String, String), HashSet<String>>,
+    pub(crate) poll_voting: HashSet<(String, String)>,
+    pub(crate) interactive_sending: HashSet<(String, String)>,
     pub(crate) editing_messages: HashSet<(String, String)>,
     pub(crate) destructive_chats: HashSet<String>,
     pub(crate) new_chat_open: bool,
@@ -425,9 +432,23 @@ pub struct MainWindow {
     pub(crate) group_creating: bool,
     pub(crate) group_creation_uncertain: bool,
     pub(crate) composer_input: gpui::Entity<InputState>,
+    pub(crate) composer_share_menu_open: bool,
+    pub(crate) share_sending: bool,
+    pub(crate) location_latitude_input: gpui::Entity<InputState>,
+    pub(crate) location_longitude_input: gpui::Entity<InputState>,
+    pub(crate) location_name_input: gpui::Entity<InputState>,
+    pub(crate) location_address_input: gpui::Entity<InputState>,
     pub(crate) emoji_picker_open: bool,
     pub(crate) emoji_category: emoji::EmojiCategory,
     pub(crate) search_input: gpui::Entity<InputState>,
+    pub(crate) conversation_search_input: gpui::Entity<InputState>,
+    pub(crate) conversation_search_open: bool,
+    pub(crate) conversation_search_hits: Vec<wasabi_domain::MessageSearchHit>,
+    pub(crate) conversation_search_index: Option<usize>,
+    pub(crate) conversation_search_loading: bool,
+    pub(crate) conversation_search_page: usize,
+    pub(crate) conversation_search_has_more: bool,
+    pub(crate) conversation_search_error: Option<String>,
     pub(crate) starred_search_input: gpui::Entity<InputState>,
     pub(crate) contact_search_input: gpui::Entity<InputState>,
     pub(crate) group_subject_input: gpui::Entity<InputState>,
@@ -452,6 +473,7 @@ pub struct MainWindow {
     outbound_typing_sent_at: HashMap<String, std::time::Instant>,
     chats_gen: AtomicU64,
     search_gen: AtomicU64,
+    conversation_search_gen: AtomicU64,
     starred_gen: AtomicU64,
     contacts_gen: AtomicU64,
     forward_gen: AtomicU64,
@@ -506,6 +528,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
             Some(MAIN_KEY_CONTEXT),
         ));
         bindings.push(KeyBinding::new(
+            "cmd-f",
+            FindInConversation,
+            Some(MAIN_KEY_CONTEXT),
+        ));
+        bindings.push(KeyBinding::new(
             "cmd-,",
             OpenSettings,
             Some(MAIN_KEY_CONTEXT),
@@ -514,6 +541,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         bindings.push(KeyBinding::new(
             "ctrl-k",
             FocusSearch,
+            Some(MAIN_KEY_CONTEXT),
+        ));
+        bindings.push(KeyBinding::new(
+            "ctrl-f",
+            FindInConversation,
             Some(MAIN_KEY_CONTEXT),
         ));
         bindings.push(KeyBinding::new(
@@ -534,8 +566,18 @@ impl MainWindow {
             .clone();
 
         let composer_input = composer::build_input(window, cx);
+        let location_latitude_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Latitude (for example 19.0760)"));
+        let location_longitude_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Longitude (for example 72.8777)"));
+        let location_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Place name (optional)"));
+        let location_address_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Address (optional)"));
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search or start new chat"));
+        let conversation_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search this conversation"));
         let starred_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search starred messages"));
         let contact_search_input =
@@ -611,6 +653,7 @@ impl MainWindow {
             logout_in_progress: false,
             send_error: None,
             active_draft: wasabi_domain::Draft::default(),
+            active_mentions: Vec::new(),
             message_overlay: None,
             forward_search_input,
             forward_selected: Vec::new(),
@@ -628,6 +671,9 @@ impl MainWindow {
             voice_recording: None,
             voice_playback: VoicePlayback::new(),
             retrying_messages: HashSet::new(),
+            poll_selections: HashMap::new(),
+            poll_voting: HashSet::new(),
+            interactive_sending: HashSet::new(),
             editing_messages: HashSet::new(),
             destructive_chats: HashSet::new(),
             new_chat_open: false,
@@ -649,9 +695,23 @@ impl MainWindow {
             group_creating: false,
             group_creation_uncertain: false,
             composer_input,
+            composer_share_menu_open: false,
+            share_sending: false,
+            location_latitude_input,
+            location_longitude_input,
+            location_name_input,
+            location_address_input,
             emoji_picker_open: false,
             emoji_category: emoji::EmojiCategory::Smileys,
             search_input,
+            conversation_search_input,
+            conversation_search_open: false,
+            conversation_search_hits: Vec::new(),
+            conversation_search_index: None,
+            conversation_search_loading: false,
+            conversation_search_page: 0,
+            conversation_search_has_more: false,
+            conversation_search_error: None,
             starred_search_input,
             contact_search_input,
             group_subject_input,
@@ -674,6 +734,7 @@ impl MainWindow {
             outbound_typing_sent_at: HashMap::new(),
             chats_gen: AtomicU64::new(0),
             search_gen: AtomicU64::new(0),
+            conversation_search_gen: AtomicU64::new(0),
             starred_gen: AtomicU64::new(0),
             contacts_gen: AtomicU64::new(0),
             forward_gen: AtomicU64::new(0),
@@ -728,6 +789,16 @@ impl MainWindow {
             }
         });
         this.subscriptions.push(on_search_change);
+
+        let on_conversation_search_change =
+            cx.subscribe_in(&this.conversation_search_input, window, {
+                move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) && this.conversation_search_open {
+                        this.queue_conversation_search(cx);
+                    }
+                }
+            });
+        this.subscriptions.push(on_conversation_search_change);
 
         let on_starred_search_change = cx.subscribe_in(&this.starred_search_input, window, {
             move |this, _, event: &InputEvent, _, cx| {
@@ -1499,7 +1570,7 @@ impl MainWindow {
                 self.group_participants.clear();
             }
             NewChatMode::AddGroupMembers => self.close_new_chat(cx),
-            NewChatMode::Direct => {}
+            NewChatMode::Direct | NewChatMode::ShareContact => {}
         }
         cx.notify();
     }
@@ -1812,6 +1883,183 @@ impl MainWindow {
         });
     }
 
+    pub(crate) fn toggle_conversation_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chats.selected.is_none() {
+            return;
+        }
+        self.conversation_search_open = !self.conversation_search_open;
+        if self.conversation_search_open {
+            let input = self.conversation_search_input.clone();
+            input.update(cx, |state, cx| state.focus(window, cx));
+            if !input.read(cx).value().trim().is_empty() {
+                self.queue_conversation_search(cx);
+            }
+        } else {
+            self.reset_conversation_search_results();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_conversation_search(&mut self, cx: &mut Context<Self>) {
+        if !self.conversation_search_open {
+            return;
+        }
+        self.conversation_search_open = false;
+        self.reset_conversation_search_results();
+        cx.notify();
+    }
+
+    fn reset_conversation_search_results(&mut self) {
+        self.conversation_search_gen.fetch_add(1, Ordering::AcqRel);
+        self.conversation_search_hits.clear();
+        self.conversation_search_index = None;
+        self.conversation_search_loading = false;
+        self.conversation_search_page = 0;
+        self.conversation_search_has_more = false;
+        self.conversation_search_error = None;
+    }
+
+    fn queue_conversation_search(&mut self, cx: &mut Context<Self>) {
+        let generation = self.conversation_search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let query = self
+            .conversation_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Some(chat) = self.chats.selected.clone() else {
+            self.reset_conversation_search_results();
+            return;
+        };
+        self.conversation_search_hits.clear();
+        self.conversation_search_index = None;
+        self.conversation_search_page = 0;
+        self.conversation_search_has_more = false;
+        self.conversation_search_error = None;
+        if query.is_empty() {
+            self.conversation_search_loading = false;
+            cx.notify();
+            return;
+        }
+        self.conversation_search_loading = true;
+        let bridge = Arc::clone(&self.bridge);
+        spawn_main(cx, async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let current = this
+                .update(cx, |this, _| {
+                    this.conversation_search_gen.load(Ordering::Acquire) == generation
+                        && this.chats.selected.as_deref() == Some(chat.as_str())
+                })
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
+            let result = bridge.search_messages(query, Some(chat.clone()), 0).await;
+            this.update(cx, |this, cx| {
+                if this.conversation_search_gen.load(Ordering::Acquire) != generation
+                    || this.chats.selected.as_deref() != Some(chat.as_str())
+                {
+                    return;
+                }
+                this.conversation_search_loading = false;
+                match result {
+                    Ok(page) => {
+                        this.conversation_search_hits = page.messages;
+                        this.conversation_search_page = page.page;
+                        this.conversation_search_has_more = page.has_more;
+                        this.conversation_search_error = None;
+                    }
+                    Err(error) => this.conversation_search_error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn navigate_conversation_search(
+        &mut self,
+        direction: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.conversation_search_hits.len();
+        if len == 0 || self.conversation_search_loading {
+            return;
+        }
+        let next = match self.conversation_search_index {
+            None if direction < 0 => len - 1,
+            None => 0,
+            Some(current) if direction < 0 => current.checked_sub(1).unwrap_or(len - 1),
+            Some(current) if current + 1 < len => current + 1,
+            Some(_) if self.conversation_search_has_more => {
+                self.load_more_conversation_search(cx);
+                return;
+            }
+            Some(_) => 0,
+        };
+        self.conversation_search_index = Some(next);
+        let hit = self.conversation_search_hits[next].row.clone();
+        self.open_search_result(hit.chat.as_str().to_string(), hit.id, window, cx);
+    }
+
+    fn load_more_conversation_search(&mut self, cx: &mut Context<Self>) {
+        if self.conversation_search_loading || !self.conversation_search_has_more {
+            return;
+        }
+        let generation = self.conversation_search_gen.load(Ordering::Acquire);
+        let query = self
+            .conversation_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let Some(chat) = self.chats.selected.clone() else {
+            return;
+        };
+        let page = self.conversation_search_page.saturating_add(1);
+        self.conversation_search_loading = true;
+        self.conversation_search_error = None;
+        let bridge = Arc::clone(&self.bridge);
+        spawn_main(cx, async move |this, cx| {
+            let result = bridge
+                .search_messages(query, Some(chat.clone()), page)
+                .await;
+            this.update(cx, |this, cx| {
+                if this.conversation_search_gen.load(Ordering::Acquire) != generation
+                    || this.chats.selected.as_deref() != Some(chat.as_str())
+                {
+                    return;
+                }
+                this.conversation_search_loading = false;
+                match result {
+                    Ok(page) => {
+                        for hit in page.messages {
+                            if !this
+                                .conversation_search_hits
+                                .iter()
+                                .any(|existing| existing.row.id == hit.row.id)
+                            {
+                                this.conversation_search_hits.push(hit);
+                            }
+                        }
+                        this.conversation_search_page = page.page;
+                        this.conversation_search_has_more = page.has_more;
+                    }
+                    Err(error) => this.conversation_search_error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
     pub(crate) fn load_more_search(&mut self, cx: &mut Context<Self>) {
         if self.chats.search_loading || !self.chats.search_has_more {
             return;
@@ -1859,7 +2107,10 @@ impl MainWindow {
         self.show_right_panel = false;
         self.message_overlay = None;
         self.emoji_picker_open = false;
+        self.conversation_search_open = false;
+        self.reset_conversation_search_results();
         self.active_draft = wasabi_domain::Draft::default();
+        self.active_mentions.clear();
         self.conversation_details = None;
         self.groups_in_common.clear();
         self.details_loading = false;
@@ -1924,6 +2175,7 @@ impl MainWindow {
         if anchor.is_none() && self.chats.selected.as_deref() == Some(chat_id.as_str()) {
             return;
         }
+        let switching_chat = self.chats.selected.as_deref() != Some(chat_id.as_str());
         if let Some(previous) = self.chats.selected.clone()
             && previous != chat_id
         {
@@ -1942,6 +2194,13 @@ impl MainWindow {
         self.group_mutation_gen.fetch_add(1, Ordering::AcqRel);
         self.contact_mutation_gen.fetch_add(1, Ordering::AcqRel);
         self.chats.selected = Some(chat_id.clone());
+        if switching_chat {
+            self.conversation_search_open = false;
+            self.reset_conversation_search_results();
+            self.conversation_search_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.active_mentions.clear();
+        }
         self.messages.reset_for_chat(&chat_id);
         self.msg_scroll.reset(0);
         self.show_right_panel = false;
@@ -2218,6 +2477,12 @@ impl MainWindow {
             return;
         }
         let text = self.composer_input.read(cx).value().trim().to_string();
+        let mentions = self
+            .active_mentions
+            .iter()
+            .filter(|(_, label)| text.contains(&format!("@{label}")))
+            .map(|(jid, _)| jid.clone())
+            .collect::<Vec<_>>();
         let reply_to = self.active_draft.reply_to.clone();
         let attachment = self.staged_attachments.get(&chat_id).cloned();
         if text.is_empty() && attachment.is_none() {
@@ -2233,21 +2498,30 @@ impl MainWindow {
                 // invalidation and a failed row retains its same-ID retry.
                 self.composer_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
-                reply_to.clone().map_or_else(
-                    || {
-                        wasabi_domain::SendRequest::text(
-                            wasabi_domain::ChatId::new(chat_id.clone()),
-                            text.clone(),
-                        )
-                    },
-                    |reply_to| {
-                        wasabi_domain::SendRequest::reply(
-                            wasabi_domain::ChatId::new(chat_id.clone()),
-                            text.clone(),
-                            reply_to,
-                        )
-                    },
-                )
+                if mentions.is_empty() {
+                    reply_to.clone().map_or_else(
+                        || {
+                            wasabi_domain::SendRequest::text(
+                                wasabi_domain::ChatId::new(chat_id.clone()),
+                                text.clone(),
+                            )
+                        },
+                        |reply_to| {
+                            wasabi_domain::SendRequest::reply(
+                                wasabi_domain::ChatId::new(chat_id.clone()),
+                                text.clone(),
+                                reply_to,
+                            )
+                        },
+                    )
+                } else {
+                    wasabi_domain::SendRequest::text_with_mentions(
+                        wasabi_domain::ChatId::new(chat_id.clone()),
+                        text.clone(),
+                        reply_to.clone(),
+                        mentions.clone(),
+                    )
+                }
             },
             |attachment| {
                 let caption = (!matches!(
@@ -2317,6 +2591,7 @@ impl MainWindow {
                     }
                 {
                     this.active_draft.reply_to = None;
+                    this.active_mentions.clear();
                     this.queue_draft_save(cx);
                 }
                 if let Err(error) = &result {
@@ -2346,7 +2621,176 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(crate) fn insert_group_mention(
+        &mut self,
+        participant: wasabi_domain::Participant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.composer_input.read(cx).value().to_string();
+        let start = current
+            .char_indices()
+            .rev()
+            .find(|(index, ch)| {
+                *ch == '@'
+                    && (*index == 0
+                        || current[..*index]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_whitespace))
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(current.len());
+        let mut body = current[..start].to_string();
+        body.push('@');
+        body.push_str(participant.display_name.trim());
+        body.push(' ');
+        self.composer_input.update(cx, |state, cx| {
+            composer::set_text_at_end(state, body, window, cx)
+        });
+        let jid = wasabi_domain::ChatId::new(participant.jid);
+        if !self
+            .active_mentions
+            .iter()
+            .any(|(existing, _)| *existing == jid)
+        {
+            self.active_mentions
+                .push((jid, participant.display_name.trim().to_string()));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_share_menu(&mut self, cx: &mut Context<Self>) {
+        self.composer_share_menu_open = !self.composer_share_menu_open;
+        cx.notify();
+    }
+
+    pub(crate) fn open_share_contact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.selected.is_none() {
+            return;
+        }
+        self.composer_share_menu_open = false;
+        self.new_chat_open = true;
+        self.new_chat_mode = NewChatMode::ShareContact;
+        self.contacts.clear();
+        self.contacts_next = None;
+        self.contacts_error = None;
+        self.phone_lookup = PhoneLookupUi::Idle;
+        self.contact_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.load_contact_query(false, cx);
+        self.contact_search_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn share_contact(
+        &mut self,
+        contact: wasabi_domain::ContactSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.selected.clone() else {
+            return;
+        };
+        let phone = contact.phone_number.clone().or_else(|| {
+            contact
+                .jid
+                .as_str()
+                .split('@')
+                .next()
+                .map(str::to_string)
+                .filter(|value| value.chars().all(|ch| ch.is_ascii_digit()))
+        });
+        let Some(phone) = phone else {
+            self.contacts_error = Some("This cached contact has no shareable phone number.".into());
+            cx.notify();
+            return;
+        };
+        if self.share_sending {
+            return;
+        }
+        self.share_sending = true;
+        self.send_error = None;
+        let request = wasabi_domain::SendRequest::contact(
+            wasabi_domain::ChatId::new(chat.clone()),
+            contact.display_name,
+            phone,
+        );
+        let bridge = Arc::clone(&self.bridge);
+        spawn_main(cx, async move |this, cx| {
+            let result = bridge.send(request).await;
+            this.update(cx, |this, cx| {
+                this.share_sending = false;
+                match result {
+                    Ok(_) => this.close_new_chat(cx),
+                    Err(error) => this.send_error = Some(error.ui_message().to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_share_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chats.selected.is_none() {
+            return;
+        }
+        self.composer_share_menu_open = false;
+        self.send_error = None;
+        for input in [
+            &self.location_latitude_input,
+            &self.location_longitude_input,
+            &self.location_name_input,
+            &self.location_address_input,
+        ] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.message_overlay = Some(MessageOverlay::ShareLocation);
+        self.location_latitude_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_shared_location(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.selected.clone() else {
+            return;
+        };
+        if self.share_sending {
+            return;
+        }
+        let value = |input: &gpui::Entity<InputState>| input.read(cx).value().trim().to_string();
+        let optional = |input: &gpui::Entity<InputState>| {
+            let value = value(input);
+            (!value.is_empty()).then_some(value)
+        };
+        let request = wasabi_domain::SendRequest::location(
+            wasabi_domain::ChatId::new(chat),
+            value(&self.location_latitude_input),
+            value(&self.location_longitude_input),
+            optional(&self.location_name_input),
+            optional(&self.location_address_input),
+        );
+        self.share_sending = true;
+        self.send_error = None;
+        let bridge = Arc::clone(&self.bridge);
+        spawn_main(cx, async move |this, cx| {
+            let result = bridge.send(request).await;
+            this.update(cx, |this, cx| {
+                this.share_sending = false;
+                match result {
+                    Ok(_) => this.message_overlay = None,
+                    Err(error) => this.send_error = Some(error.ui_message().to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
     pub(crate) fn choose_attachment(&mut self, cx: &mut Context<Self>) {
+        self.composer_share_menu_open = false;
         let Some(chat) = self.chats.selected.clone() else {
             return;
         };
@@ -2476,7 +2920,9 @@ impl MainWindow {
             std::thread::spawn(move || {
                 let _ = tx.send(recording.recorder.finish());
             });
-            let encoded = rx.await.unwrap_or(Err(crate::audio::RecordError::Cancelled));
+            let encoded = rx
+                .await
+                .unwrap_or(Err(crate::audio::RecordError::Cancelled));
             let encoded = match encoded {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -2501,11 +2947,8 @@ impl MainWindow {
             if std::fs::write(&temp, &encoded.bytes).is_err() {
                 this.update(cx, |this, cx| {
                     this.attachment_sending.remove(&chat_id);
-                    this.send_error = Some(
-                        crate::audio::RecordError::Encode
-                            .user_message()
-                            .to_string(),
-                    );
+                    this.send_error =
+                        Some(crate::audio::RecordError::Encode.user_message().to_string());
                     cx.notify();
                 })
                 .ok();
@@ -4746,6 +5189,98 @@ impl MainWindow {
         );
     }
 
+    pub(crate) fn toggle_poll_option(
+        &mut self,
+        chat: &wasabi_domain::ChatId,
+        message: &wasabi_domain::MessageId,
+        option: String,
+        selectable_count: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat.as_str().to_string(), message.as_str().to_string());
+        if self.poll_voting.contains(&key) {
+            return;
+        }
+        let selected = self.poll_selections.entry(key).or_default();
+        if !selected.remove(&option) {
+            if selectable_count <= 1 {
+                selected.clear();
+            }
+            if selected.len() < selectable_count.max(1) as usize {
+                selected.insert(option);
+            }
+        }
+        self.send_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_poll_vote(
+        &mut self,
+        chat: wasabi_domain::ChatId,
+        message: wasabi_domain::MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat.as_str().to_string(), message.as_str().to_string());
+        let Some(selected) = self.poll_selections.get(&key) else {
+            return;
+        };
+        if selected.is_empty() || !self.poll_voting.insert(key.clone()) {
+            return;
+        }
+        let mut options = selected.iter().cloned().collect::<Vec<_>>();
+        options.sort();
+        self.send_error = None;
+        let bridge = Arc::clone(&self.bridge);
+        spawn_main(cx, async move |this, cx| {
+            let result = bridge.vote_poll(chat, message, options).await;
+            this.update(cx, |this, cx| {
+                this.poll_voting.remove(&key);
+                match result {
+                    Ok(()) => {
+                        this.poll_selections.remove(&key);
+                        this.refresh_current_messages(cx);
+                    }
+                    Err(error) => this.send_error = Some(error.ui_message().to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn send_interactive_reply(
+        &mut self,
+        chat: wasabi_domain::ChatId,
+        message: wasabi_domain::MessageId,
+        kind: wasabi_domain::InteractiveReplyKind,
+        label: String,
+        action: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat.as_str().to_string(), message.as_str().to_string());
+        if !self.interactive_sending.insert(key.clone()) {
+            return;
+        }
+        self.send_error = None;
+        let bridge = Arc::clone(&self.bridge);
+        spawn_main(cx, async move |this, cx| {
+            let result = bridge
+                .respond_interactive(chat, message, kind, label, action)
+                .await;
+            this.update(cx, |this, cx| {
+                this.interactive_sending.remove(&key);
+                match result {
+                    Ok(_) => this.refresh_current_messages(cx),
+                    Err(error) => this.send_error = Some(error.ui_message().to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
     pub(crate) fn dismiss_overlay_or_drawer(&mut self, cx: &mut Context<Self>) {
         if self.voice_recording.is_some() {
             self.discard_voice_recording("Recording discarded.", cx);
@@ -4762,6 +5297,8 @@ impl MainWindow {
         } else if self.emoji_picker_open {
             self.emoji_picker_open = false;
             cx.notify();
+        } else if self.conversation_search_open {
+            self.close_conversation_search(cx);
         } else {
             self.close_right_panel(cx);
         }
@@ -6351,6 +6888,9 @@ impl Render for MainWindow {
                 let search = this.search_input.clone();
                 search.update(cx, |state, cx| state.focus(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &FindInConversation, window, cx| {
+                this.toggle_conversation_search(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.select_nav(NavDestination::Settings, cx);
             }))
@@ -6365,11 +6905,16 @@ impl Render for MainWindow {
             }))
             .child(main_content(self, window, cx, pairing_active));
         if self.new_chat_open {
-            root = root.child(if self.new_chat_mode == NewChatMode::Direct {
-                new_chat::overlay(self, cx)
-            } else {
-                new_group::overlay(self, cx)
-            });
+            root = root.child(
+                if matches!(
+                    self.new_chat_mode,
+                    NewChatMode::Direct | NewChatMode::ShareContact
+                ) {
+                    new_chat::overlay(self, cx)
+                } else {
+                    new_group::overlay(self, cx)
+                },
+            );
         }
         root.into_any_element()
     }

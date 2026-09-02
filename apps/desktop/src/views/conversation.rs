@@ -10,6 +10,7 @@ use gpui::{
     ease_out_quint, list, px,
 };
 use gpui_component::input::Input;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 use crate::state::chats;
@@ -39,6 +40,9 @@ pub fn conversation(
     };
 
     pane = pane.child(header(this, cx));
+    if this.conversation_search_open {
+        pane = pane.child(conversation_search_bar(this, cx));
+    }
     if !this.session.state.is_connected() {
         pane = pane.child(connection_banner(this, cx));
     }
@@ -179,6 +183,27 @@ fn header(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
         ))
         .child(
             gpui::div()
+                .id("toggle-conversation-search")
+                .cursor_pointer()
+                .size(px(theme::ACTION_SIZE))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(this.conversation_search_open, |el| {
+                    el.bg(theme::row_selected())
+                })
+                .hover(|s| s.bg(theme::row_hover()))
+                .text_color(theme::text_secondary())
+                .aria_label("Search this conversation")
+                .tooltip(|window, cx| Tooltip::new("Search this conversation").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_conversation_search(window, cx);
+                }))
+                .child(Icon::new(IconName::Search).size(px(18.0))),
+        )
+        .child(
+            gpui::div()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
@@ -215,6 +240,134 @@ fn header(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
                     this.toggle_right_panel(cx);
                 }))
                 .child(Icon::new(IconName::Info).size(px(18.0))),
+        )
+}
+
+fn conversation_search_bar(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
+    let has_results = !this.conversation_search_hits.is_empty();
+    let status = if this.conversation_search_loading {
+        "Searching…".to_string()
+    } else if let Some(error) = this.conversation_search_error.as_deref() {
+        error.to_string()
+    } else if this
+        .conversation_search_input
+        .read(cx)
+        .value()
+        .trim()
+        .is_empty()
+    {
+        String::new()
+    } else if this.conversation_search_hits.is_empty() {
+        "No results".to_string()
+    } else {
+        let current = this.conversation_search_index.map_or(0, |index| index + 1);
+        let suffix = if this.conversation_search_has_more {
+            "+"
+        } else {
+            ""
+        };
+        format!(
+            "{current} of {}{suffix}",
+            this.conversation_search_hits.len()
+        )
+    };
+
+    let nav_button = |id: &'static str, icon: IconName, label: &'static str, direction: i32| {
+        gpui::div()
+            .id(id)
+            .size(px(theme::ACTION_SIZE))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(has_results, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(theme::row_hover()))
+            })
+            .text_color(if has_results {
+                theme::text_secondary()
+            } else {
+                theme::skeleton()
+            })
+            .aria_label(label)
+            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.conversation_search_hits.is_empty() {
+                    this.navigate_conversation_search(direction, window, cx);
+                }
+            }))
+            .child(Icon::new(icon).size(px(17.0)))
+    };
+
+    gpui::div()
+        .h(px(52.0))
+        .flex_shrink_0()
+        .px(px(14.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .border_b_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .child(
+            gpui::div()
+                .h(px(38.0))
+                .flex_1()
+                .min_w(px(120.0))
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::surface_elevated())
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .child(
+                    Input::new(&this.conversation_search_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .prefix(Icon::new(IconName::Search).size(px(16.0)))
+                        .text_size(px(theme::TEXT_PREVIEW)),
+                ),
+        )
+        .child(
+            gpui::div()
+                .min_w(px(72.0))
+                .text_size(px(theme::TEXT_SIZE_SM))
+                .text_color(if this.conversation_search_error.is_some() {
+                    theme::danger()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(status),
+        )
+        .child(nav_button(
+            "conversation-search-previous",
+            IconName::ChevronUp,
+            "Previous result",
+            -1,
+        ))
+        .child(nav_button(
+            "conversation-search-next",
+            IconName::ChevronDown,
+            "Next result",
+            1,
+        ))
+        .child(
+            gpui::div()
+                .id("close-conversation-search")
+                .cursor_pointer()
+                .size(px(theme::ACTION_SIZE))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|style| style.bg(theme::row_hover()))
+                .text_color(theme::text_secondary())
+                .aria_label("Close search")
+                .tooltip(|window, cx| Tooltip::new("Close search").build(window, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_conversation_search(cx);
+                }))
+                .child(Icon::new(IconName::Close).size(px(17.0))),
         )
 }
 
@@ -380,6 +533,13 @@ fn timeline_row(
             let retrying = this
                 .retrying_messages
                 .contains(&(row.chat.as_str().to_string(), row.id.as_str().to_string()));
+            let poll_key = (row.chat.as_str().to_string(), row.id.as_str().to_string());
+            let poll_selection = this
+                .poll_selections
+                .get(&poll_key)
+                .cloned()
+                .unwrap_or_default();
+            let poll_voting = this.poll_voting.contains(&poll_key);
             let audio_playback = audio_playback_view(this, &row);
             let text_scale = this.settings.text_scale;
             let reduce_motion = this.settings.reduce_motion;
@@ -398,6 +558,8 @@ fn timeline_row(
                     anim_state,
                     reduce_motion,
                     retrying,
+                    poll_selection,
+                    poll_voting,
                     audio_playback,
                 },
                 cx,
@@ -416,6 +578,8 @@ struct BubbleRenderState {
     anim_state: Option<crate::views::root::StickerAnimUi>,
     reduce_motion: bool,
     retrying: bool,
+    poll_selection: std::collections::HashSet<String>,
+    poll_voting: bool,
     audio_playback: Option<super::voice::PlaybackView>,
 }
 
@@ -436,6 +600,8 @@ fn bubble(
         anim_state,
         reduce_motion,
         retrying,
+        poll_selection,
+        poll_voting,
         audio_playback,
     } = state;
 
@@ -527,7 +693,14 @@ fn bubble(
         content = content.child(media);
     } else if let Some(card) = location_contact_card(&row, row_index, text_scale, cx) {
         content = content.child(card);
-    } else if let Some(card) = poll_card(&row, text_scale) {
+    } else if let Some(card) = poll_card(
+        &row,
+        row_index,
+        text_scale,
+        &poll_selection,
+        poll_voting,
+        cx,
+    ) {
         content = content.child(card);
     } else if let Some(card) = interactive_card(&row, row_index, text_scale, cx) {
         content = content.child(card);
@@ -1433,7 +1606,14 @@ fn location_contact_card(
     }
 }
 
-fn poll_card(row: &wasabi_domain::MessageRow, text_scale: u16) -> Option<gpui::AnyElement> {
+fn poll_card(
+    row: &wasabi_domain::MessageRow,
+    row_index: usize,
+    text_scale: u16,
+    selected: &std::collections::HashSet<String>,
+    voting: bool,
+    cx: &mut Context<MainWindow>,
+) -> Option<gpui::AnyElement> {
     let wasabi_domain::MessageKind::Poll {
         name,
         options,
@@ -1444,19 +1624,134 @@ fn poll_card(row: &wasabi_domain::MessageRow, text_scale: u16) -> Option<gpui::A
         return None;
     };
     let title = messages::poll_body_text(name, *quiz);
-    let mut details = Vec::new();
-    if *quiz && title != "Quiz" {
-        details.push(messages::poll_kind_label(true).to_string());
+    let mut card = gpui::div()
+        .min_w(px(250.0))
+        .w_full()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::canvas())
+        .px(px(10.0))
+        .py(px(9.0))
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            gpui::div()
+                .text_size(px(theme::scaled_text(theme::TEXT_SIZE, text_scale)))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(title),
+        );
+    if *quiz {
+        card = card.child(
+            gpui::div()
+                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                .text_color(theme::text_secondary())
+                .child(messages::poll_kind_label(true)),
+        );
     }
     if *selectable_count > 1 {
-        details.push(format!("Select up to {selectable_count}"));
+        card = card.child(
+            gpui::div()
+                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                .text_color(theme::text_secondary())
+                .child(format!("Select up to {selectable_count}")),
+        );
     }
     if options.is_empty() {
-        details.push("Options unavailable".to_string());
-    } else {
-        details.extend(options.iter().map(|option| format!("· {option}")));
+        card = card.child(
+            gpui::div()
+                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                .text_color(theme::text_secondary())
+                .child("Options unavailable"),
+        );
     }
-    Some(shared_info_card(IconName::Check, title, text_scale, details).into_any_element())
+    for (index, option) in options.iter().enumerate() {
+        let is_selected = selected.contains(option);
+        let chat = row.chat.clone();
+        let message = row.id.clone();
+        let option_value = option.clone();
+        let count = *selectable_count;
+        card = card.child(
+            gpui::div()
+                .id(("poll-option", row_index * 32 + index))
+                .min_h(px(34.0))
+                .px(px(7.0))
+                .rounded(px(theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .when(!voting, |el| {
+                    el.cursor_pointer()
+                        .hover(|style| style.bg(theme::row_hover()))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_poll_option(&chat, &message, option_value.clone(), count, cx);
+                }))
+                .child(
+                    gpui::div()
+                        .size(px(18.0))
+                        .rounded(px(if count <= 1 { 9.0 } else { 4.0 }))
+                        .border_1()
+                        .border_color(if is_selected {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .when(is_selected, |el| {
+                            el.bg(theme::accent())
+                                .text_color(theme::text_on_accent())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(IconName::Check).size(px(12.0)))
+                        }),
+                )
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                        .text_color(theme::text_primary())
+                        .child(option.clone()),
+                ),
+        );
+    }
+    if !options.is_empty() {
+        let chat = row.chat.clone();
+        let message = row.id.clone();
+        let can_vote = !selected.is_empty() && !voting;
+        card = card.child(
+            gpui::div()
+                .id(("submit-poll-vote", row_index))
+                .mt(px(2.0))
+                .h(px(34.0))
+                .rounded(px(theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(can_vote, |el| {
+                    el.cursor_pointer()
+                        .bg(theme::accent())
+                        .text_color(theme::text_on_accent())
+                        .hover(|style| style.opacity(0.9))
+                })
+                .when(!can_vote, |el| {
+                    el.bg(theme::surface_elevated())
+                        .text_color(theme::text_secondary())
+                })
+                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this
+                        .poll_voting
+                        .contains(&(chat.as_str().to_string(), message.as_str().to_string()))
+                    {
+                        this.submit_poll_vote(chat.clone(), message.clone(), cx);
+                    }
+                }))
+                .child(if voting { "Voting…" } else { "Vote" }),
+        );
+    }
+    Some(card.into_any_element())
 }
 
 fn interactive_card(
@@ -1510,14 +1805,6 @@ fn interactive_card(
                 {
                     details.push(title.to_string());
                 }
-                for row in &section.rows {
-                    details.push(match row.description.as_deref().map(str::trim) {
-                        Some(description) if !description.is_empty() => {
-                            format!("· {} — {description}", row.title)
-                        }
-                        _ => format!("· {}", row.title),
-                    });
-                }
             }
             if buttons.is_empty() && list_button.is_none() && details.is_empty() {
                 details.push("Options unavailable".to_string());
@@ -1525,11 +1812,18 @@ fn interactive_card(
             let mut card = shared_info_card(IconName::Info, heading, text_scale, details);
             if !buttons.is_empty() || list_button.is_some() {
                 card = card.child(interactive_buttons(
+                    row,
                     row_index,
+                    *kind,
                     buttons,
                     list_button,
                     text_scale,
                     cx,
+                ));
+            }
+            if sections.iter().any(|section| !section.rows.is_empty()) {
+                card = card.child(interactive_list_rows(
+                    row, row_index, sections, text_scale, cx,
                 ));
             }
             Some(card.into_any_element())
@@ -1619,7 +1913,9 @@ fn interactive_card(
 }
 
 fn interactive_buttons(
+    message: &wasabi_domain::MessageRow,
     row_index: usize,
+    card_kind: wasabi_domain::InteractiveCardKind,
     buttons: &[wasabi_domain::InteractiveButton],
     list_button: Option<&str>,
     text_scale: u16,
@@ -1656,6 +1952,9 @@ fn interactive_buttons(
                     | wasabi_domain::InteractiveButtonKind::Copy,
                 Some(_)
             )
+        ) || matches!(
+            (kind, action.as_deref()),
+            (wasabi_domain::InteractiveButtonKind::Reply, Some(_))
         );
         let mut chip = gpui::div()
             .id(("interactive-button", row_index * 16 + index))
@@ -1671,7 +1970,7 @@ fn interactive_buttons(
             } else {
                 theme::text_secondary()
             })
-            .child(label);
+            .child(label.clone());
         if actionable {
             chip = chip
                 .cursor_pointer()
@@ -1687,11 +1986,117 @@ fn interactive_buttons(
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
                 }));
             }
+            (wasabi_domain::InteractiveButtonKind::Reply, Some(action)) => {
+                let chat = message.chat.clone();
+                let message_id = message.id.clone();
+                let reply_kind = match card_kind {
+                    wasabi_domain::InteractiveCardKind::Template => {
+                        wasabi_domain::InteractiveReplyKind::Template
+                    }
+                    wasabi_domain::InteractiveCardKind::Flow => {
+                        wasabi_domain::InteractiveReplyKind::Flow
+                    }
+                    wasabi_domain::InteractiveCardKind::List => {
+                        wasabi_domain::InteractiveReplyKind::List
+                    }
+                    wasabi_domain::InteractiveCardKind::Buttons => {
+                        wasabi_domain::InteractiveReplyKind::Button
+                    }
+                };
+                let label = label.clone();
+                chip = chip.on_click(cx.listener(move |this, _, _, cx| {
+                    this.send_interactive_reply(
+                        chat.clone(),
+                        message_id.clone(),
+                        reply_kind,
+                        label.clone(),
+                        action.clone(),
+                        cx,
+                    )
+                }));
+            }
             _ => {}
         }
         row = row.child(chip);
     }
     row
+}
+
+fn interactive_list_rows(
+    message: &wasabi_domain::MessageRow,
+    row_index: usize,
+    sections: &[wasabi_domain::InteractiveListSection],
+    text_scale: u16,
+    cx: &mut Context<MainWindow>,
+) -> gpui::Div {
+    let mut list = gpui::div()
+        .w_full()
+        .pt(px(6.0))
+        .border_t_1()
+        .border_color(theme::border())
+        .flex()
+        .flex_col()
+        .gap(px(3.0));
+    let mut index = 0;
+    for section in sections {
+        for option in &section.rows {
+            let actionable = option.action.is_some();
+            let chat = message.chat.clone();
+            let message_id = message.id.clone();
+            let label = option.title.clone();
+            let action = option.action.clone();
+            let mut item = gpui::div()
+                .id(("interactive-list-row", row_index * 16 + index))
+                .min_h(px(38.0))
+                .px(px(8.0))
+                .rounded(px(theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_color(if actionable {
+                    theme::accent_text()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            gpui::div()
+                                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(option.title.clone()),
+                        )
+                        .children(option.description.clone().map(|description| {
+                            gpui::div()
+                                .text_size(px(theme::scaled_text(theme::TEXT_SIZE_SM, text_scale)))
+                                .text_color(theme::text_secondary())
+                                .child(description)
+                        })),
+                );
+            if let Some(action) = action {
+                item = item
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::row_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send_interactive_reply(
+                            chat.clone(),
+                            message_id.clone(),
+                            wasabi_domain::InteractiveReplyKind::List,
+                            label.clone(),
+                            action.clone(),
+                            cx,
+                        )
+                    }));
+            }
+            list = list.child(item);
+            index += 1;
+        }
+    }
+    list
 }
 
 fn shared_info_card(
@@ -1883,6 +2288,7 @@ pub fn message_overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> g
         crate::views::root::MessageOverlay::Forward(target) => {
             return super::forward::overlay(this, &target, cx).into_any_element();
         }
+        crate::views::root::MessageOverlay::ShareLocation => location_share_card(this, cx),
         crate::views::root::MessageOverlay::ReactionDetails { actors, .. } => {
             crate::views::message_details::reaction_overlay(actors, cx)
         }
@@ -1911,6 +2317,67 @@ pub fn message_overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> g
         .bg(theme::scrim())
         .child(card)
         .into_any_element()
+}
+
+fn location_share_card(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
+    let field = |input: &gpui::Entity<gpui_component::input::InputState>| {
+        gpui::div()
+            .h(px(40.0))
+            .rounded(px(theme::RADIUS_SM))
+            .bg(theme::surface_elevated())
+            .child(
+                Input::new(input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false),
+            )
+    };
+    action_card()
+        .min_w(px(390.0))
+        .child(
+            gpui::div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child("Share a location"),
+        )
+        .child(
+            gpui::div()
+                .text_size(px(theme::TEXT_SIZE_SM))
+                .text_color(theme::text_secondary())
+                .child("Enter a static map pin. Wasabi does not request or track your device location."),
+        )
+        .child(field(&this.location_latitude_input))
+        .child(field(&this.location_longitude_input))
+        .child(field(&this.location_name_input))
+        .child(field(&this.location_address_input))
+        .children(this.send_error.clone().map(|error| {
+            gpui::div()
+                .text_size(px(theme::TEXT_SIZE_SM))
+                .text_color(theme::danger())
+                .child(error)
+        }))
+        .child(
+            gpui::div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(
+                    sheet_button("cancel-share-location", "Cancel", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.close_message_overlay(cx))),
+                )
+                .child(
+                    sheet_button(
+                        "confirm-share-location",
+                        if this.share_sending { "Sending…" } else { "Send" },
+                        false,
+                    )
+                    .when(!this.share_sending, |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_shared_location(cx)
+                        }))
+                    }),
+                ),
+        )
 }
 
 fn leave_group_confirmation(

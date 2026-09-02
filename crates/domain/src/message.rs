@@ -219,7 +219,7 @@ pub enum MessageKind {
     },
     /// Received poll or quiz creation. Option names are proto labels; vote
     /// ciphertext, option hashes, encryption keys, and the quiz answer never
-    /// cross this boundary. Voting is not part of this kind.
+    /// cross this boundary. The backend reloads those details when voting.
     Poll {
         name: String,
         options: Vec<String>,
@@ -227,8 +227,8 @@ pub enum MessageKind {
         quiz: bool,
     },
     /// Received business template, reply-buttons, list, or native-flow card.
-    /// Quick-reply sending is not part of this kind; URL/call/copy actions are
-    /// display-safe strings the UI may open or copy.
+    /// URL/call/copy values are display-safe. Reply actions carry only the
+    /// opaque selection id required by the backend response path.
     Interactive {
         kind: InteractiveCardKind,
         title: Option<String>,
@@ -298,11 +298,11 @@ pub enum InteractiveButtonKind {
 pub struct InteractiveButton {
     pub label: String,
     pub kind: InteractiveButtonKind,
-    /// http(s) URL, `tel:` target, or copy payload. Absent for reply chips.
+    /// http(s) URL, `tel:` target, copy payload, or an opaque reply id.
     pub action: Option<String>,
 }
 
-/// One section of a list message. Row ids stay behind the repository.
+/// One section of a list message. Row ids remain opaque selection actions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractiveListSection {
     pub title: Option<String>,
@@ -313,6 +313,8 @@ pub struct InteractiveListSection {
 pub struct InteractiveListRow {
     pub title: String,
     pub description: Option<String>,
+    /// Opaque row id required to send the selection back.
+    pub action: Option<String>,
 }
 
 impl MessageKind {

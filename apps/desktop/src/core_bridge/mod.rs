@@ -167,6 +167,20 @@ pub trait DesktopBackend: Send + Sync {
     ) -> Result<Vec<(ChatId, StagedAttachment)>, ServiceError>;
     async fn set_typing(&self, chat: ChatId, composing: bool) -> Result<(), ServiceError>;
     async fn send(&self, request: SendRequest) -> Result<SendReceipt, ServiceError>;
+    async fn vote_poll(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        options: Vec<String>,
+    ) -> Result<(), ServiceError>;
+    async fn respond_interactive(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        kind: wasabi_domain::InteractiveReplyKind,
+        label: String,
+        action: String,
+    ) -> Result<SendReceipt, ServiceError>;
     async fn perform_message_action(&self, action: MessageAction) -> Result<(), ServiceError>;
     async fn perform_chat_action(&self, action: ChatAction) -> Result<(), ServiceError>;
     async fn perform_contact_action(&self, action: ContactAction) -> Result<(), ServiceError>;
@@ -1827,6 +1841,26 @@ impl CoreBridge {
                         Err(error) => Err(error),
                     }
                 }
+                SendContent::TextWithMentions {
+                    body,
+                    reply_to,
+                    mentions,
+                } => {
+                    let client = session.client().await.ok_or_else(|| {
+                        ServiceError::new(ErrorKind::NotConnected, "no live protocol client")
+                    })?;
+                    let context = load_reply_context(&session.chats, &to, reply_to).await?;
+                    let mut message = whatsapp_rust::waproto::whatsapp::Message::text(body);
+                    attach_mentions_and_reply(&mut message, context, mentions)?;
+                    match outbox.send_message(&client, to, message).await {
+                        Ok(receipt) => Ok(receipt),
+                        Err(wasabi_whatsapp::outbox::OutboxError::Send {
+                            message_id,
+                            source: _,
+                        }) => Ok(wasabi_whatsapp::outbox::SentReceipt { message_id }),
+                        Err(error) => Err(error),
+                    }
+                }
                 SendContent::Attachment {
                     transfer,
                     caption,
@@ -1995,14 +2029,235 @@ impl CoreBridge {
                         }
                     }
                 }
+                SendContent::Contact {
+                    display_name,
+                    phone_number,
+                } => {
+                    let client = session.client().await.ok_or_else(|| {
+                        ServiceError::new(ErrorKind::NotConnected, "no live protocol client")
+                    })?;
+                    let message = outgoing_contact_message(display_name, phone_number)?;
+                    match outbox.send_message(&client, to, message).await {
+                        Ok(receipt) => Ok(receipt),
+                        Err(wasabi_whatsapp::outbox::OutboxError::Send {
+                            message_id,
+                            source: _,
+                        }) => Ok(wasabi_whatsapp::outbox::SentReceipt { message_id }),
+                        Err(error) => Err(error),
+                    }
+                }
+                SendContent::Location {
+                    latitude,
+                    longitude,
+                    name,
+                    address,
+                } => {
+                    let client = session.client().await.ok_or_else(|| {
+                        ServiceError::new(ErrorKind::NotConnected, "no live protocol client")
+                    })?;
+                    let message = outgoing_location_message(latitude, longitude, name, address)?;
+                    match outbox.send_message(&client, to, message).await {
+                        Ok(receipt) => Ok(receipt),
+                        Err(wasabi_whatsapp::outbox::OutboxError::Send {
+                            message_id,
+                            source: _,
+                        }) => Ok(wasabi_whatsapp::outbox::SentReceipt { message_id }),
+                        Err(error) => Err(error),
+                    }
+                }
                 _ => {
                     return Err(ServiceError::new(
                         ErrorKind::Unsupported,
-                        "send content is not implemented by this backend",
+                        "send content is not supported by this backend",
                     ));
                 }
             }
             .map_err(map_outbox_error)?;
+            Ok(SendReceipt {
+                message: MessageId::new(receipt.message_id),
+            })
+        })
+        .await
+    }
+
+    /// Encrypt and publish a vote using the original poll's stored creator
+    /// identity and message secret. Those protocol details never cross into
+    /// the UI model.
+    pub async fn vote_poll(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        options: Vec<String>,
+    ) -> Result<(), ServiceError> {
+        if !self.commands_accepted() {
+            return Err(ServiceError::new(ErrorKind::Cancelled, "shutting down"));
+        }
+        if options.is_empty() {
+            return Err(ServiceError::new(
+                ErrorKind::InvalidRequest,
+                "select at least one poll option",
+            ));
+        }
+        let session = self
+            .session_snapshot()
+            .map_err(|detail| ServiceError::new(ErrorKind::NotPaired, detail))?;
+        self.run_on_core_service(async move {
+            let chat_jid = chat
+                .as_str()
+                .parse::<whatsapp_rust::Jid>()
+                .map_err(|error| ServiceError::new(ErrorKind::InvalidRequest, error.to_string()))?;
+            let stored = session
+                .chats
+                .message(&chat_jid, message.as_str())
+                .await
+                .map_err(|error| ServiceError::new(ErrorKind::Database, error.to_string()))?
+                .ok_or_else(|| {
+                    ServiceError::new(ErrorKind::InvalidRequest, "poll no longer exists")
+                })?;
+            let proto = stored.message.as_deref().ok_or_else(|| {
+                ServiceError::new(ErrorKind::Unsupported, "poll payload is unavailable")
+            })?;
+            let secret = proto
+                .message_context_info
+                .as_option()
+                .and_then(|context| context.message_secret.as_deref())
+                .filter(|secret| !secret.is_empty())
+                .ok_or_else(|| {
+                    ServiceError::new(ErrorKind::Unsupported, "poll voting key is unavailable")
+                })?;
+            let client = session.client().await.ok_or_else(|| {
+                ServiceError::new(ErrorKind::NotConnected, "no live protocol client")
+            })?;
+            client
+                .polls()
+                .vote(
+                    chat_jid,
+                    message.as_str(),
+                    &stored.sender_jid,
+                    secret,
+                    &options,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| ServiceError::new(ErrorKind::Protocol, error.to_string()))
+        })
+        .await
+    }
+
+    pub async fn respond_interactive(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        kind: wasabi_domain::InteractiveReplyKind,
+        label: String,
+        action: String,
+    ) -> Result<SendReceipt, ServiceError> {
+        use whatsapp_rust::waproto::buffa::MessageField;
+        use whatsapp_rust::waproto::whatsapp as wa;
+
+        if !self.commands_accepted() {
+            return Err(ServiceError::new(ErrorKind::Cancelled, "shutting down"));
+        }
+        let label = label.trim().to_string();
+        let action = action.trim().to_string();
+        if label.is_empty() || action.is_empty() {
+            return Err(ServiceError::new(
+                ErrorKind::InvalidRequest,
+                "interactive reply is incomplete",
+            ));
+        }
+        let session = self
+            .session_snapshot()
+            .map_err(|detail| ServiceError::new(ErrorKind::NotPaired, detail))?;
+        let outbox = self
+            .outbox_snapshot()
+            .map_err(|detail| ServiceError::new(ErrorKind::Internal, detail))?;
+        self.run_on_core_service(async move {
+            let to = chat
+                .as_str()
+                .parse::<whatsapp_rust::Jid>()
+                .map_err(|error| ServiceError::new(ErrorKind::InvalidRequest, error.to_string()))?;
+            let context = load_reply_context(&session.chats, &to, Some(message)).await?;
+            let context = MessageField::from(context);
+            let response = match kind {
+                wasabi_domain::InteractiveReplyKind::Button => wa::Message {
+                    buttons_response_message: MessageField::some(
+                        wa::message::ButtonsResponseMessage {
+                            selected_button_id: Some(action),
+                            response: Some(
+                                wa::message::buttons_response_message::Response::SelectedDisplayText(
+                                    label,
+                                ),
+                            ),
+                            context_info: context,
+                            r#type: Some(wa::message::buttons_response_message::Type::DISPLAY_TEXT),
+                        },
+                    ),
+                    ..Default::default()
+                },
+                wasabi_domain::InteractiveReplyKind::List => wa::Message {
+                    list_response_message: MessageField::some(wa::message::ListResponseMessage {
+                        title: Some(label),
+                        list_type: Some(wa::message::list_response_message::ListType::SINGLE_SELECT),
+                        single_select_reply: MessageField::some(
+                            wa::message::list_response_message::SingleSelectReply {
+                                selected_row_id: Some(action),
+                            },
+                        ),
+                        context_info: context,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                wasabi_domain::InteractiveReplyKind::Template => wa::Message {
+                    template_button_reply_message: MessageField::some(
+                        wa::message::TemplateButtonReplyMessage {
+                            selected_id: Some(action),
+                            selected_display_text: Some(label),
+                            context_info: context,
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                },
+                wasabi_domain::InteractiveReplyKind::Flow => {
+                    let params_json = serde_json::json!({ "id": action }).to_string();
+                    wa::Message {
+                        interactive_response_message: MessageField::some(
+                            wa::message::InteractiveResponseMessage {
+                                body: MessageField::some(
+                                    wa::message::interactive_response_message::Body {
+                                        text: Some(label),
+                                        ..Default::default()
+                                    },
+                                ),
+                                interactive_response_message: Some(
+                                    wa::message::interactive_response_message::InteractiveResponseMessage::NativeFlowResponseMessage(
+                                        Box::new(wa::message::interactive_response_message::NativeFlowResponseMessage {
+                                            name: Some("quick_reply".into()),
+                                            params_json: Some(params_json),
+                                            version: Some(1),
+                                        }),
+                                    ),
+                                ),
+                                context_info: context,
+                            },
+                        ),
+                        ..Default::default()
+                    }
+                }
+            };
+            let client = session.client().await.ok_or_else(|| {
+                ServiceError::new(ErrorKind::NotConnected, "no live protocol client")
+            })?;
+            let receipt = match outbox.send_message(&client, to, response).await {
+                Ok(receipt) => receipt,
+                Err(wasabi_whatsapp::outbox::OutboxError::Send {
+                    message_id,
+                    source: _,
+                }) => wasabi_whatsapp::outbox::SentReceipt { message_id },
+                Err(error) => return Err(map_outbox_error(error)),
+            };
             Ok(SendReceipt {
                 message: MessageId::new(receipt.message_id),
             })
@@ -2846,6 +3101,40 @@ fn attach_reply_context(
     Ok(())
 }
 
+fn attach_mentions_and_reply(
+    message: &mut whatsapp_rust::waproto::whatsapp::Message,
+    context: Option<whatsapp_rust::waproto::whatsapp::ContextInfo>,
+    mentions: Vec<ChatId>,
+) -> Result<(), ServiceError> {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+
+    if mentions.len() > 256 {
+        return Err(ServiceError::new(
+            ErrorKind::InvalidRequest,
+            "a message cannot mention more than 256 participants",
+        ));
+    }
+    let mut context = context.unwrap_or_default();
+    let mut seen = HashSet::new();
+    for mention in mentions {
+        let jid = mention
+            .as_str()
+            .parse::<whatsapp_rust::Jid>()
+            .map_err(|_| ServiceError::new(ErrorKind::InvalidRequest, "invalid mention"))?;
+        let value = jid.to_string();
+        if seen.insert(value.clone()) {
+            context.mentioned_jid.push(value);
+        }
+    }
+    if !message.set_context_info(context) {
+        return Err(ServiceError::new(
+            ErrorKind::Unsupported,
+            "this message type cannot carry mentions",
+        ));
+    }
+    Ok(())
+}
+
 fn attachment_message(
     upload: wasabi_media::UploadResponse,
     payload: &wasabi_domain::TransferPayload,
@@ -2882,6 +3171,95 @@ fn attachment_message(
         ),
         AttachmentKind::Sticker => sticker_message(upload, payload),
     }
+}
+
+fn outgoing_contact_message(
+    display_name: String,
+    phone_number: String,
+) -> Result<whatsapp_rust::waproto::whatsapp::Message, ServiceError> {
+    use whatsapp_rust::waproto::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+
+    let display_name = display_name.trim();
+    let digits = phone_number
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect::<String>();
+    if display_name.is_empty() || display_name.chars().count() > 100 {
+        return Err(ServiceError::new(
+            ErrorKind::InvalidRequest,
+            "contact name must be between 1 and 100 characters",
+        ));
+    }
+    if !(7..=15).contains(&digits.len()) {
+        return Err(ServiceError::new(
+            ErrorKind::InvalidRequest,
+            "contact phone number must contain 7 to 15 digits",
+        ));
+    }
+    let vcard_name = display_name
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\n', "\\n")
+        .replace('\r', "");
+    let vcard =
+        format!("BEGIN:VCARD\nVERSION:3.0\nFN:{vcard_name}\nTEL;TYPE=CELL:+{digits}\nEND:VCARD");
+    Ok(wa::Message {
+        contact_message: MessageField::some(wa::message::ContactMessage {
+            display_name: Some(display_name.to_string()),
+            vcard: Some(vcard),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+fn outgoing_location_message(
+    latitude: String,
+    longitude: String,
+    name: Option<String>,
+    address: Option<String>,
+) -> Result<whatsapp_rust::waproto::whatsapp::Message, ServiceError> {
+    use whatsapp_rust::waproto::buffa::MessageField;
+    use whatsapp_rust::waproto::whatsapp as wa;
+
+    let latitude = latitude
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| ServiceError::new(ErrorKind::InvalidRequest, "latitude must be a number"))?;
+    let longitude = longitude
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| ServiceError::new(ErrorKind::InvalidRequest, "longitude must be a number"))?;
+    if !latitude.is_finite() || !(-90.0..=90.0).contains(&latitude) {
+        return Err(ServiceError::new(
+            ErrorKind::InvalidRequest,
+            "latitude must be between -90 and 90",
+        ));
+    }
+    if !longitude.is_finite() || !(-180.0..=180.0).contains(&longitude) {
+        return Err(ServiceError::new(
+            ErrorKind::InvalidRequest,
+            "longitude must be between -180 and 180",
+        ));
+    }
+    let normalize = |value: Option<String>| {
+        value
+            .map(|value| value.trim().chars().take(200).collect::<String>())
+            .filter(|value| !value.is_empty())
+    };
+    Ok(wa::Message {
+        location_message: MessageField::some(wa::message::LocationMessage {
+            degrees_latitude: Some(latitude),
+            degrees_longitude: Some(longitude),
+            name: normalize(name),
+            address: normalize(address),
+            is_live: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
 }
 
 fn sticker_message(
@@ -3786,6 +4164,26 @@ impl DesktopBackend for CoreBridge {
         CoreBridge::send(self, request).await
     }
 
+    async fn vote_poll(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        options: Vec<String>,
+    ) -> Result<(), ServiceError> {
+        CoreBridge::vote_poll(self, chat, message, options).await
+    }
+
+    async fn respond_interactive(
+        &self,
+        chat: ChatId,
+        message: MessageId,
+        kind: wasabi_domain::InteractiveReplyKind,
+        label: String,
+        action: String,
+    ) -> Result<SendReceipt, ServiceError> {
+        CoreBridge::respond_interactive(self, chat, message, kind, label, action).await
+    }
+
     async fn perform_message_action(&self, action: MessageAction) -> Result<(), ServiceError> {
         CoreBridge::perform_message_action(self, action).await
     }
@@ -3911,6 +4309,38 @@ mod tests {
         assert!(first.as_str().starts_with('w'));
         assert!(!first.as_str().contains('/'));
         assert_eq!(format!("{first:?}"), "TransferId(<opaque>)");
+    }
+
+    #[test]
+    fn outgoing_contact_is_a_bounded_vcard_without_raw_newlines() {
+        let message =
+            outgoing_contact_message("Ada\nLovelace".to_string(), "+1 (555) 123-4567".to_string())
+                .expect("valid contact");
+        let contact = message.contact_message.as_option().expect("contact proto");
+        assert_eq!(contact.display_name.as_deref(), Some("Ada\nLovelace"));
+        let vcard = contact.vcard.as_deref().expect("vcard");
+        assert!(vcard.contains("FN:Ada\\nLovelace"));
+        assert!(vcard.contains("TEL;TYPE=CELL:+15551234567"));
+        assert!(!vcard.contains("FN:Ada\nLovelace"));
+    }
+
+    #[test]
+    fn outgoing_location_validates_coordinate_ranges() {
+        let message = outgoing_location_message(
+            "19.0760".to_string(),
+            "72.8777".to_string(),
+            Some("Mumbai".to_string()),
+            None,
+        )
+        .expect("valid location");
+        let location = message
+            .location_message
+            .as_option()
+            .expect("location proto");
+        assert_eq!(location.degrees_latitude, Some(19.076));
+        assert_eq!(location.degrees_longitude, Some(72.8777));
+        assert!(outgoing_location_message("91".into(), "0".into(), None, None).is_err());
+        assert!(outgoing_location_message("0".into(), "181".into(), None, None).is_err());
     }
 
     #[test]

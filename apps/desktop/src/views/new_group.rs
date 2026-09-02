@@ -13,7 +13,7 @@ pub fn overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div
     let content = match this.new_chat_mode {
         NewChatMode::GroupParticipants | NewChatMode::AddGroupMembers => participant_step(this, cx),
         NewChatMode::GroupSubject => subject_step(this, cx),
-        NewChatMode::Direct => gpui::div(),
+        NewChatMode::Direct | NewChatMode::ShareContact => gpui::div(),
     };
     let creating = this.group_creating;
 
@@ -61,7 +61,7 @@ fn group_header(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Di
         NewChatMode::GroupParticipants => "Add group members",
         NewChatMode::AddGroupMembers => "Add members",
         NewChatMode::GroupSubject => "New group",
-        NewChatMode::Direct => "New chat",
+        NewChatMode::Direct | NewChatMode::ShareContact => "New chat",
     };
     let creating = this.group_creating;
     gpui::div()

@@ -1486,7 +1486,7 @@ mod projection_tests {
     }
 
     #[test]
-    fn template_list_and_button_kinds_project_labels_without_ids() {
+    fn template_list_and_button_kinds_project_reply_actions() {
         let template = wa::Message {
             template_message: MessageField::some(wa::message::TemplateMessage {
                 hydrated_template: MessageField::some(
@@ -1513,7 +1513,6 @@ mod projection_tests {
                                             wa::hydrated_template_button::HydratedQuickReplyButton {
                                                 display_text: Some("Thanks".to_string()),
                                                 id: Some("secret-id".to_string()),
-                                                ..Default::default()
                                             },
                                         ),
                                     ),
@@ -1551,13 +1550,13 @@ mod projection_tests {
                     InteractiveButton {
                         label: "Thanks".to_string(),
                         kind: InteractiveButtonKind::Reply,
-                        action: None,
+                        action: Some("secret-id".to_string()),
                     },
                 ],
                 sections: Vec::new(),
             }
         );
-        assert!(!format!("{kind:?}").contains("secret-id"));
+        assert!(format!("{kind:?}").contains("secret-id"));
 
         let list = wa::Message {
             list_message: MessageField::some(wa::message::ListMessage {
@@ -1591,11 +1590,12 @@ mod projection_tests {
                     rows: vec![InteractiveListRow {
                         title: "Noodles".to_string(),
                         description: Some("Sesame".to_string()),
+                        action: Some("row-secret".to_string()),
                     }],
                 }],
             }
         );
-        assert!(!format!("{kind:?}").contains("row-secret"));
+        assert!(format!("{kind:?}").contains("row-secret"));
 
         let buttons = wa::Message {
             buttons_message: MessageField::some(wa::message::ButtonsMessage {
@@ -1623,7 +1623,7 @@ mod projection_tests {
         assert_eq!(body.as_deref(), Some("Confirm?"));
         assert_eq!(buttons[0].label, "Yes");
         assert_eq!(buttons[0].kind, InteractiveButtonKind::Reply);
-        assert!(!format!("{buttons:?}").contains("yes-id"));
+        assert_eq!(buttons[0].action.as_deref(), Some("yes-id"));
 
         let reply = wa::Message {
             buttons_response_message: MessageField::some(wa::message::ButtonsResponseMessage {
@@ -2679,7 +2679,7 @@ fn map_hydrated_template_button(
         HydratedButton::QuickReplyButton(reply) => Some(domain::InteractiveButton {
             label: nonempty_text(reply.display_text.as_deref())?,
             kind: domain::InteractiveButtonKind::Reply,
-            action: None,
+            action: nonempty_text(reply.id.as_deref()),
         }),
         HydratedButton::UrlButton(url) => {
             let label = nonempty_text(url.display_text.as_deref())?;
@@ -2740,7 +2740,7 @@ fn map_legacy_button(
     Some(domain::InteractiveButton {
         label,
         kind: domain::InteractiveButtonKind::Reply,
-        action: None,
+        action: nonempty_text(button.button_id.as_deref()),
     })
 }
 
@@ -2765,6 +2765,7 @@ fn map_list_kind(base: Option<&wa::Message>, text: Option<String>) -> domain::Me
             rows.push(domain::InteractiveListRow {
                 title,
                 description: nonempty_text(row.description.as_deref()),
+                action: nonempty_text(row.row_id.as_deref()),
             });
             remaining -= 1;
         }
@@ -2880,7 +2881,8 @@ fn map_native_flow_button(
         domain::InteractiveButtonKind::Copy => {
             json_string(&params, &["copy_code", "copyCode", "code"])
         }
-        domain::InteractiveButtonKind::Reply | domain::InteractiveButtonKind::Other => None,
+        domain::InteractiveButtonKind::Reply => json_string(&params, &["id", "button_id"]),
+        domain::InteractiveButtonKind::Other => None,
     };
     Some(domain::InteractiveButton {
         label: label.unwrap_or_else(|| native_flow_label(name.unwrap_or("Button")).to_string()),

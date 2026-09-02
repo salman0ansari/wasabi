@@ -122,6 +122,7 @@ pub fn composer_bar(
         .as_ref()
         .and_then(|chat| this.staged_attachments.get(chat))
         .cloned();
+    let mention_suggestions = group_mention_suggestions(this, cx);
     let reply = this.active_draft.reply_to.as_ref().map(|message| {
         this.messages
             .rows
@@ -187,9 +188,9 @@ pub fn composer_bar(
     let attach = {
         let enabled = can_compose && attachment.is_none() && editing.is_none();
         let mut button = Button::new("attach-button")
-            .icon(IconName::File)
+            .icon(IconName::Plus)
             .ghost()
-            .tooltip("Attach a file")
+            .tooltip("Share or attach")
             .disabled(!enabled)
             .size(px(theme::ACTION_SIZE))
             .rounded_full()
@@ -197,7 +198,7 @@ pub fn composer_bar(
             .when(!enabled, |button| button.opacity(0.4));
         if enabled {
             button = button.on_click(
-                cx.listener(|this, _: &ClickEvent, _window, cx| this.choose_attachment(cx)),
+                cx.listener(|this, _: &ClickEvent, _window, cx| this.toggle_share_menu(cx)),
             );
         }
         button
@@ -235,7 +236,7 @@ pub fn composer_bar(
         }
     };
 
-    let bar = gpui::div()
+    let mut bar = gpui::div()
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -332,7 +333,146 @@ pub fn composer_bar(
                 .child(err),
         );
     }
+    if this.composer_share_menu_open {
+        bar = bar.child(share_menu(cx));
+    }
+    if !mention_suggestions.is_empty() {
+        bar = bar.child(mention_menu(mention_suggestions, cx));
+    }
     bar.child(pill)
+}
+
+fn group_mention_suggestions(
+    this: &MainWindow,
+    cx: &mut Context<MainWindow>,
+) -> Vec<wasabi_domain::Participant> {
+    let Some(wasabi_domain::ConversationDetails::Group(details)) =
+        this.conversation_details.as_ref()
+    else {
+        return Vec::new();
+    };
+    let body = this.composer_input.read(cx).value();
+    let Some((at, _)) = body.char_indices().rev().find(|(index, ch)| {
+        *ch == '@'
+            && (*index == 0
+                || body[..*index]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace))
+    }) else {
+        return Vec::new();
+    };
+    let query = body[at + 1..].trim().to_lowercase();
+    if body[at + 1..].contains('\n') || body.ends_with(' ') {
+        return Vec::new();
+    }
+    details
+        .participants
+        .iter()
+        .filter(|participant| {
+            !participant.is_self
+                && (query.is_empty()
+                    || participant
+                        .display_name
+                        .to_lowercase()
+                        .contains(query.as_str()))
+        })
+        .take(6)
+        .cloned()
+        .collect()
+}
+
+fn mention_menu(
+    participants: Vec<wasabi_domain::Participant>,
+    cx: &mut Context<MainWindow>,
+) -> gpui::Div {
+    let mut menu = gpui::div()
+        .mb(px(6.0))
+        .p(px(6.0))
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+        .shadow(theme::composer_shadow())
+        .flex()
+        .flex_col();
+    for (index, participant) in participants.into_iter().enumerate() {
+        let label = participant.display_name.clone();
+        menu = menu.child(
+            gpui::div()
+                .id(("mention-participant", index))
+                .h(px(38.0))
+                .px(px(10.0))
+                .rounded(px(theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.insert_group_mention(participant.clone(), window, cx)
+                }))
+                .child(
+                    gpui::div()
+                        .size(px(26.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::sender_color(&label))
+                        .text_color(theme::text_on_accent())
+                        .child(
+                            label
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string(),
+                        ),
+                )
+                .child(label),
+        );
+    }
+    menu
+}
+
+fn share_menu(cx: &mut Context<MainWindow>) -> gpui::Div {
+    let item = |id: &'static str, icon: IconName, label: &'static str| {
+        gpui::div()
+            .id(id)
+            .h(px(38.0))
+            .px(px(10.0))
+            .rounded(px(theme::RADIUS_SM))
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::row_hover()))
+            .child(Icon::new(icon).size(px(17.0)))
+            .child(label)
+    };
+    gpui::div()
+        .mb(px(6.0))
+        .p(px(6.0))
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+        .shadow(theme::composer_shadow())
+        .flex()
+        .gap(px(4.0))
+        .child(
+            item("share-file", IconName::File, "File")
+                .on_click(cx.listener(|this, _, _, cx| this.choose_attachment(cx))),
+        )
+        .child(
+            item("share-contact", IconName::User, "Contact")
+                .on_click(cx.listener(|this, _, window, cx| this.open_share_contact(window, cx))),
+        )
+        .child(
+            item("share-location", IconName::Map, "Location")
+                .on_click(cx.listener(|this, _, window, cx| this.open_share_location(window, cx))),
+        )
 }
 
 fn record_button(

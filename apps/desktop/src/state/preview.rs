@@ -113,6 +113,7 @@ pub(crate) fn media_preview() -> MediaPreview {
                             rows: vec![wasabi_domain::InteractiveListRow {
                                 title: "Noodles".to_string(),
                                 description: Some("Sesame broth".to_string()),
+                                action: Some("noodles".to_string()),
                             }],
                         }],
                     },

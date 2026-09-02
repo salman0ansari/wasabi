@@ -7,9 +7,10 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 
 use crate::theme;
-use crate::views::root::{MainWindow, PhoneLookupUi};
+use crate::views::root::{MainWindow, NewChatMode, PhoneLookupUi};
 
 pub fn overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div {
+    let sharing = this.new_chat_mode == NewChatMode::ShareContact;
     let query = this
         .contact_search_input
         .read(cx)
@@ -23,7 +24,9 @@ pub fn overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div
             .iter()
             .any(|contact| contact.phone_number.as_deref() == Some(phone.as_str()))
     });
-    let phone_panel = phone
+    let phone_panel = (!sharing)
+        .then_some(phone)
+        .flatten()
         .filter(|_| !has_cached_number && !this.contacts_loading)
         .map(|_| phone_lookup_panel(this, connected, cx));
     let mut list = gpui::div()
@@ -86,11 +89,19 @@ pub fn overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div
                     .items_center()
                     .gap(px(12.0))
                     .cursor_pointer()
-                    .aria_label(format!("Start chat with {label}"))
+                    .aria_label(if sharing {
+                        format!("Share {label}")
+                    } else {
+                        format!("Start chat with {label}")
+                    })
                     .hover(|row| row.bg(theme::row_hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.start_contact_chat(contact.clone(), window, cx)
+                        if this.new_chat_mode == NewChatMode::ShareContact {
+                            this.share_contact(contact.clone(), cx)
+                        } else {
+                            this.start_contact_chat(contact.clone(), window, cx)
+                        }
                     }))
                     .child(
                         gpui::div()
@@ -200,7 +211,7 @@ pub fn overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div
                             gpui::div()
                                 .text_size(px(theme::TEXT_TITLE))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("New chat"),
+                                .child(if sharing { "Share contact" } else { "New chat" }),
                         )
                         .child(
                             gpui::div()
@@ -227,7 +238,7 @@ pub fn overlay(this: &mut MainWindow, cx: &mut Context<MainWindow>) -> gpui::Div
                             .cleanable(true),
                     ),
                 )
-                .when(query.is_empty(), |dialog| {
+                .when(query.is_empty() && !sharing, |dialog| {
                     dialog.child(
                         gpui::div()
                             .id("begin-new-group")

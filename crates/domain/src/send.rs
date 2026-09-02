@@ -37,6 +37,22 @@ impl SendRequest {
         }
     }
 
+    pub fn text_with_mentions(
+        chat: ChatId,
+        body: impl Into<String>,
+        reply_to: Option<MessageId>,
+        mentions: Vec<ChatId>,
+    ) -> Self {
+        Self {
+            chat,
+            content: SendContent::TextWithMentions {
+                body: body.into(),
+                reply_to,
+                mentions,
+            },
+        }
+    }
+
     pub fn attachment(chat: ChatId, transfer: TransferId, caption: Option<String>) -> Self {
         Self {
             chat,
@@ -63,6 +79,38 @@ impl SendRequest {
             },
         }
     }
+
+    pub fn contact(
+        chat: ChatId,
+        display_name: impl Into<String>,
+        phone_number: impl Into<String>,
+    ) -> Self {
+        Self {
+            chat,
+            content: SendContent::Contact {
+                display_name: display_name.into(),
+                phone_number: phone_number.into(),
+            },
+        }
+    }
+
+    pub fn location(
+        chat: ChatId,
+        latitude: impl Into<String>,
+        longitude: impl Into<String>,
+        name: Option<String>,
+        address: Option<String>,
+    ) -> Self {
+        Self {
+            chat,
+            content: SendContent::Location {
+                latitude: latitude.into(),
+                longitude: longitude.into(),
+                name,
+                address,
+            },
+        }
+    }
 }
 
 /// Payloads supported by the typed outbox boundary.
@@ -77,11 +125,27 @@ pub enum SendContent {
         #[serde(default)]
         reply_to: Option<MessageId>,
     },
+    TextWithMentions {
+        body: String,
+        #[serde(default)]
+        reply_to: Option<MessageId>,
+        mentions: Vec<ChatId>,
+    },
     Attachment {
         transfer: TransferId,
         caption: Option<String>,
         #[serde(default)]
         reply_to: Option<MessageId>,
+    },
+    Contact {
+        display_name: String,
+        phone_number: String,
+    },
+    Location {
+        latitude: String,
+        longitude: String,
+        name: Option<String>,
+        address: Option<String>,
     },
 }
 
@@ -141,5 +205,35 @@ mod tests {
                 reply_to: Some(MessageId::new("quoted-a")),
             }
         );
+    }
+
+    #[test]
+    fn mention_request_keeps_opaque_participants_with_reply_context() {
+        let request = SendRequest::text_with_mentions(
+            ChatId::new("group-a@g.us"),
+            "hello @Ada",
+            Some(MessageId::new("quoted-a")),
+            vec![ChatId::new("15551234567@s.whatsapp.net")],
+        );
+        assert!(matches!(
+            request.content,
+            SendContent::TextWithMentions { mentions, .. }
+                if mentions == vec![ChatId::new("15551234567@s.whatsapp.net")]
+        ));
+    }
+
+    #[test]
+    fn contact_and_location_requests_capture_the_selected_chat() {
+        let contact =
+            SendRequest::contact(ChatId::new("chat-a@s.whatsapp.net"), "Ada", "15551234567");
+        assert!(matches!(contact.content, SendContent::Contact { .. }));
+        let location = SendRequest::location(
+            ChatId::new("chat-a@s.whatsapp.net"),
+            "19.076",
+            "72.8777",
+            Some("Mumbai".into()),
+            None,
+        );
+        assert!(matches!(location.content, SendContent::Location { .. }));
     }
 }
