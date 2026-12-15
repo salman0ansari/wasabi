@@ -132,6 +132,7 @@ pub fn header(
     model: &mut Model,
     durable: Option<&mut crate::durable_text::DurableText>,
     input_owned: bool,
+    ordinary_visible: bool,
 ) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
@@ -199,7 +200,7 @@ pub fn header(
         ui.painter().circle_filled(more + vec2(dx, 0.), 1.8, p.ink);
     }
     if let Some(durable) = durable {
-        durable.chat_preferences_menu(ui, chat, &options);
+        durable.chat_preferences_menu(ui, model, &options, ordinary_visible);
         return;
     }
     let popup = options.id.with(chat.id);

@@ -623,7 +623,8 @@ impl super::DurableText {
             Occlusion {
                 media: self.image_dialog_open(),
                 forward: self.forward_dialog_open(),
-                other: self.group_dialog_open()
+                other: self.rename_dialog_open()
+                    || self.group_dialog_open()
                     || self.new_chat_dialog_open()
                     || self.message_stars_open()
                     || self.queued_cancel_dialog_open()

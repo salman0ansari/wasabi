@@ -557,7 +557,8 @@ impl super::DurableText {
                 edit: self.queued_edit_dialog_open(),
                 media: self.image_dialog_open(),
                 forward: self.forward_dialog_open(),
-                other: self.group_dialog_open()
+                other: self.rename_dialog_open()
+                    || self.group_dialog_open()
                     || self.new_chat_dialog_open()
                     || self.message_stars_open()
                     || crate::timeline::dialog_open(ctx)
