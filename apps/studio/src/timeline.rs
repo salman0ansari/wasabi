@@ -23,8 +23,8 @@ struct Find {
     hit: Option<u64>,
 }
 
-fn find_id(chat: u64) -> Id {
-    Id::new(("find-in-chat", chat))
+fn find_id(ctx: &egui::Context, chat: u64) -> Id {
+    Id::new(("find-in-chat", crate::shell::view_session_id(ctx), chat))
 }
 
 fn matches(chat: &Chat, query: &str) -> Vec<u64> {
@@ -87,8 +87,13 @@ pub fn dialog_open(ctx: &egui::Context) -> bool {
     message_dialog::is_open(ctx)
 }
 
+pub(crate) fn discard_view_session(ctx: &egui::Context) {
+    message_dialog::discard_view_session(ctx);
+}
+
 pub(crate) fn find_open(ctx: &egui::Context, chat: u64) -> bool {
-    ctx.data(|data| data.get_temp::<Find>(find_id(chat)).is_some())
+    let id = find_id(ctx, chat);
+    ctx.data(|data| data.get_temp::<Find>(id).is_some())
 }
 
 /// Cancel an asynchronous restore before a pointer/wheel interaction with
@@ -104,7 +109,7 @@ pub(crate) fn reading_interaction(ctx: &egui::Context, rect: Rect) -> bool {
 }
 
 pub(crate) fn focus_search(ctx: &egui::Context, chat: u64) {
-    let id = find_id(chat);
+    let id = find_id(ctx, chat);
     ctx.data_mut(|data| {
         if data.get_temp::<Find>(id).is_none() {
             data.insert_temp(id, Find::default());
@@ -125,7 +130,7 @@ pub fn header(
     let Some(chat) = model.chats.iter().find(|c| c.id == model.active) else {
         return;
     };
-    let id = find_id(chat.id);
+    let id = find_id(ui.ctx(), chat.id);
     if input_owned {
         ui.disable();
         if let Some(find) = ui.data(|data| data.get_temp::<Find>(id)) {
@@ -263,7 +268,7 @@ fn find_bar(
         pos2(area.left() + 12., center - 19.),
         pos2(prev.x - 80., center + 19.),
     );
-    let id = find_id(model.active).with("query");
+    let id = find_id(ui.ctx(), model.active).with("query");
     let focused = focus || ui.memory(|mem| mem.has_focus(id));
     let border = if focused { p.accent } else { p.stroke };
     ui.painter()
@@ -651,8 +656,13 @@ struct DurableMessageMenu {
     popup: Id,
 }
 
+fn message_menu_id(ctx: &egui::Context) -> Id {
+    Id::new(("durable-message-menu", crate::shell::view_session_id(ctx)))
+}
+
 pub(crate) fn durable_message_menu_open(ctx: &egui::Context, chat: u64, selection: u64) -> bool {
-    ctx.data(|data| data.get_temp::<DurableMessageMenu>(Id::new("durable-message-menu")))
+    let id = message_menu_id(ctx);
+    ctx.data(|data| data.get_temp::<DurableMessageMenu>(id))
         .is_some_and(|state| {
             state.chat == chat
                 && state.selection == selection
@@ -696,7 +706,11 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
     };
     let center = pos2(x, bubble.top().max(ui.clip_rect().top()) + 18.);
     let button = Rect::from_center_size(center, vec2(32., 32.));
-    let id = ui.make_persistent_id(("message-actions", m.id));
+    let id = ui.make_persistent_id((
+        "message-actions",
+        crate::shell::view_session_id(ui.ctx()),
+        m.id,
+    ));
     let popup = id.with("menu");
     let mut response = ui
         .interact(bubble.union(button), id, Sense::click())
@@ -717,9 +731,10 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
             chat, selection, ..
         } = menu
     {
+        let scope = message_menu_id(ui.ctx());
         ui.data_mut(|data| {
             data.insert_temp(
-                Id::new("durable-message-menu"),
+                scope,
                 DurableMessageMenu {
                     chat,
                     selection,
@@ -945,11 +960,12 @@ fn draw_timeline(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(1450));
     }
+    let find = find_id(ui.ctx(), chat.id);
     let highlighted = ui.data(|d| {
         d.get_temp::<(u64, f64)>(flash)
             .filter(|(_, until)| *until > now)
             .map(|(id, _)| id)
-            .or_else(|| d.get_temp::<Find>(find_id(chat.id))?.hit)
+            .or_else(|| d.get_temp::<Find>(find)?.hit)
     });
 
     let mut action = None;
@@ -1299,10 +1315,7 @@ mod tests {
         assert!(earlier < at_end - 600.);
         assert!(model.jump_to.is_none());
         frame(&ctx, &mut model, vec![key(Key::Escape, Modifiers::NONE)]);
-        assert!(
-            ctx.data(|d| d.get_temp::<Find>(find_id(model.active)))
-                .is_none()
-        );
+        assert!(!find_open(&ctx, model.active));
         model.selected_mut().draft = "One more".into();
         assert!(model.send());
         assert!(frame(&ctx, &mut model, vec![]) > at_end);

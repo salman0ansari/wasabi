@@ -27,6 +27,10 @@ fn state_id() -> Id {
     Id::new("studio-message-dialog")
 }
 
+pub(super) fn discard_view_session(ctx: &Context) {
+    ctx.data_mut(|data| data.remove::<Option<Dialog>>(state_id()));
+}
+
 pub(super) fn is_open(ctx: &Context) -> bool {
     ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Option<Dialog>>(state_id())

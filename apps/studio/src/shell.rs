@@ -3,6 +3,7 @@
 
 mod brand;
 mod desktop;
+mod view_session;
 pub use brand::{avatar, icon};
 pub(crate) use desktop::ThemeChoice;
 
@@ -109,6 +110,7 @@ fn apply_theme(ctx: &Context, dark: bool, desktop: bool) {
 #[derive(Default)]
 pub struct Studio {
     pub model: Model,
+    view_session: view_session::ViewSession,
     theme: Option<(bool, bool)>,
     conversation: bool,
     local: Option<LocalSession>,
@@ -118,6 +120,10 @@ pub struct Studio {
     focus_chat_search: bool,
     close_blocked: bool,
     discard_on_close: bool,
+}
+
+pub(crate) fn view_session_id(ctx: &Context) -> u64 {
+    view_session::current(ctx)
 }
 
 pub(crate) fn selection_generation(ctx: &Context) -> u64 {
@@ -436,6 +442,12 @@ impl Studio {
     }
 
     pub fn show(&mut self, ctx: &Context) {
+        if self.view_session.enter(ctx) {
+            // Retire only pending conversation input from the old instance.
+            ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
+            command_palette::discard_view_session(ctx);
+            timeline::discard_view_session(ctx);
+        }
         let desktop_mode = self.durable.is_some() && ctx.screen_rect().width() >= 900.0;
         if !desktop_mode {
             self.desktop.dragging = false;
