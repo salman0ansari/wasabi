@@ -36,7 +36,7 @@ pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 9;
+const SCHEMA: i64 = 10;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -44,6 +44,7 @@ const FIXTURE_RECEIPTS: &str = include_str!("../migrations/0003-fixture-receipts
 const FIXTURE_GROUPS: &str = include_str!("../migrations/0006-group-roster.sql");
 const IMAGE_MESSAGES: &str = include_str!("../migrations/0007-image-messages.sql");
 const FIXTURE_GROUP_POLLS: &str = include_str!("../migrations/0008-group-polls.sql");
+const FIXTURE_POLL_DISCOVERY: &str = include_str!("../migrations/0010-fixture-poll-discovery.sql");
 
 #[derive(Debug)]
 pub enum Error {
@@ -703,6 +704,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 8 {
         tx.execute_batch(drafts::MIGRATION)?;
         tx.pragma_update(None, "user_version", 9)?;
+        current = 9;
+    }
+    if current == 9 {
+        tx.execute_batch(FIXTURE_POLL_DISCOVERY)?;
+        tx.pragma_update(None, "user_version", 10)?;
     }
     tx.commit()?;
     Ok(())

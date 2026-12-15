@@ -6,8 +6,9 @@ use super::{Command, Error, LocalApplication, Reply, Ticket};
 use crate::{
     ConversationId, Store,
     group_polls::{
-        FixtureBallotRevision, FixtureOptionId, FixturePollClose, FixturePollError,
-        FixturePollMode, FixturePollScope, FixturePollView, FixtureVoteOutcome, NewFixturePoll,
+        FixtureBallotRevision, FixtureOptionId, FixturePollClose, FixturePollCursor,
+        FixturePollError, FixturePollMode, FixturePollPage, FixturePollScope, FixturePollView,
+        FixtureVoteOutcome, MAX_FIXTURE_POLL_PAGE, NewFixturePoll,
     },
     groups::FixtureActorId,
 };
@@ -89,6 +90,14 @@ pub(super) enum Request {
         OwnedPoll,
         Reply<FixtureResult<FixturePollScope>>,
     ),
+    Page(
+        ConversationId,
+        FixtureActorId,
+        i64,
+        Option<FixturePollCursor>,
+        usize,
+        Reply<FixtureResult<FixturePollPage>>,
+    ),
     View(
         FixturePollScope,
         FixtureActorId,
@@ -125,6 +134,9 @@ impl Request {
                         cutoff_ms: poll.cutoff_ms,
                     },
                 )));
+            }
+            Self::Page(group, actor, now, after, limit, reply) => {
+                let _ = reply.send(Ok(store.fixture_poll_page(group, actor, now, after, limit)));
             }
             Self::View(scope, actor, now, reply) => {
                 let _ = reply.send(Ok(store.fixture_poll(scope, actor, now)));
@@ -176,6 +188,21 @@ impl LocalApplication {
                 reply,
             )
         })
+    }
+    pub fn fixture_poll_page(
+        &self,
+        group: ConversationId,
+        actor: FixtureActorId,
+        now: i64,
+        after: Option<FixturePollCursor>,
+        limit: usize,
+    ) -> Result<FixturePollTicket<FixturePollPage>> {
+        if !(1..=MAX_FIXTURE_POLL_PAGE).contains(&limit) {
+            return Err(FixturePollApplicationError::Fixture(
+                FixturePollError::InvalidPage,
+            ));
+        }
+        self.submit_poll(|reply| Request::Page(group, actor, now, after, limit, reply))
     }
     pub fn fixture_poll(
         &self,
@@ -370,6 +397,65 @@ mod tests {
             [option(1)]
         );
     }
+    #[test]
+    fn fixture_poll_pages_share_queue_limits_and_recheck_membership_when_served() {
+        use FixturePollApplicationError::{Fixture, Worker};
+        let root = tempfile::tempdir().unwrap();
+        let (path, app, first) = setup(&root);
+        let second = app
+            .create_fixture_poll(actor(1), spec())
+            .unwrap()
+            .wait()
+            .unwrap();
+        let page = app
+            .fixture_poll_page(1, actor(2), OPEN, None, 1)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(page.rows[0].scope, second);
+        let cursor = page.next.unwrap();
+
+        let release = pause(&app);
+        let reads: Vec<_> = (0..CAPACITY)
+            .map(|_| {
+                app.fixture_poll_page(1, actor(2), OPEN, Some(cursor), 1)
+                    .unwrap()
+            })
+            .collect();
+        assert!(reads.iter().all(|r| r.poll().is_none()));
+        assert!(matches!(
+            app.fixture_poll_page(1, actor(2), OPEN, None, MAX_FIXTURE_POLL_PAGE + 1),
+            Err(Fixture(FixturePollError::InvalidPage))
+        ));
+        assert!(matches!(
+            app.fixture_poll_page(1, actor(2), OPEN, None, 1),
+            Err(Worker(Error::QueueFull))
+        ));
+        let mut external = Store::open(&path).unwrap();
+        let rev = external.fixture_group(1, actor(1)).unwrap().revision;
+        external
+            .change_fixture_group(actor(1), rev, FixtureGroupChange::Remove(actor(2)))
+            .unwrap();
+        release.send(()).unwrap();
+        app.close().unwrap();
+        assert!(
+            reads
+                .into_iter()
+                .all(|read| matches!(read.wait(), Err(Fixture(FixturePollError::NotAccessible))))
+        );
+
+        let app = LocalApplication::start(path).unwrap();
+        let owner = app
+            .fixture_poll_page(1, actor(1), OPEN, None, 2)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            owner.rows.iter().map(|r| r.scope).collect::<Vec<_>>(),
+            [second, first]
+        );
+    }
+
     #[test]
     fn shutdown_drains_a_dropped_vote_and_explicit_cutoff_seal() {
         let root = tempfile::tempdir().unwrap();
