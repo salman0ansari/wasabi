@@ -1,4 +1,5 @@
 use super::*;
+use crate::conversation_identity::FIRST_ALLOCATED_CONVERSATION;
 use crate::{Outcome, SendText};
 
 const GROUP: ConversationId = 7;

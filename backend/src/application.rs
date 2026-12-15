@@ -22,6 +22,7 @@ mod desktop_preferences;
 mod drafts;
 mod groups;
 mod inbox;
+mod local_chats;
 pub use drafts::DraftOutcome;
 mod polls;
 mod reading_positions;
@@ -166,6 +167,7 @@ enum Command {
     Drafts(drafts::Request),
     Groups(groups::Request),
     Inbox(inbox::Request),
+    LocalChats(local_chats::Request),
     Polls(polls::Request),
     ReadingPosition(reading_positions::Request),
     Track(ConversationId, String, Reply<()>),
@@ -219,6 +221,7 @@ impl LocalApplication {
                         Command::Drafts(request) => request.run(&mut store),
                         Command::Groups(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
+                        Command::LocalChats(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),
                         Command::ReadingPosition(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
