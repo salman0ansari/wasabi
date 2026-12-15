@@ -3,6 +3,8 @@
 
 mod archive;
 mod chat_controls;
+#[cfg(target_os = "linux")]
+pub(crate) mod closed_inbound;
 mod draft_editor;
 mod favourites;
 pub(crate) mod forward_batch;
@@ -215,6 +217,8 @@ pub(crate) struct DurableText {
     app: LocalApplication,
     profile: ProfileGuard,
     controls: chat_controls::ChatControls,
+    #[cfg(target_os = "linux")]
+    closed_inbound: closed_inbound::ClosedInbound,
     archive: archive::Archive,
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
@@ -267,11 +271,20 @@ impl DurableText {
             },
             media_available,
             Model::default(),
+            activity_time::SystemZone::discover,
         )
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn open_workspace(directory: &Path) -> Result<(Self, Model), OpenError> {
+        Self::open_workspace_with_zone(directory, activity_time::SystemZone::discover)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_workspace_with_zone(
+        directory: &Path,
+        activity_zone: fn() -> activity_time::SystemZone,
+    ) -> Result<(Self, Model), OpenError> {
         let workspace = crate::offline_profile::OwnedOfflineProfile::acquire(directory)
             .map_err(|error| OpenError(error.message()))?;
         let path = workspace
@@ -283,6 +296,7 @@ impl DurableText {
             ProfileGuard::Workspace(workspace),
             true,
             Model::empty_workspace(),
+            activity_zone,
         )
     }
 
@@ -291,6 +305,7 @@ impl DurableText {
         profile: ProfileGuard,
         media_available: bool,
         mut model: Model,
+        activity_zone: fn() -> activity_time::SystemZone,
     ) -> Result<(Self, Model), OpenError> {
         let workspace = profile.is_workspace();
         let mut random = [0; 16];
@@ -309,6 +324,8 @@ impl DurableText {
             app,
             profile,
             controls: chat_controls::ChatControls::default(),
+            #[cfg(target_os = "linux")]
+            closed_inbound: closed_inbound::ClosedInbound::default(),
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
@@ -322,7 +339,7 @@ impl DurableText {
             workspace_pin_editor: workspace_pin_set::WorkspacePinEditor::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
-            activity_zone: activity_time::SystemZone::discover(),
+            activity_zone: activity_zone(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
             image_rows: HashSet::new(),
@@ -637,6 +654,10 @@ impl DurableText {
     /// Only enqueues bounded worker commands and polls in a UI frame. A
     /// successful consume is projected by refreshing authoritative history.
     pub(crate) fn poll(&mut self, model: &mut Model, flush_drafts: bool) -> (Vec<u64>, bool) {
+        #[cfg(target_os = "linux")]
+        let closed_inbound_pending = self.closed_inbound.poll();
+        #[cfg(not(target_os = "linux"))]
+        let closed_inbound_pending = false;
         self.activity_zone.refresh(Instant::now());
         self.retain_media_chat(model.active_id());
         let progress =
@@ -713,7 +734,10 @@ impl DurableText {
         let preferences = self.controls.poll(&self.app, model);
         let archive = self.poll_archive(model);
         let favourites = self.poll_favourites(model);
-        (reset, repaint || preferences || archive || favourites)
+        (
+            reset,
+            repaint || preferences || archive || favourites || closed_inbound_pending,
+        )
     }
 
     pub(crate) fn activity_clock(&self) -> activity_time::FrameClock<'_> {

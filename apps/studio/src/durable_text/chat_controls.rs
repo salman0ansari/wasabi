@@ -147,6 +147,23 @@ impl ChatControls {
         self.refresh_inbox = true;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn invalidate_closed_inbound_summary(&mut self, id: u64) {
+        if self.is_favourite(id) {
+            // Sorting by latest means even unchanged preferences require the
+            // open Favourites controller to discard its older page/cursor.
+            self.favourites_epoch = self.favourites_epoch.wrapping_add(1);
+        }
+        if let Some(state) = self.states.get_mut(&id) {
+            state.read = None;
+            state.unread = None;
+            state.read_failed = false;
+            state.refresh = true;
+        }
+        self.inbox = None;
+        self.mark_inbox_dirty();
+    }
+
     pub(super) fn refresh_summary(&mut self, id: u64) {
         if let Some(state) = self.states.get_mut(&id) {
             state.refresh = true;
