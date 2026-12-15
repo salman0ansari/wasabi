@@ -416,6 +416,7 @@ struct RowDecor<'a> {
     image: bool,
     starred: bool,
     forwarded: bool,
+    local_edit: bool,
 }
 
 impl<'a> Row<'a> {
@@ -432,6 +433,7 @@ impl<'a> Row<'a> {
             image,
             starred,
             forwarded,
+            local_edit,
         } = decor;
         let m = &chat.messages[index];
         let linked = index > 0 && grouped(&chat.messages[index - 1], m);
@@ -458,7 +460,8 @@ impl<'a> Row<'a> {
             .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
         let star = if starred { "★  " } else { "" };
         let stamp = if let Some(status) = status {
-            format!("{star}{} · {status}", m.time)
+            let edit = if local_edit { "Edited locally · " } else { "" };
+            format!("{star}{edit}{} · {status}", m.time)
         } else {
             format!(
                 "{star}{}{}",
@@ -650,6 +653,7 @@ enum ActionMenu {
     Durable {
         reply: bool,
         forward: bool,
+        queued_edit: bool,
         chat: u64,
         selection: u64,
         star: StarMenu,
@@ -682,6 +686,7 @@ pub(crate) fn durable_message_menu_open(ctx: &egui::Context, chat: u64, selectio
 pub(crate) enum DurableMessageIntent {
     Star(StarIntent),
     Forward(u64),
+    QueuedEdit(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -692,6 +697,7 @@ enum Action {
     Star(u64),
     DurableStar(StarIntent),
     DurableForward(u64),
+    QueuedEdit(u64),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -776,6 +782,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
             if let ActionMenu::Durable {
                 reply,
                 forward,
+                queued_edit,
                 star,
                 notice,
                 ..
@@ -789,6 +796,9 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 }
                 if forward && menu_row(ui, "Forward text…", p) {
                     action = Some(Action::DurableForward(m.id));
+                }
+                if queued_edit && menu_row(ui, "Edit queued text…", p) {
+                    action = Some(Action::QueuedEdit(m.id));
                 }
                 ui.separator();
                 match if opened { StarMenu::Checking } else { star } {
@@ -898,7 +908,7 @@ pub(crate) fn preserve_earlier_scroll(ctx: &egui::Context, chat: u64) {
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text::DurableText>) {
-    draw_timeline(ui, model, durable, ViewPlan::None, false, &mut None);
+    draw_timeline(ui, model, durable, ViewPlan::None, false, false, &mut None);
 }
 
 pub(crate) fn show_reading(
@@ -907,9 +917,18 @@ pub(crate) fn show_reading(
     durable: &crate::durable_text::DurableText,
     plan: ViewPlan,
     observe: bool,
+    allow_queued_edit: bool,
 ) -> (ViewChange, Option<DurableMessageIntent>) {
     let mut intent = None;
-    let reading = draw_timeline(ui, model, Some(durable), plan, observe, &mut intent);
+    let reading = draw_timeline(
+        ui,
+        model,
+        Some(durable),
+        plan,
+        observe,
+        allow_queued_edit,
+        &mut intent,
+    );
     (reading, intent)
 }
 
@@ -928,12 +947,15 @@ fn draw_timeline(
     durable: Option<&crate::durable_text::DurableText>,
     plan: ViewPlan,
     observe: bool,
+    allow_queued_edit: bool,
     intent: &mut Option<DurableMessageIntent>,
 ) -> ViewChange {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
-    let target = if durable
-        .is_some_and(|session| session.message_stars_open() || session.forward_dialog_open())
+    let edit_open = durable.is_some_and(|session| session.queued_edit_dialog_open());
+    let target = if edit_open
+        || durable
+            .is_some_and(|session| session.message_stars_open() || session.forward_dialog_open())
     {
         None
     } else {
@@ -977,7 +999,7 @@ fn draw_timeline(
     });
 
     let mut action = None;
-    let restore = durable.and_then(|_| {
+    let restore = durable.filter(|_| !edit_open).and_then(|_| {
         ui.data_mut(|data| {
             data.remove_temp::<ViewportMessage>(Id::new(("timeline-prepend", chat.id)))
         })
@@ -1046,6 +1068,7 @@ fn draw_timeline(
                     status: durable.and_then(|store| store.status(m.id)),
                     image: durable.is_some_and(|store| store.is_image(m.id)),
                     forwarded: durable.is_some() && m.forwarded_locally,
+                    local_edit: durable.is_some() && m.edited,
                     starred: durable.map_or(m.starred, |session| {
                         session.message_star_glyph(chat.id, selection, m.id)
                     }),
@@ -1093,6 +1116,7 @@ fn draw_timeline(
                         ActionMenu::Durable {
                             reply: allow_reply,
                             forward: allow_forward && !row.image && !m.text.trim().is_empty(),
+                            queued_edit: allow_queued_edit && session.is_queued_text_candidate(m),
                             chat: chat.id,
                             selection,
                             star,
@@ -1227,6 +1251,7 @@ fn draw_timeline(
         Some(Action::Star(id)) => model.star(id),
         Some(Action::DurableStar(action)) => *intent = Some(DurableMessageIntent::Star(action)),
         Some(Action::DurableForward(id)) => *intent = Some(DurableMessageIntent::Forward(id)),
+        Some(Action::QueuedEdit(id)) => *intent = Some(DurableMessageIntent::QueuedEdit(id)),
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {

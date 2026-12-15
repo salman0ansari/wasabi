@@ -564,3 +564,104 @@ fn earlier_keeps_the_exact_search_context_and_cancels_pending_load_on_chat_chang
     blocker.wait().unwrap();
     assert!(session.context_chat(CHAT).is_none());
 }
+
+#[test]
+fn accepted_queued_edit_discards_ready_pre_edit_partition_page_without_ack_or_query_change() {
+    use wasabi_backend::{inbox_state::Change, queued_text_edit::EditQueuedText};
+
+    let root = tempfile::tempdir().unwrap();
+    for visibility in [SearchVisibility::Inbox, SearchVisibility::Archived] {
+        let archived = visibility == SearchVisibility::Archived;
+        let path = root
+            .path()
+            .join(if archived { "archived" } else { "inbox" });
+        let app = LocalApplication::start(path).unwrap();
+        app.track_conversation(1, "Synthetic query owner")
+            .unwrap()
+            .wait()
+            .unwrap();
+        if archived {
+            app.update_conversation(1, 0, Change::Archive(true))
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
+        for (key, body) in [
+            ("first", "bookmark earlier"),
+            ("target", "bookmark old body"),
+        ] {
+            app.stage_text(SendText {
+                conversation: 1,
+                request_key: key,
+                text: body,
+                reply_to: None,
+                now_ms: 1,
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        }
+        let query = VisibleSearchText {
+            query: "bookmark",
+            visibility,
+            conversation: None,
+            before: None,
+            limit: 1,
+        };
+        let cached_first = app.search_visible_messages(query).unwrap().wait().unwrap();
+        let old_cursor = cached_first.next.unwrap();
+        let target = cached_first.rows[0].id;
+        assert_eq!(cached_first.rows[0].body, "bookmark old body");
+        let old = app
+            .editable_queued_text(1, target)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .unwrap();
+        let held = app
+            .search_visible_messages(VisibleSearchText {
+                before: Some(old_cursor),
+                ..query
+            })
+            .unwrap();
+        // This FIFO barrier proves the pre-edit result is ready before Save.
+        app.conversation_preferences(1).unwrap().wait().unwrap();
+        let mut search = Search::default();
+        let now = Instant::now();
+        search.update_partition(query.query, visibility, 42, vec![1], now);
+        search.wake = None;
+        search.push_hits(cached_first.rows);
+        let partition = search.partition.as_mut().unwrap();
+        partition.next = Some(old_cursor);
+        partition.read = Some(held);
+        let accepted = app
+            .edit_queued_text(EditQueuedText {
+                expected: old.version,
+                text: "bookmark corrected body",
+                now_ms: 2,
+            })
+            .unwrap();
+        drop(accepted); // The editor can close before any reply is observed.
+        search.invalidate_after_text_write(now);
+        let partition = search.partition.as_ref().unwrap();
+        assert!(partition.next.is_none());
+        assert!(partition.read.is_none());
+        assert_eq!(partition.visibility, visibility);
+        assert_eq!(partition.revision, 42);
+        assert_eq!(search.query, query.query);
+        assert!(search.rows.is_empty());
+        let deadline = now + Duration::from_secs(2);
+        while search.pending() {
+            search.poll(&app, Instant::now());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(search.error.is_none());
+        assert_eq!(search.rows.len(), 2);
+        assert_eq!(search.rows[0].message.id, target as u64);
+        assert_eq!(search.rows[0].message.text, "bookmark corrected body");
+        assert!(search.rows[0].message.edited);
+        assert_eq!(search.rows[1].message.text, "bookmark earlier");
+        app.close().unwrap();
+    }
+}

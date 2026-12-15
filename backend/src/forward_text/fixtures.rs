@@ -30,7 +30,7 @@ fn read_page(
             "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
                     CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                          WHEN i.message_id IS NULL THEN o.phase ELSE NULL END,
-                    a.digest, a.kind, a.byte_size, 0
+                    a.digest, a.kind, a.byte_size, 0, 0
              FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
              LEFT JOIN inbound_events i ON m.id=i.message_id
              LEFT JOIN message_images a ON a.message_id=m.id

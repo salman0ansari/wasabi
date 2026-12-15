@@ -861,6 +861,7 @@ impl super::DurableText {
             || self.group_dialog_open()
             || self.new_chat_dialog_open()
             || self.message_stars_open()
+            || self.queued_edit_dialog_open()
             || crate::timeline::dialog_open(ctx)
             || crate::command_palette::is_open(ctx);
         let ordinary_inbox = visible

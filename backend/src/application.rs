@@ -27,6 +27,7 @@ mod local_chats;
 mod message_stars;
 pub use drafts::DraftOutcome;
 mod polls;
+mod queued_text_edit;
 mod reading_positions;
 mod visible_search;
 pub use groups::{FixtureGroupApplicationError, FixtureGroupTicket};
@@ -100,8 +101,9 @@ type Result<T> = std::result::Result<T, Error>;
 type Reply<T> = SyncSender<crate::Result<T>>;
 
 /// UI may drop a ticket when navigating away. That only drops the response;
-/// an already accepted command continues. A lost acknowledgment is retried
-/// with the same application request key, never an invented new identity.
+/// an already accepted command continues. A lost acknowledgment is never
+/// retried automatically. A request-key API may support explicit exact
+/// replay; a compare-and-set edit requires a fresh read and decision.
 pub struct Ticket<T> {
     reply: Receiver<crate::Result<T>>,
 }
@@ -174,6 +176,7 @@ enum Command {
     LocalChats(local_chats::Request),
     MessageStars(message_stars::Request),
     Polls(polls::Request),
+    QueuedTextEdit(queued_text_edit::Request),
     ReadingPosition(reading_positions::Request),
     Track(ConversationId, String, Reply<()>),
     Stage(Text, Reply<MessageId>),
@@ -231,6 +234,7 @@ impl LocalApplication {
                         Command::LocalChats(request) => request.run(&mut store),
                         Command::MessageStars(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),
+                        Command::QueuedTextEdit(request) => request.run(&mut store),
                         Command::ReadingPosition(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
                             let _ = reply.send(store.put_conversation(chat, &label));

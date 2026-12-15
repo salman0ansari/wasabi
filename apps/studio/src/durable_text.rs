@@ -12,6 +12,7 @@ pub(crate) mod media;
 mod media_viewer;
 pub(crate) mod message_stars;
 mod new_chat;
+mod queued_text_editor;
 pub(crate) mod reading_position;
 mod search;
 pub(crate) mod unread;
@@ -162,6 +163,9 @@ struct ChatSync {
     reveal: Option<u64>,
     notice: Option<&'static str>,
     read_failed: bool,
+    // An accepted edit may settle after leaving its popup/route. Refresh
+    // only upon an authorized latest view of this same profile/chat.
+    queued_edit_dirty: bool,
 }
 
 enum ProfileGuard {
@@ -205,6 +209,7 @@ pub(crate) struct DurableText {
     archive: archive::Archive,
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
+    queued_text_editor: queued_text_editor::QueuedTextEditor,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -289,6 +294,7 @@ impl DurableText {
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
+            queued_text_editor: queued_text_editor::QueuedTextEditor::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -646,7 +652,9 @@ fn project_row(row: Row) -> Message {
         created_ms: Some(row.created_ms),
         forwarded_locally: row.forwarded_locally,
         starred: false,
-        edited: false,
+        // SQLite rows get only Store truth. The sample `edited` flag and
+        // separate JSON mode retain their existing behavior.
+        edited: row.edited_locally,
         reaction: None,
         reply_to: row.reply_to.map(|id| id as u64),
     }
