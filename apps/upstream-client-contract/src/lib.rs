@@ -18,6 +18,8 @@ use whatsapp_rust::{
     types::events::{BatchOrigin, Event, EventHandler, EventInterest, EventKind, Subscription},
 };
 
+#[cfg(feature = "link-intent-contract")]
+pub mod link_intent;
 mod plain;
 
 pub const MAX_FIXTURE_EVENT_CAPACITY: usize = 256;

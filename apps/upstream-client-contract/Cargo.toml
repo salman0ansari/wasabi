@@ -15,11 +15,18 @@ whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "
 
 [features]
 closed-fixture-host = []
+link-intent-contract = []
+closed-link-preflight-host = ["link-intent-contract"]
 
 [[bin]]
 name = "wasabi-closed-fixture-host"
 path = "src/bin/wasabi-closed-fixture-host.rs"
 required-features = ["closed-fixture-host"]
+
+[[bin]]
+name = "wasabi-closed-link-preflight-host"
+path = "src/bin/wasabi-closed-link-preflight-host.rs"
+required-features = ["closed-link-preflight-host"]
 
 [profile.dev]
 debug = 0

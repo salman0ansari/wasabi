@@ -43,6 +43,7 @@ enum ParentCommand {
     Eof,
     PartialThenEof,
     InvalidKeepPipeOpen,
+    LinkKeepPipeOpen,
 }
 
 fn read_to_end(source: impl Read) -> Vec<u8> {
@@ -104,6 +105,10 @@ fn exercise(command: ParentCommand) -> (ExitStatus, Vec<u8>, Vec<u8>) {
             input.write_all(b"X").unwrap();
             Some(input)
         }
+        ParentCommand::LinkKeepPipeOpen => {
+            input.write_all(b"WASABI_FIXTURE_HOST_V1 LINK\n").unwrap();
+            Some(input)
+        }
     };
     let result = result.recv_timeout(LIMIT).unwrap();
     let status = child.wait();
@@ -158,4 +163,12 @@ fn profile_argument_never_starts_a_fixture() {
         read_to_end(child.0.stderr.take().unwrap()),
         b"closed fixture host accepts no options or arguments\n"
     );
+}
+
+#[test]
+fn closed_host_process_refuses_link_control_without_acknowledging_it() {
+    let (exit, output, error) = exercise(ParentCommand::LinkKeepPipeOpen);
+    assert_eq!(exit.code(), Some(2));
+    assert!(output.is_empty());
+    assert_eq!(error, b"closed fixture host control pipe failed\n");
 }

@@ -237,6 +237,22 @@ impl ClosedFixture {
         }
     }
 
+    /// Check the same real, fenced Client before each preflight answer.
+    /// Never turn an unexpected state or queued event into a readiness claim.
+    #[cfg(all(feature = "closed-link-preflight-host", not(test)))]
+    #[allow(dead_code)] // The shared bin module is also compiled by the STOP-only host.
+    pub(super) fn may_report_closed_preflight(&self) -> bool {
+        use wasabi_upstream_client_contract::link_intent::{ClientObservation, observe_client};
+
+        observe_client(&self.client) == ClientObservation::NoSocketOrLoginObserved
+            && self.tap.try_recv() == Err(TryRecvError::Empty)
+            && self.ports.dial.load(Relaxed) == 0
+            && self.ports.http.load(Relaxed) == 0
+            && self.tasks.timers.load(Relaxed) == 0
+            && self.tasks.blocking.load(Relaxed) == 0
+            && self.tasks.queued.lock().unwrap().is_empty()
+    }
+
     /// The parent may only see a positive stop after verified release.
     pub(super) fn stop(self) -> usize {
         let Self {
@@ -265,4 +281,33 @@ impl ClosedFixture {
         assert!(task_ref.upgrade().is_none());
         completed
     }
+}
+
+#[cfg(all(test, feature = "link-intent-contract"))]
+#[test]
+fn actual_unlinked_ephemeral_client_is_observed_but_link_requests_stay_refused() {
+    use wasabi_upstream_client_contract::link_intent::{
+        AttemptGeneration, ClientObservation, LinkDisposition, LinkIntent, LinkRefusal,
+        observe_client, refuse_closed_intent,
+    };
+
+    let fixture = ClosedFixture::start();
+    let attempt = AttemptGeneration::new(17).unwrap();
+    assert_eq!(
+        observe_client(&fixture.client),
+        ClientObservation::NoSocketOrLoginObserved
+    );
+    assert_eq!(
+        refuse_closed_intent(LinkIntent::Request(attempt)).disposition,
+        LinkDisposition::Refused(LinkRefusal::ClosedFixture)
+    );
+    assert_eq!(
+        refuse_closed_intent(LinkIntent::Revoke(attempt)).disposition,
+        LinkDisposition::Refused(LinkRefusal::ClosedFixture)
+    );
+    assert_eq!(
+        observe_client(&fixture.client),
+        ClientObservation::NoSocketOrLoginObserved
+    );
+    assert!(fixture.stop() > 0);
 }
