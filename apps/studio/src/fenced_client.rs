@@ -18,10 +18,17 @@ use rustix::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::shell::Studio;
+use crate::{
+    link_consent::{AttemptGeneration, Rejection, ReviewedAdapter},
+    shell::Studio,
+};
+
+mod readiness_panel;
+mod readiness_wire;
 
 const NAME: &str = "wasabi-closed-fixture-host";
 const PIN: Option<&str> = option_env!("WASABI_FENCED_CLIENT_HOST_SHA256");
+const PREFLIGHT_PIN: Option<&str> = option_env!("WASABI_FENCED_CLIENT_PREFLIGHT_HOST_SHA256");
 const MAX_HOST_BYTES: u64 = 64 * 1024 * 1024;
 const READY: &[u8] = b"WASABI_FIXTURE_HOST_V1 READY\n";
 const STOP: &[u8] = b"WASABI_FIXTURE_HOST_V1 STOP\n";
@@ -90,7 +97,52 @@ fn digest_pin(value: Option<&str>) -> Result<[u8; 32], Error> {
     Ok(digest)
 }
 
-fn sibling(directory: &Path) -> Result<File, Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Lifecycle,
+    Preflight,
+}
+impl Wire {
+    fn selected(
+        lifecycle_pin: Option<&str>,
+        preflight_pin: Option<&str>,
+    ) -> Result<(Self, [u8; 32]), Error> {
+        match preflight_pin {
+            Some(_) => Ok((Self::Preflight, digest_pin(preflight_pin)?)),
+            None => Ok((Self::Lifecycle, digest_pin(lifecycle_pin)?)),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lifecycle => NAME,
+            Self::Preflight => readiness_wire::NAME,
+        }
+    }
+
+    fn ready(self) -> &'static [u8] {
+        match self {
+            Self::Lifecycle => READY,
+            Self::Preflight => readiness_wire::READY,
+        }
+    }
+
+    fn stop(self) -> &'static [u8] {
+        match self {
+            Self::Lifecycle => STOP,
+            Self::Preflight => readiness_wire::STOP,
+        }
+    }
+
+    fn stopped(self) -> &'static [u8] {
+        match self {
+            Self::Lifecycle => STOPPED,
+            Self::Preflight => readiness_wire::STOPPED,
+        }
+    }
+}
+
+fn sibling(directory: &Path, wire: Wire) -> Result<File, Error> {
     let base = fs::openat(
         CWD,
         directory,
@@ -102,7 +154,7 @@ fn sibling(directory: &Path) -> Result<File, Error> {
     // following a same-name symlink is permitted even before hashing.
     let fd = fs::openat(
         &base,
-        NAME,
+        wire.name(),
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -205,7 +257,12 @@ impl Transcript {
         if self.eof && !matched {
             return Err(Error::Protocol);
         }
-        match (self.expected == READY, process, matched, self.eof) {
+        match (
+            matches!(self.expected, READY | readiness_wire::READY),
+            process,
+            matched,
+            self.eof,
+        ) {
             (true, ProcessState::Running, true, false)
             | (false, ProcessState::Finished, true, true) => Ok(true),
             (true, ProcessState::Finished | ProcessState::Failed, ..)
@@ -244,13 +301,22 @@ impl Drop for ChildGuard {
     }
 }
 
+trait FixtureControl: ReviewedAdapter<Validated = AttemptGeneration> {
+    fn supports_preflight(&self) -> bool;
+    fn preflight_pending(&self) -> bool;
+    fn poll(&mut self) -> Result<Option<AttemptGeneration>, Error>;
+    fn stop(self: Box<Self>) -> Result<(), Error>;
+}
+
 struct Supervisor {
+    wire: Wire,
+    readiness: Option<readiness_wire::Reply>,
     guard: ChildGuard,
     input: Option<ChildStdin>,
     output: ChildStdout,
 }
 impl Supervisor {
-    fn spawn(image: File, cwd: &Path) -> Result<Self, Error> {
+    fn spawn(image: File, cwd: &Path, wire: Wire) -> Result<Self, Error> {
         // This is a known inherited CLOEXEC descriptor, not a second
         // untrusted path lookup. It remains open through the exec syscall.
         let child = Command::new(fd_path(&image))
@@ -270,11 +336,13 @@ impl Supervisor {
         fs::fcntl_setfl(&input, OFlags::NONBLOCK).map_err(|_| Error::Pipe)?;
         fs::fcntl_setfl(&output, OFlags::NONBLOCK).map_err(|_| Error::Pipe)?;
         let mut session = Self {
+            wire,
+            readiness: None,
             guard,
             input: Some(input),
             output,
         };
-        session.await_signal(READY, START_TIMEOUT)?;
+        session.await_signal(wire.ready(), START_TIMEOUT)?;
         Ok(session)
     }
 
@@ -325,14 +393,73 @@ impl Supervisor {
             None => Err(Error::Exit),
         }
     }
+}
 
-    fn stop(mut self) -> Result<(), Error> {
+impl ReviewedAdapter for Supervisor {
+    type Validated = AttemptGeneration;
+
+    fn validate(&mut self, generation: AttemptGeneration) -> Result<Self::Validated, Rejection> {
+        if self.wire != Wire::Preflight || self.readiness.is_some() || self.healthy().is_err() {
+            return Err(Rejection::UnverifiedLauncher);
+        }
+        Ok(generation)
+    }
+
+    fn submit(&mut self, validated: Self::Validated) -> Result<(), Rejection> {
+        let input = self.input.as_mut().ok_or(Rejection::StartFailed)?;
+        // One small fixed ASCII request on the pinned preflight protocol.
+        input
+            .write_all(readiness_wire::request(validated).as_bytes())
+            .map_err(|_| Rejection::StartFailed)?;
+        self.readiness = Some(readiness_wire::Reply::new(validated, Instant::now()));
+        Ok(())
+    }
+}
+
+impl FixtureControl for Supervisor {
+    fn supports_preflight(&self) -> bool {
+        self.wire == Wire::Preflight
+    }
+
+    fn preflight_pending(&self) -> bool {
+        self.readiness.is_some()
+    }
+
+    fn poll(&mut self) -> Result<Option<AttemptGeneration>, Error> {
+        if self.readiness.is_none() {
+            self.healthy()?;
+            return Ok(None);
+        }
+        let mut buf = [0; readiness_wire::MAX_RESPONSE + 1];
+        let observed = self.read(&mut buf)?;
+        let reply = self
+            .readiness
+            .as_mut()
+            .ok_or(Error::Protocol)?
+            .feed(observed.map(|size| &buf[..size]), Instant::now())?;
+        if reply.is_some() {
+            self.readiness = None;
+            self.healthy()?;
+        } else if self.guard.state()? != ProcessState::Running {
+            return Err(Error::Exit);
+        }
+        Ok(reply)
+    }
+
+    fn stop(mut self: Box<Self>) -> Result<(), Error> {
+        // A previously accepted check is drained against its existing
+        // deadline, never consumed as a STOPPED acknowledgement or retried.
+        while self.readiness.is_some() {
+            self.poll()?;
+            if self.readiness.is_some() {
+                thread::sleep(POLL);
+            }
+        }
         self.healthy()?;
         let mut input = self.input.take().ok_or(Error::Pipe)?;
-        // One fixed sub-PIPE_BUF control record, on an empty nonblocking pipe.
-        input.write_all(STOP).map_err(|_| Error::Pipe)?;
+        input.write_all(self.wire.stop()).map_err(|_| Error::Pipe)?;
         drop(input);
-        self.await_signal(STOPPED, STOP_TIMEOUT)
+        self.await_signal(self.wire.stopped(), STOP_TIMEOUT)
     }
 }
 
@@ -348,7 +475,8 @@ fn private_scratch() -> Result<tempfile::TempDir, Error> {
 
 pub(crate) struct FencedStudio {
     studio: Studio,
-    host: Option<Supervisor>,
+    host: Option<Box<dyn FixtureControl>>,
+    readiness: readiness_panel::Panel,
     // Keep both alive until full application teardown; only this owned
     // directory (never existing preview or account paths) is removed.
     scratch: Option<tempfile::TempDir>,
@@ -357,32 +485,47 @@ pub(crate) struct FencedStudio {
 
 impl FencedStudio {
     pub(crate) fn open() -> Result<Self, Error> {
-        let expected = digest_pin(PIN)?;
+        let (wire, expected) = Wire::selected(PIN, PREFLIGHT_PIN)?;
         let exe = std::env::current_exe()
             .and_then(|path| path.canonicalize())
             .map_err(|_| Error::Sibling)?;
-        let image = stage(sibling(exe.parent().ok_or(Error::Sibling)?)?, expected)?;
+        let image = stage(
+            sibling(exe.parent().ok_or(Error::Sibling)?, wire)?,
+            expected,
+        )?;
         let scratch = private_scratch()?;
         let studio = Studio::open_durable(&scratch.path().join("sqlite-fixture"))
             .map_err(|_| Error::OpenStudio)?;
-        let host = Supervisor::spawn(image, scratch.path())?;
+        let host = Supervisor::spawn(image, scratch.path(), wire)?;
         Ok(Self {
             studio,
-            host: Some(host),
+            host: Some(Box::new(host)),
+            readiness: readiness_panel::Panel::default(),
             scratch: Some(scratch),
             host_failed: false,
         })
     }
 
     fn show(&mut self, ctx: &Context) {
-        if self
-            .host
-            .as_mut()
-            .is_some_and(|host| host.healthy().is_err())
-        {
-            self.host = None;
-            self.host_failed = true;
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        if closing {
+            self.readiness.close();
         }
+        // Resolve exact pipe output only after the modal handles this
+        // frame's Escape/Cancel. A late result cannot beat a dismissal.
+        let (reply, lost) = match self.host.as_mut().map(|host| host.poll()) {
+            Some(Ok(reply)) => (reply, false),
+            Some(Err(_)) => {
+                self.host = None;
+                self.host_failed = true;
+                (None, true)
+            }
+            None => (None, false),
+        };
+        let supports_preflight = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.supports_preflight());
         egui::TopBottomPanel::top("fenced-client-fixture").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Fenced Client preview");
@@ -394,8 +537,40 @@ impl FencedStudio {
                 if self.host_failed {
                     ui.label("Fixture host stopped; no Client is active.");
                 }
+                self.readiness.action(
+                    ui,
+                    supports_preflight,
+                    self.host
+                        .as_ref()
+                        .is_some_and(|host| host.preflight_pending()),
+                    closing,
+                );
             });
         });
+        if self.readiness.show(ctx, self.host.as_deref_mut()) {
+            // The modal already consumed its own keys. Do not let underlying
+            // inbox, composer or media shortcuts act on those same events.
+            ctx.input_mut(|input| {
+                input.raw.dropped_files.clear();
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Copy
+                            | egui::Event::Ime(_)
+                    )
+                })
+            });
+        }
+        if lost {
+            self.readiness.lost_host();
+            ctx.request_repaint();
+        } else if let Some(attempt) = reply {
+            self.readiness.report(ctx, attempt, Instant::now());
+        }
         self.studio.show(ctx);
         if self.host.is_some() {
             ctx.request_repaint_after(Duration::from_millis(90));
@@ -403,6 +578,7 @@ impl FencedStudio {
     }
 
     fn shutdown(&mut self) -> Result<(), Error> {
+        self.readiness.close();
         let host = match self.host.take() {
             Some(host) => host.stop(),
             None if self.host_failed => Err(Error::Exit),

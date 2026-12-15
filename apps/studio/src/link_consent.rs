@@ -1,5 +1,5 @@
-//! Inactive application consent reducer. No release build, real host,
-//! linking/account status, credentials, or UI event is wired to this module.
+//! Explicit readiness consent in the closed fixture only. Acknowledging this
+//! scoped request never grants account access or permission to link a device.
 use std::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
@@ -25,8 +25,17 @@ impl WindowScope {
 /// Only the nonzero, one-shot epoch reaches the offline adapter. The
 /// window/profile proof and full confirmation remain inside the App.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AttemptGeneration(NonZeroU64);
+pub(crate) struct AttemptGeneration(NonZeroU64);
 impl AttemptGeneration {
+    pub(crate) fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(value: u64) -> Self {
+        Self(NonZeroU64::new(value).expect("test generation"))
+    }
+
     fn next(counter: &AtomicU64) -> Result<Self, Rejection> {
         let previous = counter
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -43,7 +52,7 @@ impl AttemptGeneration {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rejection {
+pub(crate) enum Rejection {
     Disabled,
     NotForeground,
     AlreadyPending,
@@ -56,6 +65,7 @@ enum Rejection {
     StartFailed,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Launch {
     Normal,
@@ -64,10 +74,13 @@ enum Launch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Origin {
+pub(crate) enum Origin {
     Foreground,
+    #[cfg(test)]
     Startup,
+    #[cfg(test)]
     RestoredSettings,
+    #[cfg(test)]
     PageLoad,
 }
 
@@ -79,7 +92,7 @@ struct Scope {
 
 /// Process-local and nonserializable. Confirming a later review or another
 /// window always requires its own challenge, not a saved setting or flag.
-struct Challenge(Scope);
+pub(crate) struct Challenge(Scope);
 
 enum State {
     Disabled,
@@ -89,29 +102,31 @@ enum State {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Disabled,
     Idle,
     AwaitingConfirmation,
     StartupRequested,
 }
 
-// Implemented only by offline mocks here. Validation must be non-launching;
+// Only the digest-verified closed preflight host may be used in the App.
+// Validation must be non-launching;
 // the typed submit step must be bounded and nonblocking. Its acknowledgment
 // means request accepted, not that a Client authenticated or linked.
-trait ReviewedAdapter {
+pub(crate) trait ReviewedAdapter {
     type Validated;
 
     fn validate(&mut self, generation: AttemptGeneration) -> Result<Self::Validated, Rejection>;
     fn submit(&mut self, validated: Self::Validated) -> Result<(), Rejection>;
 }
 
-struct Controller {
+pub(crate) struct Controller {
     window: Option<WindowScope>,
     profile: Option<ProfileCapability>,
     state: State,
 }
 impl Controller {
+    #[cfg(test)]
     fn existing(_mode: Launch) -> Self {
         Self {
             window: None,
@@ -120,9 +135,13 @@ impl Controller {
         }
     }
 
-    /// The only enabled constructor exists solely in the offline test lane.
     #[cfg(test)]
     fn offline_probe(workspace: &OwnedLinkWorkspace) -> Result<Self, Rejection> {
+        Self::closed_review(workspace)
+    }
+
+    /// Only the closed preview opens this, after a foreground button action.
+    pub(crate) fn closed_review(workspace: &OwnedLinkWorkspace) -> Result<Self, Rejection> {
         let profile = workspace.capability();
         workspace
             .verify(&profile)
@@ -134,7 +153,7 @@ impl Controller {
         })
     }
 
-    fn status(&self) -> Status {
+    pub(crate) fn status(&self) -> Status {
         match self.state {
             State::Disabled => Status::Disabled,
             State::Idle => Status::Idle,
@@ -168,7 +187,7 @@ impl Controller {
             .map_err(|_| Rejection::Ownership)
     }
 
-    fn expire(&mut self, now: Instant) -> bool {
+    pub(crate) fn expire(&mut self, now: Instant) -> bool {
         let elapsed = match self.state {
             State::Review { until, .. } | State::Starting { until, .. } => now >= until,
             _ => false,
@@ -179,7 +198,7 @@ impl Controller {
         elapsed
     }
 
-    fn begin(
+    pub(crate) fn begin(
         &mut self,
         origin: Origin,
         workspace: &OwnedLinkWorkspace,
@@ -222,7 +241,7 @@ impl Controller {
         }
     }
 
-    fn cancel(
+    pub(crate) fn cancel(
         &mut self,
         origin: Origin,
         challenge: &Challenge,
@@ -233,14 +252,14 @@ impl Controller {
         Ok(())
     }
 
-    fn confirm(
+    pub(crate) fn confirm(
         &mut self,
         origin: Origin,
         workspace: &OwnedLinkWorkspace,
         presented: Option<&ProfileCapability>,
         challenge: &Challenge,
         clock: impl Fn() -> Instant,
-        adapter: &mut impl ReviewedAdapter,
+        adapter: &mut (impl ReviewedAdapter + ?Sized),
     ) -> Result<(), Rejection> {
         let approval_until = self.review(origin, challenge, clock())?;
         // Burn this exact approval before ownership checks or any callback.
@@ -269,6 +288,27 @@ impl Controller {
         Ok(())
     }
 
+    pub(crate) fn accept_refusal(
+        &mut self,
+        challenge: &Challenge,
+        generation: AttemptGeneration,
+        now: Instant,
+    ) -> Result<(), Rejection> {
+        if self.expire(now) {
+            return Err(Rejection::Expired);
+        }
+        match self.state {
+            State::Starting { scope, .. }
+                if scope == challenge.0 && generation == scope.generation =>
+            {
+                self.state = State::Idle;
+                Ok(())
+            }
+            _ => Err(Rejection::Stale),
+        }
+    }
+
+    #[cfg(test)]
     fn fail_start(&mut self, challenge: &Challenge) -> Result<(), Rejection> {
         match self.state {
             State::Starting { scope, .. } if scope == challenge.0 => {
@@ -279,7 +319,7 @@ impl Controller {
         }
     }
 
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.state = State::Disabled;
         self.profile = None;
         self.window = None;

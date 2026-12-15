@@ -5,7 +5,6 @@ use std::{
     ffi::OsString,
     fmt,
     os::{fd::OwnedFd, unix::fs::PermissionsExt},
-    path::Path,
     sync::{Arc, Weak},
 };
 
@@ -185,7 +184,7 @@ impl OwnedLinkWorkspace {
 
     #[cfg(test)]
     pub(crate) fn test_path(&self) -> std::path::PathBuf {
-        Path::new(SCRATCH_ROOT).join(&self.name)
+        std::path::Path::new(SCRATCH_ROOT).join(&self.name)
     }
 }
 
