@@ -19,9 +19,11 @@ mod images;
 #[cfg(target_os = "linux")]
 pub use images::{ImageInput, ImageIntent, ImageTicket, PreparedImage};
 mod drafts;
+mod groups;
 mod inbox;
 pub use drafts::DraftOutcome;
 mod polls;
+pub use groups::{FixtureGroupApplicationError, FixtureGroupTicket};
 pub use inbox::PreferenceResult;
 pub use polls::{FixturePollApplicationError, FixturePollTicket};
 
@@ -159,6 +161,7 @@ enum Command {
     #[cfg(target_os = "linux")]
     Images(images::Request),
     Drafts(drafts::Request),
+    Groups(groups::Request),
     Inbox(inbox::Request),
     Polls(polls::Request),
     Track(ConversationId, String, Reply<()>),
@@ -209,6 +212,7 @@ impl LocalApplication {
                         #[cfg(target_os = "linux")]
                         Command::Images(request) => request.run(&mut store),
                         Command::Drafts(request) => request.run(&mut store),
+                        Command::Groups(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
