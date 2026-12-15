@@ -1,6 +1,6 @@
 //! Real Studio frames, using only independent disposable SQLite profiles.
 use super::{Context, Id, Key, Modifiers, Studio, ThemeChoice, desktop, pos2, vec2};
-use eframe::egui::{self, Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape};
+use eframe::egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape};
 use std::{
     path::Path,
     time::{Duration, Instant},
