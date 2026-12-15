@@ -21,6 +21,7 @@ pub use images::{ImageInput, ImageIntent, ImageTicket, PreparedImage};
 mod desktop_preferences;
 mod drafts;
 mod forward_text;
+mod group_info;
 mod groups;
 mod inbox;
 mod local_chat_names;
@@ -175,6 +176,7 @@ enum Command {
     DesktopPreferences(desktop_preferences::Request),
     Drafts(drafts::Request),
     ForwardText(forward_text::Request),
+    GroupInfo(group_info::Request),
     Groups(groups::Request),
     Inbox(inbox::Request),
     LocalChatNames(local_chat_names::Request),
@@ -237,6 +239,7 @@ impl LocalApplication {
                         Command::DesktopPreferences(request) => request.run(&mut store),
                         Command::Drafts(request) => request.run(&mut store),
                         Command::ForwardText(request) => request.run(&mut store),
+                        Command::GroupInfo(request) => request.run(&mut store),
                         Command::Groups(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
                         Command::LocalChatNames(request) => request.run(&mut store),
