@@ -242,6 +242,14 @@ fn inbox_input_id(ctx: &egui::Context, action: &'static str) -> egui::Id {
     egui::Id::new(("inbox-profile-input", shell::view_session_id(ctx), action))
 }
 
+/// The actual session-scoped Inbox route, not a guess from active chat
+/// membership. Compact conversation mode retains the last rendered route.
+pub(crate) fn ordinary_all_route(ctx: &egui::Context) -> bool {
+    let route = inbox_input_id(ctx, "ordinary-all-route");
+    ctx.data(|data| data.get_temp::<bool>(route))
+        .unwrap_or_default()
+}
+
 pub(crate) fn focus_search(ctx: &egui::Context) {
     let target = inbox_input_id(ctx, "focus");
     ctx.data_mut(|data| data.insert_temp(target, true));
@@ -656,6 +664,8 @@ fn render(
             ui.set_height(y);
         });
     }
+    let ordinary_all =
+        durable.is_some() && state.filter == Filter::All && !state.archived && !state.favourites;
     if let Some(target) = open {
         state.cursor = Some(target);
         if let Some(store) = durable {
@@ -671,7 +681,11 @@ fn render(
             model.jump_to = target.message;
         }
     }
-    ui.data_mut(|d| d.insert_temp(state_id, state));
+    let route = inbox_input_id(ui.ctx(), "ordinary-all-route");
+    ui.data_mut(|data| {
+        data.insert_temp(state_id, state);
+        data.insert_temp(route, ordinary_all);
+    });
 }
 
 fn search_controls(ui: &mut egui::Ui, store: &mut DurableText) {

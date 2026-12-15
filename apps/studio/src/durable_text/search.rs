@@ -56,6 +56,32 @@ struct Batch {
 }
 
 impl Search {
+    /// A local accepted text write can change matches/tokens without changing
+    /// the query, scope or partition epoch. Discard any older result/cursor;
+    /// the next bounded read is behind the accepted command on the same actor.
+    pub(super) fn invalidate_after_text_write(&mut self, now: Instant) {
+        self.rows.clear();
+        self.next = None;
+        self.batch = None;
+        self.wake = None;
+        if let Some(partition) = &mut self.partition {
+            partition.next = None;
+            partition.read = None;
+            partition.unloaded = false;
+        }
+        if self.query.is_empty() || (self.partition.is_none() && self.scope.is_empty()) {
+            return;
+        }
+        if self.query.len() > 512
+            || self.query.split_whitespace().nth(16).is_some()
+            || (self.partition.is_none() && !self.global && self.scope.len() > MAX_SCOPES)
+        {
+            return;
+        }
+        self.error = None;
+        self.wake = Some(now);
+    }
+
     fn update(&mut self, query: &str, global: bool, mut scope: Vec<u64>, now: Instant) {
         let query = query.trim();
         scope.sort_unstable();

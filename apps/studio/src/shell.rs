@@ -298,6 +298,7 @@ impl Studio {
                         && !durable.new_chat_dialog_open()
                         && !durable.message_stars_open()
                         && !durable.forward_dialog_open()
+                        && !durable.queued_edit_dialog_open()
                         && !timeline::dialog_open(ctx)
                     {
                         if durable.is_workspace() && ui.button("New chat").clicked() {
@@ -307,7 +308,9 @@ impl Studio {
                         }
                     }
                 });
-                durable.draft_controls(ui, &mut self.model);
+                if !durable.queued_edit_dialog_open() {
+                    durable.draft_controls(ui, &mut self.model);
+                }
                 let reading_notice = chat.and_then(|id| durable.reading_notice(id));
                 if let Some(notice) = reading_notice {
                     ui.label(egui::RichText::new(notice).size(12.5).color(p.muted));
@@ -463,6 +466,11 @@ impl Studio {
 
     pub fn show(&mut self, ctx: &Context) {
         if self.view_session.enter(ctx) {
+            // An old draft/receipt may not resume if this Studio re-enters
+            // an egui Context after another independently opened Studio.
+            if let Some(durable) = &mut self.durable {
+                durable.prune_queued_text_edit(ctx, &self.model, false);
+            }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
             command_palette::discard_view_session(ctx);
@@ -491,6 +499,14 @@ impl Studio {
             self.theme = Some(rendered_theme);
         }
         let p = palette(self.model.dark);
+        if let Some(durable) = &mut self.durable {
+            durable.prune_queued_text_edit(
+                ctx,
+                &self.model,
+                !self.starred_sidebar
+                    && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT),
+            );
+        }
         self.local_notice(ctx, p);
         self.update_durable(ctx, p);
         if self.model.active_id().is_none() {
@@ -509,6 +525,11 @@ impl Studio {
                 if let Some(durable) = &mut self.durable {
                     durable.remember_new_chat_focus(ctx);
                     let visible = (split || self.conversation) && selected.is_some();
+                    durable.prune_queued_text_edit(
+                        ctx,
+                        &self.model,
+                        visible && !self.starred_sidebar,
+                    );
                     if let Some(chat) = selected.filter(|_| visible) {
                         durable.update_message_stars(ctx, chat, selection, None);
                     } else {
@@ -536,6 +557,10 @@ impl Studio {
                     .durable
                     .as_ref()
                     .is_some_and(|session| session.forward_dialog_open());
+                let queued_edit_dialog = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|store| store.queued_edit_dialog_open());
                 let palette_was_open = command_palette::is_open(ctx);
                 if (split || self.conversation)
                     && !palette_was_open
@@ -544,6 +569,7 @@ impl Studio {
                     && !new_dialog
                     && !star_dialog
                     && !forward_dialog
+                    && !queued_edit_dialog
                     && !message_menu
                     && let Some(chat) = selected
                     && let Some(durable) = &mut self.durable
@@ -561,13 +587,15 @@ impl Studio {
                     || group_dialog
                     || new_dialog
                     || star_dialog
-                    || forward_dialog;
+                    || forward_dialog
+                    || queued_edit_dialog;
                 if new_dialog && let Some(durable) = &mut self.durable {
                     let available = !(media_dialog
                         || group_dialog
                         || edit_dialog
                         || star_dialog
                         || forward_dialog
+                        || queued_edit_dialog
                         || palette_was_open);
                     durable.new_chat_dialog(ui, &mut self.model, available);
                 }
@@ -620,6 +648,7 @@ impl Studio {
                             || new_dialog
                             || star_dialog
                             || forward_dialog
+                            || queued_edit_dialog
                             || message_menu
                         {
                             input.consume_key(Modifiers::COMMAND, Key::F);
@@ -756,6 +785,7 @@ impl Studio {
                 }
                 if !star_dialog
                     && !forward_dialog
+                    && !queued_edit_dialog
                     && !message_menu
                     && let Some(durable) = &mut self.durable
                 {
@@ -827,7 +857,7 @@ impl Studio {
                                 if durable.context_chat(active).is_some()
                                     && ui
                                         .add_enabled(
-                                            !durable.history_pending(active),
+                                            !durable.history_pending(active) && !queued_edit_dialog,
                                             button("Return to latest"),
                                         )
                                         .clicked()
@@ -838,7 +868,7 @@ impl Studio {
                                 if matches!(earlier, Some(Ok(())))
                                     && ui
                                         .add_enabled(
-                                            !durable.history_pending(active),
+                                            !durable.history_pending(active) && !queued_edit_dialog,
                                             button("Load earlier messages"),
                                         )
                                         .clicked()
@@ -876,7 +906,8 @@ impl Studio {
                             || durable.group_dialog_open()
                             || durable.new_chat_dialog_open()
                             || durable.message_stars_open()
-                            || durable.forward_dialog_open();
+                            || durable.forward_dialog_open()
+                            || durable.queued_edit_dialog_open();
                         if live_dialog {
                             viewport.disable();
                         }
@@ -894,12 +925,19 @@ impl Studio {
                                 || self.model.jump_to.is_some(),
                         );
                         let capture = eligible && !durable.history_pending(chat);
+                        let may_edit = !live_dialog
+                            && durable.may_edit_latest_text(
+                                ctx,
+                                &self.model,
+                                !self.starred_sidebar,
+                            );
                         let (sample, intent) = timeline::show_reading(
                             &mut viewport,
                             &mut self.model,
                             durable,
                             plan,
                             capture,
+                            may_edit,
                         );
                         match intent {
                             None => durable.record_reading(chat, sample),
@@ -915,6 +953,16 @@ impl Studio {
                             Some(timeline::DurableMessageIntent::Forward(id)) if !live_dialog => {
                                 durable.begin_forward_text(ctx, &self.model, id);
                             }
+                            Some(timeline::DurableMessageIntent::QueuedEdit(id)) if may_edit => {
+                                // Re-read live modal/route state at dispatch; an old
+                                // menu item isn't permission under a new owner.
+                                durable.begin_queued_text_edit(
+                                    ctx,
+                                    &self.model,
+                                    !self.starred_sidebar,
+                                    id,
+                                );
+                            }
                             _ => {}
                         }
                     } else {
@@ -928,6 +976,7 @@ impl Studio {
                             || durable.image_dialog_open()
                             || durable.message_stars_open()
                             || durable.forward_dialog_open()
+                            || durable.queued_edit_dialog_open()
                             || timeline::durable_message_menu_open(
                                 ctx,
                                 self.model.active,
@@ -958,7 +1007,13 @@ impl Studio {
                     && self.model.active_id() == Some(id)
                 {
                     self.conversation = true;
-                    composer::focus(ui, id);
+                    if !self
+                        .durable
+                        .as_ref()
+                        .is_some_and(|store| store.queued_edit_dialog_open())
+                    {
+                        composer::focus(ui, id);
+                    }
                 }
                 if !desktop_mode && let (Some(left), Some(right)) = (list, chat) {
                     ui.painter().rect_filled(
@@ -983,6 +1038,7 @@ impl Studio {
                 || durable.group_dialog_open()
                 || durable.new_chat_dialog_open()
                 || durable.forward_dialog_open()
+                || durable.queued_edit_dialog_open()
                 || timeline::dialog_open(ctx)
                 || command_palette::is_open(ctx))
                 && let Some(chat) = self.model.active_id()
@@ -992,10 +1048,16 @@ impl Studio {
             let conversation_visible = self.model.active_id().is_some()
                 && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
             durable.show_forward_text(ctx, &self.model, conversation_visible);
+            durable.finish_queued_text_edit(
+                ctx,
+                &self.model,
+                conversation_visible && !self.starred_sidebar,
+            );
             if !(durable.image_dialog_open()
                 || durable.group_dialog_open()
                 || durable.message_stars_open()
                 || durable.forward_dialog_open()
+                || durable.queued_edit_dialog_open()
                 || timeline::dialog_open(ctx))
             {
                 durable.finish_new_chat_focus(ctx);
@@ -1004,7 +1066,13 @@ impl Studio {
                 ctx.request_repaint();
             }
         }
-        command_palette::finish_focus(ctx);
+        if !self
+            .durable
+            .as_ref()
+            .is_some_and(|store| store.queued_edit_dialog_open())
+        {
+            command_palette::finish_focus(ctx);
+        }
         self.save_local(ctx);
     }
 }
