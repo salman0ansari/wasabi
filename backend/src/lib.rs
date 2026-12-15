@@ -4,6 +4,8 @@
 //! account operations in this crate. Delivery results come only from the
 //! caller, and interrupted attempts require explicit reconciliation.
 
+pub mod delivery_driver;
+
 use std::{
     fmt,
     fs::{self, DirBuilder, OpenOptions},
