@@ -8,6 +8,8 @@ use wasabi_backend::{Delivery, MessageContext, SearchPage, SearchText};
 
 use super::{Chat, DurableText, Error, LocalApplication, Message, Model, PAGE_LIMIT, Row, Ticket};
 
+mod earlier;
+
 const MATCH_PAGE: usize = 20;
 const MAX_SHOWN: usize = 200;
 const MAX_SCOPES: usize = 64;
@@ -176,10 +178,11 @@ pub(super) struct Navigation {
     view: Option<ContextView>,
     pending: Option<TimelineRead>,
     error: Option<(u64, &'static str)>,
+    earlier: earlier::EarlierState,
 }
 struct ContextView {
     chat: Chat,
-    anchor: u64,
+    anchor: Option<u64>,
     phases: HashMap<u64, Delivery>,
 }
 enum TimelineRead {
@@ -192,11 +195,13 @@ enum TimelineRead {
         chat: u64,
         ticket: Ticket<Vec<Row>>,
     },
+    Earlier(earlier::EarlierRead),
 }
 impl TimelineRead {
     fn chat(&self) -> u64 {
         match self {
             Self::Context { chat, .. } | Self::Latest { chat, .. } => *chat,
+            Self::Earlier(read) => read.boundary.chat,
         }
     }
 }
@@ -278,7 +283,7 @@ impl DurableText {
             }
         };
     }
-    pub(crate) fn context_chat(&self, chat: u64) -> Option<(&Chat, u64)> {
+    pub(crate) fn context_chat(&self, chat: u64) -> Option<(&Chat, Option<u64>)> {
         let view = self
             .navigation
             .view
@@ -299,12 +304,19 @@ impl DurableText {
             return Some(match read {
                 TimelineRead::Context { .. } => "Opening message context…",
                 TimelineRead::Latest { .. } => "Loading latest messages…",
+                TimelineRead::Earlier(_) => "Loading earlier messages…",
             });
         }
         if let Some((_, message)) = self.navigation.error.filter(|(id, _)| *id == chat) {
             return Some(message);
         }
-        self.context_chat(chat).map(|_| "Message context")
+        self.context_chat(chat).map(|(_, anchor)| {
+            if anchor.is_some() {
+                "Message context"
+            } else {
+                "Earlier history"
+            }
+        })
     }
     pub(crate) fn history_pending(&self, chat: u64) -> bool {
         self.navigation
@@ -324,6 +336,7 @@ impl DurableText {
             return false;
         }
         match read {
+            TimelineRead::Earlier(_) => return self.poll_earlier(model),
             TimelineRead::Context { ticket, target, .. } => {
                 let Some(result) = ticket.poll() else {
                     return true;
@@ -353,7 +366,7 @@ impl DurableText {
                         }
                         self.navigation.view = Some(ContextView {
                             chat: historical,
-                            anchor: target,
+                            anchor: Some(target),
                             phases,
                         });
                         model.jump_to = Some(target);
@@ -375,6 +388,7 @@ impl DurableText {
                     Ok(rows) => {
                         self.replace_rows(model.selected_mut(), rows);
                         self.navigation.view = None;
+                        self.navigation.earlier = earlier::EarlierState::default();
                         model.jump_to = model.selected().messages.last().map(|row| row.id);
                     }
                     Err(_) => {

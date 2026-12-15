@@ -346,7 +346,7 @@ fn stale_search_and_context_tickets_cannot_replace_new_choices() {
         thread::sleep(Duration::from_millis(4));
     }
     assert_eq!(model.jump_to, Some(correct));
-    assert_eq!(session.context_chat(1).unwrap().1, correct);
+    assert_eq!(session.context_chat(1).unwrap().1, Some(correct));
     assert_eq!(session.search_rows().len(), 1);
     assert_eq!(session.search_rows()[0].message.id, correct);
 }
@@ -403,4 +403,164 @@ fn a_full_worker_is_visible_and_retry_reissues_the_same_current_query() {
     }
     assert_eq!(session.search_error(), None);
     assert_eq!(session.search_rows()[0].message.id, correct);
+}
+
+fn seed_history(path: &Path, size: usize) {
+    initialize(path);
+    let mut store = Store::open(path).unwrap();
+    for i in 1..=size {
+        add(
+            &mut store,
+            1,
+            &format!("row-{i}"),
+            &format!("Fixture row {i:03}"),
+        );
+    }
+}
+
+#[test]
+fn earlier_button_preserves_visible_id_and_offset_during_resize_and_keeps_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preview");
+    seed_history(&path, 180);
+    let mut app = Studio::open_durable(&path).unwrap();
+    let ctx = Context::default();
+    let wide = 1160.;
+    let narrow = 960.;
+    app.model.selected_mut().draft = "Unsent during history reading".into();
+    let ready = wait_text(&mut app, &ctx, wide, "Fixture row 180", 350.);
+    // This explicit selection preserves the open conversation when crossing
+    // the compact breakpoint later in the test.
+    click(
+        &mut app,
+        &ctx,
+        wide,
+        text_at(&ready, "Mira Kapoor", 0.).unwrap(),
+    );
+    let ready = wait_text(&mut app, &ctx, wide, "Fixture row 180", 350.);
+    let button = text_at(&ready, "Load earlier messages", 350.).unwrap();
+    // Move off bottom before paging, so a broken viewport restore cannot
+    // pass by coincidentally snapping to the oldest or newest row.
+    frame(
+        &mut app,
+        &ctx,
+        wide,
+        vec![Event::PointerMoved(egui::pos2(1000., 260.))],
+    );
+    frame(
+        &mut app,
+        &ctx,
+        wide,
+        vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., 210.),
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    // egui smooths discrete wheel events across passes. Let the gesture
+    // settle before measuring the baseline reading position.
+    for _ in 0..22 {
+        frame(&mut app, &ctx, wide, vec![]);
+    }
+    let before = crate::timeline::visible_timeline_message(&ctx, 1).unwrap();
+    click(&mut app, &ctx, wide, button);
+    let after = wait_text(&mut app, &ctx, narrow, "Earlier history", 300.);
+    assert!(text_at(&after, "Return to latest", 300.).is_some());
+    frame(&mut app, &ctx, narrow, vec![]);
+    let restored = crate::timeline::visible_timeline_message(&ctx, 1).unwrap();
+    assert_eq!(
+        before.0, restored.0,
+        "visible anchor {before:?} -> {restored:?}"
+    );
+    assert!(
+        (before.1 - restored.1).abs() < 2.0,
+        "viewport pixel drift {before:?} -> {restored:?}"
+    );
+    assert_eq!(app.model.selected().draft, "Unsent during history reading");
+    assert_eq!(app.model.selected().messages.len(), 100);
+    assert_eq!(app.model.selected().messages.first().unwrap().id, 81);
+    let compact = wait_text(&mut app, &ctx, 390., "Return to latest", 0.);
+    assert!(text_at(&compact, "Load earlier messages", 0.).is_some());
+    assert_eq!(app.model.selected().draft, "Unsent during history reading");
+}
+
+#[test]
+fn empty_earlier_page_reports_boundary_without_a_fake_context_or_changing_latest() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preview");
+    seed_history(&path, 100);
+    let mut app = Studio::open_durable(&path).unwrap();
+    let ctx = Context::default();
+    let width = 1160.;
+    let ready = wait_text(&mut app, &ctx, width, "Load earlier messages", 350.);
+    click(
+        &mut app,
+        &ctx,
+        width,
+        text_at(&ready, "Load earlier messages", 350.).unwrap(),
+    );
+    let done = wait_text(&mut app, &ctx, width, "No earlier messages", 350.);
+    assert!(text_at(&done, "Return to latest", 350.).is_none());
+    assert_eq!(app.model.selected().messages.len(), 100);
+    assert_eq!(app.model.selected().messages[0].id, 1);
+}
+
+fn finish_view(session: &mut DurableText, model: &mut Model) {
+    let until = Instant::now() + Duration::from_secs(4);
+    while session.poll_history_view(model) {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn earlier_pages_are_exclusive_deduplicated_bounded_and_leave_the_latest_cache_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preview");
+    seed_history(&path, 381);
+    let (mut session, mut model) = DurableText::open(&path).unwrap();
+    let cached = model.selected().messages.clone();
+    for expected in [232, 182, 132, 82] {
+        session.load_earlier(model.selected());
+        finish_view(&mut session, &mut model);
+        let (window, anchor) = session.context_chat(1).unwrap();
+        assert_eq!(anchor, None);
+        let ids = window.messages.iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(ids, (expected..=381).collect::<Vec<_>>());
+        assert_eq!(model.selected().messages, cached);
+        assert_eq!(session.take_viewport_restore(), Some(1));
+    }
+    assert!(matches!(
+        session.earlier_control(model.selected()),
+        Some(Err(_))
+    ));
+    assert!(!session.history_pending(1));
+}
+
+#[test]
+fn earlier_keeps_the_exact_search_context_and_cancels_pending_load_on_chat_change() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preview");
+    seed_history(&path, 190);
+    let (mut session, mut model) = DurableText::open(&path).unwrap();
+    session.open_search_hit(1, 85);
+    finish_view(&mut session, &mut model);
+    let (window, anchor) = session.context_chat(1).unwrap();
+    assert_eq!(anchor, Some(85));
+    assert_eq!(window.messages.first().unwrap().id, 73);
+    session.load_earlier(model.selected());
+    finish_view(&mut session, &mut model);
+    let (window, anchor) = session.context_chat(1).unwrap();
+    assert_eq!(anchor, Some(85));
+    assert_eq!(window.messages.first().unwrap().id, 23);
+    assert_eq!(window.messages.last().unwrap().id, 97);
+
+    let (lock, blocker) = block(&path, &session);
+    session.load_earlier(model.selected());
+    assert!(session.history_pending(1));
+    model.select(CHAT);
+    assert!(!session.poll_history_view(&mut model));
+    lock.execute_batch("ROLLBACK").unwrap();
+    blocker.wait().unwrap();
+    assert!(session.context_chat(CHAT).is_none());
 }

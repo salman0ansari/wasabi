@@ -628,6 +628,27 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
     .flatten()
 }
 
+#[derive(Clone, Copy, Default)]
+struct ViewportMessage {
+    id: u64,
+    top: f32,
+}
+
+#[cfg(test)]
+pub(crate) fn visible_timeline_message(ctx: &egui::Context, chat: u64) -> Option<(u64, f32)> {
+    ctx.data(|data| data.get_temp::<ViewportMessage>(Id::new(("timeline-visible", chat))))
+        .map(|anchor| (anchor.id, anchor.top))
+}
+
+pub(crate) fn preserve_earlier_scroll(ctx: &egui::Context, chat: u64) {
+    ctx.data_mut(|data| {
+        if let Some(anchor) = data.get_temp::<ViewportMessage>(Id::new(("timeline-visible", chat)))
+        {
+            data.insert_temp(Id::new(("timeline-prepend", chat)), anchor);
+        }
+    });
+}
+
 pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text::DurableText>) {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -669,10 +690,16 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     });
 
     let mut action = None;
+    let restore = durable.and_then(|_| {
+        ui.data_mut(|data| {
+            data.remove_temp::<ViewportMessage>(Id::new(("timeline-prepend", chat.id)))
+        })
+    });
+    let mut visible = None;
     // Disable stickiness during an explicit jump: otherwise a previous
     // bottom anchor would override the search/quote target in this frame.
     let scroll = egui::ScrollArea::vertical();
-    let scroll = if let Some((_, anchor)) = historical {
+    let scroll = if let Some((_, Some(anchor))) = historical {
         scroll.id_salt(("historical-context", chat.id, anchor))
     } else {
         scroll.id_salt(("conversation", chat.id))
@@ -707,6 +734,25 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                     slot.left() + inset
                 };
                 let bubble = Rect::from_min_size(pos2(x, slot.top()), row.size);
+                if durable.is_some() {
+                    let clip = ui.clip_rect();
+                    if visible.is_none() && bubble.intersects(clip) {
+                        visible = Some(ViewportMessage {
+                            id: m.id,
+                            top: bubble.top() - clip.top(),
+                        });
+                    }
+                    if let Some(anchor) = restore.filter(|anchor| anchor.id == m.id) {
+                        let delta = bubble.top() - clip.top() - anchor.top;
+                        if delta.abs() > 0.5 {
+                            ui.scroll_with_delta(vec2(0., -delta));
+                            // The scroll state is committed at the end of the
+                            // ScrollArea. Repaint with it before presenting.
+                            ui.ctx().request_discard("Restore older-history viewport");
+                        }
+                    }
+                }
+
                 if target == Some(m.id) && index + 1 != chat.messages.len() {
                     ui.scroll_to_rect(bubble, Some(Align::Center));
                 }
@@ -724,6 +770,16 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                 ui.scroll_to_cursor(Some(Align::Max));
             }
         });
+    if durable.is_some() && restore.is_none() {
+        ui.data_mut(|data| {
+            let key = Id::new(("timeline-visible", chat.id));
+            if let Some(anchor) = visible {
+                data.insert_temp(key, anchor);
+            } else {
+                data.remove_temp::<ViewportMessage>(key);
+            }
+        });
+    }
     if historical.is_none()
         && output.content_size.y - output.state.offset.y - output.inner_rect.height() > 72.
     {
