@@ -856,7 +856,7 @@ impl super::DurableText {
         model: &crate::model::Model,
         visible: bool,
     ) -> Option<ForwardVisit> {
-        let chat = model.active;
+        let chat = model.active_id()?;
         let other_dialog = self.image_dialog_open()
             || self.group_dialog_open()
             || self.new_chat_dialog_open()

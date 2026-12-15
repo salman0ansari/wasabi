@@ -164,9 +164,43 @@ struct ChatSync {
     read_failed: bool,
 }
 
+enum ProfileGuard {
+    Preview {
+        _lock: File,
+    },
+    #[cfg(target_os = "linux")]
+    Workspace(crate::offline_profile::OwnedOfflineProfile),
+}
+
+impl ProfileGuard {
+    fn is_workspace(&self) -> bool {
+        match self {
+            Self::Preview { .. } => false,
+            #[cfg(target_os = "linux")]
+            Self::Workspace(_) => true,
+        }
+    }
+
+    fn verify(&self, directory: &Path) -> Result<(), OpenError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = directory;
+        #[cfg(target_os = "linux")]
+        if let Self::Workspace(profile) = self
+            && profile
+                .verified_path()
+                .map_err(|error| OpenError(error.message()))?
+                != directory
+        {
+            return Err(OpenError("The workspace directory changed while opening."));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct DurableText {
+    // The worker's Drop joins before the owned profile lock is released.
     app: LocalApplication,
-    _profile_lock: File,
+    profile: ProfileGuard,
     controls: chat_controls::ChatControls,
     archive: archive::Archive,
     favourites: favourites::Favourites,
@@ -202,15 +236,54 @@ impl DurableText {
         profile_lock
             .try_lock()
             .map_err(|_| OpenError("This text preview profile is already open."))?;
+        Self::start(
+            directory,
+            ProfileGuard::Preview {
+                _lock: profile_lock,
+            },
+            media_available,
+            Model::default(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_workspace(directory: &Path) -> Result<(Self, Model), OpenError> {
+        let workspace = crate::offline_profile::OwnedOfflineProfile::acquire(directory)
+            .map_err(|error| OpenError(error.message()))?;
+        let path = workspace
+            .verified_path()
+            .map_err(|error| OpenError(error.message()))?
+            .to_owned();
+        Self::start(
+            &path,
+            ProfileGuard::Workspace(workspace),
+            true,
+            Model::empty_workspace(),
+        )
+    }
+
+    fn start(
+        directory: &Path,
+        profile: ProfileGuard,
+        media_available: bool,
+        mut model: Model,
+    ) -> Result<(Self, Model), OpenError> {
+        let workspace = profile.is_workspace();
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|_| OpenError("Could not initialize independent message request keys."))?;
-        let app = LocalApplication::start(directory.to_owned())
-            .map_err(|_| OpenError("Could not open the SQLite text preview."))?;
-        let mut model = Model::default();
+        profile.verify(directory)?;
+        let app = LocalApplication::start(directory.to_owned()).map_err(|_| {
+            if workspace {
+                OpenError("Could not open the local workspace database.")
+            } else {
+                OpenError("Could not open the SQLite text preview.")
+            }
+        })?;
+        profile.verify(directory)?;
         let mut session = Self {
             app,
-            _profile_lock: profile_lock,
+            profile,
             controls: chat_controls::ChatControls::default(),
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
@@ -232,45 +305,60 @@ impl DurableText {
             search: search::Search::default(),
             navigation: search::Navigation::default(),
         };
-        for (index, chat) in model.chats.iter_mut().enumerate() {
-            let id = chat.id as i64;
-            chat.about = "SQLite preview · No delivery".into();
-            // The sample flags are for the non-SQLite preview only.
-            chat.group = false;
-            chat.unread = 0;
-            chat.pinned = false;
-            chat.muted = false;
-            session
-                .app
-                .track_conversation(id, &chat.name)
-                .and_then(Ticket::wait)
-                .map_err(|_| OpenError("Could not prepare the preview's sample conversations."))?;
-            let rows = session
-                .app
-                .page(id, None, PAGE_LIMIT)
-                .and_then(Ticket::wait)
-                .map_err(|_| OpenError("Could not load the preview's saved message history."))?;
-            session.replace_rows(chat, rows);
-            if index < draft_editor::INITIAL_LIMIT {
-                let draft = session
+        if !workspace {
+            for (index, chat) in model.chats.iter_mut().enumerate() {
+                let id = chat.id as i64;
+                chat.about = "SQLite preview · No delivery".into();
+                // The sample flags are for the non-SQLite preview only.
+                chat.group = false;
+                chat.unread = 0;
+                chat.pinned = false;
+                chat.muted = false;
+                session
                     .app
-                    .draft(id)
+                    .track_conversation(id, &chat.name)
                     .and_then(Ticket::wait)
-                    .map_err(|_| OpenError("Could not load the preview's saved drafts."))?;
-                session.drafts.initialize(chat, draft);
+                    .map_err(|_| {
+                        OpenError("Could not prepare the preview's sample conversations.")
+                    })?;
+                let rows = session
+                    .app
+                    .page(id, None, PAGE_LIMIT)
+                    .and_then(Ticket::wait)
+                    .map_err(|_| {
+                        OpenError("Could not load the preview's saved message history.")
+                    })?;
+                session.replace_rows(chat, rows);
+                if index < draft_editor::INITIAL_LIMIT {
+                    let draft = session
+                        .app
+                        .draft(id)
+                        .and_then(Ticket::wait)
+                        .map_err(|_| OpenError("Could not load the preview's saved drafts."))?;
+                    session.drafts.initialize(chat, draft);
+                }
+                session.chats.insert(chat.id, ChatSync::default());
             }
-            session.chats.insert(chat.id, ChatSync::default());
         }
         session
             .initialize_groups(&mut model)
             .map_err(|_| OpenError("Could not load saved local groups."))?;
-        session.initialize_local_chats(&mut model);
-        session.initialize_archive(&mut model);
+        let direct_ready = session.initialize_local_chats(&mut model);
+        let archive_ready = session.initialize_archive(&mut model);
+        if workspace && !(direct_ready && archive_ready) {
+            return Err(OpenError(
+                "Could not read saved workspace chats. No sample chats were created.",
+            ));
+        }
         session
             .controls
             .initialize(&session.app, &mut model)
             .map_err(|_| OpenError("Could not load the preview's saved chat preferences."))?;
         Ok((session, model))
+    }
+
+    pub(crate) fn is_workspace(&self) -> bool {
+        self.profile.is_workspace()
     }
 
     fn replace_rows(&mut self, chat: &mut Chat, rows: Vec<Row>) {
@@ -347,7 +435,9 @@ impl DurableText {
     }
 
     pub(crate) fn draft_controls(&mut self, ui: &mut eframe::egui::Ui, model: &mut Model) {
-        let id = model.active;
+        let Some(id) = model.active_id() else {
+            return;
+        };
         if let Some(notice) = self.drafts.notice(model.selected()) {
             ui.label(notice);
         }
@@ -424,8 +514,10 @@ impl DurableText {
     }
 
     pub(crate) fn submit(&mut self, model: &Model) {
-        if !self.broken {
-            self.drafts.request_queue(model.selected());
+        if !self.broken
+            && let Some(chat) = model.active_chat()
+        {
+            self.drafts.request_queue(chat);
         }
     }
 
@@ -433,7 +525,7 @@ impl DurableText {
     /// successful consume is projected by refreshing authoritative history.
     pub(crate) fn poll(&mut self, model: &mut Model, flush_drafts: bool) -> (Vec<u64>, bool) {
         self.activity_zone.refresh(Instant::now());
-        self.retain_media_chat(model.active);
+        self.retain_media_chat(model.active_id());
         let progress =
             self.drafts
                 .poll(&self.app, model, Instant::now(), flush_drafts, self.broken);
@@ -449,8 +541,9 @@ impl DurableText {
         }
         let mut pages = Vec::new();
         let mut repaint = self.poll_groups(model) | self.poll_local_chats(model) | progress.again;
-        let hide_latest_reveal =
-            self.context_chat(model.active).is_some() || self.history_pending(model.active);
+        let active = model.active_id();
+        let hide_latest_reveal = active
+            .is_some_and(|chat| self.context_chat(chat).is_some() || self.history_pending(chat));
         for (&id, state) in &mut self.chats {
             if let Some(result) = state.read.as_ref().and_then(Ticket::poll) {
                 state.read = None;
@@ -459,7 +552,7 @@ impl DurableText {
                         pages.push((id, rows));
                         if !state.refresh {
                             if let Some(row_id) = state.reveal.take()
-                                && model.active == id
+                                && active == Some(id)
                                 && !hide_latest_reveal
                             {
                                 model.jump_to = Some(row_id);

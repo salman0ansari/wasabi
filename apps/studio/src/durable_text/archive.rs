@@ -37,14 +37,20 @@ impl Archive {
 }
 
 impl DurableText {
-    pub(super) fn initialize_archive(&mut self, model: &mut Model) {
+    pub(super) fn initialize_archive(&mut self, model: &mut Model) -> bool {
         match self
             .app
             .inbox_page(Filter::Archived, None, ARCHIVE_PAGE)
             .and_then(Ticket::wait)
         {
-            Ok(page) => self.attach_archive_page(model, page),
-            Err(_) => self.archive.notice = Some("Couldn't read archived chats."),
+            Ok(page) => {
+                self.attach_archive_page(model, page);
+                true
+            }
+            Err(_) => {
+                self.archive.notice = Some("Couldn't read archived chats.");
+                false
+            }
         }
     }
 
@@ -124,14 +130,14 @@ impl DurableText {
             self.request_archive_page();
         }
 
-        let id = model.active;
         let mut history_requested = false;
-        if self.archive.hydrated.contains(&id)
-            && self.archive.history_started.insert(id)
-            && let Some(history) = self.chats.get_mut(&id)
+        if let Some(active) = model.active_chat()
+            && self.archive.hydrated.contains(&active.id)
+            && self.archive.history_started.insert(active.id)
+            && let Some(history) = self.chats.get_mut(&active.id)
             && !history.refresh
             && history.read.is_none()
-            && model.selected().messages.is_empty()
+            && active.messages.is_empty()
         {
             history.refresh = true;
             history_requested = true;

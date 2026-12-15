@@ -14,6 +14,8 @@ mod link_consent;
 mod link_workspace;
 mod local_store;
 mod model;
+#[cfg(target_os = "linux")]
+mod offline_profile;
 mod shell;
 mod timeline;
 
@@ -23,12 +25,13 @@ use std::{ffi::OsString, path::PathBuf};
 enum Run {
     Local,
     Durable(PathBuf),
+    Workspace(PathBuf),
     FencedPreview,
     FencedCheck,
     Help,
 }
 
-const USAGE: &str = "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY | --fenced-client-preview | --fenced-client-check]";
+const USAGE: &str = "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY | --offline-workspace ABSOLUTE_DIRECTORY | --fenced-client-preview | --fenced-client-check]";
 
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static str> {
     match (args.next(), args.next(), args.next()) {
@@ -40,6 +43,13 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static s
                 return Err("The durable text preview requires an absolute directory path.");
             }
             Ok(Run::Durable(path))
+        }
+        (Some(flag), Some(path), None) if flag == "--offline-workspace" => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("The offline workspace requires an absolute directory path.");
+            }
+            Ok(Run::Workspace(path))
         }
         (Some(flag), None, None) if flag == "--fenced-client-preview" => Ok(Run::FencedPreview),
         (Some(flag), None, None) if flag == "--fenced-client-check" => Ok(Run::FencedCheck),
@@ -58,6 +68,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "wasabi-studio-durable-text",
         ),
         #[cfg(target_os = "linux")]
+        Run::Workspace(path) => (
+            Some(Box::new(shell::Studio::open_workspace(&path)?)),
+            "wasabi · Offline workspace",
+            "wasabi-studio-offline-workspace",
+        ),
+        #[cfg(not(target_os = "linux"))]
+        Run::Workspace(_) => return Err("The offline workspace requires Linux.".into()),
+        #[cfg(target_os = "linux")]
         Run::FencedPreview => (
             Some(Box::new(fenced_client::FencedStudio::open()?)),
             "wasabi · Fenced Client preview",
@@ -72,6 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Run::Help => {
             println!("{USAGE}");
             println!("Without flags, open the original local Studio preview.");
+            println!(
+                "An offline workspace starts without sample data. Choose a new directory name under an existing owned parent, or an existing offline workspace."
+            );
             println!(
                 "The optional SQLite preview uses a separate private directory and never delivers messages."
             );
@@ -113,6 +134,9 @@ mod tests {
         assert!(matches!(args(&[]), Ok(Run::Local)));
         assert!(matches!(args(&["--help"]), Ok(Run::Help)));
         assert!(
+            matches!(args(&["--offline-workspace", "/tmp/local workspace"]), Ok(Run::Workspace(path)) if path == std::path::Path::new("/tmp/local workspace"))
+        );
+        assert!(
             matches!(args(&["--durable-text-preview", "/tmp/a preview"]), Ok(Run::Durable(path)) if path == std::path::Path::new("/tmp/a preview"))
         );
         assert!(matches!(
@@ -129,6 +153,9 @@ mod tests {
             &["--fenced-client-check", "--host=/tmp/executable"][..],
             &["--fenced-client-preview", "--identity", "someone"][..],
             &["--unknown"][..],
+            &["--offline-workspace"][..],
+            &["--offline-workspace", "relative"][..],
+            &["--offline-workspace", "/tmp/a", "--fenced-client-preview"][..],
             &["--durable-text-preview"][..],
             &["--durable-text-preview", "relative"][..],
             &["--durable-text-preview", "/tmp/a", "/tmp/b"][..],

@@ -164,6 +164,14 @@ fn open(ctx: &Context) -> State {
     })
 }
 
+pub(crate) fn discard_view_session(ctx: &Context) {
+    let id = state_id();
+    ctx.data_mut(|data| {
+        data.remove::<State>(id);
+        data.remove::<Id>(id.with("handoff"));
+    });
+}
+
 pub(crate) fn focus_after_layout(ctx: &Context, focus: Id) {
     ctx.data_mut(|data| data.insert_temp(state_id().with("handoff"), focus));
 }

@@ -51,6 +51,31 @@ pub struct Model {
 }
 
 impl Model {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn empty_workspace() -> Self {
+        Self {
+            dark: false,
+            active: 0,
+            query: String::new(),
+            chats: Vec::new(),
+            jump_to: None,
+            next_id: 1,
+        }
+    }
+
+    pub(crate) fn active_chat(&self) -> Option<&Chat> {
+        if self.active == 0 {
+            return None;
+        }
+        self.chats.iter().find(|chat| chat.id == self.active)
+    }
+
+    /// Existing previews retain their raw snapshot ID ABI; no workspace
+    /// caller should interpret the unselected placeholder as a valid ID.
+    pub(crate) fn active_id(&self) -> Option<u64> {
+        self.active_chat().map(|chat| chat.id)
+    }
+
     // Called only after the profile decoder validates IDs and references.
     pub(crate) fn from_local_state(
         dark: bool,
@@ -73,10 +98,7 @@ impl Model {
     }
 
     pub fn selected(&self) -> &Chat {
-        self.chats
-            .iter()
-            .find(|chat| chat.id == self.active)
-            .expect("selected chat must exist")
+        self.active_chat().expect("selected chat must exist")
     }
 
     pub fn selected_mut(&mut self) -> &mut Chat {
