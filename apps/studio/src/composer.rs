@@ -37,7 +37,22 @@ pub fn focus(ui: &mut Ui, chat: u64) {
     ui.memory_mut(|mem| mem.request_focus(editor_id(chat)));
 }
 
+pub fn reset_editor(ctx: &egui::Context, chat: u64) {
+    egui::text_edit::TextEditState::default().store(ctx, editor_id(chat));
+}
+
 pub fn show(ui: &mut Ui, model: &mut Model) {
+    if intent(ui, model, false, false, false) && model.send() {
+        reset_editor(ui.ctx(), model.active);
+        focus(ui, model.active);
+    }
+}
+
+pub fn durable(ui: &mut Ui, model: &mut Model, locked: bool, offline: bool) -> bool {
+    intent(ui, model, true, locked, offline)
+}
+
+fn intent(ui: &mut Ui, model: &mut Model, durable: bool, locked: bool, offline: bool) -> bool {
     let p = palette(model.dark);
     let id = editor_id(model.active);
     let (area, _) =
@@ -62,7 +77,9 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
         }
     }
 
-    let mut emoji_button = smile(ui, body, model.dark);
+    let mut emoji_button = ui
+        .add_enabled_ui(!locked, |ui| smile(ui, body, model.dark))
+        .inner;
     // Anchor the popup above the entire composer, including a quoted reply.
     // Only its visual anchor moves; the button's interact_rect stays put.
     emoji_button.rect.min = area.min + vec2(24.0, 0.0);
@@ -77,6 +94,7 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
             ui.add(
                 TextEdit::multiline(&mut model.selected_mut().draft)
                     .id(id)
+                    .interactive(!locked)
                     .desired_width(f32::INFINITY)
                     .desired_rows(1)
                     .frame(false)
@@ -89,8 +107,8 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
         })
         .inner;
 
-    let ready = !model.selected().draft.trim().is_empty();
-    let clicked = send_button(ui, body, ready, model.dark);
+    let ready = !locked && !offline && !model.selected().draft.trim().is_empty();
+    let clicked = send_button(ui, body, ready, model.dark, durable);
     // A picker Enter, a key repeating after insertion or an Enter in the
     // inbox must not submit the draft. Shift+Enter belongs to TextEdit.
     let submit = ready
@@ -98,10 +116,9 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
         && response.has_focus()
         && !response.gained_focus()
         && plain_enter(ui);
-    if (clicked || submit) && model.send() {
-        egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-        focus(ui, model.active);
-    } else if !picker_was_open
+    if !clicked
+        && !submit
+        && !picker_was_open
         && model.selected().reply_to.is_some()
         && ui.memory(|mem| mem.had_focus_last_frame(id))
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -109,7 +126,10 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
         model.cancel_reply();
         focus(ui, model.active);
     }
-    emoji::show(ui, model, &emoji_button);
+    if !locked {
+        emoji::show(ui, model, &emoji_button);
+    }
+    clicked || submit
 }
 
 fn plain_enter(ui: &Ui) -> bool {
@@ -204,11 +224,16 @@ fn smile(ui: &Ui, body: Rect, dark: bool) -> Response {
     response
 }
 
-fn send_button(ui: &Ui, body: Rect, ready: bool, dark: bool) -> bool {
+fn send_button(ui: &Ui, body: Rect, ready: bool, dark: bool, durable: bool) -> bool {
     let p = palette(dark);
     let c = body.right_bottom() - vec2(28.0, 28.0);
     let rect = Rect::from_center_size(c, vec2(38.0, 38.0));
-    let response = ready.then(|| icon_action(ui, rect, "Send  ·  Enter"));
+    let label = if durable {
+        "Queue locally  ·  Enter"
+    } else {
+        "Send  ·  Enter"
+    };
+    let response = ready.then(|| icon_action(ui, rect, label));
     let (bg, fg) = if ready {
         (p.accent, p.on_accent)
     } else {

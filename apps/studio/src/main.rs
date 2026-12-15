@@ -1,7 +1,8 @@
-//! Native Studio with its own local profile, no transport or linked account.
+//! Native Studio. Both preview modes are local and have no linked account.
 #![forbid(unsafe_code)]
 
 mod composer;
+mod durable_text;
 mod inbox;
 mod local_store;
 mod model;
@@ -9,19 +10,82 @@ mod shell;
 mod timeline;
 
 use eframe::egui;
+use std::{ffi::OsString, path::PathBuf};
 
-fn main() -> eframe::Result {
+enum Run {
+    Local,
+    Durable(PathBuf),
+    Help,
+}
+
+fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static str> {
+    match (args.next(), args.next(), args.next()) {
+        (None, None, None) => Ok(Run::Local),
+        (Some(flag), None, None) if flag == "--help" || flag == "-h" => Ok(Run::Help),
+        (Some(flag), Some(path), None) if flag == "--durable-text-preview" => {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("The durable text preview requires an absolute directory path.");
+            }
+            Ok(Run::Durable(path))
+        }
+        _ => Err("Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY]"),
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (studio, title, id) = match arguments(std::env::args_os().skip(1))? {
+        Run::Local => (None, "wasabi · Local preview", "wasabi-studio"),
+        Run::Durable(path) => (
+            Some(shell::Studio::open_durable(&path)?),
+            "wasabi · SQLite text preview",
+            "wasabi-studio-durable-text",
+        ),
+        Run::Help => {
+            println!(
+                "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY]\n\
+                Without flags, open the original local Studio preview.\n\
+                The optional text preview needs a separate empty/private directory and never delivers messages."
+            );
+            return Ok(());
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("wasabi · Local preview")
+            .with_title(title)
+            .with_app_id(id)
             .with_inner_size([1160.0, 760.0])
             .with_min_inner_size([360.0, 440.0])
             .with_icon(shell::icon()),
         ..Default::default()
     };
     eframe::run_native(
-        "wasabi-studio",
+        id,
         options,
-        Box::new(|_| Ok(Box::new(shell::Studio::open_local()))),
-    )
+        Box::new(|_| Ok(Box::new(studio.unwrap_or_else(shell::Studio::open_local)))),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_selection_never_falls_back_after_a_bad_flag_or_path() {
+        let args = |input: &[&str]| arguments(input.iter().map(OsString::from));
+        assert!(matches!(args(&[]), Ok(Run::Local)));
+        assert!(matches!(args(&["--help"]), Ok(Run::Help)));
+        assert!(
+            matches!(args(&["--durable-text-preview", "/tmp/a preview"]), Ok(Run::Durable(path)) if path == std::path::Path::new("/tmp/a preview"))
+        );
+        for input in [
+            &["--unknown"][..],
+            &["--durable-text-preview"][..],
+            &["--durable-text-preview", "relative"][..],
+            &["--durable-text-preview", "/tmp/a", "/tmp/b"][..],
+        ] {
+            assert!(args(input).is_err());
+        }
+    }
 }
