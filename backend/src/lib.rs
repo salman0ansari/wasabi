@@ -21,9 +21,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 mod inbound;
 pub mod inbox_state;
+mod message_context;
 pub mod receipts;
 mod search;
 pub use inbound::{InboundReceipt, InboundText};
+pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
