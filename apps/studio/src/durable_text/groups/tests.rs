@@ -310,6 +310,10 @@ fn studio_light_local_poll_lists_creates_votes_closes_and_reopens_without_messag
         window.frame(Vec::new());
         thread::sleep(Duration::from_millis(2));
     };
+    // The database write, its UI acknowledgement, and the new view read
+    // settle separately. The voter count did not change, so it can still be
+    // rendered from the first vote while Close is temporarily disabled.
+    window.wait_for("Vote saved locally.");
     window.wait_for("Voting open · 1 of 2 current slots voted");
     assert_eq!(updated.own_selection, [FixtureOptionId::new(2).unwrap()]);
     assert_eq!(
