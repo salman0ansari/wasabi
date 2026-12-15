@@ -1,6 +1,6 @@
 //! The SQLite preview's real local group flow; account invites and remote
 //! membership do not exist here. Widgets consume authoritative worker reads.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use eframe::egui::{self, Context, Key, Modifiers, RichText, Ui};
 use wasabi_backend::{
@@ -17,6 +17,9 @@ use wasabi_backend::{
 
 use super::{Chat, DurableText, Model};
 use crate::shell;
+use polls::Polls;
+
+mod polls;
 
 const GROUP_PAGE: usize = 48;
 const MODAL: &str = "sqlite-local-group-manager";
@@ -31,6 +34,7 @@ enum Screen {
     List,
     Create,
     Roster(u64),
+    Polls(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +76,7 @@ pub(super) struct Groups {
     recovery_needed: bool,
     started_history: BTreeSet<u64>,
     have_history: BTreeSet<u64>,
+    polls: Polls,
 }
 
 fn group_error(error: &AppError) -> &'static str {
@@ -106,7 +111,7 @@ impl Groups {
         matches!(
             self.pending,
             Some(Pending::Create(_) | Pending::Update(_, _))
-        )
+        ) || self.polls.writing()
     }
 
     fn select(&mut self, id: u64) {
@@ -288,7 +293,7 @@ impl Groups {
         let ideal_height = match screen {
             Screen::List => 274.0,
             Screen::Create => 217.0,
-            Screen::Roster(_) => 342.0,
+            Screen::Roster(_) | Screen::Polls(_) => 342.0,
         };
         let height = (ctx.screen_rect().height() - 176.0).clamp(160.0, ideal_height);
         let modal_id = egui::Id::new(MODAL);
@@ -360,9 +365,10 @@ impl Groups {
                 .id_salt((
                     MODAL,
                     match screen {
-                        Screen::List => "list",
-                        Screen::Create => "create",
-                        Screen::Roster(_) => "roster",
+                        Screen::List => ("list", 0),
+                        Screen::Create => ("create", 0),
+                        Screen::Roster(id) => ("roster", id as i64),
+                        Screen::Polls(_) => self.polls.layout_token(),
                     },
                 ))
                 .max_height(height)
@@ -372,11 +378,18 @@ impl Groups {
                     Screen::List => self.show_list(app, ui, model, enabled),
                     Screen::Create => self.show_create(app, ui, enabled, &p),
                     Screen::Roster(id) => opening = self.show_roster(ui, id, enabled, &p),
+                    Screen::Polls(id) => {
+                        if self.polls.show_body(ui, &p, !unavailable) {
+                            self.select(id);
+                        }
+                    }
                 });
             if matches!(screen, Screen::Roster(_)) {
                 self.show_intent(app, ui, enabled, &p);
             }
-            if let Some(notice) = self.notice {
+            if matches!(screen, Screen::Polls(_)) {
+                self.polls.show_footer(app, ui, &p, !unavailable);
+            } else if let Some(notice) = self.notice {
                 ui.separator();
                 ui.label(RichText::new(notice).size(12.5).color(p.muted));
             }
@@ -521,12 +534,24 @@ impl Groups {
             roster.members.len(),
             roster.revision.number()
         ));
-        if ui
-            .add_enabled(enabled, primary("Open conversation", p))
-            .clicked()
-        {
-            opening = Some(chat);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(enabled, primary("Open conversation", p))
+                .clicked()
+            {
+                opening = Some(chat);
+            }
+            if ui
+                .add_enabled(
+                    enabled && !self.polls.writing(),
+                    egui::Button::new("Local polls"),
+                )
+                .clicked()
+                && self.polls.enter(chat as i64, &roster.label)
+            {
+                self.screen = Some(Screen::Polls(chat));
+            }
+        });
         let mine = roster
             .members
             .iter()
@@ -812,7 +837,12 @@ impl DurableText {
     }
 
     pub(crate) fn group_dialog(&mut self, ui: &Ui, model: &mut Model) {
-        if let Some(chat) = self.groups.show(&self.app, ui.ctx(), model, self.broken) {
+        let ctx = ui.ctx();
+        let visible = matches!(self.groups.screen, Some(Screen::Polls(_)));
+        if self.groups.polls.update(&self.app, ctx, visible) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if let Some(chat) = self.groups.show(&self.app, ctx, model, self.broken) {
             self.clear_history_view();
             shell::open_chat(ui, model, chat);
         }
