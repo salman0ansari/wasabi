@@ -312,3 +312,61 @@ fn profile_replacement_rejects_retained_page_cursor_and_enters_authoritative_emp
     app_a.close().unwrap();
     app_b.close().unwrap();
 }
+
+#[test]
+fn accepted_mutation_reloads_the_same_older_boundary_and_drops_obsolete_tickets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local");
+    let mut db = fixture(&path);
+    let changed = row(&mut db, 1, "old-change", "Old row to change");
+    let kept = row(&mut db, 2, "old-keep", "Keep on older page");
+    set(&mut db, 1, changed, true);
+    set(&mut db, 2, kept, true);
+    for i in 0..PAGE {
+        let id = row(&mut db, 2, &format!("later-{i}"), "Newer starred row");
+        set(&mut db, 2, id, true);
+    }
+    let app = LocalApplication::start(path).unwrap();
+    let state = owner(1, 1, Some(1));
+    let mut rail = StarredRail::default();
+    rail.enter(&app, state.pane);
+    finished(&mut rail, &app, state);
+    rail.accept(&app, state, true, Intent::Next);
+    let seek = rail.seek.unwrap();
+    let stale_page = rail.page;
+    // The stale page is already ready on the FIFO, but not polled by UI.
+    app.conversation_summary(1).unwrap().wait().unwrap();
+    assert!(rail.read.is_some());
+    let remove = app
+        .set_message_star(db.message_star(1, changed).unwrap().version, false)
+        .unwrap();
+    rail.refresh_after_accepted_mutation(&app);
+    assert_ne!(rail.page, stale_page);
+    assert_eq!(rail.seek.unwrap().cursor, seek.cursor);
+    assert!(rail.entries.is_empty() && !rail.loaded);
+    remove.wait().unwrap();
+    finished(&mut rail, &app, state);
+    assert_eq!(rail.entries.len(), 1);
+    assert_eq!(rail.entries[0].star.message(), kept);
+
+    let target = candidate(&rail);
+    rail.accept(&app, state, true, Intent::Open(target));
+    app.conversation_summary(1).unwrap().wait().unwrap();
+    assert!(rail.opening.is_some());
+    let restore = app
+        .set_message_star(db.message_star(1, changed).unwrap().version, true)
+        .unwrap();
+    rail.refresh_after_accepted_mutation(&app);
+    assert!(rail.opening.is_none());
+    assert!(!rail.actionable(target));
+    assert_eq!(rail.seek.unwrap().cursor, seek.cursor);
+    restore.wait().unwrap();
+    finished(&mut rail, &app, state);
+    let rows: Vec<_> = rail
+        .entries
+        .iter()
+        .map(|entry| entry.star.message())
+        .collect();
+    assert_eq!(rows, vec![kept, changed]);
+    app.close().unwrap();
+}
