@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "wasabi-upstream-client-contract"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+description = "Isolated offline event subscription contract for the Wasabi rewrite"
+
+[dependencies]
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "e198b99849fd67638107e724153962e1a2174876", default-features = false }
+
+[profile.dev]
+debug = 0
+incremental = false
