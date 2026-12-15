@@ -237,6 +237,22 @@ impl ClosedFixture {
         }
     }
 
+    /// Check the same real, fenced Client before each preflight answer.
+    /// Never turn an unexpected state or queued event into a readiness claim.
+    #[cfg(all(feature = "closed-link-preflight-host", not(test)))]
+    #[allow(dead_code)] // The shared bin module is also compiled by the STOP-only host.
+    pub(super) fn may_report_closed_preflight(&self) -> bool {
+        use wasabi_upstream_client_contract::link_intent::{ClientObservation, observe_client};
+
+        observe_client(&self.client) == ClientObservation::NoSocketOrLoginObserved
+            && self.tap.try_recv() == Err(TryRecvError::Empty)
+            && self.ports.dial.load(Relaxed) == 0
+            && self.ports.http.load(Relaxed) == 0
+            && self.tasks.timers.load(Relaxed) == 0
+            && self.tasks.blocking.load(Relaxed) == 0
+            && self.tasks.queued.lock().unwrap().is_empty()
+    }
+
     /// The parent may only see a positive stop after verified release.
     pub(super) fn stop(self) -> usize {
         let Self {
