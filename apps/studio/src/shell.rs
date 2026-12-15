@@ -472,6 +472,7 @@ impl Studio {
                 durable.prune_queued_text_edit(ctx, &self.model, false);
                 durable.prune_queued_text_cancel(ctx, &self.model, false);
                 durable.prune_local_chat_rename(ctx, &self.model, false);
+                durable.prune_local_reaction(ctx, &self.model, false);
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -507,6 +508,7 @@ impl Studio {
             durable.prune_queued_text_edit(ctx, &self.model, ordinary_visible);
             durable.prune_queued_text_cancel(ctx, &self.model, ordinary_visible);
             durable.prune_local_chat_rename(ctx, &self.model, ordinary_visible);
+            durable.prune_local_reaction(ctx, &self.model, ordinary_visible);
         }
         self.local_notice(ctx, p);
         self.update_durable(ctx, p);
@@ -945,16 +947,33 @@ impl Studio {
                                 &self.model,
                                 !self.starred_sidebar,
                             );
-                        let (sample, intent) = timeline::show_reading(
+                        let ordinary_visible = !self.starred_sidebar;
+                        let (reaction_rows, reactions_allowed) =
+                            durable.prepare_local_reaction_rows(ctx, &self.model, ordinary_visible);
+                        let timeline::TimelineOutput {
+                            reading,
+                            intent,
+                            reaction_rows,
+                        } = timeline::show_reading(
                             &mut viewport,
                             &mut self.model,
                             durable,
                             plan,
-                            capture,
-                            may_change_queue,
+                            timeline::TimelineOptions {
+                                observe: capture,
+                                queued_text_actions: may_change_queue,
+                                reactions_allowed: !live_dialog && reactions_allowed,
+                                reaction_rows,
+                            },
+                        );
+                        durable.project_local_reactions(
+                            ctx,
+                            &self.model,
+                            ordinary_visible,
+                            reaction_rows.as_ref(),
                         );
                         match intent {
-                            None => durable.record_reading(chat, sample),
+                            None => durable.record_reading(chat, reading),
                             Some(timeline::DurableMessageIntent::Star(star)) if !live_dialog => {
                                 if matches!(
                                     star,
@@ -986,6 +1005,16 @@ impl Studio {
                                     ctx,
                                     &self.model,
                                     !self.starred_sidebar,
+                                    id,
+                                );
+                            }
+                            Some(timeline::DurableMessageIntent::LocalReaction(id))
+                                if !live_dialog =>
+                            {
+                                durable.begin_local_reaction(
+                                    ctx,
+                                    &self.model,
+                                    ordinary_visible,
                                     id,
                                 );
                             }
@@ -1087,6 +1116,11 @@ impl Studio {
             durable.finish_local_chat_rename(
                 ctx,
                 &mut self.model,
+                conversation_visible && !self.starred_sidebar,
+            );
+            durable.show_local_reaction(
+                ctx,
+                &self.model,
                 conversation_visible && !self.starred_sidebar,
             );
             if !(durable.image_dialog_open()

@@ -25,6 +25,7 @@ mod groups;
 mod inbox;
 mod local_chat_names;
 mod local_chats;
+mod message_reactions;
 mod message_stars;
 pub use drafts::DraftOutcome;
 mod polls;
@@ -177,6 +178,7 @@ enum Command {
     Inbox(inbox::Request),
     LocalChatNames(local_chat_names::Request),
     LocalChats(local_chats::Request),
+    MessageReactions(message_reactions::Request),
     MessageStars(message_stars::Request),
     Polls(polls::Request),
     QueuedTextCancel(queued_text_cancel::Request),
@@ -237,6 +239,7 @@ impl LocalApplication {
                         Command::Inbox(request) => request.run(&mut store),
                         Command::LocalChatNames(request) => request.run(&mut store),
                         Command::LocalChats(request) => request.run(&mut store),
+                        Command::MessageReactions(request) => request.run(&mut store),
                         Command::MessageStars(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),
                         Command::QueuedTextCancel(request) => request.run(&mut store),

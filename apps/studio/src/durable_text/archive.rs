@@ -175,6 +175,10 @@ impl DurableText {
         self.controls.has_archived()
     }
 
+    pub(super) fn showing_archive_tray(&self) -> bool {
+        self.archive.open
+    }
+
     pub(crate) fn archive_contains(&self, chat: u64, archived: bool) -> bool {
         self.controls.is_archived(chat) == Some(archived)
             && (!archived || self.archive.seen.contains(&chat))
