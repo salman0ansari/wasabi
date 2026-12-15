@@ -34,7 +34,7 @@ impl Area {
             Self::Any => true,
             Self::Sidebar => center.x < SIDEBAR_END,
             Self::Workspace => center.x >= SIDEBAR_END,
-            Self::Editor => center.y > 120.,
+            Self::Editor => center.x >= SIDEBAR_END && center.y > 120.,
         }
     }
 }
@@ -619,8 +619,17 @@ fn exact_workspace_chat_menu_renames_a_duplicate_without_losing_draft_quote_or_r
     );
     assert_eq!(db.page(original.id, None, 8).unwrap(), history);
 
-    // A native drop must not seize the foreground modal or start a PNG.
-    window.frame(vec![], vec![DroppedFile::default()], false);
+    // A valid synthetic PNG drop must not seize the foreground modal.
+    let png_path = root.path().join("blocked-by-rename.png");
+    minimal_png(&png_path);
+    window.frame(
+        vec![],
+        vec![DroppedFile {
+            path: Some(png_path),
+            ..Default::default()
+        }],
+        false,
+    );
     assert!(
         window
             .app
@@ -653,8 +662,8 @@ fn exact_workspace_chat_menu_renames_a_duplicate_without_losing_draft_quote_or_r
     window.key(Key::Escape, Modifiers::NONE);
     window.wait_label(PEER_SAVED, Area::Workspace);
 
-    // Select the exact current name field, not the old header text. The
-    // modal temporarily covers the timeline; the header lies above it.
+    // The same title appears in the sidebar and header. Target only
+    // the workspace area below the header, where the editor is painted.
     window.preferences("Rename local chat…");
     window.wait_label("Save local name", Area::Any);
     window.click(PEER_SAVED, Area::Editor);
