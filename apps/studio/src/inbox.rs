@@ -238,13 +238,19 @@ pub(crate) fn show_durable(
     render(ui, model, Some(durable), interactive);
 }
 
+fn inbox_input_id(ctx: &egui::Context, action: &'static str) -> egui::Id {
+    egui::Id::new(("inbox-profile-input", shell::view_session_id(ctx), action))
+}
+
 pub(crate) fn focus_search(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("focus-inbox-search"), true));
+    let target = inbox_input_id(ctx, "focus");
+    ctx.data_mut(|data| data.insert_temp(target, true));
     ctx.request_repaint();
 }
 
 pub(crate) fn reveal_local_chat(ctx: &egui::Context, chat: u64) {
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new("reveal-local-chat"), chat));
+    let target = inbox_input_id(ctx, "reveal");
+    ctx.data_mut(|data| data.insert_temp(target, chat));
     ctx.request_repaint();
 }
 
@@ -254,12 +260,16 @@ fn render(
     mut durable: Option<&mut DurableText>,
     interactive: bool,
 ) {
-    let state_id = ui.make_persistent_id("inbox");
+    // The visual IDs stay stable; only the app-owned state containing the
+    // other tray's query and the pending input flags follow the Studio owner.
+    let layout_id = ui.make_persistent_id("inbox");
+    let state_id = layout_id.with(shell::view_session_id(ui.ctx()));
     let mut state = ui
         .data_mut(|d| d.get_temp::<Inbox>(state_id))
         .unwrap_or_default();
-    let search = state_id.with("query");
-    let reveal = ui.data_mut(|data| data.remove_temp::<u64>(egui::Id::new("reveal-local-chat")));
+    let search = layout_id.with("query");
+    let reveal_id = inbox_input_id(ui.ctx(), "reveal");
+    let reveal = ui.data_mut(|data| data.remove_temp::<u64>(reveal_id));
     let mut favourites_toggle = false;
     if reveal.is_some() {
         state.filter = Filter::All;
@@ -278,8 +288,9 @@ fn render(
         }
         model.query.clear();
     }
+    let focus_id = inbox_input_id(ui.ctx(), "focus");
     let focus_requested = ui
-        .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("focus-inbox-search")))
+        .data_mut(|data| data.remove_temp::<bool>(focus_id))
         .unwrap_or_default();
     let focused_shortcut = interactive
         && (focus_requested || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)));
@@ -599,7 +610,7 @@ fn render(
                             shell::palette(model.dark).accent,
                         );
                     } else if let Some(target) = target {
-                        let id = state_id.with(target);
+                        let id = layout_id.with(target);
                         let response = ui
                             .interact(rect.shrink2(vec2(8.0, 1.0)), id, Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
