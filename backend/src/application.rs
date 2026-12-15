@@ -14,6 +14,9 @@ use crate::{
     SearchText, SendText, Store,
 };
 
+mod inbox;
+pub use inbox::PreferenceResult;
+
 const CAPACITY: usize = 16;
 
 #[derive(Debug)]
@@ -121,6 +124,7 @@ impl Search {
 }
 
 enum Command {
+    Inbox(inbox::Request),
     Track(ConversationId, String, Reply<()>),
     Stage(Text, Reply<MessageId>),
     Page(
@@ -160,6 +164,7 @@ impl LocalApplication {
                 }
                 while let Ok(command) = inbox.recv() {
                     match command {
+                        Command::Inbox(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
                             let _ = reply.send(store.put_conversation(chat, &label));
                         }
