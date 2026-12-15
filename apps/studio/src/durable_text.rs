@@ -4,8 +4,10 @@
 mod archive;
 mod chat_controls;
 mod draft_editor;
+mod gallery;
 mod groups;
 pub(crate) mod media;
+mod media_viewer;
 mod new_chat;
 pub(crate) mod reading_position;
 mod search;
@@ -385,10 +387,16 @@ impl DurableText {
     pub(crate) fn chat_preferences_menu(
         &mut self,
         ui: &mut eframe::egui::Ui,
-        chat: u64,
+        chat: &Chat,
         anchor: &eframe::egui::Response,
     ) {
-        self.controls.menu(&self.app, ui, chat, anchor, self.broken);
+        let allow_gallery = self.can_open_media_dialog(ui.ctx());
+        if self
+            .controls
+            .menu(&self.app, ui, chat.id, anchor, self.broken, allow_gallery)
+        {
+            self.open_gallery(ui.ctx(), chat.id, &chat.name);
+        }
     }
     pub(crate) fn uncertain_key(&self, chat: u64) -> Option<&str> {
         self.drafts
@@ -415,6 +423,7 @@ impl DurableText {
     /// successful consume is projected by refreshing authoritative history.
     pub(crate) fn poll(&mut self, model: &mut Model, flush_drafts: bool) -> (Vec<u64>, bool) {
         self.activity_zone.refresh(Instant::now());
+        self.retain_media_chat(model.active);
         let progress =
             self.drafts
                 .poll(&self.app, model, Instant::now(), flush_drafts, self.broken);

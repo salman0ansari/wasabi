@@ -43,6 +43,8 @@ struct Window {
     size: Vec2,
     time: f64,
     textures: std::collections::HashSet<TextureId>,
+    image_sizes: std::collections::HashMap<TextureId, [usize; 2]>,
+    expanded_uploads: usize,
 }
 
 impl Window {
@@ -53,6 +55,8 @@ impl Window {
             size: vec2(size[0], size[1]),
             time: 0.,
             textures: Default::default(),
+            image_sizes: Default::default(),
+            expanded_uploads: 0,
         };
         window.app.model.dark = dark;
         window.app.set_theme(if dark {
@@ -100,6 +104,19 @@ impl Window {
         }
         let output = self.ctx.run(input, |ctx| self.app.show(ctx));
         for (id, delta) in &output.textures_delta.set {
+            if let egui::ImageData::Color(raster) = &delta.image {
+                if [[160, 90], [320, 160], [1280, 640]].contains(&raster.size) {
+                    self.image_sizes.insert(*id, raster.size);
+                }
+                if raster.size == [1280, 640] {
+                    assert_eq!(raster.pixels[0].to_array(), [204, 92, 48, 255]);
+                    assert_eq!(
+                        raster.pixels[1279 + 639 * 1280].to_array(),
+                        [26, 86, 66, 255]
+                    );
+                    self.expanded_uploads += 1;
+                }
+            }
             if delta.image.size() == [160, 90] {
                 assert!(matches!(&delta.image, egui::ImageData::Color(image)
                     if image.pixels[0].to_array() == [213, 230, 190, 255]
@@ -109,6 +126,7 @@ impl Window {
         }
         for id in &output.textures_delta.free {
             self.textures.remove(id);
+            self.image_sizes.remove(id);
         }
         output
     }
@@ -561,4 +579,410 @@ fn close_never_silently_discards_a_pending_png_caption_or_a_saved_text_draft() {
     let db = Store::open(&profile).unwrap();
     assert!(db.page(active, None, 1).unwrap().is_empty());
     assert_eq!(db.draft(active).unwrap().text, "Keep the text draft");
+}
+
+fn gallery_fixture(profile: &Path) -> (u64, u64, Store) {
+    let (session, model) = DurableText::open(profile).unwrap();
+    let one = model.active;
+    let two = model.chats[1].id;
+    session.close().unwrap();
+    (one, two, Store::open(profile).unwrap())
+}
+
+fn gallery_image(store: &mut Store, chat: u64, request: &str) -> i64 {
+    let bytes = png();
+    let image = store
+        .stage_image(bytes.as_slice(), MAX_ATTACHMENT_BYTES)
+        .unwrap();
+    store
+        .enqueue_image(wasabi_backend::image_message::SendImage {
+            conversation: chat as i64,
+            request_key: request,
+            caption: "Private gallery test caption",
+            reply_to: None,
+            now_ms: 10,
+            image: image.id,
+        })
+        .unwrap()
+}
+
+fn gallery_wait_texture(window: &mut Window) {
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        window.frame(vec![], vec![]);
+        if window.textures.len() == 1 {
+            return;
+        }
+        assert!(Instant::now() < until, "verified texture did not appear");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn gallery_menu(window: &mut Window) {
+    let inset = if window.size.x >= 740. { 40. } else { 28. };
+    window.click(egui::pos2(window.size.x - inset, 34.));
+    window.click_label(gallery::ACTION);
+}
+
+#[test]
+fn saved_pngs_menu_opens_scoped_list_and_keyboard_preview_returns_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    for (size, dark) in [
+        ([1280., 800.], false),
+        ([1440., 900.], true),
+        ([1920., 1080.], true),
+    ] {
+        let profile = dir.path().join(format!("{}-{dark}", size[0]));
+        let (one, two, mut store) = gallery_fixture(&profile);
+        let oldest = gallery_image(&mut store, one, "earlier-png");
+        let newest = gallery_image(&mut store, one, "later-png");
+        let foreign = gallery_image(&mut store, two, "other-png");
+        let draft = store.draft(one as i64).unwrap();
+        let saved = store
+            .save_draft(draft.version, "Private draft kept intact", Some(newest))
+            .unwrap();
+        drop(store);
+
+        let mut window = Window::new(&profile, size, dark);
+        window.wait("Private draft kept intact");
+        assert!(!window.has(gallery::ACTION));
+        gallery_menu(&mut window);
+        window.wait(&format!("Open PNG #{newest}"));
+        window.wait(&format!("Open PNG #{oldest}"));
+        assert!(window.textures.is_empty(), "listing does not decode files");
+        assert!(!window.has(&format!("Open PNG #{foreign}")));
+        assert_eq!(window.app.model.active, one);
+        let first_focus = window.ctx.memory(|memory| memory.focused()).unwrap();
+        window.key(Key::Tab, Modifiers::NONE);
+        let chosen_focus = window.ctx.memory(|memory| memory.focused()).unwrap();
+        assert_ne!(chosen_focus, first_focus);
+        window.key(Key::Enter, Modifiers::NONE);
+        window.wait("Saved PNG preview");
+        window.wait(&format!("Message #{oldest}"));
+        window.wait("Back to saved PNGs");
+        gallery_wait_texture(&mut window);
+        window.key(Key::Escape, Modifiers::NONE);
+        window.wait(&format!("Open PNG #{oldest}"));
+        assert_eq!(
+            window.ctx.memory(|memory| memory.focused()),
+            Some(chosen_focus)
+        );
+        assert!(window.textures.is_empty());
+        window.key(Key::Tab, Modifiers::CTRL);
+        window.key(Key::K, Modifiers::COMMAND);
+        window.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(!crate::command_palette::is_open(&window.ctx));
+        assert_eq!(window.app.model.active, one);
+        window.click_label("Close saved PNGs");
+        assert!(!window.has(&format!("Open PNG #{oldest}")));
+        window.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(crate::command_palette::is_open(&window.ctx));
+        window.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(
+            window.app.model.selected().draft,
+            "Private draft kept intact"
+        );
+        drop(window);
+
+        let db = Store::open(&profile).unwrap();
+        assert_eq!(db.draft(one as i64).unwrap(), saved);
+        assert_eq!(db.page(one as i64, None, 32).unwrap().len(), 2);
+        assert_eq!(db.page(two as i64, None, 32).unwrap().len(), 1);
+        drop(db);
+        let mut reopened = Window::new(&profile, size, dark);
+        gallery_menu(&mut reopened);
+        let visible = reopened.wait(&format!("Open PNG #{newest}"));
+        reopened.click(visible);
+        reopened.wait("Back to saved PNGs");
+        gallery_wait_texture(&mut reopened);
+    }
+}
+
+#[test]
+fn gallery_sparse_navigation_and_chat_scope_survive_without_invented_tiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("sparse");
+    let (one, two, mut store) = gallery_fixture(&profile);
+    let target = gallery_image(&mut store, one, "target");
+    for i in 0..129 {
+        store
+            .enqueue_text(wasabi_backend::SendText {
+                conversation: one as i64,
+                request_key: &format!("gap-{i}"),
+                text: "Synthetic message with no image",
+                reply_to: None,
+                now_ms: 11,
+            })
+            .unwrap();
+    }
+    drop(store);
+    let mut window = Window::new(&profile, [390., 650.], false);
+    let first_name = window.app.model.selected().name.clone();
+    window.click_label(&first_name);
+    window.wait("Write a message");
+    gallery_menu(&mut window);
+    window.wait("No saved PNGs in this part of the chat.");
+    assert!(window.textures.is_empty());
+    window.click_label("Load older");
+    window.wait(&format!("Open PNG #{target}"));
+    window.wait("End of saved PNGs.");
+    assert!(!window.has("Load older"));
+    window.click_label("Back to newest");
+    window.wait("No saved PNGs in this part of the chat.");
+    window.app.model.select(two);
+    assert!(!window.has(gallery::ACTION));
+    gallery_menu(&mut window);
+    window.wait("No saved PNGs in this chat.");
+    assert!(!window.has("Load older"));
+    assert!(window.textures.is_empty());
+}
+
+#[test]
+fn gallery_reports_read_error_and_cached_bytes_failure_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("broken");
+    let (one, _, mut store) = gallery_fixture(&profile);
+    let target = gallery_image(&mut store, one, "target");
+    let reference = store.image_reference(one as i64, target).unwrap().unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(profile.join("wasabi-backend.sqlite3")).unwrap();
+    conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    let repair = |digest: &str| {
+        conn.execute("DELETE FROM message_images WHERE message_id=?1", [target])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO message_images (message_id,digest,kind,byte_size) VALUES (?1,?2,'image/png',?3)",
+            rusqlite::params![target, digest, reference.byte_size as i64],
+        ).unwrap();
+    };
+    let mut window = Window::new(&profile, [1280., 800.], false);
+    repair(&"z".repeat(64));
+    gallery_menu(&mut window);
+    window.wait("Couldn't read saved PNGs.");
+    assert!(!window.has("No saved PNGs in this chat."));
+    assert!(window.textures.is_empty());
+    repair(&reference.id.to_string());
+    window.click_label("Retry");
+    window.wait(&format!("Open PNG #{target}"));
+    fs::remove_file(profile.join(CACHE).join(reference.id.to_string())).unwrap();
+    window.click_label(&format!("Open PNG #{target}"));
+    window.wait(UNAVAILABLE);
+    assert!(window.textures.is_empty());
+    window.click_label("Back to saved PNGs");
+    window.wait(&format!("Open PNG #{target}"));
+}
+
+fn large_fixture() -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut writer = png::Encoder::new(&mut output, 1600, 800);
+    writer.set_color(png::ColorType::Rgba);
+    let mut writer = writer.write_header().unwrap();
+    let colors = [
+        [204, 92, 48, 255],
+        [214, 188, 59, 255],
+        [32, 104, 160, 255],
+        [26, 86, 66, 255],
+    ];
+    let mut pixels = Vec::new();
+    for y in 0..800 {
+        for x in 0..1600 {
+            pixels.extend_from_slice(&colors[usize::from(y >= 400) * 2 + usize::from(x >= 800)]);
+        }
+    }
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    output
+}
+
+fn put_large(store: &mut Store, chat: u64, fixture: &[u8]) -> (i64, String) {
+    let reference = store.stage_image(fixture, MAX_ATTACHMENT_BYTES).unwrap();
+    let message = store
+        .enqueue_image(wasabi_backend::image_message::SendImage {
+            conversation: chat as i64,
+            request_key: "large-verified-fixture",
+            caption: "Synthetic image for expanded preview",
+            reply_to: None,
+            now_ms: 20,
+            image: reference.id,
+        })
+        .unwrap();
+    (message, reference.id.to_string())
+}
+
+const OPEN_EXPANDED: &str = "Open expanded preview";
+
+fn choose_expansion_without_polling_result(window: &mut Window) {
+    window.wait(OPEN_EXPANDED);
+    window.frame(
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        vec![],
+    );
+}
+
+fn paint_bounds(window: &mut Window, size: [usize; 2]) -> Rect {
+    let output = window.frame(vec![], vec![]);
+    let id = window
+        .image_sizes
+        .iter()
+        .find_map(|(id, dims)| (*dims == size).then_some(*id))
+        .unwrap();
+    window
+        .ctx
+        .tessellate(output.shapes, output.pixels_per_point)
+        .into_iter()
+        .filter_map(|item| {
+            let egui::epaint::Primitive::Mesh(mesh) = item.primitive else {
+                return None;
+            };
+            (mesh.texture_id == id).then(|| {
+                mesh.vertices
+                    .iter()
+                    .fold(Rect::NOTHING, |mut rect, vertex| {
+                        rect.extend_with(vertex.pos);
+                        rect
+                    })
+            })
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap()
+}
+
+#[test]
+fn explicit_expanded_png_uses_real_pixels_and_fits_all_desktop_sizes_and_themes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = large_fixture();
+    for (size, dark) in [
+        ([1280., 800.], false),
+        ([1280., 800.], true),
+        ([1440., 900.], false),
+        ([1440., 900.], true),
+        ([1920., 1080.], false),
+        ([1920., 1080.], true),
+    ] {
+        eprintln!(
+            "Testing expanded viewer at {}×{}, dark={dark}",
+            size[0], size[1]
+        );
+        let profile = dir.path().join(format!("expanded-{}-{dark}", size[0]));
+        let (chat, other, mut db) = gallery_fixture(&profile);
+        let (message, _) = put_large(&mut db, chat, &fixture);
+        drop(db);
+        let mut window = Window::new(&profile, size, dark);
+
+        assert!(!window.has(OPEN_EXPANDED));
+        gallery_menu(&mut window);
+        window.wait(&format!("Open PNG #{message}"));
+        assert_eq!(window.expanded_uploads, 0);
+        assert!(window.image_sizes.is_empty(), "gallery reads only metadata");
+        // The gallery focuses its first stable row. Use the real focused
+        // action, independent of transient first-pass modal positioning.
+        window.key(Key::Enter, Modifiers::NONE);
+        window.wait(OPEN_EXPANDED);
+        assert_eq!(window.expanded_uploads, 0);
+        assert!(window.image_sizes.values().any(|size| *size == [320, 160]));
+        let small_focus = window.ctx.memory(|memory| memory.focused()).unwrap();
+        window.key(Key::Enter, Modifiers::NONE);
+        window.wait("1280 × 640 px");
+        assert_eq!(window.expanded_uploads, 1);
+        // Epaint adds a half-point anti-alias fringe at the edges.
+        let drawn = paint_bounds(&mut window, [1280, 640]).shrink(0.5);
+        assert!(drawn.left() >= 0. && drawn.top() >= 0.);
+        assert!(drawn.right() <= size[0] && drawn.bottom() <= size[1]);
+        assert!(
+            (drawn.width() / drawn.height() - 2.).abs() < 0.001,
+            "{drawn:?}"
+        );
+        assert!(drawn.width() > 320. && drawn.width() <= 1280.);
+        assert!(drawn.height() <= 640.);
+        window.key(Key::Tab, Modifiers::CTRL);
+        assert_eq!(window.app.model.active, chat);
+        window.key(Key::Escape, Modifiers::NONE);
+        window.wait(OPEN_EXPANDED);
+        assert_eq!(
+            window.ctx.memory(|memory| memory.focused()),
+            Some(small_focus)
+        );
+        assert!(!window.image_sizes.values().any(|size| *size == [1280, 640]));
+        window.key(Key::Escape, Modifiers::NONE);
+        window.wait(&format!("Open PNG #{message}"));
+        assert!(
+            window.image_sizes.is_empty(),
+            "returning to a list releases preview pixels"
+        );
+        drop(window);
+        let db = Store::open(&profile).unwrap();
+        assert_eq!(db.page(chat as i64, None, 32).unwrap().len(), 1);
+        assert!(db.page(other as i64, None, 32).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn canceled_and_superseded_expanded_reads_never_upload_or_show_a_late_raster() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("cancel-expansion");
+    let (chat, other, mut db) = gallery_fixture(&profile);
+    put_large(&mut db, chat, &large_fixture());
+    drop(db);
+    let mut window = Window::new(&profile, [1440., 900.], true);
+
+    window.click_label("View PNG preview");
+    choose_expansion_without_polling_result(&mut window);
+    window.key(Key::Escape, Modifiers::NONE);
+    window.wait(OPEN_EXPANDED);
+    assert_eq!(window.expanded_uploads, 0);
+    assert!(!window.has("Expanded PNG preview"));
+    window.click_label("Close");
+    drop(window);
+
+    let mut window = Window::new(&profile, [1440., 900.], true);
+    window.click_label("View PNG preview");
+    choose_expansion_without_polling_result(&mut window);
+    window.app.model.select(other);
+    for _ in 0..8 {
+        window.frame(vec![], vec![]);
+        thread::sleep(Duration::from_millis(8));
+    }
+    assert_eq!(window.app.model.active, other);
+    assert_eq!(window.expanded_uploads, 0);
+    assert!(!window.has("Expanded PNG preview"));
+    assert!(!window.has(OPEN_EXPANDED));
+    assert!(window.image_sizes.is_empty());
+}
+
+#[test]
+fn expanded_failure_keeps_the_verified_thumbnail_and_reports_what_happened() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("corrupt-expansion");
+    let (chat, _, mut db) = gallery_fixture(&profile);
+    let fixture = large_fixture();
+    let (_, digest) = put_large(&mut db, chat, &fixture);
+    drop(db);
+    let mut window = Window::new(&profile, [1280., 800.], false);
+    window.click_label("View PNG preview");
+    window.wait(OPEN_EXPANDED);
+    let thumbnail = window
+        .image_sizes
+        .iter()
+        .find_map(|(id, size)| (*size == [320, 160]).then_some(*id))
+        .unwrap();
+    let object = profile.join(CACHE).join(digest);
+    let mut tampered = fixture;
+    tampered[43] ^= 1;
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&object, tampered).unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o400)).unwrap();
+
+    window.click_label(OPEN_EXPANDED);
+    window.wait("Showing the previously verified preview.");
+    assert_eq!(window.image_sizes.get(&thumbnail), Some(&[320, 160]));
+    assert_eq!(window.expanded_uploads, 0);
+    assert!(!window.has("Expanded PNG preview"));
+    assert!(window.has(OPEN_EXPANDED));
 }

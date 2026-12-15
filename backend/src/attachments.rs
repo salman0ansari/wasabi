@@ -271,7 +271,30 @@ impl AttachmentCache {
         Ok(bytes)
     }
 
+    /// For callers that own a fixed memory budget. The slice is scratch until
+    /// success: bytes written before a digest failure must not be published.
+    pub(crate) fn read_into_exact(
+        &self,
+        id: AttachmentId,
+        kind: Kind,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let expected = out.len() as u64;
+        self.verify_expected(id, kind, Some(expected), out)?;
+        Ok(())
+    }
+
     fn verify(&self, id: AttachmentId, kind: Kind, out: impl Write) -> Result<Attachment> {
+        self.verify_expected(id, kind, None, out)
+    }
+
+    fn verify_expected(
+        &self,
+        id: AttachmentId,
+        kind: Kind,
+        expected: Option<u64>,
+        out: impl Write,
+    ) -> Result<Attachment> {
         let file = openat(
             &self.dir,
             id.to_string(),
@@ -293,7 +316,7 @@ impl AttachmentCache {
             return Err(Error::UnsafeEntry);
         }
         let size = u64::try_from(stat.st_size).map_err(|_| Error::Corrupt)?;
-        if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) {
+        if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) || expected.is_some_and(|n| n != size) {
             return Err(Error::Corrupt);
         }
         let scanned = stream(File::from(file), size, out).map_err(|error| match error {

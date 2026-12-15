@@ -23,7 +23,7 @@ use wasabi_backend::{
     image_preview::ImagePreview,
 };
 
-use super::{DurableText, now_millis};
+use super::{DurableText, gallery, media_viewer::Viewer, now_millis};
 use crate::shell::Palette;
 
 pub(super) const CACHE: &str = "attachments-v1";
@@ -31,7 +31,7 @@ const MODAL: &str = "durable-local-png";
 const DROP_HINT: &str = "Drop a PNG into an open chat · 16 MiB max";
 const INVALID: &str =
     "Couldn't use that PNG. Choose a regular, still PNG within the preview limits.";
-const UNAVAILABLE: &str = "The local PNG preview is unavailable.";
+pub(super) const UNAVAILABLE: &str = "The local PNG preview is unavailable.";
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -132,8 +132,7 @@ enum Panel {
     Preparing(u64, ImageTicket<PreparedImage>),
     Ready(Ready),
     Saving(Ready, Ticket<MessageId>),
-    Reading(ImageTicket<Option<ImagePreview>>),
-    Viewing(TextureHandle),
+    Viewer(Viewer),
     Error(&'static str),
 }
 
@@ -141,10 +140,12 @@ enum Panel {
 pub(super) struct Media {
     opening: Option<Opening>,
     panel: Option<Panel>,
+    gallery: Option<gallery::Gallery>,
+    active_chat: Option<u64>,
     sequence: u64,
 }
 
-fn texture(ctx: &Context, preview: &ImagePreview) -> TextureHandle {
+pub(super) fn texture(ctx: &Context, preview: &ImagePreview) -> TextureHandle {
     let (w, h) = preview.dimensions();
     ctx.load_texture(
         "verified-local-png",
@@ -177,7 +178,7 @@ enum Outcome {
 
 impl Media {
     fn open_drop(&mut self, chat: u64, path: PathBuf) {
-        if self.opening.is_some() || self.panel.is_some() {
+        if self.opening.is_some() || self.panel.is_some() || self.gallery.is_some() {
             return;
         }
         let (sender, received) = sync_channel(1);
@@ -207,7 +208,7 @@ impl Media {
             return;
         }
         let mut dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        if self.panel.is_some() || self.opening.is_some() {
+        if self.panel.is_some() || self.opening.is_some() || self.gallery.is_some() {
             return;
         }
         if dropped.len() == 1
@@ -220,14 +221,11 @@ impl Media {
         ctx.request_repaint();
     }
 
-    fn request_view(&mut self, app: &LocalApplication, chat: u64, id: u64) {
-        if self.panel.is_some() || self.opening.is_some() {
+    fn request_view(&mut self, ctx: &Context, app: &LocalApplication, chat: u64, id: u64) {
+        if self.panel.is_some() || self.opening.is_some() || self.active_chat != Some(chat) {
             return;
         }
-        self.panel = Some(match app.thumbnail_image(chat as i64, id as i64) {
-            Ok(ticket) => Panel::Reading(ticket),
-            Err(_) => Panel::Error(UNAVAILABLE),
-        });
+        self.panel = Some(Panel::Viewer(Viewer::open(ctx, app, chat, id)));
     }
 
     fn poll(&mut self, ctx: &Context, app: &LocalApplication) -> Outcome {
@@ -278,11 +276,6 @@ impl Media {
                 }
                 Some(Err(_)) => Panel::Error(INVALID),
             },
-            Panel::Reading(mut ticket) => match ticket.poll() {
-                None => Panel::Reading(ticket),
-                Some(Ok(Some(preview))) => Panel::Viewing(texture(ctx, &preview)),
-                _ => Panel::Error(UNAVAILABLE),
-            },
             Panel::Saving(mut draft, ticket) => match ticket.poll() {
                 None => Panel::Saving(draft, ticket),
                 Some(Ok(id)) => {
@@ -307,7 +300,7 @@ impl Media {
         });
         if matches!(
             self.panel,
-            Some(Panel::Preparing(..) | Panel::Reading(..) | Panel::Saving(..) | Panel::Opening)
+            Some(Panel::Preparing(..) | Panel::Saving(..) | Panel::Opening)
         ) || self.opening.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(24));
@@ -356,6 +349,34 @@ impl Media {
         }
     }
 
+    fn render_gallery(
+        &mut self,
+        ctx: &Context,
+        app: &LocalApplication,
+        p: Palette,
+        available: bool,
+    ) {
+        let Some(gallery) = &mut self.gallery else {
+            return;
+        };
+        let chat = gallery.chat();
+        match gallery.show(ctx, app, p) {
+            gallery::Intent::None => {}
+            gallery::Intent::Close => {
+                self.gallery = None;
+                ctx.request_repaint();
+            }
+            gallery::Intent::Open(id) => {
+                if available {
+                    self.request_view(ctx, app, chat, id as u64);
+                } else {
+                    self.panel = Some(Panel::Error(UNAVAILABLE));
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn render(
         &mut self,
         ctx: &Context,
@@ -363,18 +384,29 @@ impl Media {
         p: Palette,
         scope: u128,
         broken: bool,
+        available: bool,
     ) {
         let Some(mut panel) = self.panel.take() else {
+            self.render_gallery(ctx, app, p, available);
             return;
         };
+        let from_gallery = self.gallery.is_some();
+        if let Panel::Viewer(mut view) = panel {
+            if view.show(ctx, app, p, from_gallery) {
+                self.panel = Some(Panel::Viewer(view));
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
         let mut cancel = false;
         let mut queue = false;
         let can_cancel = !matches!(panel, Panel::Saving(..));
         if can_cancel {
             cancel = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
         }
-        let title = if matches!(panel, Panel::Reading(..) | Panel::Viewing(..)) {
-            "Queued PNG"
+        let title = if from_gallery {
+            "Saved PNG preview"
         } else {
             "PNG attachment"
         };
@@ -395,6 +427,17 @@ impl Media {
                         .color(p.muted)
                         .size(12.),
                 );
+                if let Some(message) = self
+                    .gallery
+                    .as_ref()
+                    .and_then(gallery::Gallery::selected_message)
+                {
+                    ui.label(
+                        RichText::new(format!("Message #{message}"))
+                            .color(p.muted)
+                            .size(12.),
+                    );
+                }
                 match &mut panel {
                     Panel::Opening => {
                         ui.label("Opening the dropped PNG…");
@@ -402,10 +445,7 @@ impl Media {
                     Panel::Preparing(..) => {
                         ui.label("Checking the PNG and preparing its preview…");
                     }
-                    Panel::Reading(..) => {
-                        ui.label("Checking the saved PNG…");
-                    }
-                    Panel::Viewing(render) => show_image(ui, render, 240., width),
+                    Panel::Viewer(_) => unreachable!("viewer handled separately"),
                     Panel::Error(reason) => {
                         ui.label(*reason);
                     }
@@ -455,13 +495,13 @@ impl Media {
                     if can_cancel {
                         cancel |= ui
                             .add(
-                                egui::Button::new(
-                                    if matches!(panel, Panel::Viewing(_) | Panel::Error(_)) {
-                                        "Close"
-                                    } else {
-                                        "Cancel"
-                                    },
-                                )
+                                egui::Button::new(if from_gallery {
+                                    "Back to saved PNGs"
+                                } else if matches!(panel, Panel::Error(_)) {
+                                    "Close"
+                                } else {
+                                    "Cancel"
+                                })
                                 .min_size(vec2(70., 34.)),
                             )
                             .clicked();
@@ -487,7 +527,41 @@ impl Media {
 
 impl DurableText {
     pub(crate) fn image_dialog_open(&self) -> bool {
-        self.media.panel.is_some()
+        self.media.panel.is_some() || self.media.gallery.is_some()
+    }
+
+    pub(super) fn can_open_media_dialog(&self, ctx: &Context) -> bool {
+        !self.image_dialog_open()
+            && !self.group_dialog_open()
+            && !self.new_chat_dialog_open()
+            && !crate::timeline::dialog_open(ctx)
+            && !crate::command_palette::is_open(ctx)
+    }
+
+    pub(super) fn open_gallery(&mut self, ctx: &Context, chat: u64, name: &str) {
+        if self.can_open_media_dialog(ctx)
+            && self.media.opening.is_none()
+            && self.chats.contains_key(&chat)
+        {
+            self.media.gallery = Some(gallery::Gallery::open(&self.app, chat, name));
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn retain_media_chat(&mut self, chat: u64) {
+        self.media.active_chat = Some(chat);
+        if self
+            .media
+            .gallery
+            .as_ref()
+            .is_some_and(|gallery| gallery.chat() != chat)
+        {
+            self.media.gallery = None;
+            self.media.panel = None;
+        }
+        if matches!(&self.media.panel, Some(Panel::Viewer(view)) if view.chat() != chat) {
+            self.media.panel = None;
+        }
     }
 
     pub(crate) fn drop_hint(&self) -> &'static str {
@@ -529,6 +603,9 @@ impl DurableText {
     }
 
     pub(crate) fn update_media(&mut self, ctx: &Context) {
+        if let Some(gallery) = &mut self.media.gallery {
+            gallery.poll(ctx);
+        }
         match self.media.poll(ctx, &self.app) {
             Outcome::None => {}
             Outcome::Queued { chat, id } => {
@@ -551,15 +628,23 @@ impl DurableText {
     pub(crate) fn media_dialog(&mut self, ctx: &Context, p: Palette) {
         if let Some((chat, id)) =
             ctx.data_mut(|data| data.remove_temp::<(u64, u64)>(Id::new("durable-view-png")))
+            && self.can_open_media_dialog(ctx)
+            && self.media.active_chat == Some(chat)
         {
             if self.media_available {
-                self.media.request_view(&self.app, chat, id);
+                self.media.request_view(ctx, &self.app, chat, id);
             } else {
                 self.media.panel = Some(Panel::Error(UNAVAILABLE));
             }
         }
-        self.media
-            .render(ctx, &self.app, p, self.media_request_scope, self.broken);
+        self.media.render(
+            ctx,
+            &self.app,
+            p,
+            self.media_request_scope,
+            self.broken,
+            self.media_available,
+        );
     }
 }
 

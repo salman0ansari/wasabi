@@ -31,6 +31,11 @@ pub(super) struct ChatControls {
     archive_epoch: u64,
 }
 
+enum MenuAction {
+    Preference(Change),
+    Gallery,
+}
+
 impl ChatControls {
     pub(super) fn initialize(
         &mut self,
@@ -182,9 +187,10 @@ impl ChatControls {
         chat: u64,
         anchor: &Response,
         disabled: bool,
-    ) {
+        allow_gallery: bool,
+    ) -> bool {
         let Some(state) = self.states.get_mut(&chat) else {
-            return;
+            return false;
         };
         let popup = anchor.id.with(chat);
         if anchor.clicked() {
@@ -234,23 +240,40 @@ impl ChatControls {
                     .add_enabled(can_write, egui::Button::new(archive))
                     .clicked();
                 ui.separator();
+                let gallery = ui
+                    .add_enabled(
+                        allow_gallery,
+                        egui::Button::new(super::gallery::ACTION).min_size(egui::vec2(112., 28.)),
+                    )
+                    .clicked();
+                ui.separator();
                 ui.weak("Local preference only");
                 ui.small("Doesn't change device notifications.");
                 if archive_clicked {
-                    Some(Change::Archive(!prefs.archived))
+                    Some(MenuAction::Preference(Change::Archive(!prefs.archived)))
                 } else if pin_clicked {
-                    Some(Change::Pin(!prefs.pinned))
+                    Some(MenuAction::Preference(Change::Pin(!prefs.pinned)))
                 } else if mute_clicked {
-                    Some(Change::Mute(!prefs.muted))
+                    Some(MenuAction::Preference(Change::Mute(!prefs.muted)))
+                } else if gallery {
+                    Some(MenuAction::Gallery)
                 } else {
                     None
                 }
             },
         )
         .flatten();
-        if let Some(change) = next {
-            self.submit(app, chat, change);
-            ui.ctx().request_repaint();
+        match next {
+            Some(MenuAction::Preference(change)) => {
+                self.submit(app, chat, change);
+                ui.ctx().request_repaint();
+                false
+            }
+            Some(MenuAction::Gallery) => {
+                ui.memory_mut(|memory| memory.close_popup());
+                true
+            }
+            None => false,
         }
     }
 
