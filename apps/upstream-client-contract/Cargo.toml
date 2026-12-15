@@ -13,6 +13,14 @@ description = "Isolated offline event subscription contract for the Wasabi rewri
 [dependencies]
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "e198b99849fd67638107e724153962e1a2174876", default-features = false }
 
+[features]
+closed-fixture-host = []
+
+[[bin]]
+name = "wasabi-closed-fixture-host"
+path = "src/bin/wasabi-closed-fixture-host.rs"
+required-features = ["closed-fixture-host"]
+
 [profile.dev]
 debug = 0
 incremental = false
