@@ -15,7 +15,9 @@ use crate::{
 };
 
 mod inbox;
+mod polls;
 pub use inbox::PreferenceResult;
+pub use polls::{FixturePollApplicationError, FixturePollTicket};
 
 const CAPACITY: usize = 16;
 
@@ -125,6 +127,7 @@ impl Search {
 
 enum Command {
     Inbox(inbox::Request),
+    Polls(polls::Request),
     Track(ConversationId, String, Reply<()>),
     Stage(Text, Reply<MessageId>),
     Page(
@@ -165,6 +168,7 @@ impl LocalApplication {
                 while let Ok(command) = inbox.recv() {
                     match command {
                         Command::Inbox(request) => request.run(&mut store),
+                        Command::Polls(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
                             let _ = reply.send(store.put_conversation(chat, &label));
                         }
