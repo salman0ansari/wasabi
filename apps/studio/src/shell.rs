@@ -308,7 +308,7 @@ impl Studio {
                         }
                     }
                 });
-                if !durable.scoped_editor_open() {
+                if !durable.scoped_editor_open() && !durable.group_info_open() {
                     durable.draft_controls(ui, &mut self.model);
                 }
                 let reading_notice = chat.and_then(|id| durable.reading_notice(id));
@@ -475,6 +475,7 @@ impl Studio {
                 durable.prune_local_reaction(ctx, &self.model, false);
                 durable.prune_workspace_pin_set(ctx, &self.model, false);
                 durable.drop_workspace_pin_view();
+                durable.revoke_group_info(ctx);
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -497,6 +498,7 @@ impl Studio {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
                     .show(ctx, |_| {});
+                durable.revoke_group_info(ctx);
                 durable.paint_workspace_pin_cover(ctx, visit);
                 return;
             }
@@ -1087,6 +1089,7 @@ impl Studio {
                         let locked = media_dialog
                             || group_dialog
                             || new_dialog
+                            || durable.group_dialog_open()
                             || durable.image_dialog_open()
                             || durable.message_stars_open()
                             || durable.forward_dialog_open()

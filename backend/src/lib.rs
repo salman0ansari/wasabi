@@ -31,6 +31,7 @@ use queued_text_edit::project_message_sql;
 mod conversation_identity;
 pub mod desktop_preferences;
 pub mod forward_text;
+pub mod group_info;
 pub mod group_polls;
 pub mod groups;
 mod inbound;
@@ -54,7 +55,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 21;
+const SCHEMA: i64 = 22;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -830,6 +831,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 20 {
         tx.execute_batch(workspace_message_pins::MIGRATION)?;
         tx.pragma_update(None, "user_version", 21)?;
+        current = 21;
+    }
+    if current == 21 {
+        tx.execute_batch(group_info::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 22)?;
     }
     tx.commit()?;
     Ok(())

@@ -129,6 +129,12 @@ impl Polls {
         true
     }
 
+    pub(super) fn refresh_display_title(&mut self, group: i64, title: &str) {
+        if self.group == Some(group) && self.label != title {
+            self.label = title.to_owned();
+        }
+    }
+
     pub(super) fn layout_token(&self) -> (&'static str, i64) {
         match self.screen {
             Screen::List => ("poll-list", self.group.unwrap_or(0)),
