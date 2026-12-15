@@ -1,0 +1,392 @@
+//! SQLite search and historical context are projections, separate from the
+//! latest chat page and composer draft. Dropped tickets cannot update either.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use wasabi_backend::{Delivery, MessageContext, SearchPage, SearchText};
+
+use super::{Chat, DurableText, Error, LocalApplication, Message, Model, PAGE_LIMIT, Row, Ticket};
+
+const MATCH_PAGE: usize = 20;
+const MAX_SHOWN: usize = 200;
+const MAX_SCOPES: usize = 64;
+const MAX_PENDING: usize = 4;
+const RADIUS: usize = 12;
+const DEBOUNCE: Duration = Duration::from_millis(130);
+
+pub(crate) struct Hit {
+    pub chat: u64,
+    pub message: Message,
+}
+
+#[derive(Default)]
+pub(super) struct Search {
+    query: String,
+    global: bool,
+    scope: Vec<u64>,
+    rows: Vec<Hit>,
+    next: Option<i64>,
+    error: Option<&'static str>,
+    wake: Option<Instant>,
+    batch: Option<Batch>,
+}
+
+struct Batch {
+    before: Option<i64>,
+    next_scope: usize,
+    reads: Vec<Ticket<SearchPage>>,
+    latest: Vec<Row>,
+    more: bool,
+    global_next: Option<i64>,
+}
+
+impl Search {
+    fn update(&mut self, query: &str, global: bool, mut scope: Vec<u64>, now: Instant) {
+        let query = query.trim();
+        scope.sort_unstable();
+        scope.dedup();
+        if self.query == query && self.global == global && self.scope == scope {
+            return;
+        }
+        *self = Self {
+            query: query.into(),
+            global,
+            scope,
+            ..Self::default()
+        };
+        if self.query.is_empty() || self.scope.is_empty() {
+            return;
+        }
+        if !global && self.scope.len() > MAX_SCOPES {
+            self.error = Some("Too many chats for this filter. Try All or a narrower filter.");
+        } else if self.query.len() > 512 || self.query.split_whitespace().nth(16).is_some() {
+            self.error = Some("Use up to 16 search terms and 512 bytes.");
+        } else {
+            self.wake = Some(now + DEBOUNCE);
+        }
+    }
+
+    fn start(&mut self, before: Option<i64>) {
+        self.error = None;
+        self.batch = Some(Batch {
+            before,
+            next_scope: 0,
+            reads: Vec::new(),
+            latest: Vec::new(),
+            more: false,
+            global_next: None,
+        });
+    }
+
+    fn fail(&mut self, message: &'static str) {
+        self.error = Some(message);
+        self.batch = None;
+    }
+
+    fn poll(&mut self, app: &LocalApplication, now: Instant) {
+        if self.wake.is_some_and(|time| time <= now) {
+            self.wake = None;
+            self.start(None);
+        }
+        let Some(batch) = &mut self.batch else { return };
+        let streams = if self.global { 1 } else { self.scope.len() };
+        while batch.next_scope < streams && batch.reads.len() < MAX_PENDING {
+            let conversation = if self.global {
+                None
+            } else {
+                Some(self.scope[batch.next_scope] as i64)
+            };
+            match app.search_messages(SearchText {
+                query: &self.query,
+                conversation,
+                before: batch.before,
+                limit: MATCH_PAGE,
+            }) {
+                Ok(ticket) => {
+                    batch.reads.push(ticket);
+                    batch.next_scope += 1;
+                }
+                Err(Error::QueueFull) => {
+                    self.fail("Search is busy. Try again.");
+                    return;
+                }
+                Err(Error::Local(wasabi_backend::Error::Invalid(_))) => {
+                    self.fail("Use up to 16 search terms and 512 bytes.");
+                    return;
+                }
+                Err(_) => {
+                    self.fail("Couldn't start local message search.");
+                    return;
+                }
+            }
+        }
+        let mut index = 0;
+        while index < batch.reads.len() {
+            let Some(result) = batch.reads[index].poll() else {
+                index += 1;
+                continue;
+            };
+            batch.reads.swap_remove(index);
+            let Ok(page) = result else {
+                self.fail("Couldn't load local message results. Try again.");
+                return;
+            };
+            batch.more |= page.next_before.is_some();
+            batch.global_next = page.next_before;
+            batch.latest.extend(
+                page.rows
+                    .into_iter()
+                    .filter(|row| self.scope.binary_search(&(row.conversation as u64)).is_ok()),
+            );
+            batch
+                .latest
+                .sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
+            batch.latest.dedup_by_key(|row| row.id);
+            batch.more |= batch.latest.len() > MATCH_PAGE;
+            batch.latest.truncate(MATCH_PAGE);
+        }
+        if batch.next_scope != streams || !batch.reads.is_empty() {
+            return;
+        }
+        let batch = self.batch.take().expect("completed batch");
+        self.next = if self.global {
+            batch.global_next
+        } else if batch.more {
+            batch.latest.last().map(|row| row.id)
+        } else {
+            None
+        };
+        for row in batch.latest {
+            if self.rows.len() == MAX_SHOWN {
+                break;
+            }
+            if !self.rows.iter().any(|hit| hit.message.id == row.id as u64) {
+                self.rows.push(Hit {
+                    chat: row.conversation as u64,
+                    message: super::project_row(row),
+                });
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Navigation {
+    view: Option<ContextView>,
+    pending: Option<TimelineRead>,
+    error: Option<(u64, &'static str)>,
+}
+struct ContextView {
+    chat: Chat,
+    anchor: u64,
+    phases: HashMap<u64, Delivery>,
+}
+enum TimelineRead {
+    Context {
+        chat: u64,
+        target: u64,
+        ticket: Ticket<MessageContext>,
+    },
+    Latest {
+        chat: u64,
+        ticket: Ticket<Vec<Row>>,
+    },
+}
+impl TimelineRead {
+    fn chat(&self) -> u64 {
+        match self {
+            Self::Context { chat, .. } | Self::Latest { chat, .. } => *chat,
+        }
+    }
+}
+
+impl DurableText {
+    pub(crate) fn update_search(
+        &mut self,
+        query: &str,
+        global: bool,
+        scope: Vec<u64>,
+        now: Instant,
+    ) {
+        self.search.update(query, global, scope, now);
+        self.search.poll(&self.app, now);
+    }
+    pub(crate) fn search_rows(&self) -> &[Hit] {
+        &self.search.rows
+    }
+    pub(crate) fn search_waiting(&self) -> bool {
+        self.search.wake.is_some() || self.search.batch.is_some()
+    }
+    pub(crate) fn search_error(&self) -> Option<&'static str> {
+        self.search.error
+    }
+    pub(crate) fn search_more(&self) -> bool {
+        !self.search_waiting() && self.search.next.is_some() && !self.search_capped()
+    }
+    pub(crate) fn search_capped(&self) -> bool {
+        self.search.rows.len() == MAX_SHOWN && self.search.next.is_some()
+    }
+    pub(crate) fn search_can_retry(&self) -> bool {
+        self.search.error.is_some()
+            && self.search.query.len() <= 512
+            && self.search.query.split_whitespace().nth(16).is_none()
+            && !self
+                .search
+                .query
+                .chars()
+                .any(|c| c.is_control() && !c.is_whitespace())
+            && (self.search.global || self.search.scope.len() <= MAX_SCOPES)
+    }
+    pub(crate) fn continue_search(&mut self) {
+        if !self.search_waiting() && (self.search_more() || self.search_can_retry()) {
+            self.search.start(self.search.next);
+        }
+    }
+    pub(crate) fn clear_history_view(&mut self) {
+        self.navigation = Navigation::default();
+    }
+    pub(crate) fn cancel_pending_open(&mut self) {
+        if matches!(self.navigation.pending, Some(TimelineRead::Context { .. })) {
+            self.navigation.pending = None;
+        }
+    }
+    pub(crate) fn open_search_hit(&mut self, chat: u64, target: u64) {
+        self.navigation.error = None;
+        self.navigation.pending = match self.app.context_around(chat as i64, target as i64, RADIUS)
+        {
+            Ok(ticket) => Some(TimelineRead::Context {
+                chat,
+                target,
+                ticket,
+            }),
+            Err(_) => {
+                self.navigation.error =
+                    Some((chat, "Couldn't request this message. Try opening it again."));
+                None
+            }
+        };
+    }
+    pub(crate) fn return_latest(&mut self, chat: u64) {
+        self.navigation.error = None;
+        self.navigation.pending = match self.app.page(chat as i64, None, PAGE_LIMIT) {
+            Ok(ticket) => Some(TimelineRead::Latest { chat, ticket }),
+            Err(_) => {
+                self.navigation.error =
+                    Some((chat, "Couldn't request latest messages. Try again."));
+                None
+            }
+        };
+    }
+    pub(crate) fn context_chat(&self, chat: u64) -> Option<(&Chat, u64)> {
+        let view = self
+            .navigation
+            .view
+            .as_ref()
+            .filter(|view| view.chat.id == chat)?;
+        Some((&view.chat, view.anchor))
+    }
+    pub(super) fn context_phase(&self, id: u64) -> Option<Delivery> {
+        self.navigation.view.as_ref()?.phases.get(&id).copied()
+    }
+    pub(crate) fn history_notice(&self, chat: u64) -> Option<&'static str> {
+        if let Some(read) = self
+            .navigation
+            .pending
+            .as_ref()
+            .filter(|read| read.chat() == chat)
+        {
+            return Some(match read {
+                TimelineRead::Context { .. } => "Opening message context…",
+                TimelineRead::Latest { .. } => "Loading latest messages…",
+            });
+        }
+        if let Some((_, message)) = self.navigation.error.filter(|(id, _)| *id == chat) {
+            return Some(message);
+        }
+        self.context_chat(chat).map(|_| "Message context")
+    }
+    pub(crate) fn history_pending(&self, chat: u64) -> bool {
+        self.navigation
+            .pending
+            .as_ref()
+            .is_some_and(|read| read.chat() == chat)
+    }
+    /// Run after inbox input and before the timeline paints; only a ticket
+    /// owned by the current active chat can still effect a view change.
+    pub(crate) fn poll_history_view(&mut self, model: &mut Model) -> bool {
+        let Some(read) = &self.navigation.pending else {
+            return false;
+        };
+        let chat = read.chat();
+        if chat != model.active {
+            self.navigation.pending = None;
+            return false;
+        }
+        match read {
+            TimelineRead::Context { ticket, target, .. } => {
+                let Some(result) = ticket.poll() else {
+                    return true;
+                };
+                let target = *target;
+                self.navigation.pending = None;
+                match result {
+                    Ok(ctx) if ctx.anchor == target as i64 => {
+                        let selected = model.selected();
+                        let mut historical = Chat {
+                            id: selected.id,
+                            name: selected.name.clone(),
+                            initials: selected.initials.clone(),
+                            about: selected.about.clone(),
+                            unread: selected.unread,
+                            group: selected.group,
+                            pinned: selected.pinned,
+                            muted: selected.muted,
+                            messages: Vec::with_capacity(ctx.rows.len()),
+                            draft: String::new(),
+                            reply_to: None,
+                        };
+                        let mut phases = HashMap::new();
+                        for row in ctx.rows {
+                            phases.insert(row.id as u64, row.delivery);
+                            historical.messages.push(super::project_row(row));
+                        }
+                        self.navigation.view = Some(ContextView {
+                            chat: historical,
+                            anchor: target,
+                            phases,
+                        });
+                        model.jump_to = Some(target);
+                    }
+                    _ => {
+                        self.navigation.error = Some((
+                            chat,
+                            "Couldn't open this message. The current view was kept.",
+                        ))
+                    }
+                }
+            }
+            TimelineRead::Latest { ticket, .. } => {
+                let Some(result) = ticket.poll() else {
+                    return true;
+                };
+                self.navigation.pending = None;
+                match result {
+                    Ok(rows) => {
+                        self.replace_rows(model.selected_mut(), rows);
+                        self.navigation.view = None;
+                        model.jump_to = model.selected().messages.last().map(|row| row.id);
+                    }
+                    Err(_) => {
+                        self.navigation.error =
+                            Some((chat, "Couldn't load latest messages. Try again."))
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests;

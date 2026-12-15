@@ -2,6 +2,8 @@
 //! typed database pages, never inserts a second, optimistic copy of a row.
 
 mod chat_controls;
+mod search;
+pub(crate) use search::Hit;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -160,6 +162,8 @@ pub(crate) struct DurableText {
     request_count: u64,
     uncertain: BTreeMap<u64, String>,
     broken: bool,
+    search: search::Search,
+    navigation: search::Navigation,
 }
 
 impl DurableText {
@@ -191,6 +195,8 @@ impl DurableText {
             request_count: 0,
             uncertain: BTreeMap::new(),
             broken: false,
+            search: search::Search::default(),
+            navigation: search::Navigation::default(),
         };
         for chat in &mut model.chats {
             let id = chat.id as i64;
@@ -228,36 +234,26 @@ impl DurableText {
             .map(|row| {
                 let id = row.id as u64;
                 self.phases.insert(id, row.delivery);
-                let seconds = row.created_ms / 1000;
-                let minutes = (seconds / 60) % 60;
-                let hours = (seconds / 3600) % 24;
-                let mine = row.delivery != Delivery::Received;
-                Message {
-                    id,
-                    author: if mine { "You" } else { "Local input" }.into(),
-                    text: row.body,
-                    mine,
-                    day: format!("{} · UTC", civil_date(seconds / 86_400)),
-                    time: format!("{hours:02}:{minutes:02}"),
-                    starred: false,
-                    edited: false,
-                    reaction: None,
-                    reply_to: row.reply_to.map(|id| id as u64),
-                }
+                project_row(row)
             })
             .collect();
     }
 
     pub(crate) fn status(&self, id: u64) -> Option<&'static str> {
-        Some(match self.phases.get(&id)? {
-            Delivery::Received => "Recorded locally",
-            Delivery::Queued => "Queued locally",
-            Delivery::Leased => "Claimed in store",
-            Delivery::RetryScheduled => "Retry recorded",
-            Delivery::Uncertain => "Needs review",
-            Delivery::Confirmed => "Marked confirmed in store",
-            Delivery::Rejected => "Marked rejected in store",
-        })
+        Some(
+            match self
+                .context_phase(id)
+                .or_else(|| self.phases.get(&id).copied())?
+            {
+                Delivery::Received => "Recorded locally",
+                Delivery::Queued => "Queued locally",
+                Delivery::Leased => "Claimed in store",
+                Delivery::RetryScheduled => "Retry recorded",
+                Delivery::Uncertain => "Needs review",
+                Delivery::Confirmed => "Marked confirmed in store",
+                Delivery::Rejected => "Marked rejected in store",
+            },
+        )
     }
 
     pub(crate) fn locked(&self, chat: u64) -> bool {
@@ -374,6 +370,8 @@ impl DurableText {
         let mut focus = None;
         let mut pages = Vec::new();
         let mut repaint = false;
+        let hide_latest_reveal =
+            self.context_chat(model.active).is_some() || self.history_pending(model.active);
         for (&id, state) in &mut self.chats {
             if let Some(result) = state.sending.as_ref().and_then(|send| send.ticket.poll()) {
                 let submission = state.sending.take().expect("polled submission");
@@ -409,6 +407,7 @@ impl DurableText {
                         if !state.refresh {
                             if let Some(row_id) = state.reveal.take()
                                 && model.active == id
+                                && !hide_latest_reveal
                             {
                                 model.jump_to = Some(row_id);
                             }
@@ -453,6 +452,26 @@ impl DurableText {
 
     pub(crate) fn close(self) -> Result<(), Error> {
         self.app.close()
+    }
+}
+
+fn project_row(row: Row) -> Message {
+    let id = row.id as u64;
+    let seconds = row.created_ms / 1000;
+    let minutes = (seconds / 60) % 60;
+    let hours = (seconds / 3600) % 24;
+    let mine = row.delivery != Delivery::Received;
+    Message {
+        id,
+        author: if mine { "You" } else { "Local input" }.into(),
+        text: row.body,
+        mine,
+        day: format!("{} · UTC", civil_date(seconds / 86_400)),
+        time: format!("{hours:02}:{minutes:02}"),
+        starred: false,
+        edited: false,
+        reaction: None,
+        reply_to: row.reply_to.map(|id| id as u64),
     }
 }
 
