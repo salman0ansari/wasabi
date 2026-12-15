@@ -7,6 +7,7 @@
 #[cfg(target_os = "linux")]
 pub mod attachments;
 pub mod delivery_driver;
+pub mod drafts;
 #[cfg(target_os = "linux")]
 pub mod image_message;
 #[cfg(target_os = "linux")]
@@ -35,7 +36,7 @@ pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 8;
+const SCHEMA: i64 = 9;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -609,7 +610,8 @@ pub(crate) fn existing_request(
 ) -> Result<Option<MessageId>> {
     let old = conn
         .query_row(
-            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, a.digest
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, a.digest,
+                EXISTS (SELECT 1 FROM draft_enqueues e WHERE e.message_id=m.id)
          FROM messages m LEFT JOIN message_images a ON m.id=a.message_id
          WHERE m.request_key=?1",
             [cmd.request_key],
@@ -620,13 +622,14 @@ pub(crate) fn existing_request(
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<MessageId>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
     match old {
         None => Ok(None),
-        Some((id, chat, body, quote, digest))
+        Some((id, chat, body, quote, digest, false))
             if chat == cmd.conversation
                 && body == cmd.text
                 && quote == cmd.reply_to
@@ -695,6 +698,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 7 {
         tx.execute_batch(FIXTURE_GROUP_POLLS)?;
         tx.pragma_update(None, "user_version", 8)?;
+        current = 8;
+    }
+    if current == 8 {
+        tx.execute_batch(drafts::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 9)?;
     }
     tx.commit()?;
     Ok(())
