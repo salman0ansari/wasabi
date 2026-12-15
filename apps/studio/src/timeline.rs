@@ -528,7 +528,7 @@ impl<'a> Row<'a> {
         p: &Palette,
         bubble: Rect,
         highlighted: bool,
-        menu: ActionMenu,
+        menu: ActionMenu<'_>,
     ) -> Option<Action> {
         let m = self.message;
         let paint = ui.painter();
@@ -624,10 +624,10 @@ impl<'a> Row<'a> {
                 action = Some(Action::Jump(id));
             }
         }
-        if let ActionMenu::Durable {
+        if let ActionMenu::Durable(&DurableActionMenu {
             reaction_badge: Some(reaction),
             ..
-        } = menu
+        }) = menu
         {
             // Use the non-message side gutter; never replace a delivery
             // chip, existing badge interaction or the reading row height.
@@ -674,21 +674,25 @@ impl<'a> Row<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum ActionMenu {
+enum ActionMenu<'a> {
     Sample,
-    Durable {
-        reply: bool,
-        forward: bool,
-        queued_text_actions: bool,
-        reaction_target: Option<local_reactions::Target>,
-        workspace_pin_target: Option<workspace_pin_set::Target>,
-        message_info_target: Option<message_info::Target>,
-        reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
-        chat: u64,
-        selection: u64,
-        star: StarMenu,
-        notice: Option<&'static str>,
-    },
+    Durable(&'a DurableActionMenu),
+}
+
+// Borrow typed popup scopes from the visible row's stack record. Only the
+// exact copied popup target outlives this draw, without a per-row allocation.
+struct DurableActionMenu {
+    reply: bool,
+    forward: bool,
+    queued_text_actions: bool,
+    reaction_target: Option<local_reactions::Target>,
+    workspace_pin_target: Option<workspace_pin_set::Target>,
+    message_info_target: Option<message_info::Target>,
+    reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
+    chat: u64,
+    selection: u64,
+    star: StarMenu,
+    notice: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -753,7 +757,13 @@ fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
     }
 }
 
-fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) -> Option<Action> {
+fn actions(
+    ui: &Ui,
+    p: &Palette,
+    bubble: Rect,
+    m: &Message,
+    menu: ActionMenu<'_>,
+) -> Option<Action> {
     let x = if m.mine {
         bubble.left() - 17.
     } else {
@@ -782,14 +792,14 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         false
     };
     if opened
-        && let ActionMenu::Durable {
+        && let ActionMenu::Durable(&DurableActionMenu {
             chat,
             selection,
             reaction_target,
             workspace_pin_target,
             message_info_target,
             ..
-        } = menu
+        }) = menu
     {
         let scope = message_menu_id(ui.ctx());
         ui.data_mut(|data| {
@@ -828,7 +838,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         |ui| {
             ui.set_width(195.);
             let mut action = None;
-            if let ActionMenu::Durable {
+            if let ActionMenu::Durable(&DurableActionMenu {
                 reply,
                 forward,
                 queued_text_actions,
@@ -838,7 +848,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 star,
                 notice,
                 ..
-            } = menu
+            }) = menu
             {
                 if reply && menu_row(ui, "Reply", p) {
                     action = Some(Action::Reply(m.id));
@@ -979,7 +989,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         },
     )
     .flatten()
-    .or((opened && matches!(menu, ActionMenu::Durable { .. }))
+    .or((opened && matches!(menu, ActionMenu::Durable(_)))
         .then_some(Action::DurableStar(StarIntent::Probe(m.id))))
 }
 
@@ -1229,12 +1239,12 @@ fn draw_timeline(
                     ui.scroll_to_rect(bubble, Some(Align::Center));
                 }
                 if ui.is_rect_visible(bubble.expand(18.)) {
-                    let menu = durable.map_or(ActionMenu::Sample, |session| {
+                    let durable_menu = durable.map(|session| {
                         let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
                         let (reaction_target, reaction_badge) = reaction_rows
                             .as_mut()
                             .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
-                        ActionMenu::Durable {
+                        DurableActionMenu {
                             reaction_target: reaction_target.filter(|_| reactions_allowed),
                             workspace_pin_target: workspace_pin_visit
                                 .and_then(|visit| session.workspace_pin_target(visit, chat.id, m)),
@@ -1257,6 +1267,9 @@ fn draw_timeline(
                             notice,
                         }
                     });
+                    let menu = durable_menu
+                        .as_ref()
+                        .map_or(ActionMenu::Sample, ActionMenu::Durable);
                     action = row
                         .draw(ui, &p, bubble, highlighted == Some(m.id), menu)
                         .or(action);
