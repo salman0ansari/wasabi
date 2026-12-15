@@ -477,9 +477,11 @@ fn original_json_and_seeded_sqlite_previews_stay_separate_from_the_new_workspace
     let dir = tempfile::tempdir().unwrap();
     let json_path = dir.path().join("json-test-profile");
     let (local, model) = crate::local_store::LocalSession::open_test_profile(json_path);
-    let mut original = Studio::default();
-    original.local = Some(local);
-    original.model = model;
+    let original = Studio {
+        local: Some(local),
+        model,
+        ..Studio::default()
+    };
     let mut original = Window::with_app(original, ThemeChoice::Light);
     original.wait_label("Mira Kapoor", Area::Sidebar);
     assert!(original.text("New chat", Area::Sidebar).is_none());

@@ -382,10 +382,10 @@ impl Drop for Reservation<'_> {
             if let (Some(expected), Ok(stat)) = (
                 expected,
                 fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW),
-            ) {
-                if private_file(&stat, self.user) && Identity::at(&stat) == expected {
-                    let _ = fs::unlinkat(&self.dir, name, AtFlags::empty());
-                }
+            ) && private_file(&stat, self.user)
+                && Identity::at(&stat) == expected
+            {
+                let _ = fs::unlinkat(&self.dir, name, AtFlags::empty());
             }
         }
         if verify_named(self.parent, &self.name, self.identity, self.user).is_ok() {
