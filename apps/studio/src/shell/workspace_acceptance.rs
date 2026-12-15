@@ -988,3 +988,199 @@ fn workspace_local_reaction_is_cold_read_exact_and_cannot_uncancel_or_send() {
     assert_eq!(db.reading_position(chat.id).unwrap(), reading);
     assert_eq!(db.conversation_preferences(chat.id).unwrap(), prefs);
 }
+
+#[test]
+fn workspace_exact_pin_review_replaces_and_removes_without_touching_local_history() {
+    use wasabi_backend::{
+        SendText,
+        local_chats::CreateLocalChat,
+        queued_text_cancel::{CancelQueuedText, CancelQueuedTextOutcome},
+        workspace_message_pins::{PinTarget, SetWorkspacePinOutcome},
+    };
+
+    const CHAT: &str = "Pin-review local chat";
+    const CANCELED: &str = "Canceled local text can be pinned";
+    const MENU: &str = "Pin local message…";
+    const CONFIRM: &str = "Confirm pin change";
+    const SAVED: &str = "Local pin updated.";
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("explicit-workspace-pin");
+    let drop = root.path().join("blocked-by-pin-review.png");
+    minimal_png(&drop);
+    let mut empty = Window::open(&path, ThemeChoice::Light);
+    empty.wait_label("No chats yet", Area::Workspace);
+    empty.check_empty();
+    empty.clean_close();
+
+    let mut db = Store::open(&path).unwrap();
+    let chat = db
+        .create_local_chat(CreateLocalChat {
+            request_key: [64; 16],
+            label: CHAT,
+        })
+        .unwrap();
+    let chat_id = chat.id as u64;
+    let quote = receive(&mut db, chat_id);
+    let canceled = db
+        .enqueue_text(SendText {
+            conversation: chat.id,
+            request_key: "pin-canceled-fixture",
+            text: CANCELED,
+            reply_to: Some(quote),
+            now_ms: 3,
+        })
+        .unwrap();
+    let prepared = db
+        .prepare_queued_text_cancel(chat.id, canceled)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.cancel_queued_text(CancelQueuedText {
+            expected: prepared.version,
+            now_ms: 4
+        })
+        .unwrap(),
+        CancelQueuedTextOutcome::CanceledLocally
+    );
+    let draft = db
+        .save_draft(db.draft(chat.id).unwrap().version, DRAFT, Some(quote))
+        .unwrap();
+    let reading = db.reading_position(chat.id).unwrap();
+    let prefs = db.conversation_preferences(chat.id).unwrap();
+    let history = db.page(chat.id, None, 8).unwrap();
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::None
+    );
+
+    let mut window = Window::open(&path, ThemeChoice::Light);
+    window.click(CHAT, Area::Sidebar);
+    window.wait(|w| {
+        w.selected()
+            .is_some_and(|chat| chat.draft == DRAFT && chat.reply_to == Some(quote as u64))
+    });
+    let selection = super::selection_generation(&window.ctx);
+    let canceled_text = window.wait_label(CANCELED, Area::Workspace);
+    window.pointer(canceled_text, PointerButton::Secondary);
+    window.wait_label(MENU, Area::Workspace);
+    for unavailable in [
+        "Forward text…",
+        "Edit queued text…",
+        "Cancel local delivery…",
+    ] {
+        assert!(window.text(unavailable, Area::Workspace).is_none());
+    }
+    window.click(MENU, Area::Workspace);
+    window.wait_label(CONFIRM, Area::Any);
+    window.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::None
+    );
+    window.frame(
+        vec![],
+        vec![DroppedFile {
+            path: Some(drop),
+            ..Default::default()
+        }],
+        false,
+    );
+    assert!(window.app.durable.as_ref().is_some_and(|durable| {
+        durable.workspace_pin_set_open() && !durable.image_dialog_open()
+    }));
+    window.key(Key::F, Modifiers::COMMAND);
+    assert!(!timeline::find_open(&window.ctx, chat_id));
+    window.click(CONFIRM, Area::Any);
+    window.wait_label(SAVED, Area::Any);
+    window.click("Done", Area::Any);
+    window.wait_label("Remove pin", Area::Workspace);
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::Saved(canceled)
+    );
+    assert!(
+        window
+            .text_where(Area::Workspace, |label| label.contains("Canceled locally"))
+            .is_some()
+    );
+
+    // A real menu review now holds the version of the canceled row's pin.
+    // Another connection changes it before the separate explicit Confirm.
+    let inbox_row = window.wait_label(BODY, Area::Workspace);
+    window.pointer(inbox_row, PointerButton::Secondary);
+    window.click(MENU, Area::Workspace);
+    window.wait_label(
+        "Replace the current local pin with this exact message?",
+        Area::Any,
+    );
+    let old = db.workspace_pin(chat.id).unwrap().state.version;
+    assert!(matches!(
+        db.set_workspace_pin(old, None).unwrap(),
+        SetWorkspacePinOutcome::Applied(_)
+    ));
+    window.click(CONFIRM, Area::Any);
+    window.wait_label("Check saved pin", Area::Any);
+    window.click("Check saved pin", Area::Any);
+    window.wait_label(
+        "The current local pin was checked. Start a new review to make any change.",
+        Area::Any,
+    );
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::None
+    );
+    window.click("Done", Area::Any);
+
+    // Seed the incumbent again only as a test setup, then exercise a real
+    // replacement from the exact incoming row rather than a stale review.
+    let empty = db.workspace_pin(chat.id).unwrap().state.version;
+    assert!(matches!(
+        db.set_workspace_pin(empty, Some(canceled)).unwrap(),
+        SetWorkspacePinOutcome::Applied(_)
+    ));
+    let inbox_row = window.wait_label(BODY, Area::Workspace);
+    window.pointer(inbox_row, PointerButton::Secondary);
+    window.click(MENU, Area::Workspace);
+    window.wait_label(
+        "Replace the current local pin with this exact message?",
+        Area::Any,
+    );
+    window.click(CONFIRM, Area::Any);
+    window.wait_label(SAVED, Area::Any);
+    window.click("Done", Area::Any);
+    window.wait_label("Remove pin", Area::Workspace);
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::Saved(quote)
+    );
+    assert_eq!(window.selected_id(), Some(chat_id));
+    assert_eq!(super::selection_generation(&window.ctx), selection);
+    window.clean_close();
+
+    let mut cold = Window::open(&path, ThemeChoice::Dark);
+    cold.click(CHAT, Area::Sidebar);
+    cold.wait_label("Remove pin", Area::Workspace);
+    cold.click("Remove pin", Area::Workspace);
+    cold.wait_label(
+        "Remove this local pin? The message stays in history.",
+        Area::Any,
+    );
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::Saved(quote)
+    );
+    cold.click(CONFIRM, Area::Any);
+    cold.wait_label(SAVED, Area::Any);
+    cold.click("Done", Area::Any);
+    cold.wait(|w| w.text("Remove pin", Area::Workspace).is_none());
+    assert_eq!(
+        db.workspace_pin(chat.id).unwrap().state.target,
+        PinTarget::None
+    );
+    cold.clean_close();
+
+    assert_eq!(db.page(chat.id, None, 8).unwrap(), history);
+    assert_eq!(db.draft(chat.id).unwrap(), draft);
+    assert_eq!(db.reading_position(chat.id).unwrap(), reading);
+    assert_eq!(db.conversation_preferences(chat.id).unwrap(), prefs);
+}

@@ -19,6 +19,7 @@ mod queued_text_editor;
 pub(crate) mod reading_position;
 mod search;
 pub(crate) mod unread;
+pub(crate) mod workspace_pin_set;
 pub(crate) use search::Hit;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -217,6 +218,7 @@ pub(crate) struct DurableText {
     local_chat_rename: local_chat_rename::RenamePanel,
     local_reactions: local_reactions::LocalReactions,
     reaction_view: local_reactions::ViewEpoch,
+    workspace_pin_editor: workspace_pin_set::WorkspacePinEditor,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -306,6 +308,7 @@ impl DurableText {
             local_chat_rename: local_chat_rename::RenamePanel::default(),
             local_reactions: local_reactions::LocalReactions::default(),
             reaction_view: local_reactions::ViewEpoch::default(),
+            workspace_pin_editor: workspace_pin_set::WorkspacePinEditor::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -437,7 +440,10 @@ impl DurableText {
     }
 
     pub(crate) fn scoped_editor_open(&self) -> bool {
-        self.queued_mutation_open() || self.rename_dialog_open() || self.local_reaction_open()
+        self.queued_mutation_open()
+            || self.rename_dialog_open()
+            || self.local_reaction_open()
+            || self.workspace_pin_set_open()
     }
 
     fn mark_queued_text_cache_dirty(&mut self, chat: u64) {

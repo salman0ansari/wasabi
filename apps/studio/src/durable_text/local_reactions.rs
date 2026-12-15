@@ -869,6 +869,7 @@ impl super::DurableText {
             && !self.forward_dialog_open()
             && !self.queued_mutation_open()
             && !self.rename_dialog_open()
+            && !self.workspace_pin_set_open()
             && !self.group_dialog_open()
             && !self.new_chat_dialog_open()
             && !self.message_stars_open()
