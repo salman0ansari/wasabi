@@ -30,6 +30,7 @@ pub mod groups;
 mod inbound;
 pub mod inbox_state;
 mod message_context;
+pub mod reading_positions;
 pub mod receipts;
 mod search;
 pub use inbound::{InboundReceipt, InboundText};
@@ -37,7 +38,7 @@ pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 11;
+const SCHEMA: i64 = 12;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -715,6 +716,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 10 {
         tx.execute_batch(desktop_preferences::MIGRATION)?;
         tx.pragma_update(None, "user_version", 11)?;
+        current = 11;
+    }
+    if current == 11 {
+        tx.execute_batch(reading_positions::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 12)?;
     }
     tx.commit()?;
     Ok(())

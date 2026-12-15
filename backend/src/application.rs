@@ -24,6 +24,7 @@ mod groups;
 mod inbox;
 pub use drafts::DraftOutcome;
 mod polls;
+mod reading_positions;
 pub use groups::{FixtureGroupApplicationError, FixtureGroupTicket};
 pub use inbox::PreferenceResult;
 pub use polls::{FixturePollApplicationError, FixturePollTicket};
@@ -166,6 +167,7 @@ enum Command {
     Groups(groups::Request),
     Inbox(inbox::Request),
     Polls(polls::Request),
+    ReadingPosition(reading_positions::Request),
     Track(ConversationId, String, Reply<()>),
     Stage(Text, Reply<MessageId>),
     Page(
@@ -218,6 +220,7 @@ impl LocalApplication {
                         Command::Groups(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),
+                        Command::ReadingPosition(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
                             let _ = reply.send(store.put_conversation(chat, &label));
                         }
