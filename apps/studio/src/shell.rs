@@ -473,6 +473,8 @@ impl Studio {
                 durable.prune_queued_text_cancel(ctx, &self.model, false);
                 durable.prune_local_chat_rename(ctx, &self.model, false);
                 durable.prune_local_reaction(ctx, &self.model, false);
+                durable.prune_workspace_pin_set(ctx, &self.model, false);
+                durable.drop_workspace_pin_view();
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -483,6 +485,21 @@ impl Studio {
         if !desktop_mode {
             self.desktop.dragging = false;
             self.leave_starred_sidebar();
+        }
+        let ordinary_visible = !self.starred_sidebar
+            && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
+        if let Some(durable) = &mut self.durable {
+            durable.prune_workspace_pin_set(ctx, &self.model, ordinary_visible);
+            if let Some(visit) = durable.tick_workspace_pin(ctx, &self.model, ordinary_visible) {
+                // Draw a distinct read-only cover. Do not run the ordinary
+                // timeline at all: even its disabled draw takes jump/prepend,
+                // and an ineligible reading plan cancels a pending restore.
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                    .show(ctx, |_| {});
+                durable.paint_workspace_pin_cover(ctx, visit);
+                return;
+            }
         }
         if let (Some(durable), Some(options)) = (&self.durable, &mut self.desktop_preferences) {
             options.poll(
@@ -503,8 +520,6 @@ impl Studio {
         }
         let p = palette(self.model.dark);
         if let Some(durable) = &mut self.durable {
-            let ordinary_visible = !self.starred_sidebar
-                && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
             durable.prune_queued_text_edit(ctx, &self.model, ordinary_visible);
             durable.prune_queued_text_cancel(ctx, &self.model, ordinary_visible);
             durable.prune_local_chat_rename(ctx, &self.model, ordinary_visible);
@@ -844,6 +859,29 @@ impl Studio {
                     } else {
                         body
                     };
+                    if let Some(durable) = &mut self.durable
+                        && durable.workspace_pin_layout(ctx, &self.model, !self.starred_sidebar)
+                        && body.height() > crate::durable_text::workspace_message_pin::BANNER_HEIGHT
+                    {
+                        let (strip, messages) = body.split_top_bottom_at_y(
+                            body.top() + crate::durable_text::workspace_message_pin::BANNER_HEIGHT,
+                        );
+                        let mut pin = child(ui, "workspace-local-pin", strip.shrink2(vec2(12., 3.)));
+                        if let Some(visit) =
+                            durable.workspace_pin_visit(ctx, &self.model, !self.starred_sidebar)
+                            && let Some(expected) = durable.workspace_pin_banner(
+                                &mut pin, &self.model, visit, !input_owned,
+                            )
+                        {
+                            durable.begin_workspace_pin_set(
+                                ctx,
+                                &self.model,
+                                !self.starred_sidebar,
+                                crate::durable_text::workspace_pin_set::PinRequest::Clear(expected),
+                            );
+                        }
+                        body = messages;
+                    }
                     if let Some(durable) = &mut self.durable {
                         let active = self.model.active;
                         let notice = durable.history_notice(active);
@@ -948,6 +986,12 @@ impl Studio {
                                 !self.starred_sidebar,
                             );
                         let ordinary_visible = !self.starred_sidebar;
+                        let workspace_pin_visit =
+                            if !live_dialog && durable.workspace_pin_set_can_open() {
+                                durable.workspace_pin_menu_visit(ctx, &self.model, ordinary_visible)
+                            } else {
+                                None
+                            };
                         let (reaction_rows, reactions_allowed) =
                             durable.prepare_local_reaction_rows(ctx, &self.model, ordinary_visible);
                         let timeline::TimelineOutput {
@@ -964,6 +1008,7 @@ impl Studio {
                                 queued_text_actions: may_change_queue,
                                 reactions_allowed: !live_dialog && reactions_allowed,
                                 reaction_rows,
+                                workspace_pin_visit,
                             },
                         );
                         durable.project_local_reactions(
@@ -1016,6 +1061,16 @@ impl Studio {
                                     &self.model,
                                     ordinary_visible,
                                     id,
+                                );
+                            }
+                            Some(timeline::DurableMessageIntent::WorkspacePin(target))
+                                if !live_dialog =>
+                            {
+                                durable.begin_workspace_pin_from_timeline(
+                                    ctx,
+                                    &self.model,
+                                    ordinary_visible,
+                                    target,
                                 );
                             }
                             _ => {}
@@ -1119,6 +1174,11 @@ impl Studio {
                 conversation_visible && !self.starred_sidebar,
             );
             durable.show_local_reaction(
+                ctx,
+                &self.model,
+                conversation_visible && !self.starred_sidebar,
+            );
+            durable.show_workspace_pin_set(
                 ctx,
                 &self.model,
                 conversation_visible && !self.starred_sidebar,

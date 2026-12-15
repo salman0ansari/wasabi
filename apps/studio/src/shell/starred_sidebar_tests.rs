@@ -472,3 +472,6 @@ fn timeline_star_and_unstar_refresh_the_viewed_older_page_without_leaving_the_ch
     assert_eq!(db.reading_position(ordinary).unwrap(), read_position);
     assert_eq!(db.page(ordinary, None, 10).unwrap(), history);
 }
+
+#[cfg(target_os = "linux")]
+mod workspace_pin_inspector;

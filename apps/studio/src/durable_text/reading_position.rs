@@ -348,6 +348,14 @@ impl DurableText {
         self.media_request_scope
     }
 
+    /// Read-only admission check: a cover must not cancel or outwait the
+    /// active ordinary visit's initial viewport restore.
+    pub(super) fn workspace_pin_reading_settled(&self, chat: u64, selection: u64) -> bool {
+        self.reading.visit.as_ref().is_some_and(|visit| {
+            visit.scope == (Scope { chat, selection }) && visit.restore.is_none()
+        })
+    }
+
     pub(crate) fn prepare_reading_view(
         &mut self,
         ctx: &Context,
