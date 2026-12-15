@@ -23,6 +23,8 @@ pub(crate) use images::Permit as PdfMediaPermit;
 pub use images::{ImageInput, ImageIntent, ImageTicket, PreparedImage};
 #[cfg(target_os = "linux")]
 mod closed_inbound;
+#[cfg(target_os = "linux")]
+mod closed_outbound;
 mod desktop_preferences;
 mod drafts;
 mod forward_batch;
@@ -185,6 +187,8 @@ enum Command {
     LocalDocuments(local_documents::Request),
     #[cfg(target_os = "linux")]
     ClosedInbound(closed_inbound::Request),
+    #[cfg(target_os = "linux")]
+    ClosedOutbound(closed_outbound::Request),
     DesktopPreferences(desktop_preferences::Request),
     Drafts(drafts::Request),
     ForwardBatch(forward_batch::Request),
@@ -254,6 +258,8 @@ impl LocalApplication {
                         Command::LocalDocuments(request) => request.run(&mut store),
                         #[cfg(target_os = "linux")]
                         Command::ClosedInbound(request) => request.run(&mut store),
+                        #[cfg(target_os = "linux")]
+                        Command::ClosedOutbound(request) => request.run(&mut store),
                         Command::DesktopPreferences(request) => request.run(&mut store),
                         Command::Drafts(request) => request.run(&mut store),
                         Command::ForwardBatch(request) => request.run(&mut store),

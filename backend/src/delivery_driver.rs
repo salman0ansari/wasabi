@@ -4,7 +4,7 @@
 use crate::{Delivery, Error, LeaseToken, MessageId, Outcome, Store};
 use std::fmt;
 
-const LEASE_MS: i64 = 30_000;
+pub(crate) const LEASE_MS: i64 = 30_000;
 const MAX_ATTEMPTS: i64 = 3;
 const RETRY_STEP_MS: i64 = 1_000;
 
@@ -128,21 +128,37 @@ fn tick_with(
     // Never pass a message, body, or target to the fixture adapter.
     drop(claim);
 
-    let outcome = classify(token, sink.apply(token), now_ms);
-    store
-        .finish(token, outcome, now_ms)
-        .map_err(|error| match error {
-            Error::StaleLease => TickError::LeaseLost { message },
-            _ => TickError::FinishFailed { message },
-        })?;
+    let delivery = finish_with(store, token, sink, now_ms).map_err(|error| match error {
+        Error::StaleLease => TickError::LeaseLost { message },
+        _ => TickError::FinishFailed { message },
+    })?;
+    Ok(Tick::Settled { message, delivery })
+}
 
-    let delivery = match outcome {
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_closed_fixture(
+    store: &mut Store,
+    token: LeaseToken,
+    step: FixtureStep,
+    now_ms: i64,
+) -> crate::Result<Delivery> {
+    finish_with(store, token, &mut FixtureSink::new(&[step]), now_ms)
+}
+
+fn finish_with(
+    store: &mut Store,
+    token: LeaseToken,
+    sink: &mut impl FixtureAdapter,
+    now_ms: i64,
+) -> crate::Result<Delivery> {
+    let outcome = classify(token, sink.apply(token), now_ms);
+    store.finish(token, outcome, now_ms)?;
+    Ok(match outcome {
         Outcome::Confirmed => Delivery::Confirmed,
         Outcome::NotSentRetryAt(_) => Delivery::RetryScheduled,
         Outcome::Rejected => Delivery::Rejected,
         Outcome::Uncertain => Delivery::Uncertain,
-    };
-    Ok(Tick::Settled { message, delivery })
+    })
 }
 
 fn classify(token: LeaseToken, receipt: Option<Receipt>, now_ms: i64) -> Outcome {

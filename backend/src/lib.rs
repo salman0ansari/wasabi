@@ -30,6 +30,8 @@ use queued_text_edit::project_message_sql;
 
 #[cfg(target_os = "linux")]
 pub mod closed_inbound;
+#[cfg(target_os = "linux")]
+pub mod closed_outbound;
 mod conversation_identity;
 pub mod desktop_preferences;
 pub mod forward_text;
@@ -469,6 +471,15 @@ impl Store {
     /// Unresolved rows do not stall another conversation. Invalid predecessor
     /// state must not masquerade as a terminal row that releases later work.
     pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64) -> Result<Option<Claimed>> {
+        self.claim_next_checked(now_ms, lease_ms, |_, _, _| Ok(true))
+    }
+
+    fn claim_next_checked(
+        &mut self,
+        now_ms: i64,
+        lease_ms: i64,
+        check: impl FnOnce(&Connection, usize, Option<MessageId>) -> Result<bool>,
+    ) -> Result<Option<Claimed>> {
         validate_time(now_ms)?;
         let deadline_ms = now_ms
             .checked_add(lease_ms)
@@ -477,7 +488,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        expire(&tx, now_ms)?;
+        let expired = expire(&tx, now_ms)?;
         let row = tx.query_row(
             project_message_sql!(
                 "",
@@ -501,6 +512,13 @@ impl Store {
             ),
             [now_ms], |r| Ok((decode_message(r, 7)?, r.get::<_,i64>(6)?)),
         ).optional()?;
+        // Inspect the actual winner (also when absent) under this very writer
+        // transaction. A refusal can never leave the preceding expiry behind.
+        let decision = check(&tx, expired, row.as_ref().map(|(message, _)| message.id));
+        if !matches!(&decision, Ok(true)) {
+            tx.rollback()?;
+            return decision.map(|_| None);
+        }
         let claim = if let Some((mut message, attempt)) = row {
             let attempt = attempt
                 .checked_add(1)
