@@ -335,10 +335,13 @@ impl Studio {
                         inbox::show(&mut pane, &mut self.model);
                     }
                 }
-                if let Some(durable) = &mut self.durable
-                    && durable.poll_history_view(&mut self.model)
-                {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(24));
+                if let Some(durable) = &mut self.durable {
+                    if durable.poll_history_view(&mut self.model) {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(24));
+                    }
+                    if let Some(chat) = durable.take_viewport_restore() {
+                        timeline::preserve_earlier_scroll(ctx, chat);
+                    }
                 }
                 if let Some(rect) = chat {
                     ui.painter().rect_filled(rect, 0, p.canvas);
@@ -358,7 +361,9 @@ impl Studio {
                     let mut body = body;
                     if let Some(durable) = &mut self.durable {
                         let active = self.model.active;
-                        if let Some(notice) = durable.history_notice(active) {
+                        let notice = durable.history_notice(active);
+                        let earlier = durable.earlier_control(self.model.selected());
+                        if notice.is_some() || earlier.is_some() {
                             let (strip, messages) = body.split_top_bottom_at_y(body.top() + 38.0);
                             ui.painter().rect_filled(strip, 0, p.surface);
                             let mut label =
@@ -375,10 +380,31 @@ impl Studio {
                                     durable.return_latest(active);
                                     ctx.request_repaint();
                                 }
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(notice).color(p.muted))
-                                        .truncate(),
-                                );
+                                if matches!(earlier, Some(Ok(())))
+                                    && ui
+                                        .add_enabled(
+                                            !durable.history_pending(active),
+                                            egui::Button::new("Load earlier messages"),
+                                        )
+                                        .clicked()
+                                {
+                                    durable.load_earlier(self.model.selected());
+                                    ctx.request_repaint();
+                                }
+                                let stop = earlier.and_then(Result::err);
+                                let label = match (notice, stop) {
+                                    (Some(mode), Some(stop)) => Some(format!("{mode} · {stop}")),
+                                    (Some(text), None) | (None, Some(text)) => {
+                                        Some(text.to_owned())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(label) = label {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(label).color(p.muted))
+                                            .truncate(),
+                                    );
+                                }
                             });
                             body = messages;
                         }
