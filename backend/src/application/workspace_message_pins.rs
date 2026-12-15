@@ -66,9 +66,7 @@ impl LocalApplication {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        SendText, local_chats::CreateLocalChat, workspace_message_pins::PinTarget,
-    };
+    use crate::{SendText, local_chats::CreateLocalChat, workspace_message_pins::PinTarget};
 
     #[test]
     fn accepted_mutation_without_a_reply_is_read_back_and_revealed_after_reopen() {
@@ -109,12 +107,14 @@ mod tests {
             reopened.workspace_pin(chat).unwrap().wait().unwrap().state,
             state
         );
-        let WorkspacePinReveal::Exact { state: exact, context } =
-            reopened
-                .reveal_workspace_pin(state.version)
-                .unwrap()
-                .wait()
-                .unwrap()
+        let WorkspacePinReveal::Exact {
+            state: exact,
+            context,
+        } = reopened
+            .reveal_workspace_pin(state.version)
+            .unwrap()
+            .wait()
+            .unwrap()
         else {
             panic!("owner's saved pin did not reveal");
         };

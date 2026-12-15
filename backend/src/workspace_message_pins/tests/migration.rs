@@ -136,7 +136,8 @@ fn genuine_v20_reopen_preserves_reactions_rename_origin_and_saved_local_state() 
         request_key: "prior-forward",
         now_ms: 9,
     };
-    let ForwardOutcome::QueuedLocally { message: copy } = old.enqueue_forward_text(forward).unwrap()
+    let ForwardOutcome::QueuedLocally { message: copy } =
+        old.enqueue_forward_text(forward).unwrap()
     else {
         panic!("v20 forward fixture did not settle");
     };
@@ -285,7 +286,11 @@ fn genuine_v20_reopen_preserves_reactions_rename_origin_and_saved_local_state() 
     );
     let no_pin = state(&upgraded, chat);
     assert_eq!(no_pin.target, PinTarget::None);
-    let pin = applied(upgraded.set_workspace_pin(no_pin.version, Some(id)).unwrap());
+    let pin = applied(
+        upgraded
+            .set_workspace_pin(no_pin.version, Some(id))
+            .unwrap(),
+    );
     assert_eq!(pin.target, PinTarget::Saved(id));
     assert_eq!(outbox_shape(&upgraded), raw);
     assert_eq!(
@@ -323,7 +328,10 @@ fn genuine_v20_reopen_preserves_reactions_rename_origin_and_saved_local_state() 
             limit: 8,
         })
         .unwrap();
-    assert_eq!(found.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
+    assert_eq!(
+        found.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [id]
+    );
     assert_eq!(reopened.local_message_reaction(chat, id).unwrap(), reaction);
     assert_eq!(reopened.reading_position(chat).unwrap(), reading);
     assert_eq!(reopened.draft(chat).unwrap(), unsent);
@@ -370,7 +378,13 @@ fn v21_same_name_collision_preserves_exact_v20_file_and_reaction() {
             "SELECT conversation_id,revision,glyph FROM message_local_reactions
              WHERE message_id=?1",
             [id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
         )
         .unwrap();
     assert_eq!(reaction, (chat, 1, 1));
