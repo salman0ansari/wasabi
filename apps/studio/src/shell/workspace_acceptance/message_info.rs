@@ -379,6 +379,22 @@ fn png_info_reports_only_bound_reference_metadata_without_opening_an_image() {
     open_row_menu(&mut window, CAPTION, row);
     request_info_without_an_extra_frame(&mut window);
     exact_actor_barrier(&window, chat, row);
+    // Begin physical key-down before the first cover frame. Continued
+    // presses genuinely repeat in egui's own key state until release.
+    for (pressed, repeat) in [(true, false), (true, true), (true, true), (false, false)] {
+        window.frame(
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed,
+                repeat,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![],
+            false,
+        );
+        assert!(info_open(&window), "a held key cannot dismiss the cover");
+    }
     window.wait_label(PANEL, Area::Workspace);
     window.wait_label(
         &format!("PNG reference · {} bytes", object.byte_size),
@@ -392,20 +408,6 @@ fn png_info_reports_only_bound_reference_metadata_without_opening_an_image() {
     window.wait_label("Done", Area::Workspace);
     let focused = window.ctx.memory(|memory| memory.focused()).unwrap();
     assert_ne!(focused, Id::new(("draft", u64::try_from(chat).unwrap())));
-    for (pressed, repeat) in [(true, true), (false, false)] {
-        window.frame(
-            vec![Event::Key {
-                key: Key::Enter,
-                physical_key: Some(Key::Enter),
-                pressed,
-                repeat,
-                modifiers: Modifiers::NONE,
-            }],
-            vec![],
-            false,
-        );
-    }
-    assert!(info_open(&window), "a held key cannot dismiss the cover");
     window.key(Key::Enter, Modifiers::NONE);
     window.wait_label(CAPTION, Area::MessageBody);
     assert!(!info_open(&window));
