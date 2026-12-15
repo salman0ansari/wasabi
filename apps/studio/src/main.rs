@@ -28,6 +28,7 @@ enum Run {
     Workspace(PathBuf),
     FencedPreview,
     FencedCheck,
+    ClosedInboundCheck,
     Help,
 }
 
@@ -53,6 +54,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static s
         }
         (Some(flag), None, None) if flag == "--fenced-client-preview" => Ok(Run::FencedPreview),
         (Some(flag), None, None) if flag == "--fenced-client-check" => Ok(Run::FencedCheck),
+        (Some(flag), None, None) if flag == "--closed-inbound-check" => Ok(Run::ClosedInboundCheck),
         _ => Err(USAGE),
     }
 }
@@ -86,6 +88,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(not(target_os = "linux"))]
         Run::FencedPreview | Run::FencedCheck => {
             return Err("The fenced Client fixture is a Linux-only opt-in.".into());
+        }
+        #[cfg(target_os = "linux")]
+        Run::ClosedInboundCheck => return Ok(shell::closed_inbound_check::run()?),
+        #[cfg(not(target_os = "linux"))]
+        Run::ClosedInboundCheck => {
+            return Err("The closed inbound diagnostic requires Linux.".into());
         }
         Run::Help => {
             println!("{USAGE}");

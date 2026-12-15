@@ -2,6 +2,8 @@
 //! every width. Only their placement and the back affordance change.
 
 mod brand;
+#[cfg(target_os = "linux")]
+pub(crate) mod closed_inbound_check;
 mod desktop;
 mod view_session;
 pub use brand::{avatar, icon};
