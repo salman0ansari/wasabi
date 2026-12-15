@@ -1,0 +1,299 @@
+//! Studio's window composition. The same inbox and conversation are used at
+//! every width. Only their placement and the back affordance change.
+
+mod brand;
+pub use brand::{avatar, icon};
+
+use crate::{composer, inbox, model::Model, timeline};
+use eframe::egui::{
+    self, Color32, Context, CursorIcon, FontId, Id, Key, Modifiers, Rect, Sense, Stroke, Ui,
+    UiBuilder, pos2, vec2,
+};
+
+const HEADER: f32 = 68.0;
+const SPLIT_AT: f32 = 740.0;
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub surface: Color32,
+    pub canvas: Color32,
+    pub ink: Color32,
+    pub muted: Color32,
+    pub stroke: Color32,
+    pub accent: Color32,
+    pub on_accent: Color32,
+    pub tint: Color32,
+    pub hover: Color32,
+}
+
+pub fn palette(dark: bool) -> Palette {
+    let rgb = Color32::from_rgb;
+    if dark {
+        Palette {
+            surface: rgb(28, 37, 34),
+            canvas: rgb(18, 25, 24),
+            ink: rgb(243, 247, 241),
+            muted: rgb(165, 181, 171),
+            stroke: rgb(50, 64, 57),
+            accent: rgb(167, 225, 137),
+            on_accent: rgb(22, 42, 19),
+            tint: rgb(41, 74, 54),
+            hover: rgb(37, 50, 44),
+        }
+    } else {
+        Palette {
+            surface: Color32::WHITE,
+            canvas: rgb(246, 246, 240),
+            ink: rgb(27, 39, 33),
+            muted: rgb(91, 104, 96),
+            stroke: rgb(224, 229, 223),
+            accent: rgb(25, 105, 61),
+            on_accent: Color32::WHITE,
+            tint: rgb(220, 241, 218),
+            hover: rgb(241, 244, 240),
+        }
+    }
+}
+
+fn apply_theme(ctx: &Context, dark: bool) {
+    let p = palette(dark);
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = p.surface;
+    v.window_fill = p.surface;
+    v.window_stroke = Stroke::new(1.0_f32, p.stroke);
+    v.extreme_bg_color = p.hover;
+    v.faint_bg_color = p.canvas;
+    v.hyperlink_color = p.accent;
+    v.selection.bg_fill = p.tint;
+    v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    v.text_cursor.stroke = Stroke::new(1.5_f32, p.accent);
+    v.widgets.noninteractive.fg_stroke.color = p.ink;
+    v.widgets.noninteractive.bg_stroke.color = p.stroke;
+    v.widgets.inactive.fg_stroke.color = p.ink;
+    v.widgets.hovered.weak_bg_fill = p.hover;
+    v.widgets.active.weak_bg_fill = p.tint;
+    v.interact_cursor = Some(CursorIcon::PointingHand);
+    ctx.set_visuals(v);
+    ctx.style_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(15.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(12.5));
+    });
+}
+
+#[derive(Default)]
+pub struct Studio {
+    pub model: Model,
+    theme: Option<bool>,
+    conversation: bool,
+}
+
+/// An explicit open is distinct from a selection change: in compact mode
+/// selecting the already active chat must still navigate to the conversation.
+pub fn open_chat(ui: &Ui, model: &mut Model, id: u64) {
+    model.select(id);
+    if model.active == id {
+        ui.data_mut(|data| data.insert_temp(Id::new("open-chat"), id));
+        ui.ctx().request_repaint();
+    }
+}
+
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl Studio {
+    fn back(&mut self, ui: &Ui) {
+        ui.memory_mut(|mem| mem.close_popup());
+        self.conversation = false;
+        ui.ctx().request_repaint();
+    }
+
+    pub fn show(&mut self, ctx: &Context) {
+        if self.theme != Some(self.model.dark) {
+            apply_theme(ctx, self.model.dark);
+            self.theme = Some(self.model.dark);
+        }
+        let p = palette(self.model.dark);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.surface))
+            .show(ctx, |ui| {
+                let screen = ui.available_rect_before_wrap();
+                if screen.height() <= HEADER || screen.width() <= 0.0 {
+                    return;
+                }
+                let split = screen.width() >= SPLIT_AT;
+                if !split
+                    && self.conversation
+                    && ui.input_mut(|input| {
+                        input.consume_key(Modifiers::ALT, Key::ArrowLeft)
+                            || input.events.iter().any(|event| {
+                                matches!(event,
+                                egui::Event::Key { key: Key::K, pressed: true, modifiers, .. }
+                                    if modifiers.matches_exact(Modifiers::COMMAND))
+                            })
+                    })
+                {
+                    // Leave Ctrl+K unconsumed: the now visible inbox handles focus.
+                    self.back(ui);
+                }
+                let (list, chat) = panes(screen, self.conversation);
+                let mut toggle_theme = false;
+                if let Some(rect) = list {
+                    let (top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
+                    toggle_theme = brand_header(&mut child(ui, "brand", top), self.model.dark, p);
+                    inbox::show(&mut child(ui, "inbox", body), &mut self.model);
+                }
+                if let Some(rect) = chat {
+                    ui.painter().rect_filled(rect, 0, p.canvas);
+                    let (mut top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
+                    ui.painter().rect_filled(top, 0, p.surface);
+                    if !split {
+                        if back_button(ui, top, p) {
+                            self.back(ui);
+                        }
+                        top.min.x += 50.0;
+                    }
+                    timeline::header(&mut child(ui, "identity", top), &mut self.model);
+                    let height = composer::height(&self.model).clamp(0.0, body.height());
+                    let (messages, input) = body.split_top_bottom_at_y(body.bottom() - height);
+                    timeline::show(&mut child(ui, "messages", messages), &mut self.model);
+                    composer::show(&mut child(ui, "composer", input), &mut self.model);
+                }
+                if toggle_theme {
+                    self.model.dark = !self.model.dark;
+                    ctx.request_repaint();
+                }
+                if let Some(id) = ui.data_mut(|d| d.remove_temp::<u64>(Id::new("open-chat"))) {
+                    self.conversation = true;
+                    composer::focus(ui, id);
+                }
+                if let (Some(left), Some(right)) = (list, chat) {
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(left.right_top(), right.left_bottom()),
+                        0,
+                        p.stroke,
+                    );
+                }
+                ui.painter().hline(
+                    screen.x_range(),
+                    screen.top() + HEADER - 0.5,
+                    Stroke::new(1.0_f32, p.stroke),
+                );
+            });
+    }
+}
+
+fn panes(screen: Rect, conversation: bool) -> (Option<Rect>, Option<Rect>) {
+    if screen.width() < SPLIT_AT {
+        return (
+            (!conversation).then_some(screen),
+            conversation.then_some(screen),
+        );
+    }
+    let width = (screen.width() * 0.304).round().clamp(308.0, 382.0);
+    let (left, mut right) = screen.split_left_right_at_x(screen.left() + width);
+    right.min.x += 1.0;
+    (Some(left), Some(right))
+}
+
+fn child(ui: &mut Ui, name: &str, rect: Rect) -> Ui {
+    let mut child = ui.new_child(UiBuilder::new().id_salt(name).max_rect(rect));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child
+}
+
+fn icon_button(ui: &Ui, rect: Rect, label: &'static str, p: Palette) -> bool {
+    let response = ui.interact(rect, ui.make_persistent_id(label), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        ui.painter().circle_filled(rect.center(), 18.0, p.hover);
+    }
+    response.on_hover_text(label).clicked()
+}
+
+fn brand_header(ui: &mut Ui, dark: bool, p: Palette) -> bool {
+    let rect = ui.max_rect();
+    let center = rect.center();
+    let painter = ui.painter();
+    brand::wordmark(painter, pos2(rect.left() + 22.0, center.y), p);
+    painter.text(
+        pos2(rect.left() + 135.0, center.y + 1.0),
+        egui::Align2::LEFT_CENTER,
+        "Local preview",
+        FontId::proportional(13.0),
+        p.muted,
+    );
+    let origin = pos2(rect.right() - 34.0, center.y);
+    let clicked = icon_button(
+        ui,
+        Rect::from_center_size(origin, vec2(40.0, 40.0)),
+        if dark {
+            "Use light theme"
+        } else {
+            "Use dark theme"
+        },
+        p,
+    );
+    let stroke = Stroke::new(1.65_f32, p.ink);
+    if dark {
+        painter.circle_stroke(origin, 4.4, stroke);
+        for i in 0..8 {
+            let v = egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+            painter.line_segment([origin + v * 7.0, origin + v * 10.0], stroke);
+        }
+    } else {
+        let edge = |angle: f32| origin + egui::Vec2::angled(angle) * 8.0;
+        let start = -1.64;
+        let end = -6.21;
+        let mut arc = egui::epaint::CubicBezierShape::from_points_stroke(
+            [
+                edge(start),
+                origin + vec2(-3.0, -2.0),
+                origin + vec2(2.0, 3.0),
+                edge(end),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        )
+        .flatten(Some(0.1));
+        arc.extend((1..24).map(|n| edge(egui::lerp(end..=start, n as f32 / 24.0))));
+        painter.add(egui::Shape::closed_line(arc, stroke));
+    }
+    clicked
+}
+
+fn back_button(ui: &Ui, rect: Rect, p: Palette) -> bool {
+    let center = rect.left_center() + vec2(30.0, 0.0);
+    let clicked = icon_button(
+        ui,
+        Rect::from_center_size(center, vec2(40.0, 40.0)),
+        "Back to chats (Alt+Left)",
+        p,
+    );
+    let stroke = Stroke::new(1.8_f32, p.ink);
+    let left = center - vec2(8.0, 0.0);
+    ui.painter()
+        .line_segment([left, center + vec2(8.0, 0.0)], stroke);
+    ui.painter().add(egui::Shape::line(
+        vec![center + vec2(-1.0, -7.0), left, center + vec2(-1.0, 7.0)],
+        stroke,
+    ));
+    clicked
+}
+
+#[cfg(test)]
+mod tests;
