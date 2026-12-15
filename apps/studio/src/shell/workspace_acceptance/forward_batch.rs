@@ -1,7 +1,7 @@
 //! Actual Studio frames against independently created synthetic Workspaces.
 use super::{Area, DRAFT, Event, Key, Modifiers, Store, Studio, ThemeChoice, Window, receive};
 use crate::{shell::selection_generation, timeline};
-use eframe::egui::{PointerButton, Pos2};
+use eframe::egui::{PointerButton, Pos2, Rect, Shape};
 use rusqlite::Connection;
 use std::path::Path;
 use wasabi_backend::{
@@ -16,7 +16,12 @@ use wasabi_backend::{
 
 const SOURCE: &str = "Local forwarding fixture";
 const BODY: &str = "Bounded batch fixture text";
-const TITLE: &str = "Timber desk";
+const TITLE_PREFIX: &str = "Timber desk";
+const TITLE: &str = concat!(
+    "Timber desk ",
+    "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+    "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+);
 const MENU: &str = "Forward to multiple chats…";
 const HEADING: &str = "Forward to multiple chats";
 const REVIEW: &str = "Review exact local destinations";
@@ -112,8 +117,16 @@ impl Fixture {
         }
     }
 
-    fn by_id(&self, index: usize) -> String {
-        label_id(self.title, self.destinations[index])
+    fn row_id(&self, index: usize) -> String {
+        row_id(self.destinations[index])
+    }
+
+    fn title_prefix(&self) -> &str {
+        if self.title == TITLE {
+            TITLE_PREFIX
+        } else {
+            self.title
+        }
     }
 
     fn select_source(&self, window: &mut Window) {
@@ -172,8 +185,8 @@ impl Fixture {
     }
 }
 
-fn label_id(name: &str, id: i64) -> String {
-    format!("{name} · Local chat {id}")
+fn row_id(id: i64) -> String {
+    format!("Local chat {id}")
 }
 
 fn open(window: &Window) -> bool {
@@ -235,16 +248,16 @@ fn start(window: &mut Window, profile: &Fixture) {
     window.wait_label("Selected 0 of 5", MODAL);
     assert!(
         window
-            .text(&label_id(SOURCE, profile.source), MODAL)
+            .text(&row_id(profile.source), MODAL)
             .is_none()
     );
 }
 
 fn pick_two(window: &mut Window, profile: &Fixture) {
-    window.click(&profile.by_id(0), MODAL);
+    window.click(&profile.row_id(0), MODAL);
     window.wait_label("Selected 1 of 5", MODAL);
     assert!(window.text(CONFIRM, MODAL).is_none());
-    window.click(&profile.by_id(2), MODAL);
+    window.click(&profile.row_id(2), MODAL);
     window.wait_label("Selected 2 of 5", MODAL);
     assert!(window.text(CONFIRM, MODAL).is_none());
 }
@@ -260,16 +273,41 @@ fn request_review(window: &mut Window, source: i64) {
 fn verify_review(window: &mut Window, profile: &Fixture) {
     window.wait_label(REVIEW, MODAL);
     window.wait_label("To", MODAL);
-    for index in [0, 2] {
-        window.wait_label(&profile.by_id(index), MODAL);
+    let first = window.wait_label(&profile.row_id(0), MODAL);
+    let second = window.wait_label(&profile.row_id(2), MODAL);
+    assert!((first.y - second.y).abs() > 8.0, "IDs belong to distinct rows");
+    for id_at in [first, second] {
+        assert!(title_in_same_review_row(window, id_at, profile.title_prefix()));
     }
-    assert!(window.text(&profile.by_id(1), MODAL).is_none());
+    assert!(window.text(&profile.row_id(1), MODAL).is_none());
     assert!(
         window
-            .text(&label_id(SOURCE, profile.source), MODAL)
+            .text(&row_id(profile.source), MODAL)
             .is_none()
     );
     window.wait_label(CONFIRM, MODAL);
+}
+
+fn title_in_same_review_row(window: &Window, id_at: Pos2, prefix: &str) -> bool {
+    fn scan(shape: &Shape, clip: Rect, id_at: Pos2, prefix: &str) -> bool {
+        match shape {
+            Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                let visible = clip.intersect(Rect::from_min_size(text.pos, text.galley.size()));
+                let at = visible.center();
+                visible.is_positive()
+                    && MODAL.includes(at)
+                    && (at.y - id_at.y).abs() < 10.0
+                    && (at.x - id_at.x).abs() > 12.0
+            }
+            Shape::Vec(items) => items.iter().any(|item| scan(item, clip, id_at, prefix)),
+            _ => false,
+        }
+    }
+    window
+        .out
+        .shapes
+        .iter()
+        .any(|shape| scan(&shape.shape, shape.clip_rect, id_at, prefix))
 }
 
 fn hold_enter_over_ready_frame(window: &mut Window) {
@@ -410,7 +448,11 @@ fn ready_review_cannot_revive_after_escape_or_other_workspace_with_same_ids() {
     pick_two(&mut window, &new);
     request_review(&mut window, new.source);
     verify_review(&mut window, &new);
-    assert!(window.text(&old.by_id(0), MODAL).is_none());
+    assert!(
+        window
+            .text_where(MODAL, |text| text.starts_with(old.title_prefix()))
+            .is_none()
+    );
     window.key(Key::Escape, Modifiers::NONE);
     window.wait_label(BODY, Area::MessageBody);
     assert!(!open(&window));
