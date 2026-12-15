@@ -158,7 +158,10 @@ fn edited_row_stays_visible_in_every_projection_and_immutable_replay_stays_termi
     assert_eq!(row.reply_to, Some(quote));
     assert_eq!(row.created_ms, original.now_ms);
     assert!(row.edited_locally);
-    assert_eq!(store.context_around(1, id, 0).unwrap().rows, [row.clone()]);
+    assert_eq!(
+        store.context_around(1, id, 0).unwrap().rows.as_slice(),
+        std::slice::from_ref(row)
+    );
     assert_eq!(
         store
             .search_messages(SearchText {
@@ -168,8 +171,9 @@ fn edited_row_stays_visible_in_every_projection_and_immutable_replay_stays_termi
                 limit: 10,
             })
             .unwrap()
-            .rows,
-        [row.clone()]
+            .rows
+            .as_slice(),
+        std::slice::from_ref(row)
     );
     let visible = |visibility| {
         store
@@ -184,7 +188,10 @@ fn edited_row_stays_visible_in_every_projection_and_immutable_replay_stays_termi
             .rows
     };
     assert!(visible(SearchVisibility::Inbox).is_empty());
-    assert_eq!(visible(SearchVisibility::Archived), [row.clone()]);
+    assert_eq!(
+        visible(SearchVisibility::Archived).as_slice(),
+        std::slice::from_ref(row)
+    );
     assert!(
         store
             .search_messages(SearchText {
