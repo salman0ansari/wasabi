@@ -14,6 +14,10 @@ use crate::{
     SearchText, SendText, Store,
 };
 
+#[cfg(target_os = "linux")]
+mod images;
+#[cfg(target_os = "linux")]
+pub use images::{ImageInput, ImageIntent, ImageTicket, PreparedImage};
 mod inbox;
 mod polls;
 pub use inbox::PreferenceResult;
@@ -28,6 +32,16 @@ pub enum Error {
     WorkerClosed,
     CouldNotStart(std::io::Error),
     WorkerPanicked,
+    #[cfg(target_os = "linux")]
+    ImageBusy,
+    #[cfg(target_os = "linux")]
+    ImageWorkerClosed,
+    #[cfg(target_os = "linux")]
+    ImageCouldNotStart(std::io::Error),
+    #[cfg(target_os = "linux")]
+    ImageWorkerPanicked,
+    #[cfg(target_os = "linux")]
+    ImagePreview(crate::image_preview::Error),
 }
 
 impl fmt::Display for Error {
@@ -38,6 +52,16 @@ impl fmt::Display for Error {
             Self::WorkerClosed => f.write_str("The local database worker is closed"),
             Self::CouldNotStart(_) => f.write_str("Could not start the local database worker"),
             Self::WorkerPanicked => f.write_str("The local database worker stopped unexpectedly"),
+            #[cfg(target_os = "linux")]
+            Self::ImageBusy => f.write_str("Another image operation has not finished"),
+            #[cfg(target_os = "linux")]
+            Self::ImageWorkerClosed => f.write_str("The local image worker is closed"),
+            #[cfg(target_os = "linux")]
+            Self::ImageCouldNotStart(_) => f.write_str("Could not start the local image worker"),
+            #[cfg(target_os = "linux")]
+            Self::ImageWorkerPanicked => f.write_str("The local image worker stopped unexpectedly"),
+            #[cfg(target_os = "linux")]
+            Self::ImagePreview(error) => fmt::Display::fmt(error, f),
         }
     }
 }
@@ -47,6 +71,10 @@ impl std::error::Error for Error {
         match self {
             Self::Local(source) => Some(source),
             Self::CouldNotStart(source) => Some(source),
+            #[cfg(target_os = "linux")]
+            Self::ImageCouldNotStart(source) => Some(source),
+            #[cfg(target_os = "linux")]
+            Self::ImagePreview(source) => Some(source),
             _ => None,
         }
     }
@@ -126,6 +154,8 @@ impl Search {
 }
 
 enum Command {
+    #[cfg(target_os = "linux")]
+    Images(images::Request),
     Inbox(inbox::Request),
     Polls(polls::Request),
     Track(ConversationId, String, Reply<()>),
@@ -145,6 +175,8 @@ enum Command {
 pub struct LocalApplication {
     commands: Option<SyncSender<Command>>,
     worker: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    images: Option<images::Worker>,
 }
 
 impl LocalApplication {
@@ -162,11 +194,17 @@ impl LocalApplication {
                         return;
                     }
                 };
-                if ready.send(Ok(())).is_err() {
+                #[cfg(target_os = "linux")]
+                let image_access = images::Access::capture(&store);
+                #[cfg(not(target_os = "linux"))]
+                let image_access = ();
+                if ready.send(Ok(image_access)).is_err() {
                     return;
                 }
                 while let Ok(command) = inbox.recv() {
                     match command {
+                        #[cfg(target_os = "linux")]
+                        Command::Images(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
@@ -194,10 +232,25 @@ impl LocalApplication {
             })
             .map_err(Error::CouldNotStart)?;
         match startup.recv() {
-            Ok(Ok(())) => Ok(Self {
-                commands: Some(commands),
-                worker: Some(worker),
-            }),
+            Ok(Ok(image_access)) => {
+                #[cfg(target_os = "linux")]
+                let images = match image_access.map(images::Worker::start).transpose() {
+                    Ok(images) => images,
+                    Err(error) => {
+                        drop(commands);
+                        let _ = worker.join();
+                        return Err(error);
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let () = image_access;
+                Ok(Self {
+                    commands: Some(commands),
+                    worker: Some(worker),
+                    #[cfg(target_os = "linux")]
+                    images,
+                })
+            }
             Ok(Err(error)) => {
                 let _ = worker.join();
                 Err(error.into())
@@ -286,10 +339,16 @@ impl LocalApplication {
     }
 
     fn join(&mut self) -> Result<()> {
+        // Scoped image reads may still need a metadata ticket from this
+        // database actor. Drain media before closing database input.
+        #[cfg(target_os = "linux")]
+        let images_done = self.images.as_mut().map_or(Ok(()), images::Worker::join);
         self.commands.take();
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| Error::WorkerPanicked)?;
         }
+        #[cfg(target_os = "linux")]
+        images_done?;
         Ok(())
     }
 }

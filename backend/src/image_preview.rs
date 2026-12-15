@@ -108,10 +108,22 @@ impl ImagePreview {
 /// JPEG remains stageable, but preview is deliberately unsupported: the
 /// JPEG decoder accepted incomplete entropy data with a forged EOI.
 pub fn thumbnail(cache: &AttachmentCache, id: AttachmentId, kind: Kind) -> Result<ImagePreview> {
+    thumbnail_with_size(cache, id, kind, None)
+}
+
+pub(crate) fn thumbnail_with_size(
+    cache: &AttachmentCache,
+    id: AttachmentId,
+    kind: Kind,
+    expected_size: Option<u64>,
+) -> Result<ImagePreview> {
     if kind == Kind::Jpeg {
         return Err(Error::UnsupportedJpeg);
     }
     let encoded = cache.read(id, Kind::Png)?;
+    if expected_size.is_some_and(|expected| expected != encoded.len() as u64) {
+        return Err(attachments::Error::Corrupt.into());
+    }
     let decoded = decode_png(&encoded)?;
     drop(encoded);
     decoded.thumbnail()

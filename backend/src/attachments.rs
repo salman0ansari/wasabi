@@ -174,6 +174,15 @@ impl AttachmentProfile {
         Ok(Self(open_profile(profile)?))
     }
 
+    pub(crate) fn duplicate(&self) -> Result<Self> {
+        Ok(Self(self.0.try_clone()?))
+    }
+
+    pub(crate) fn identity(&self) -> Result<(u64, u64)> {
+        let identity = fstat(&self.0)?;
+        Ok((identity.st_dev, identity.st_ino))
+    }
+
     pub(crate) fn still_at(&self, path: &Path) -> Result<bool> {
         let before = fstat(&self.0)?;
         let after = fstat(open_profile(path)?)?;
