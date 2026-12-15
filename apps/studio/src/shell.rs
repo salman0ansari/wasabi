@@ -174,7 +174,8 @@ impl Studio {
         let Some(durable) = &mut self.durable else {
             return;
         };
-        let pending_before = durable.submitting();
+        let pending_before = durable.submitting() || durable.image_queue_pending();
+        durable.update_media(ctx);
         let (reset, poll_again) = durable.poll(&mut self.model);
         if let Some(chat) = reset {
             composer::reset_editor(ctx, chat);
@@ -188,8 +189,9 @@ impl Studio {
         if poll_again {
             ctx.request_repaint_after(std::time::Duration::from_millis(24));
         }
-        let pending = durable.submitting();
-        let has_drafts = self.model.chats.iter().any(|chat| !chat.draft.is_empty());
+        let pending = durable.submitting() || durable.image_queue_pending();
+        let has_drafts =
+            self.model.chats.iter().any(|chat| !chat.draft.is_empty()) || durable.has_media_draft();
         let closing = ctx.input(|i| i.viewport().close_requested());
         let waiting_to_close = closing && (pending_before || pending);
         if !self.discard_on_close && closing && (waiting_to_close || has_drafts) {
@@ -208,13 +210,19 @@ impl Studio {
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "SQLite text preview · Delivery off · Drafts are temporary",
-                    )
-                    .size(12.5)
-                    .color(p.muted),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.;
+                    ui.label(
+                        egui::RichText::new("SQLite preview · Delivery off · Drafts are temporary")
+                            .size(12.5)
+                            .color(p.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(durable.drop_hint())
+                            .size(12.)
+                            .color(p.muted),
+                    );
+                });
                 if waiting_to_close && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
                 }
@@ -318,12 +326,26 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
-                let dialog_open = timeline::dialog_open(ctx);
+                if (split || self.conversation)
+                    && !timeline::dialog_open(ctx)
+                    && let Some(durable) = &mut self.durable
+                {
+                    durable.media_drop(ctx, self.model.active);
+                }
+                let media_dialog = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|session| session.image_dialog_open());
+                let dialog_open = timeline::dialog_open(ctx) || media_dialog;
                 if dialog_open {
                     // Global inbox shortcuts must not move focus or switch
                     // chats out from under an uncommitted message edit.
                     ui.input_mut(|input| {
                         input.consume_key(Modifiers::COMMAND, Key::K);
+                        if media_dialog {
+                            input.consume_key(Modifiers::COMMAND, Key::F);
+                            input.consume_key(Modifiers::CTRL, Key::Period);
+                        }
                         input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
                         input.consume_key(Modifiers::CTRL, Key::Tab);
                     });
@@ -479,7 +501,7 @@ impl Studio {
                     );
                     let mut composer = child(ui, "composer", input);
                     if let Some(durable) = &mut self.durable {
-                        let locked = durable.locked(self.model.active);
+                        let locked = media_dialog || durable.locked(self.model.active);
                         if composer::durable(
                             &mut composer,
                             &mut self.model,
@@ -518,6 +540,9 @@ impl Studio {
                     Stroke::new(1.0_f32, p.stroke),
                 );
             });
+        if let Some(durable) = &mut self.durable {
+            durable.media_dialog(ctx, p);
+        }
         self.save_local(ctx);
     }
 }

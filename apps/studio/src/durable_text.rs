@@ -2,10 +2,11 @@
 //! typed database pages, never inserts a second, optimistic copy of a row.
 
 mod chat_controls;
+pub(crate) mod media;
 mod search;
 pub(crate) use search::Hit;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -37,7 +38,7 @@ impl std::fmt::Display for OpenError {
 }
 impl std::error::Error for OpenError {}
 
-fn prepare_profile(path: &Path) -> Result<(), OpenError> {
+fn prepare_profile(path: &Path) -> Result<bool, OpenError> {
     if !path.is_absolute()
         || path
             .components()
@@ -79,11 +80,18 @@ fn prepare_profile(path: &Path) -> Result<(), OpenError> {
     let marker_path = path.join(MARKER);
     let mut marker = false;
     let mut database_present = false;
+    let mut cache_present = false;
+    let mut media_available = true;
     for item in
         fs::read_dir(path).map_err(|_| OpenError("Could not read the preview directory."))?
     {
         let item = item.map_err(|_| OpenError("Could not inspect a preview directory entry."))?;
         let name = item.file_name();
+        if name == media::CACHE {
+            media_available = media::safe_cache_root(&item.path(), info.uid());
+            cache_present = true;
+            continue;
+        }
         let metadata = fs::symlink_metadata(item.path())
             .map_err(|_| OpenError("Could not inspect a preview file."))?;
         if !metadata.is_file()
@@ -111,7 +119,7 @@ fn prepare_profile(path: &Path) -> Result<(), OpenError> {
             return Err(OpenError("This isn't a recognized text preview profile."));
         }
     } else {
-        if database_present {
+        if database_present || cache_present {
             return Err(OpenError(
                 "Choose an empty directory, not an existing database.",
             ));
@@ -127,7 +135,7 @@ fn prepare_profile(path: &Path) -> Result<(), OpenError> {
             })
             .map_err(|_| OpenError("Could not mark the dedicated text preview directory."))?;
     }
-    Ok(())
+    Ok(media_available)
 }
 
 struct Request {
@@ -158,6 +166,9 @@ pub(crate) struct DurableText {
     controls: chat_controls::ChatControls,
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
+    image_rows: HashSet<u64>,
+    media: media::Media,
+    media_available: bool,
     request_scope: u128,
     request_count: u64,
     uncertain: BTreeMap<u64, String>,
@@ -170,7 +181,7 @@ impl DurableText {
     /// Initialization runs before the first frame. Seed only fixture chat
     /// identities, never the JSON preview's sample messages.
     pub(crate) fn open(directory: &Path) -> Result<(Self, Model), OpenError> {
-        prepare_profile(directory)?;
+        let media_available = prepare_profile(directory)?;
         let profile_lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -191,6 +202,9 @@ impl DurableText {
             controls: chat_controls::ChatControls::default(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
+            image_rows: HashSet::new(),
+            media: media::Media::default(),
+            media_available,
             request_scope: u128::from_be_bytes(random),
             request_count: 0,
             uncertain: BTreeMap::new(),
@@ -200,7 +214,7 @@ impl DurableText {
         };
         for chat in &mut model.chats {
             let id = chat.id as i64;
-            chat.about = "SQLite text preview · No delivery".into();
+            chat.about = "SQLite preview · No delivery".into();
             chat.unread = 0;
             chat.pinned = false;
             chat.muted = false;
@@ -227,6 +241,7 @@ impl DurableText {
     fn replace_rows(&mut self, chat: &mut Chat, rows: Vec<Row>) {
         for old in &chat.messages {
             self.phases.remove(&old.id);
+            self.image_rows.remove(&old.id);
         }
         chat.messages = rows
             .into_iter()
@@ -234,9 +249,16 @@ impl DurableText {
             .map(|row| {
                 let id = row.id as u64;
                 self.phases.insert(id, row.delivery);
+                if row.image.is_some() {
+                    self.image_rows.insert(id);
+                }
                 project_row(row)
             })
             .collect();
+    }
+
+    pub(crate) fn is_image(&self, id: u64) -> bool {
+        self.image_rows.contains(&id) || self.context_is_image(id)
     }
 
     pub(crate) fn status(&self, id: u64) -> Option<&'static str> {
@@ -326,10 +348,7 @@ impl DurableText {
             };
             self.request_count = counter;
             let key = format!("{:032x}:{counter:016x}", self.request_scope);
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+            let now_ms = now_millis();
             let Some(now_ms) = now_ms else {
                 state.notice = Some("Could not read a valid system time. Your draft was kept.");
                 return;
@@ -473,6 +492,13 @@ fn project_row(row: Row) -> Message {
         reaction: None,
         reply_to: row.reply_to.map(|id| id as u64),
     }
+}
+
+fn now_millis() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
 }
 
 // UTC calendar date from SQLite's epoch timestamp, using Gregorian cycles.

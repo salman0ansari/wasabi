@@ -184,6 +184,7 @@ struct ContextView {
     chat: Chat,
     anchor: Option<u64>,
     phases: HashMap<u64, Delivery>,
+    images: std::collections::HashSet<u64>,
 }
 enum TimelineRead {
     Context {
@@ -291,6 +292,13 @@ impl DurableText {
             .filter(|view| view.chat.id == chat)?;
         Some((&view.chat, view.anchor))
     }
+    pub(super) fn context_is_image(&self, id: u64) -> bool {
+        self.navigation
+            .view
+            .as_ref()
+            .is_some_and(|view| view.images.contains(&id))
+    }
+
     pub(super) fn context_phase(&self, id: u64) -> Option<Delivery> {
         self.navigation.view.as_ref()?.phases.get(&id).copied()
     }
@@ -360,14 +368,19 @@ impl DurableText {
                             reply_to: None,
                         };
                         let mut phases = HashMap::new();
+                        let mut images = std::collections::HashSet::new();
                         for row in ctx.rows {
                             phases.insert(row.id as u64, row.delivery);
+                            if row.image.is_some() {
+                                images.insert(row.id as u64);
+                            }
                             historical.messages.push(super::project_row(row));
                         }
                         self.navigation.view = Some(ContextView {
                             chat: historical,
                             anchor: Some(target),
                             phases,
+                            images,
                         });
                         model.jump_to = Some(target);
                     }
