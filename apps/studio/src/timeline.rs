@@ -384,12 +384,14 @@ const PAD: f32 = 13.;
 const QUOTE: f32 = 47.;
 const NAME: f32 = 19.;
 const IMAGE_LINE: f32 = 33.;
+const FORWARD_LINE: f32 = 17.;
 
 struct Row<'a> {
     message: &'a Message,
     quote: Option<&'a Message>,
     show_name: bool,
     image: bool,
+    forwarded: bool,
     corners: CornerRadius,
     body: std::sync::Arc<egui::Galley>,
     meta: std::sync::Arc<egui::Galley>,
@@ -400,6 +402,7 @@ struct RowDecor<'a> {
     status: Option<&'a str>,
     image: bool,
     starred: bool,
+    forwarded: bool,
 }
 
 impl<'a> Row<'a> {
@@ -415,6 +418,7 @@ impl<'a> Row<'a> {
             status,
             image,
             starred,
+            forwarded,
         } = decor;
         let m = &chat.messages[index];
         let linked = index > 0 && grouped(&chat.messages[index - 1], m);
@@ -475,12 +479,17 @@ impl<'a> Row<'a> {
             height += IMAGE_LINE;
             width = width.max(155.);
         }
+        if forwarded {
+            height += FORWARD_LINE;
+            width = width.max(112.);
+        }
         let size = vec2(width.min(max_width) + PAD * 2., height);
         Self {
             message: m,
             quote,
             show_name,
             image,
+            forwarded,
             corners,
             body,
             meta,
@@ -509,6 +518,10 @@ impl<'a> Row<'a> {
         if self.show_name {
             caption(ui, pos, width, &m.author, 13., p.accent);
             pos.y += NAME;
+        }
+        if self.forwarded {
+            caption(ui, pos, width, "Forwarded locally", 12., p.muted);
+            pos.y += FORWARD_LINE;
         }
         // Register the general message target first, so quote and preview
         // controls receive clicks within their own smaller, topmost hit areas.
@@ -623,6 +636,7 @@ enum ActionMenu {
     Sample,
     Durable {
         reply: bool,
+        forward: bool,
         chat: u64,
         selection: u64,
         star: StarMenu,
@@ -647,12 +661,19 @@ pub(crate) fn durable_message_menu_open(ctx: &egui::Context, chat: u64, selectio
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum DurableMessageIntent {
+    Star(StarIntent),
+    Forward(u64),
+}
+
+#[derive(Clone, Copy)]
 enum Action {
     Jump(u64),
     Reply(u64),
     React(u64, &'static str),
     Star(u64),
     DurableStar(StarIntent),
+    DurableForward(u64),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -731,6 +752,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
             let mut action = None;
             if let ActionMenu::Durable {
                 reply,
+                forward,
                 star,
                 notice,
                 ..
@@ -741,6 +763,9 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 }
                 if menu_row(ui, "Copy text", p) {
                     ui.ctx().copy_text(m.text.clone());
+                }
+                if forward && menu_row(ui, "Forward text…", p) {
+                    action = Some(Action::DurableForward(m.id));
                 }
                 ui.separator();
                 match if opened { StarMenu::Checking } else { star } {
@@ -859,10 +884,10 @@ pub(crate) fn show_reading(
     durable: &crate::durable_text::DurableText,
     plan: ViewPlan,
     observe: bool,
-) -> (ViewChange, Option<StarIntent>) {
-    let mut star = None;
-    let reading = draw_timeline(ui, model, Some(durable), plan, observe, &mut star);
-    (reading, star)
+) -> (ViewChange, Option<DurableMessageIntent>) {
+    let mut intent = None;
+    let reading = draw_timeline(ui, model, Some(durable), plan, observe, &mut intent);
+    (reading, intent)
 }
 
 #[derive(Clone, Copy)]
@@ -880,11 +905,13 @@ fn draw_timeline(
     durable: Option<&crate::durable_text::DurableText>,
     plan: ViewPlan,
     observe: bool,
-    star: &mut Option<StarIntent>,
+    intent: &mut Option<DurableMessageIntent>,
 ) -> ViewChange {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
-    let target = if durable.is_some_and(crate::durable_text::DurableText::message_stars_open) {
+    let target = if durable
+        .is_some_and(|session| session.message_stars_open() || session.forward_dialog_open())
+    {
         None
     } else {
         model.jump_to.take()
@@ -962,6 +989,8 @@ fn draw_timeline(
         scroll.id_salt(("conversation", chat.id))
     };
     let selection = crate::shell::selection_generation(ui.ctx());
+    let allow_forward =
+        durable.is_some_and(|session| session.may_forward_visible_text(ui.ctx(), model));
     let allow_reply = durable
         .is_some_and(|session| !session.locked(model.active) && session.can_queue(model.active));
     let output = scroll
@@ -992,6 +1021,7 @@ fn draw_timeline(
                 let decor = RowDecor {
                     status: durable.and_then(|store| store.status(m.id)),
                     image: durable.is_some_and(|store| store.is_image(m.id)),
+                    forwarded: durable.is_some() && m.forwarded_locally,
                     starred: durable.map_or(m.starred, |session| {
                         session.message_star_glyph(chat.id, selection, m.id)
                     }),
@@ -1038,6 +1068,7 @@ fn draw_timeline(
                         let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
                         ActionMenu::Durable {
                             reply: allow_reply,
+                            forward: allow_forward && !row.image && !m.text.trim().is_empty(),
                             chat: chat.id,
                             selection,
                             star,
@@ -1170,7 +1201,8 @@ fn draw_timeline(
         Some(Action::Jump(id)) => model.jump_to = Some(id),
         Some(Action::React(id, emoji)) => model.react(id, emoji),
         Some(Action::Star(id)) => model.star(id),
-        Some(Action::DurableStar(intent)) => *star = Some(intent),
+        Some(Action::DurableStar(action)) => *intent = Some(DurableMessageIntent::Star(action)),
+        Some(Action::DurableForward(id)) => *intent = Some(DurableMessageIntent::Forward(id)),
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {

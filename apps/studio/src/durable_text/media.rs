@@ -535,6 +535,7 @@ impl DurableText {
             && !self.group_dialog_open()
             && !self.new_chat_dialog_open()
             && !self.message_stars_open()
+            && !self.forward_dialog_open()
             && !crate::timeline::dialog_open(ctx)
             && !crate::command_palette::is_open(ctx)
     }
