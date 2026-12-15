@@ -167,7 +167,7 @@ pub fn header(
         ui.painter().circle_filled(more + vec2(dx, 0.), 1.8, p.ink);
     }
     if let Some(durable) = durable {
-        durable.chat_preferences_menu(ui, chat.id, &options);
+        durable.chat_preferences_menu(ui, chat, &options);
         return;
     }
     let popup = options.id.with(chat.id);
