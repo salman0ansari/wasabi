@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wasabi Studio (Local Preview)
+Comment=Explore the Wasabi desktop interface with sample data
+Icon=wasabi-studio
+Terminal=false
+Categories=Network;Chat;
+StartupNotify=false
+StartupWMClass=wasabi-studio
+Exec=/bin/sh -c "exec \\"\\$HOME/.local/bin/wasabi-studio\\""
