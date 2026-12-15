@@ -8,7 +8,7 @@ use std::{path::Path, sync::Barrier, thread};
 
 fn prepare(path: &Path) -> Store {
     let store = Store::open(path).unwrap();
-    assert_eq!(schema_version(&store.conn), 13);
+    assert_eq!(schema_version(&store.conn), crate::SCHEMA);
     assert!(store.local_chat_page(None, 1).unwrap().rows.is_empty());
     store
 }
@@ -416,7 +416,7 @@ fn v12_upgrade_preserves_reading_tokens_preferences_groups_poll_fts_and_quoted_d
     drop(old);
 
     let mut upgraded = Store::open(&path).unwrap();
-    assert_eq!(schema_version(&upgraded.conn), 13);
+    assert_eq!(schema_version(&upgraded.conn), crate::SCHEMA);
     assert_eq!(upgraded.profile, scope);
     assert!(upgraded.local_chat_page(None, 10).unwrap().rows.is_empty());
     assert_eq!(upgraded.reading_position(1).unwrap(), reading);

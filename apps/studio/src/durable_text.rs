@@ -8,6 +8,7 @@ mod gallery;
 mod groups;
 pub(crate) mod media;
 mod media_viewer;
+pub(crate) mod message_stars;
 mod new_chat;
 pub(crate) mod reading_position;
 mod search;
@@ -172,6 +173,7 @@ pub(crate) struct DurableText {
     phases: HashMap<u64, Delivery>,
     image_rows: HashSet<u64>,
     media: media::Media,
+    message_stars: message_stars::MessageStars,
     media_available: bool,
     media_request_scope: u128,
     media_uncertain: BTreeMap<u64, String>,
@@ -213,6 +215,7 @@ impl DurableText {
             phases: HashMap::new(),
             image_rows: HashSet::new(),
             media: media::Media::default(),
+            message_stars: message_stars::MessageStars::default(),
             media_available,
             media_request_scope: u128::from_be_bytes(random),
             media_uncertain: BTreeMap::new(),

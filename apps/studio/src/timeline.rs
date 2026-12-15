@@ -4,7 +4,10 @@ mod message_dialog;
 
 use crate::shell::{Palette, avatar, palette};
 use crate::{
-    durable_text::reading_position::{ViewChange, ViewPlan, visible_checkpoint},
+    durable_text::{
+        message_stars::{StarIntent, StarMenu},
+        reading_position::{ViewChange, ViewPlan, visible_checkpoint},
+    },
     model::{Chat, Message, Model},
 };
 use eframe::egui::{
@@ -115,6 +118,7 @@ pub fn header(
     ui: &mut Ui,
     model: &mut Model,
     durable: Option<&mut crate::durable_text::DurableText>,
+    input_owned: bool,
 ) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
@@ -122,8 +126,23 @@ pub fn header(
         return;
     };
     let id = find_id(chat.id);
-    let open =
-        !dialog_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+    if input_owned {
+        ui.disable();
+        if let Some(find) = ui.data(|data| data.get_temp::<Find>(id)) {
+            caption(
+                ui,
+                pos2(area.left() + 16., area.center().y - 8.),
+                area.width() - 32.,
+                &find.query,
+                14.,
+                p.muted,
+            );
+            return;
+        }
+    }
+    let open = !input_owned
+        && !dialog_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
     let state = ui.data_mut(|d| d.remove_temp::<Find>(id));
     if open || state.is_some() {
         let mut find = state.unwrap_or_default();
@@ -280,7 +299,11 @@ fn find_bar(
             (1.7, color),
         ));
     }
-    if !dialog_open(ui.ctx()) && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+    if !dialog_open(ui.ctx())
+        && !ui.memory(|memory| memory.any_popup_open())
+        && response.lost_focus()
+        && ui.input(|i| i.key_pressed(Key::Enter))
+    {
         step = ui.input(|i| if i.modifiers.shift { -1 } else { 1 });
         response.request_focus();
     }
@@ -373,6 +396,12 @@ struct Row<'a> {
     size: egui::Vec2,
 }
 
+struct RowDecor<'a> {
+    status: Option<&'a str>,
+    image: bool,
+    starred: bool,
+}
+
 impl<'a> Row<'a> {
     fn measure(
         ui: &Ui,
@@ -380,9 +409,13 @@ impl<'a> Row<'a> {
         index: usize,
         max_width: f32,
         p: &Palette,
-        status: Option<&str>,
-        image: bool,
+        decor: RowDecor<'_>,
     ) -> Self {
+        let RowDecor {
+            status,
+            image,
+            starred,
+        } = decor;
         let m = &chat.messages[index];
         let linked = index > 0 && grouped(&chat.messages[index - 1], m);
         let next = chat
@@ -406,12 +439,12 @@ impl<'a> Row<'a> {
         let body = ui
             .painter()
             .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
+        let star = if starred { "★  " } else { "" };
         let stamp = if let Some(status) = status {
-            format!("{} · {status}", m.time)
+            format!("{star}{} · {status}", m.time)
         } else {
             format!(
-                "{}{}{}",
-                if m.starred { "★  " } else { "" },
+                "{star}{}{}",
                 if m.edited { "Edited · " } else { "" },
                 m.time
             )
@@ -588,7 +621,29 @@ impl<'a> Row<'a> {
 #[derive(Clone, Copy)]
 enum ActionMenu {
     Sample,
-    Durable { reply: bool },
+    Durable {
+        reply: bool,
+        chat: u64,
+        selection: u64,
+        star: StarMenu,
+        notice: Option<&'static str>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct DurableMessageMenu {
+    chat: u64,
+    selection: u64,
+    popup: Id,
+}
+
+pub(crate) fn durable_message_menu_open(ctx: &egui::Context, chat: u64, selection: u64) -> bool {
+    ctx.data(|data| data.get_temp::<DurableMessageMenu>(Id::new("durable-message-menu")))
+        .is_some_and(|state| {
+            state.chat == chat
+                && state.selection == selection
+                && ctx.memory(|memory| memory.is_popup_open(state.popup))
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -597,6 +652,7 @@ enum Action {
     Reply(u64),
     React(u64, &'static str),
     Star(u64),
+    DurableStar(StarIntent),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -627,9 +683,29 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Message actions")
     });
-    if response.clicked() || response.secondary_clicked() {
+    let opened = if response.clicked() || response.secondary_clicked() {
+        let opened = !ui.memory(|memory| memory.is_popup_open(popup));
         ui.memory_mut(|memory| memory.toggle_popup(popup));
         ui.ctx().request_repaint();
+        opened
+    } else {
+        false
+    };
+    if opened
+        && let ActionMenu::Durable {
+            chat, selection, ..
+        } = menu
+    {
+        ui.data_mut(|data| {
+            data.insert_temp(
+                Id::new("durable-message-menu"),
+                DurableMessageMenu {
+                    chat,
+                    selection,
+                    popup,
+                },
+            );
+        });
     }
     if response.hovered() || response.has_focus() || ui.memory(|memory| memory.is_popup_open(popup))
     {
@@ -653,12 +729,44 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         |ui| {
             ui.set_width(195.);
             let mut action = None;
-            if let ActionMenu::Durable { reply } = menu {
+            if let ActionMenu::Durable {
+                reply,
+                star,
+                notice,
+                ..
+            } = menu
+            {
                 if reply && menu_row(ui, "Reply", p) {
                     action = Some(Action::Reply(m.id));
                 }
                 if menu_row(ui, "Copy text", p) {
                     ui.ctx().copy_text(m.text.clone());
+                }
+                ui.separator();
+                match if opened { StarMenu::Checking } else { star } {
+                    StarMenu::Ready(starred) => {
+                        let label = if starred { "Unstar" } else { "Star" };
+                        if menu_row(ui, label, p) {
+                            action = Some(Action::DurableStar(StarIntent::Set(m.id, !starred)));
+                        }
+                    }
+                    StarMenu::Check | StarMenu::Retry => {
+                        if menu_row(ui, "Check star status", p) {
+                            action = Some(Action::DurableStar(StarIntent::Probe(m.id)));
+                        }
+                    }
+                    StarMenu::Checking => {
+                        ui.weak("Checking star…");
+                    }
+                    StarMenu::Saving => {
+                        ui.weak("Saving star…");
+                    }
+                }
+                if !opened && let Some(notice) = notice {
+                    ui.weak(notice);
+                }
+                if menu_row(ui, "Saved stars…", p) {
+                    action = Some(Action::DurableStar(StarIntent::OpenSaved));
                 }
                 return action;
             }
@@ -716,6 +824,8 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         },
     )
     .flatten()
+    .or((opened && matches!(menu, ActionMenu::Durable { .. }))
+        .then_some(Action::DurableStar(StarIntent::Probe(m.id))))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -740,7 +850,7 @@ pub(crate) fn preserve_earlier_scroll(ctx: &egui::Context, chat: u64) {
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text::DurableText>) {
-    draw_timeline(ui, model, durable, ViewPlan::None, false);
+    draw_timeline(ui, model, durable, ViewPlan::None, false, &mut None);
 }
 
 pub(crate) fn show_reading(
@@ -749,8 +859,10 @@ pub(crate) fn show_reading(
     durable: &crate::durable_text::DurableText,
     plan: ViewPlan,
     observe: bool,
-) -> ViewChange {
-    draw_timeline(ui, model, Some(durable), plan, observe)
+) -> (ViewChange, Option<StarIntent>) {
+    let mut star = None;
+    let reading = draw_timeline(ui, model, Some(durable), plan, observe, &mut star);
+    (reading, star)
 }
 
 #[derive(Clone, Copy)]
@@ -768,10 +880,15 @@ fn draw_timeline(
     durable: Option<&crate::durable_text::DurableText>,
     plan: ViewPlan,
     observe: bool,
+    star: &mut Option<StarIntent>,
 ) -> ViewChange {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
-    let target = model.jump_to.take();
+    let target = if durable.is_some_and(crate::durable_text::DurableText::message_stars_open) {
+        None
+    } else {
+        model.jump_to.take()
+    };
     let historical = durable.and_then(|session| session.context_chat(model.active));
     let chat = historical
         .map(|(chat, _)| chat)
@@ -844,9 +961,9 @@ fn draw_timeline(
     } else {
         scroll.id_salt(("conversation", chat.id))
     };
-    let action_menu = durable.map_or(ActionMenu::Sample, |session| ActionMenu::Durable {
-        reply: !session.locked(model.active) && session.can_queue(model.active),
-    });
+    let selection = crate::shell::selection_generation(ui.ctx());
+    let allow_reply = durable
+        .is_some_and(|session| !session.locked(model.active) && session.can_queue(model.active));
     let output = scroll
         .auto_shrink([false, false])
         .stick_to_bottom(
@@ -872,9 +989,14 @@ fn draw_timeline(
                         14.
                     });
                 }
-                let status = durable.and_then(|store| store.status(m.id));
-                let image = durable.is_some_and(|store| store.is_image(m.id));
-                let row = Row::measure(ui, chat, index, max_body, &p, status, image);
+                let decor = RowDecor {
+                    status: durable.and_then(|store| store.status(m.id)),
+                    image: durable.is_some_and(|store| store.is_image(m.id)),
+                    starred: durable.map_or(m.starred, |session| {
+                        session.message_star_glyph(chat.id, selection, m.id)
+                    }),
+                };
+                let row = Row::measure(ui, chat, index, max_body, &p, decor);
                 let (slot, _) = ui.allocate_exact_size(vec2(width, row.size.y), Sense::hover());
                 let x = if m.mine {
                     slot.right() - row.size.x - inset
@@ -912,8 +1034,18 @@ fn draw_timeline(
                     ui.scroll_to_rect(bubble, Some(Align::Center));
                 }
                 if ui.is_rect_visible(bubble.expand(18.)) {
+                    let menu = durable.map_or(ActionMenu::Sample, |session| {
+                        let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
+                        ActionMenu::Durable {
+                            reply: allow_reply,
+                            chat: chat.id,
+                            selection,
+                            star,
+                            notice,
+                        }
+                    });
                     action = row
-                        .draw(ui, &p, bubble, highlighted == Some(m.id), action_menu)
+                        .draw(ui, &p, bubble, highlighted == Some(m.id), menu)
                         .or(action);
                 }
                 if m.reaction.is_some() {
@@ -1038,6 +1170,7 @@ fn draw_timeline(
         Some(Action::Jump(id)) => model.jump_to = Some(id),
         Some(Action::React(id, emoji)) => model.react(id, emoji),
         Some(Action::Star(id)) => model.star(id),
+        Some(Action::DurableStar(intent)) => *star = Some(intent),
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {
@@ -1101,7 +1234,7 @@ mod tests {
                 .show(ctx, |ui| {
                     let (top, body) = ui.max_rect().split_top_bottom_at_y(68.);
                     let mut bar = ui.new_child(UiBuilder::new().max_rect(top));
-                    header(&mut bar, model, None);
+                    header(&mut bar, model, None, false);
                     let mut pane = ui.new_child(UiBuilder::new().max_rect(body));
                     pane.set_clip_rect(body);
                     let id = pane.make_persistent_id(Id::new(("conversation", model.active)));

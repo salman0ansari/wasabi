@@ -34,6 +34,7 @@ mod inbound;
 pub mod inbox_state;
 pub mod local_chats;
 mod message_context;
+pub mod message_stars;
 pub mod reading_positions;
 pub mod receipts;
 mod search;
@@ -45,7 +46,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 13;
+const SCHEMA: i64 = 14;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -733,6 +734,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 12 {
         tx.execute_batch(local_chats::MIGRATION)?;
         tx.pragma_update(None, "user_version", 13)?;
+        current = 13;
+    }
+    if current == 13 {
+        tx.execute_batch(message_stars::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 14)?;
     }
     tx.commit()?;
     Ok(())
