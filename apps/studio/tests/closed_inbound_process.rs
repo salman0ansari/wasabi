@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -131,7 +131,12 @@ fn closed_inbound_is_explicit_local_and_never_accepts_an_external_profile_argume
         env.assert_unchanged();
     }
 
-    let output = env.spawn(&[OsStr::new(ARG).to_owned()]);
+    let help = env.spawn(&[OsString::from("--help")]);
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains(ARG));
+    env.assert_unchanged();
+
+    let output = env.spawn(&[OsString::from(ARG)]);
     assert!(
         output.status.success(),
         "diagnostic rejected its fixed invocation: {}",
