@@ -1,6 +1,6 @@
 //! The SQLite preview's real local group flow; account invites and remote
 //! membership do not exist here. Widgets consume authoritative worker reads.
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroU64, time::Duration};
 
 use eframe::egui::{self, Context, Key, Modifiers, RichText, Ui};
 use wasabi_backend::{
@@ -19,6 +19,7 @@ use super::{Chat, DurableText, Model};
 use crate::shell;
 use polls::Polls;
 
+mod info;
 mod polls;
 
 const GROUP_PAGE: usize = 48;
@@ -35,6 +36,7 @@ enum Screen {
     Create,
     Roster(u64),
     Polls(u64),
+    Info(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +79,8 @@ pub(super) struct Groups {
     started_history: BTreeSet<u64>,
     have_history: BTreeSet<u64>,
     polls: Polls,
+    info: info::Editor,
+    info_titles: info::Titles,
 }
 
 fn group_error(error: &AppError) -> &'static str {
@@ -112,6 +116,7 @@ impl Groups {
             self.pending,
             Some(Pending::Create(_) | Pending::Update(_, _))
         ) || self.polls.writing()
+            || self.info.writing()
     }
 
     fn select(&mut self, id: u64) {
@@ -286,14 +291,25 @@ impl Groups {
         ctx: &Context,
         model: &Model,
         unavailable: bool,
+        info_owner: Option<info::Owner>,
     ) -> Option<u64> {
         let screen = self.screen?;
+        // A close/Escape in this subview wins before widget dispatch and
+        // before any ready Info ticket can repaint.
+        if let Screen::Info(group) = screen {
+            info::isolate_activation_repeats(ctx);
+            if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.info.close(ctx);
+                self.screen = Some(Screen::Roster(group));
+                return None;
+            }
+        }
         let p = shell::palette(model.dark);
         let width = (ctx.screen_rect().width() - 64.0).clamp(260.0, 474.0);
         let ideal_height = match screen {
             Screen::List => 274.0,
             Screen::Create => 217.0,
-            Screen::Roster(_) | Screen::Polls(_) => 342.0,
+            Screen::Roster(_) | Screen::Polls(_) | Screen::Info(_) => 342.0,
         };
         let height = (ctx.screen_rect().height() - 176.0).clamp(160.0, ideal_height);
         let modal_id = egui::Id::new(MODAL);
@@ -315,7 +331,8 @@ impl Groups {
             } else {
                 71
             }));
-        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let escape = !matches!(screen, Screen::Info(_))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let focus_name = matches!(screen, Screen::Create) && std::mem::take(&mut self.focus_name);
         let mut opening = None;
         modal.show(ctx, |ui| {
@@ -348,12 +365,22 @@ impl Groups {
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() || escape {
+                    let close = ui.button("Close");
+                    let close_requested = if matches!(screen, Screen::Info(_)) {
+                        info::activated(close, self.info.native_activation(ctx))
+                    } else {
+                        close.clicked() || escape
+                    };
+                    if close_requested {
                         self.screen = None;
                         self.intent = None;
+                        self.info.close(ctx);
                     }
                 });
             });
+            if matches!(screen, Screen::Info(_)) && self.screen.is_none() {
+                return;
+            }
             ui.label(
                 RichText::new("Fixture members only. No invitations or live accounts.")
                     .size(12.5)
@@ -369,6 +396,7 @@ impl Groups {
                         Screen::Create => ("create", 0),
                         Screen::Roster(id) => ("roster", id as i64),
                         Screen::Polls(_) => self.polls.layout_token(),
+                        Screen::Info(id) => ("group-info", id as i64),
                     },
                 ))
                 .max_height(height)
@@ -377,14 +405,21 @@ impl Groups {
                 .show(ui, |ui| match screen {
                     Screen::List => self.show_list(app, ui, model, enabled),
                     Screen::Create => self.show_create(app, ui, enabled, &p),
-                    Screen::Roster(id) => opening = self.show_roster(ui, id, enabled, &p),
+                    Screen::Roster(id) => {
+                        opening = self.show_roster(ui, id, enabled, &p, info_owner.is_some());
+                    }
                     Screen::Polls(id) => {
                         if self.polls.show_body(ui, &p, !unavailable) {
                             self.select(id);
                         }
                     }
+                    Screen::Info(id) => {
+                        if self.info.show(app, ui, viewer()) {
+                            self.screen = Some(Screen::Roster(id));
+                        }
+                    }
                 });
-            if matches!(screen, Screen::Roster(_)) {
+            if matches!(self.screen, Some(Screen::Roster(_))) {
                 self.show_intent(app, ui, enabled, &p);
             }
             if matches!(screen, Screen::Polls(_)) {
@@ -394,6 +429,15 @@ impl Groups {
                 ui.label(RichText::new(notice).size(12.5).color(p.muted));
             }
         });
+        if matches!(screen, Screen::Roster(_))
+            && let Some(Screen::Info(group)) = self.screen
+        {
+            let opened = info_owner
+                .is_some_and(|owner| self.info.open(app, ctx, owner, group as i64, viewer()));
+            if !opened {
+                self.screen = Some(Screen::Roster(group));
+            }
+        }
         if focus_name && self.screen.is_some() {
             ctx.memory_mut(|memory| memory.request_focus(egui::Id::new((MODAL, "group-name"))));
             ctx.request_repaint();
@@ -501,6 +545,7 @@ impl Groups {
         chat: u64,
         enabled: bool,
         p: &shell::Palette,
+        allow_info: bool,
     ) -> Option<u64> {
         let mut opening = None;
         ui.horizontal_wrapped(|ui| {
@@ -528,7 +573,9 @@ impl Groups {
             }
             return opening;
         };
-        ui.add(egui::Label::new(RichText::new(&roster.label).size(17.0).strong()).truncate());
+        let group_title = self.info_titles.name(chat as i64).unwrap_or(&roster.label);
+        let shown_title = info::plain_title(group_title);
+        ui.add(egui::Label::new(RichText::new(&shown_title).size(17.0).strong()).truncate());
         ui.weak(format!(
             "{} local slots · revision {}",
             roster.members.len(),
@@ -547,11 +594,29 @@ impl Groups {
                     egui::Button::new("Local polls"),
                 )
                 .clicked()
-                && self.polls.enter(chat as i64, &roster.label)
+                && self.polls.enter(chat as i64, &shown_title)
             {
                 self.screen = Some(Screen::Polls(chat));
             }
+            if allow_info {
+                let button = ui.add_enabled(
+                    enabled
+                        && self.intent.is_none()
+                        && !self.polls.writing()
+                        && self.info.can_open(),
+                    egui::Button::new("Group info"),
+                );
+                if matches!(self.screen, Some(Screen::Roster(id)) if id == chat)
+                    && opening.is_none()
+                    && info::activated(button, info::fresh_activation(ui.ctx()))
+                {
+                    self.screen = Some(Screen::Info(chat));
+                }
+            }
         });
+        if matches!(self.screen, Some(Screen::Info(_))) {
+            return None;
+        }
         let mine = roster
             .members
             .iter()
@@ -774,6 +839,12 @@ impl DurableText {
         preferences: Option<Preferences>,
         unread: i64,
     ) {
+        let label = self
+            .groups
+            .info_titles
+            .name(id as i64)
+            .map(str::to_owned)
+            .unwrap_or(label);
         if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
             chat.name = label;
             chat.group = true;
@@ -843,6 +914,7 @@ impl DurableText {
 
     pub(crate) fn open_group_dialog(&mut self, ctx: &Context) {
         ctx.memory_mut(|memory| memory.close_popup());
+        self.groups.info.close(ctx);
         self.groups.screen = Some(Screen::List);
         self.groups.selected_member = None;
         self.groups.intent = None;
@@ -853,15 +925,101 @@ impl DurableText {
         self.groups.screen.is_some()
     }
 
+    pub(crate) fn group_info_open(&self) -> bool {
+        matches!(self.groups.screen, Some(Screen::Info(_)))
+    }
+
+    pub(crate) fn revoke_group_info(&mut self, ctx: &Context) {
+        if let Some(Screen::Info(group)) = self.groups.screen {
+            self.groups.info.close(ctx);
+            self.groups.screen = Some(Screen::Roster(group));
+        }
+    }
+
+    fn group_info_owner(&self, ctx: &Context) -> Option<info::Owner> {
+        if !self.is_workspace()
+            || self.broken
+            || self.groups.busy()
+            || self.groups.polls.writing()
+            || self.image_dialog_open()
+            || self.scoped_editor_open()
+            || self.forward_dialog_open()
+            || self.new_chat_dialog_open()
+            || self.message_stars_open()
+            || crate::timeline::dialog_open(ctx)
+            || crate::command_palette::is_open(ctx)
+            || ctx.input(|input| input.viewport().close_requested())
+        {
+            return None;
+        }
+        Some(info::Owner {
+            window: NonZeroU64::new(shell::view_session_id(ctx))?,
+            actor: self.reading_scope_nonce(),
+        })
+    }
+
+    fn group_info_visit(&self, owner: Option<info::Owner>) -> Option<(info::Owner, i64)> {
+        let Some(Screen::Info(group)) = self.groups.screen else {
+            return None;
+        };
+        Some((owner?, i64::try_from(group).ok()?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_workspace_group_info_for_test(&self, chat: i64) {
+        self.app
+            .fixture_group_info(chat, viewer())
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
     pub(crate) fn group_dialog(&mut self, ui: &Ui, model: &mut Model) {
         let ctx = ui.ctx();
+        let owner = self.group_info_owner(ctx);
+        if matches!(self.groups.screen, Some(Screen::Info(_)))
+            && !self.groups.info.belongs(self.group_info_visit(owner))
+        {
+            self.revoke_group_info(ctx);
+            if owner.is_none() {
+                // Don't draw the old roster over a newly assigned owner.
+                self.groups.screen = None;
+            }
+        }
         let visible = matches!(self.groups.screen, Some(Screen::Polls(_)));
         if self.groups.polls.update(&self.app, ctx, visible) {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        if let Some(chat) = self.groups.show(&self.app, ctx, model, self.broken) {
+        if !ctx.input(|input| input.viewport().close_requested())
+            && let Some(chat) = self.groups.show(&self.app, ctx, model, self.broken, owner)
+        {
             self.clear_history_view();
             shell::open_saved_chat(ui, model, chat);
+        }
+        // Recheck AFTER actual UI dispatch: same-frame Close/Escape/Back
+        // or other foreground assignment must beat an already-ready reply.
+        let owner = self.group_info_owner(ctx);
+        let current = self.group_info_visit(owner);
+        if let Some(change) = self
+            .groups
+            .info
+            .poll(&self.app, ctx, current, owner, viewer())
+        {
+            let group = change.group();
+            if self.groups.info_titles.observe(change)
+                && let Some(label) = self.groups.info_titles.name(group)
+            {
+                // Presentation only. No poll reload, ballot, draft or navigation.
+                self.groups.polls.refresh_display_title(group, label);
+                if let Ok(id) = u64::try_from(group)
+                    && let Some(chat) = model
+                        .chats
+                        .iter_mut()
+                        .find(|chat| chat.id == id && chat.group)
+                {
+                    chat.name = label.to_owned();
+                }
+            }
         }
     }
 }
