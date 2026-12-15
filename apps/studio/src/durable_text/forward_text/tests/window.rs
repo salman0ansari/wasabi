@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 use wasabi_backend::{
-    Delivery, InboundReceipt, InboundText, SendText, Store, inbox_state::Change,
-    local_chats::CreateLocalChat,
+    ConversationId, Delivery, InboundReceipt, InboundText, SearchText, SendText, Store,
+    inbox_state::Change, local_chats::CreateLocalChat,
 };
 
 const SOURCE: &str = "A forwardable note for the fixture";
@@ -141,12 +141,63 @@ impl Window {
         }
     }
 
+    #[track_caller]
+    fn choose_forward_destination(&mut self, exact: ConversationId) {
+        let in_chooser = |point: Pos2| point.x > 440.;
+        let mut at = self.wait(TARGET, in_chooser);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stable_frames = 0;
+        // The centered chooser can move as the populated page replaces its
+        // loading state. Resolve the real clipped label again after hovering.
+        loop {
+            self.frame(vec![Event::PointerMoved(at)], vec![]);
+            match self.text(TARGET, in_chooser) {
+                Some(current) if current == at => {
+                    stable_frames += 1;
+                    if stable_frames == 2 {
+                        break;
+                    }
+                }
+                Some(current) => {
+                    at = current;
+                    stable_frames = 0;
+                }
+                None => stable_frames = 0,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Forward chooser target did not settle"
+            );
+        }
+        self.click_at(at, PointerButton::Primary);
+        self.wait(&format!("To: {TARGET}"), |_| true);
+        self.wait(&format!("Local chat {exact}"), |_| true);
+    }
+
     fn forward_menu(&mut self) {
         let body = self.wait(SOURCE, |p| p.x > 440.);
         self.click_at(body, PointerButton::Secondary);
         self.click("Forward text…", |_| true);
         self.wait("Choose one Inbox chat", |_| true);
     }
+}
+
+fn forwarded_destinations(store: &Store) -> Vec<ConversationId> {
+    let matches = store
+        .search_messages(SearchText {
+            query: SOURCE,
+            conversation: None,
+            before: None,
+            limit: 20,
+        })
+        .unwrap();
+    assert!(matches.next_before.is_none());
+    matches
+        .rows
+        .into_iter()
+        .filter(|row| row.forwarded_locally && row.body == SOURCE)
+        .map(|row| row.conversation)
+        .collect()
 }
 
 #[test]
@@ -225,12 +276,13 @@ fn real_studio_forward_menu_queues_exact_destination_without_navigation_drafts_o
     assert_eq!(window.studio.model.active, 1);
     window.forward_menu();
     assert!(window.text(EXCLUDED, |p| p.x > 440.).is_none());
-    window.click(TARGET, |p| p.x > 440.);
+    window.choose_forward_destination(destination.id);
     window.wait("Confirm local forward", |_| true);
     window.key(Key::Escape, Modifiers::NONE);
     window.frame(vec![], vec![]);
     assert!(window.text("Confirm local forward", |_| true).is_none());
     assert_eq!(store.page(destination.id, None, 20).unwrap(), before);
+    assert!(forwarded_destinations(&store).is_empty());
 
     window.forward_menu();
     window.frame(
@@ -246,13 +298,15 @@ fn real_studio_forward_menu_queues_exact_destination_without_navigation_drafts_o
     assert!(!timeline::find_open(&window.ctx, 1));
     assert!(!crate::command_palette::is_open(&window.ctx));
     assert!(window.text("Caption (required)", |_| true).is_none());
-    window.click(TARGET, |p| p.x > 440.);
+    window.choose_forward_destination(destination.id);
     window.wait("Confirm local forward", |_| true);
     assert_eq!(store.page(destination.id, None, 20).unwrap(), before);
     window.click("Confirm local forward", |_| true);
     window.wait("Queued locally.", |_| true);
     assert_eq!(window.studio.model.active, 1);
     window.click("Done", |_| true);
+    // The bounded synthetic profile contains no other matching copies.
+    assert_eq!(forwarded_destinations(&store), [destination.id]);
     let rows = store.page(destination.id, None, 20).unwrap();
     assert_eq!(rows.len(), 2);
     let forwarded = &rows[0];
