@@ -1,8 +1,10 @@
-//! Native Studio. Both preview modes are local and have no linked account.
+//! Native Studio. Preview modes are local and have no linked account.
 #![forbid(unsafe_code)]
 
 mod composer;
 mod durable_text;
+#[cfg(target_os = "linux")]
+mod fenced_client;
 mod inbox;
 mod local_store;
 mod model;
@@ -15,8 +17,12 @@ use std::{ffi::OsString, path::PathBuf};
 enum Run {
     Local,
     Durable(PathBuf),
+    FencedPreview,
+    FencedCheck,
     Help,
 }
+
+const USAGE: &str = "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY | --fenced-client-preview | --fenced-client-check]";
 
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static str> {
     match (args.next(), args.next(), args.next()) {
@@ -29,23 +35,42 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static s
             }
             Ok(Run::Durable(path))
         }
-        _ => Err("Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY]"),
+        (Some(flag), None, None) if flag == "--fenced-client-preview" => Ok(Run::FencedPreview),
+        (Some(flag), None, None) if flag == "--fenced-client-check" => Ok(Run::FencedCheck),
+        _ => Err(USAGE),
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (studio, title, id) = match arguments(std::env::args_os().skip(1))? {
+    let (studio, title, id): (Option<Box<dyn eframe::App>>, _, _) = match arguments(
+        std::env::args_os().skip(1),
+    )? {
         Run::Local => (None, "wasabi · Local preview", "wasabi-studio"),
         Run::Durable(path) => (
-            Some(shell::Studio::open_durable(&path)?),
+            Some(Box::new(shell::Studio::open_durable(&path)?)),
             "wasabi · Offline SQLite preview",
             "wasabi-studio-durable-text",
         ),
+        #[cfg(target_os = "linux")]
+        Run::FencedPreview => (
+            Some(Box::new(fenced_client::FencedStudio::open()?)),
+            "wasabi · Fenced Client preview",
+            "wasabi-studio-fenced-client",
+        ),
+        #[cfg(target_os = "linux")]
+        Run::FencedCheck => return Ok(fenced_client::check()?),
+        #[cfg(not(target_os = "linux"))]
+        Run::FencedPreview | Run::FencedCheck => {
+            return Err("The fenced Client fixture is a Linux-only opt-in.".into());
+        }
         Run::Help => {
+            println!("{USAGE}");
+            println!("Without flags, open the original local Studio preview.");
             println!(
-                "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY]\n\
-                Without flags, open the original local Studio preview.\n\
-                The optional SQLite preview needs a separate private directory and never delivers messages."
+                "The optional SQLite preview uses a separate private directory and never delivers messages."
+            );
+            println!(
+                "Fenced Client modes require a Linux build pinned to the verified sibling fixture host. No account, directory, or extra arguments are accepted."
             );
             return Ok(());
         }
@@ -67,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         id,
         options,
-        Box::new(|_| Ok(Box::new(studio.unwrap_or_else(shell::Studio::open_local)))),
+        Box::new(|_| Ok(studio.unwrap_or_else(|| Box::new(shell::Studio::open_local())))),
     )?;
     Ok(())
 }
@@ -84,7 +109,19 @@ mod tests {
         assert!(
             matches!(args(&["--durable-text-preview", "/tmp/a preview"]), Ok(Run::Durable(path)) if path == std::path::Path::new("/tmp/a preview"))
         );
+        assert!(matches!(
+            args(&["--fenced-client-preview"]),
+            Ok(Run::FencedPreview)
+        ));
+        assert!(matches!(
+            args(&["--fenced-client-check"]),
+            Ok(Run::FencedCheck)
+        ));
         for input in [
+            &["--fenced-client-preview", "/tmp/other"][..],
+            &["--fenced-client-check", "/tmp/other"][..],
+            &["--fenced-client-check", "--host=/tmp/executable"][..],
+            &["--fenced-client-preview", "--identity", "someone"][..],
             &["--unknown"][..],
             &["--durable-text-preview"][..],
             &["--durable-text-preview", "relative"][..],
