@@ -388,9 +388,10 @@ impl MessageStars {
         }
     }
 
-    fn dispatch(&mut self, app: &LocalApplication, intent: StarIntent) {
+    /// True only when the current actor accepted a typed star mutation.
+    fn dispatch(&mut self, app: &LocalApplication, intent: StarIntent) -> bool {
         let Some(Scope { chat, .. }) = self.scope else {
-            return;
+            return false;
         };
         match intent {
             StarIntent::OpenSaved => {
@@ -409,22 +410,23 @@ impl MessageStars {
             }
             StarIntent::Set(id, desired) => {
                 let Ok(id) = MessageId::try_from(id) else {
-                    return;
+                    return false;
                 };
                 if self.work.is_some() || self.review.id != Some(id) {
-                    return;
+                    return false;
                 }
                 let Some(current) = self
                     .review
                     .ready
                     .filter(|state| valid_star(*state, chat, id) && state.starred != desired)
                 else {
-                    return;
+                    return false;
                 };
                 match app.set_message_star(current.version, desired) {
                     Ok(ticket) => {
                         self.review.notice = None;
                         self.work = Some(Active::Write { id, ticket });
+                        return true;
                     }
                     Err(Error::QueueFull) => {
                         self.review.notice = Some("Busy. Star change wasn't accepted.")
@@ -433,6 +435,7 @@ impl MessageStars {
                 }
             }
         }
+        false
     }
 
     fn snapshot(&self, chat: u64, selection: u64, id: u64) -> (StarMenu, Option<&'static str>) {
@@ -600,8 +603,10 @@ impl DurableText {
         intent: Option<StarIntent>,
     ) {
         self.message_stars.select(&self.app, chat, selection);
-        if let Some(intent) = intent {
-            self.message_stars.dispatch(&self.app, intent);
+        if let Some(intent) = intent
+            && self.message_stars.dispatch(&self.app, intent)
+        {
+            self.starred_rail.refresh_after_accepted_mutation(&self.app);
         }
         if self.message_stars.poll(&self.app) {
             ctx.request_repaint();

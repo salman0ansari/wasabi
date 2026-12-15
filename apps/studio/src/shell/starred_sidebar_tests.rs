@@ -396,3 +396,79 @@ fn ready_starred_result_yields_to_focused_composer_and_find_edit_keys() {
     window.click(STAR, Area::Sidebar);
     window.wait(|window| window.app.model.active_id() == Some(target as u64));
 }
+
+#[test]
+fn timeline_star_and_unstar_refresh_the_viewed_older_page_without_leaving_the_chat() {
+    const OLDER: &str = "Older page sentinel";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace");
+    drop(Studio::open_workspace(&path).unwrap());
+    let mut db = Store::open(&path).unwrap();
+    let ordinary = direct(&mut db, 1, ORDINARY);
+    let others = direct(&mut db, 2, "Other saved messages");
+    let changed = message(&mut db, ordinary, "old-target", ORDINARY_BODY);
+    let quote = message(&mut db, ordinary, "draft-quote", "Separate saved quote");
+    let kept = message(&mut db, others, "old-keeper", OLDER);
+    db.set_message_star(db.message_star(others, kept).unwrap().version, true)
+        .unwrap();
+    for i in 0..12 {
+        let id = message(
+            &mut db,
+            others,
+            &format!("newer-star-{i}"),
+            "Head page fixture",
+        );
+        db.set_message_star(db.message_star(others, id).unwrap().version, true)
+            .unwrap();
+    }
+    let draft = db
+        .save_draft(db.draft(ordinary).unwrap().version, DRAFT, Some(quote))
+        .unwrap();
+    let prefs = db
+        .update_conversation(ordinary, 0, Change::MarkUnread(true))
+        .unwrap();
+    let read_position = db.reading_position(ordinary).unwrap();
+    let history = db.page(ordinary, None, 10).unwrap();
+
+    let mut window = Window::open(&path, ThemeChoice::Dark);
+    window.click(ORDINARY, Area::Sidebar);
+    window.wait(|window| {
+        window.app.model.active_chat().is_some_and(|chat| {
+            chat.id == ordinary as u64 && chat.draft == DRAFT && chat.reply_to == Some(quote as u64)
+        })
+    });
+    let generation = super::selection_generation(&window.ctx);
+    window.starred();
+    window.click("Next page", Area::Sidebar);
+    window.label(OLDER, Area::Sidebar);
+    assert!(window.text(ORDINARY_BODY, Area::Sidebar).is_none());
+    assert!(window.text("Head page fixture", Area::Sidebar).is_none());
+
+    for (action, desired) in [("Star", true), ("Unstar", false)] {
+        let body = window.label(ORDINARY_BODY, Area::Workspace);
+        window.pointer(body, PointerButton::Secondary);
+        window.click(action, Area::Workspace);
+        window.wait(|window| {
+            db.message_star(ordinary, changed).unwrap().starred == desired
+                && window.text(ORDINARY_BODY, Area::Sidebar).is_some() == desired
+                && window.text(OLDER, Area::Sidebar).is_some()
+                && window.text("First page", Area::Sidebar).is_some()
+        });
+        assert!(window.text("Head page fixture", Area::Sidebar).is_none());
+        assert!(window.app.starred_sidebar);
+        assert_eq!(window.app.model.active_id(), Some(ordinary as u64));
+        assert_eq!(super::selection_generation(&window.ctx), generation);
+        assert_eq!(
+            (
+                window.app.model.selected().draft.as_str(),
+                window.app.model.selected().reply_to
+            ),
+            (DRAFT, Some(quote as u64))
+        );
+    }
+
+    assert_eq!(db.draft(ordinary).unwrap(), draft);
+    assert_eq!(db.conversation_preferences(ordinary).unwrap(), prefs);
+    assert_eq!(db.reading_position(ordinary).unwrap(), read_position);
+    assert_eq!(db.page(ordinary, None, 10).unwrap(), history);
+}

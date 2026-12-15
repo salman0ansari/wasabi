@@ -208,6 +208,15 @@ impl StarredRail {
         };
     }
 
+    pub(super) fn refresh_after_accepted_mutation(&mut self, app: &LocalApplication) {
+        if self.pane.is_some() {
+            // This is a read behind the accepted write on the same FIFO,
+            // not a guessed membership change or a retry of that write.
+            // Reuse the viewed boundary and drop all older read/open tickets.
+            self.request(app, self.seek);
+        }
+    }
+
     fn request(&mut self, app: &LocalApplication, seek: Option<Older>) {
         self.page = self.page.wrapping_add(1);
         self.seek = seek;
