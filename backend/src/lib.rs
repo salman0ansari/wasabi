@@ -7,6 +7,8 @@
 #[cfg(target_os = "linux")]
 pub mod attachments;
 pub mod delivery_driver;
+#[cfg(target_os = "linux")]
+pub mod image_preview;
 
 use std::{
     fmt,
