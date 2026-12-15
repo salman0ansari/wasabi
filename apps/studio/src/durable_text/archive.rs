@@ -59,38 +59,7 @@ impl DurableText {
             {
                 continue;
             }
-            let ChatSummary {
-                label,
-                kind,
-                preferences,
-                latest,
-                unread,
-                ..
-            } = row;
-            if kind == ConversationKind::FixtureGroup {
-                self.attach_archived_group(model, id, label, preferences, latest.is_some(), unread);
-            } else if !model.chats.iter().any(|chat| chat.id == id) {
-                let initials = label
-                    .split_whitespace()
-                    .filter_map(|word| word.chars().next())
-                    .take(2)
-                    .flat_map(char::to_uppercase)
-                    .collect();
-                model.chats.push(Chat {
-                    id,
-                    name: label,
-                    initials,
-                    about: format!("Local chat #{id} · No delivery"),
-                    unread: usize::try_from(unread).unwrap_or_default(),
-                    group: false,
-                    pinned: preferences.pinned,
-                    muted: preferences.muted,
-                    messages: Vec::new(),
-                    draft: String::new(),
-                    reply_to: None,
-                });
-                self.chats.entry(id).or_default();
-            }
+            self.attach_saved_summary(model, id, row);
             self.archive.hydrated.insert(id);
             if self.archive.seen.insert(id) {
                 self.archive.order.push(id);
@@ -99,6 +68,42 @@ impl DurableText {
         self.archive.next = page.next;
         self.archive.epoch = self.controls.archive_epoch();
         self.archive.notice = None;
+    }
+
+    // Both authoritative trays hydrate the same chat model and worker state.
+    pub(super) fn attach_saved_summary(&mut self, model: &mut Model, id: u64, row: ChatSummary) {
+        let ChatSummary {
+            label,
+            kind,
+            preferences,
+            latest,
+            unread,
+            ..
+        } = row;
+        if kind == ConversationKind::FixtureGroup {
+            self.attach_saved_group(model, id, label, preferences, latest.is_some(), unread);
+        } else if !model.chats.iter().any(|chat| chat.id == id) {
+            let initials = label
+                .split_whitespace()
+                .filter_map(|word| word.chars().next())
+                .take(2)
+                .flat_map(char::to_uppercase)
+                .collect();
+            model.chats.push(Chat {
+                id,
+                name: label,
+                initials,
+                about: format!("Local chat #{id} · No delivery"),
+                unread: usize::try_from(unread).unwrap_or_default(),
+                group: false,
+                pinned: preferences.pinned,
+                muted: preferences.muted,
+                messages: Vec::new(),
+                draft: String::new(),
+                reply_to: None,
+            });
+            self.chats.entry(id).or_default();
+        }
     }
 
     pub(super) fn poll_archive(&mut self, model: &mut Model) -> bool {

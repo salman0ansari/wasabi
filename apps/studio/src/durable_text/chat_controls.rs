@@ -33,6 +33,7 @@ pub(super) struct ChatControls {
     refresh_inbox: bool,
     inbox_notice: Option<&'static str>,
     archive_epoch: u64,
+    favourites_epoch: u64,
 }
 
 enum MenuAction {
@@ -96,6 +97,16 @@ impl ChatControls {
         self.archive_epoch
     }
 
+    pub(super) fn favourites_epoch(&self) -> u64 {
+        self.favourites_epoch
+    }
+
+    pub(super) fn is_favourite(&self, id: u64) -> bool {
+        self.states.get(&id).is_some_and(|state| {
+            state.verified && state.observed.favourite && !state.observed.archived
+        })
+    }
+
     pub(super) fn is_archived(&self, id: u64) -> Option<bool> {
         self.states
             .get(&id)
@@ -135,13 +146,18 @@ impl ChatControls {
         if row.preferences.revision < state.observed.revision {
             return false;
         }
-        if Self::observe_summary(state, model, row) {
+        if Self::observe_summary(state, model, row, &mut self.favourites_epoch) {
             self.archive_epoch = self.archive_epoch.wrapping_add(1);
         }
         true
     }
 
-    fn observe_summary(state: &mut Tracked, model: &mut Model, row: &ChatSummary) -> bool {
+    fn observe_summary(
+        state: &mut Tracked,
+        model: &mut Model,
+        row: &ChatSummary,
+        favourites_epoch: &mut u64,
+    ) -> bool {
         let id = row.id as u64;
         let snapshot = Snapshot::from_summary(row);
         if row.preferences.revision < state.observed.revision
@@ -151,7 +167,13 @@ impl ChatControls {
         {
             return false;
         }
-        let archive_changed = Self::observe(state, model, id, row.preferences);
+        let archive_changed = Self::observe(state, model, id, row.preferences, favourites_epoch);
+        if state.observed.favourite
+            && !state.observed.archived
+            && state.unread.and_then(|row| row.latest) != snapshot.latest
+        {
+            *favourites_epoch = favourites_epoch.wrapping_add(1);
+        }
         state.unread = Some(snapshot);
         if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
             chat.unread = snapshot.count;
@@ -159,11 +181,23 @@ impl ChatControls {
         archive_changed
     }
 
-    fn observe(state: &mut Tracked, model: &mut Model, id: u64, prefs: Preferences) -> bool {
+    fn observe(
+        state: &mut Tracked,
+        model: &mut Model,
+        id: u64,
+        prefs: Preferences,
+        favourites_epoch: &mut u64,
+    ) -> bool {
         if prefs.revision < state.observed.revision {
             return false;
         }
         let archive_changed = prefs.archived != state.observed.archived;
+        let before = (state.verified && state.observed.favourite && !state.observed.archived)
+            .then_some(state.observed.pinned);
+        let after = (prefs.favourite && !prefs.archived).then_some(prefs.pinned);
+        if before != after {
+            *favourites_epoch = favourites_epoch.wrapping_add(1);
+        }
         state.verified = true;
         state.observed = prefs;
         if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
@@ -179,7 +213,7 @@ impl ChatControls {
             let id = row.id as u64;
             if let Some(state) = self.states.get_mut(&id) {
                 rank.insert(id, index);
-                if Self::observe_summary(state, model, &row) {
+                if Self::observe_summary(state, model, &row, &mut self.favourites_epoch) {
                     self.archive_epoch = self.archive_epoch.wrapping_add(1);
                 }
             }
@@ -284,6 +318,15 @@ impl ChatControls {
                 let archive_clicked = ui
                     .add_enabled(can_write, egui::Button::new(archive))
                     .clicked();
+                let favourite = if prefs.favourite {
+                    "Remove from Favourites"
+                } else {
+                    "Add to Favourites"
+                };
+                let favourite_clicked = !prefs.archived
+                    && ui
+                        .add_enabled(can_change, egui::Button::new(favourite))
+                        .clicked();
                 let unread = state
                     .unread
                     .filter(|unread| unread.revision == prefs.revision);
@@ -318,6 +361,8 @@ impl ChatControls {
                     Some(MenuAction::Preference(Change::Pin(!prefs.pinned)))
                 } else if mute_clicked {
                     Some(MenuAction::Preference(Change::Mute(!prefs.muted)))
+                } else if favourite_clicked {
+                    Some(MenuAction::Preference(Change::Favourite(!prefs.favourite)))
                 } else if gallery {
                     Some(MenuAction::Gallery)
                 } else {
@@ -352,7 +397,7 @@ impl ChatControls {
                 state.write = None;
                 match result {
                     Ok(PreferenceResult::Applied(prefs)) => {
-                        if Self::observe(state, model, id, prefs) {
+                        if Self::observe(state, model, id, prefs, &mut self.favourites_epoch) {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
                         state.notice = None;
@@ -360,7 +405,7 @@ impl ChatControls {
                         self.refresh_inbox = true;
                     }
                     Ok(PreferenceResult::Refresh(prefs)) => {
-                        if Self::observe(state, model, id, prefs) {
+                        if Self::observe(state, model, id, prefs, &mut self.favourites_epoch) {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
                         state.notice = Some(CONFLICT);
@@ -382,7 +427,7 @@ impl ChatControls {
                         if row.preferences.revision > state.observed.revision {
                             self.refresh_inbox = true;
                         }
-                        if Self::observe_summary(state, model, &row) {
+                        if Self::observe_summary(state, model, &row, &mut self.favourites_epoch) {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
                         if state.notice != Some(CONFLICT) {

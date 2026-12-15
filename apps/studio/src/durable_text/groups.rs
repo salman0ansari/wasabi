@@ -799,7 +799,7 @@ impl DurableText {
         self.controls.mark_inbox_dirty();
     }
 
-    pub(super) fn attach_archived_group(
+    pub(super) fn attach_saved_group(
         &mut self,
         model: &mut Model,
         id: u64,

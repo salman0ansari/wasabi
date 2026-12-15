@@ -4,6 +4,7 @@
 mod archive;
 mod chat_controls;
 mod draft_editor;
+mod favourites;
 mod gallery;
 mod groups;
 pub(crate) mod media;
@@ -167,6 +168,7 @@ pub(crate) struct DurableText {
     _profile_lock: File,
     controls: chat_controls::ChatControls,
     archive: archive::Archive,
+    favourites: favourites::Favourites,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -209,6 +211,7 @@ impl DurableText {
             _profile_lock: profile_lock,
             controls: chat_controls::ChatControls::default(),
             archive: archive::Archive::default(),
+            favourites: favourites::Favourites::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -488,12 +491,20 @@ impl DurableText {
         }
         for (id, rows) in pages {
             if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
+                let latest_changed =
+                    chat.messages.last().map(|old| old.id) != rows.first().map(|row| row.id as u64);
                 self.replace_rows(chat, rows);
+                if latest_changed && self.controls.is_favourite(id) {
+                    // Text and PNG history refreshes share this committed
+                    // path; both can change a Favourites page sort key.
+                    self.controls.refresh_summary(id);
+                }
             }
         }
         let preferences = self.controls.poll(&self.app, model);
         let archive = self.poll_archive(model);
-        (reset, repaint || preferences || archive)
+        let favourites = self.poll_favourites(model);
+        (reset, repaint || preferences || archive || favourites)
     }
 
     pub(crate) fn activity_clock(&self) -> activity_time::FrameClock<'_> {
