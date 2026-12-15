@@ -278,44 +278,58 @@ fn request_review(window: &mut Window, source: i64) {
 fn verify_review(window: &mut Window, profile: &Fixture) {
     window.wait_label(REVIEW, MODAL);
     window.wait_label("To", MODAL);
-    let first = window.wait_label(&profile.row_id(0), MODAL);
-    let second = window.wait_label(&profile.row_id(2), MODAL);
+    let selected = [profile.row_id(0), profile.row_id(2)];
+    window.wait(|frame| {
+        selected
+            .iter()
+            .all(|id| reviewed_label(frame, id).is_some())
+    });
+    let [first, second] = selected
+        .each_ref()
+        .map(|id| reviewed_label(window, id).unwrap());
     assert!(
         (first.y - second.y).abs() > 8.0,
         "IDs belong to distinct rows"
     );
     for id_at in [first, second] {
-        assert!(title_in_same_review_row(
-            window,
-            id_at,
-            profile.title_prefix()
-        ));
+        assert!(
+            painted_modal_text(window, |text, at| {
+                text.starts_with(profile.title_prefix())
+                    && (at.y - id_at.y).abs() < 10.0
+                    && (at.x - id_at.x).abs() > 12.0
+            })
+            .is_some()
+        );
     }
-    assert!(window.text(&profile.row_id(1), MODAL).is_none());
-    assert!(window.text(&row_id(profile.source), MODAL).is_none());
+    assert!(reviewed_label(window, &profile.row_id(1)).is_none());
+    assert!(reviewed_label(window, &row_id(profile.source)).is_none());
     window.wait_label(CONFIRM, MODAL);
 }
 
-fn title_in_same_review_row(window: &Window, id_at: Pos2, prefix: &str) -> bool {
-    fn scan(shape: &Shape, clip: Rect, id_at: Pos2, prefix: &str) -> bool {
+fn reviewed_label(window: &Window, label: &str) -> Option<Pos2> {
+    painted_modal_text(window, |text, _| text == label)
+}
+
+fn painted_modal_text(window: &Window, matches: impl Fn(&str, Pos2) -> bool) -> Option<Pos2> {
+    fn scan(shape: &Shape, clip: Rect, matches: &impl Fn(&str, Pos2) -> bool) -> Option<Pos2> {
         match shape {
-            Shape::Text(text) if text.galley.text().starts_with(prefix) => {
-                let visible = clip.intersect(Rect::from_min_size(text.pos, text.galley.size()));
+            Shape::Text(text) => {
+                // A right-aligned galley is anchored at its right edge.
+                // Check actual painted glyphs, not a box starting at that anchor.
+                let visible = clip.intersect(text.visual_bounding_rect());
                 let at = visible.center();
-                visible.is_positive()
-                    && MODAL.includes(at)
-                    && (at.y - id_at.y).abs() < 10.0
-                    && (at.x - id_at.x).abs() > 12.0
+                (visible.is_positive() && MODAL.includes(at) && matches(text.galley.text(), at))
+                    .then_some(at)
             }
-            Shape::Vec(items) => items.iter().any(|item| scan(item, clip, id_at, prefix)),
-            _ => false,
+            Shape::Vec(items) => items.iter().find_map(|item| scan(item, clip, matches)),
+            _ => None,
         }
     }
     window
         .out
         .shapes
         .iter()
-        .any(|shape| scan(&shape.shape, shape.clip_rect, id_at, prefix))
+        .find_map(|shape| scan(&shape.shape, shape.clip_rect, &matches))
 }
 
 fn hold_enter_over_ready_frame(window: &mut Window) {
@@ -456,11 +470,7 @@ fn ready_review_cannot_revive_after_escape_or_other_workspace_with_same_ids() {
     pick_two(&mut window, &new);
     request_review(&mut window, new.source);
     verify_review(&mut window, &new);
-    assert!(
-        window
-            .text_where(MODAL, |text| text.starts_with(old.title_prefix()))
-            .is_none()
-    );
+    assert!(painted_modal_text(&window, |text, _| text.starts_with(old.title_prefix())).is_none());
     window.key(Key::Escape, Modifiers::NONE);
     window.wait_label(BODY, Area::MessageBody);
     assert!(!open(&window));
