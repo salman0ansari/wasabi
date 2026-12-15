@@ -250,10 +250,19 @@ fn start(window: &mut Window, profile: &Fixture) {
 }
 
 fn pick_two(window: &mut Window, profile: &Fixture) {
-    window.click(&profile.row_id(0), MODAL);
+    let ids = [profile.row_id(0), profile.row_id(1), profile.row_id(2)];
+    window.wait(|frame| ids.iter().all(|id| frame.text(id, MODAL).is_some()));
+    let [first, middle, last] = ids.each_ref().map(|id| window.text(id, MODAL).unwrap());
+    assert!(
+        (first.y - middle.y).abs() > 8.0
+            && (first.y - last.y).abs() > 8.0
+            && (middle.y - last.y).abs() > 8.0,
+        "all three exact chooser IDs belong to distinct visible rows"
+    );
+    window.click(&ids[0], MODAL);
     window.wait_label("Selected 1 of 5", MODAL);
     assert!(window.text(CONFIRM, MODAL).is_none());
-    window.click(&profile.row_id(2), MODAL);
+    window.click(&ids[2], MODAL);
     window.wait_label("Selected 2 of 5", MODAL);
     assert!(window.text(CONFIRM, MODAL).is_none());
 }

@@ -613,7 +613,7 @@ impl BatchForward {
                     ui.label("Review exact local destinations");
                     ui.strong("To");
                     for target in &review.targets {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        destination_row(ui, |ui| {
                             ui.weak(chat_id_label(target.conversation));
                             ui.add(egui::Label::new(&target.title).truncate())
                                 .on_hover_text(&target.title);
@@ -705,6 +705,18 @@ enum Intent {
     Close,
 }
 
+fn destination_row<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    // Center across one row, not across the remaining scroll viewport.
+    // A bare right-to-left layout can consume that entire height.
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::right_to_left(egui::Align::Center),
+        contents,
+    )
+    .inner
+}
+
 fn show_chooser(ui: &mut Ui, panel: &Panel, keyboard: bool, action: &mut Option<Intent>) {
     let loaded = matches!(panel.stage, Stage::Choose);
     ui.label("Choose 2–5 other Inbox chats");
@@ -723,21 +735,19 @@ fn show_chooser(ui: &mut Ui, panel: &Panel, keyboard: bool, action: &mut Option<
             for row in &panel.rows {
                 let mut selected = panel.selected.has(row.id);
                 let enabled = loaded && (selected || panel.selected.0.len() < MAX);
-                let response = ui
-                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let checkbox = ui
-                            .push_id(("batch-target", row.id), |ui| {
-                                ui.add_enabled(
-                                    enabled,
-                                    egui::Checkbox::new(&mut selected, chat_id_label(row.id)),
-                                )
-                            })
-                            .inner;
-                        ui.add(egui::Label::new(&row.label).truncate())
-                            .on_hover_text(&row.label);
-                        checkbox
-                    })
-                    .inner;
+                let response = destination_row(ui, |ui| {
+                    let checkbox = ui
+                        .push_id(("batch-target", row.id), |ui| {
+                            ui.add_enabled(
+                                enabled,
+                                egui::Checkbox::new(&mut selected, chat_id_label(row.id)),
+                            )
+                        })
+                        .inner;
+                    ui.add(egui::Label::new(&row.label).truncate())
+                        .on_hover_text(&row.label);
+                    checkbox
+                });
                 if activated(response, keyboard) {
                     *action = Some(Intent::Toggle(row.id));
                 }
@@ -748,7 +758,7 @@ fn show_chooser(ui: &mut Ui, panel: &Panel, keyboard: bool, action: &mut Option<
     if loaded {
         for (&id, label) in &panel.selected.0 {
             if !panel.rows.iter().any(|row| row.id == id) {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                destination_row(ui, |ui| {
                     let button = ui.button(format!("Remove {}", chat_id_label(id)));
                     ui.add(egui::Label::new(label).truncate())
                         .on_hover_text(label);
