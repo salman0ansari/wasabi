@@ -19,6 +19,7 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
+pub mod groups;
 mod inbound;
 pub mod inbox_state;
 mod message_context;
@@ -29,11 +30,12 @@ pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 5;
+const SCHEMA: i64 = 6;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
 const FIXTURE_RECEIPTS: &str = include_str!("../migrations/0003-fixture-receipts.sql");
+const FIXTURE_GROUPS: &str = include_str!("../migrations/0006-group-roster.sql");
 
 #[derive(Debug)]
 pub enum Error {
@@ -548,10 +550,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 3 {
         tx.execute_batch(search::MIGRATION)?;
         tx.pragma_update(None, "user_version", 4)?;
+        current = 4;
     }
-    if current < 5 {
+    if current == 4 {
         tx.execute_batch(inbox_state::MIGRATION)?;
         tx.pragma_update(None, "user_version", 5)?;
+        current = 5;
+    }
+    if current == 5 {
+        tx.execute_batch(FIXTURE_GROUPS)?;
+        tx.pragma_update(None, "user_version", 6)?;
     }
     tx.commit()?;
     Ok(())
