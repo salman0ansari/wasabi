@@ -71,7 +71,13 @@ fn creation_reserves_new_conversation_and_owner_without_conversion_or_duplicates
     assert_eq!(group.label, "Synthetic group");
     assert_eq!(group.revision, revision);
     assert_eq!(roster(&group), [(1, FixtureRole::Owner)]);
-    assert_eq!(store.conn.total_changes() - before, 3);
+    let info = store.fixture_group_info(GROUP, id(1)).unwrap();
+    assert_eq!(info.title, group.label);
+    assert_eq!(info.description, None);
+    assert_eq!(info.role, FixtureRole::Owner);
+    assert!(info.edit.is_some());
+    // Conversation, roster, owner, and the v22 Group Info sidecar.
+    assert_eq!(store.conn.total_changes() - before, 4);
     let before = store.conn.total_changes();
     assert_eq!(
         store.create_fixture_group(GROUP, "Other label", id(2)),

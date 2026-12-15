@@ -238,9 +238,11 @@ fn foreign_profile_and_same_id_new_group_cannot_expose_replacement_fields() {
         .unwrap();
     let replacement = info(&store, chat, owner);
     assert_eq!(old.stamp.compare(replacement.stamp), None);
+    // This passes the old SQL length CHECK, but fails the typed label
+    // invariant. The stale incarnation must be denied before reading it.
     store
         .conn
-        .execute("UPDATE conversations SET label=char(0) WHERE id=?1", [chat])
+        .execute("UPDATE conversations SET label='   ' WHERE id=?1", [chat])
         .unwrap();
     assert!(matches!(
         store.fixture_group_info(chat, owner),
