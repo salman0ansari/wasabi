@@ -203,8 +203,20 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
+                let dialog_open = timeline::dialog_open(ctx);
+                if dialog_open {
+                    // Global inbox shortcuts must not move focus or switch
+                    // chats out from under an uncommitted message edit.
+                    ui.input_mut(|input| {
+                        input.consume_key(Modifiers::COMMAND, Key::K);
+                        input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+                        input.consume_key(Modifiers::CTRL, Key::Tab);
+                    });
+                }
+
                 if !split
                     && self.conversation
+                    && !dialog_open
                     && ui.input_mut(|input| {
                         input.consume_key(Modifiers::ALT, Key::ArrowLeft)
                             || input.events.iter().any(|event| {

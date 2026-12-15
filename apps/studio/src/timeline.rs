@@ -1,5 +1,7 @@
 //! The active conversation. Identity, search and scroll position belong to
 //! this pane; message mutations go through the local model.
+mod message_dialog;
+
 use crate::model::{Chat, Message, Model};
 use crate::shell::{Palette, avatar, palette};
 use eframe::egui::{
@@ -75,6 +77,10 @@ fn menu_row(ui: &mut Ui, label: &str, p: &Palette) -> bool {
     response.clicked()
 }
 
+pub fn dialog_open(ctx: &egui::Context) -> bool {
+    message_dialog::is_open(ctx)
+}
+
 pub fn header(ui: &mut Ui, model: &mut Model) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
@@ -82,7 +88,8 @@ pub fn header(ui: &mut Ui, model: &mut Model) {
         return;
     };
     let id = find_id(chat.id);
-    let open = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+    let open =
+        !dialog_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
     let state = ui.data_mut(|d| d.remove_temp::<Find>(id));
     if open || state.is_some() {
         let mut find = state.unwrap_or_default();
@@ -226,7 +233,7 @@ fn find_bar(
             (1.7, color),
         ));
     }
-    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+    if !dialog_open(ui.ctx()) && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         step = ui.input(|i| if i.modifiers.shift { -1 } else { 1 });
         response.request_focus();
     }
@@ -259,6 +266,7 @@ fn find_bar(
     }
     if exit.clicked()
         || (!ui.memory(|mem| mem.any_popup_open())
+            && !dialog_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
     {
         response.surrender_focus();
@@ -341,11 +349,12 @@ impl<'a> Row<'a> {
         let body = ui
             .painter()
             .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
-        let stamp = if m.starred {
-            format!("★  {}", m.time)
-        } else {
-            m.time.clone()
-        };
+        let stamp = format!(
+            "{}{}{}",
+            if m.starred { "★  " } else { "" },
+            if m.edited { "Edited · " } else { "" },
+            m.time
+        );
         let meta = ui
             .painter()
             .layout_no_wrap(stamp, FontId::proportional(11.5), p.muted);
@@ -470,6 +479,8 @@ enum Action {
     Reply(u64),
     React(u64, &'static str),
     Star(u64),
+    Edit(u64),
+    Delete(u64),
 }
 
 fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
@@ -563,6 +574,15 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
             if menu_row(ui, if m.starred { "Unstar" } else { "Star" }, p) {
                 action = Some(Action::Star(m.id));
             }
+            if m.mine {
+                ui.separator();
+                if menu_row(ui, "Edit message", p) {
+                    action = Some(Action::Edit(m.id));
+                }
+                if menu_row(ui, "Delete message…", p) {
+                    action = Some(Action::Delete(m.id));
+                }
+            }
             action
         },
     )
@@ -587,6 +607,7 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
             FontId::proportional(16.),
             p.muted,
         );
+        message_dialog::show(ui, model, &p);
         return;
     };
     let flash = Id::new(("flash-message", chat.id));
@@ -678,9 +699,14 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
         Some(Action::Jump(id)) => model.jump_to = Some(id),
         Some(Action::React(id, emoji)) => model.react(id, emoji),
         Some(Action::Star(id)) => model.star(id),
-        None => return,
+        Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
+        Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
+        None => {}
     }
-    ui.ctx().request_repaint();
+    if action.is_some() {
+        ui.ctx().request_repaint();
+    }
+    message_dialog::show(ui, model, &p);
 }
 
 #[cfg(test)]
