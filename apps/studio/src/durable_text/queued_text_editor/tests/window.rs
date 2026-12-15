@@ -278,7 +278,7 @@ fn real_workspace_queued_edit_menu_preserves_draft_reading_and_exact_search_thro
             limit: 8,
         })
         .unwrap();
-    assert_eq!(current_match.rows, [row.clone()]);
+    assert_eq!(current_match.rows.as_slice(), std::slice::from_ref(&row));
     drop(window);
     drop(store);
 
