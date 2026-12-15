@@ -5,6 +5,9 @@
 
 use rusqlite::{Transaction, params};
 
+mod visibility;
+pub use visibility::{SearchVisibility, VisibleSearchCursor, VisibleSearchPage, VisibleSearchText};
+
 use crate::{ConversationId, Error, Message, MessageId, Result, Store, decode_message_with_image};
 
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0004-search.sql");
