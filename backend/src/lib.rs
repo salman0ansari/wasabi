@@ -38,6 +38,7 @@ mod inbound;
 pub mod inbox_state;
 pub mod local_chat_names;
 pub mod local_chats;
+pub mod local_message_info;
 mod message_context;
 pub mod message_reactions;
 pub mod message_stars;
