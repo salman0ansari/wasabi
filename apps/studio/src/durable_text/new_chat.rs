@@ -500,7 +500,7 @@ impl DurableText {
             available,
         ) {
             self.clear_history_view();
-            shell::open_chat(ui, model, chat);
+            shell::open_saved_chat(ui, model, chat);
             inbox::reveal_local_chat(ui.ctx(), chat);
         }
     }

@@ -12,15 +12,15 @@ use wasabi_backend::{
     inbox_state::Change, local_chats::CreateLocalChat,
 };
 
-struct Window {
-    app: Studio,
+pub(in crate::durable_text) struct Window {
+    pub(in crate::durable_text) app: Studio,
     ctx: Context,
     out: FullOutput,
     time: f64,
 }
 
 impl Window {
-    fn open(path: &Path, dark: bool) -> Self {
+    pub(in crate::durable_text) fn open(path: &Path, dark: bool) -> Self {
         let mut app = Studio::open_durable(path).unwrap();
         app.set_theme(if dark {
             ThemeChoice::Dark
@@ -58,7 +58,7 @@ impl Window {
         );
     }
 
-    fn text(&self, label: &str, sidebar: bool) -> Option<Pos2> {
+    pub(in crate::durable_text) fn text(&self, label: &str, sidebar: bool) -> Option<Pos2> {
         fn find(shape: &Shape, clip: Rect, label: &str, sidebar: bool) -> Option<Pos2> {
             match shape {
                 Shape::Text(text) if text.galley.text() == label => {
@@ -77,7 +77,7 @@ impl Window {
     }
 
     #[track_caller]
-    fn wait_until(&mut self, condition: impl Fn(&Self) -> bool) {
+    pub(in crate::durable_text) fn wait_until(&mut self, condition: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             self.frame(vec![]);
@@ -93,7 +93,7 @@ impl Window {
     }
 
     #[track_caller]
-    fn wait_label(&mut self, label: &str, sidebar: bool) -> Pos2 {
+    pub(in crate::durable_text) fn wait_label(&mut self, label: &str, sidebar: bool) -> Pos2 {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             self.frame(vec![]);
@@ -108,7 +108,7 @@ impl Window {
         }
     }
 
-    fn click_at(&mut self, pos: Pos2) {
+    pub(in crate::durable_text) fn click_at(&mut self, pos: Pos2) {
         self.frame(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.frame(vec![Event::PointerButton {
@@ -122,12 +122,12 @@ impl Window {
     }
 
     #[track_caller]
-    fn click(&mut self, label: &str, sidebar: bool) {
+    pub(in crate::durable_text) fn click(&mut self, label: &str, sidebar: bool) {
         let pos = self.wait_label(label, sidebar);
         self.click_at(pos);
     }
 
-    fn key(&mut self, key: Key, modifiers: Modifiers) {
+    pub(in crate::durable_text) fn key(&mut self, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
             self.frame(vec![Event::Key {
                 key,
@@ -139,11 +139,11 @@ impl Window {
         }
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(in crate::durable_text) fn type_text(&mut self, text: &str) {
         self.frame(vec![Event::Text(text.into())]);
     }
 
-    fn menu(&mut self, action: &str) {
+    pub(in crate::durable_text) fn open_menu(&mut self, action: &str) {
         self.click_at(pos2(1240., 34.));
         self.wait_until(|window| {
             window.text(action, false).is_some()
@@ -151,6 +151,10 @@ impl Window {
                     .text("Reading saved chat preferences…", false)
                     .is_none()
         });
+    }
+
+    pub(in crate::durable_text) fn menu(&mut self, action: &str) {
+        self.open_menu(action);
         self.click(action, false);
     }
 }
@@ -380,8 +384,9 @@ fn stale_archive_page_cannot_restore_a_finished_scope_or_replace_new_selection()
     else {
         panic!("test restore must be accepted");
     };
-    view.controls
-        .apply_archive_preferences(&mut model, 2, restored);
+    let summary = view.app.conversation_summary(2).unwrap().wait().unwrap();
+    assert_eq!(summary.preferences, restored);
+    view.controls.apply_chat_summary(&mut model, &summary);
     view.select_archive_tray(false);
     model.select(3);
     model.selected_mut().draft = "Newer work in another chat".into();

@@ -132,12 +132,60 @@ fn read_prefs(conn: &rusqlite::Connection, chat: ConversationId) -> crate::Resul
     .ok_or(Error::MissingReference)
 }
 
+fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
+    let latest: i64 = row.get(8)?;
+    Ok(ChatSummary {
+        id: row.get(0)?,
+        label: row.get(1)?,
+        kind: if row.get(10)? {
+            ConversationKind::FixtureGroup
+        } else {
+            ConversationKind::Direct
+        },
+        preferences: Preferences {
+            revision: row.get(2)?,
+            pinned: row.get(3)?,
+            archived: row.get(4)?,
+            muted: row.get(5)?,
+            marked_unread: row.get(6)?,
+            read_through: row.get(7)?,
+        },
+        latest: (latest > 0).then_some(latest),
+        unread: row.get(9)?,
+    })
+}
+
 impl Store {
     pub fn conversation_preferences(&self, chat: ConversationId) -> crate::Result<Preferences> {
         if chat <= 0 {
             return Err(Error::Invalid("conversation"));
         }
         read_prefs(&self.conn, chat)
+    }
+
+    /// Read an exact saved conversation without inspecting unrelated pages.
+    /// Count and read marker come from the same SQLite statement snapshot.
+    pub fn conversation_summary(&self, chat: ConversationId) -> crate::Result<ChatSummary> {
+        if chat <= 0 {
+            return Err(Error::Invalid("conversation"));
+        }
+        self.conn
+            .query_row(
+                "SELECT c.id, c.label, COALESCE(p.revision,0), COALESCE(p.pinned,0),
+                        COALESCE(p.archived,0), COALESCE(p.muted,0), COALESCE(p.mark_unread,0),
+                        COALESCE(p.read_through,0),
+                        COALESCE((SELECT m.id FROM messages m WHERE m.conversation_id=c.id
+                                  ORDER BY m.id DESC LIMIT 1),0),
+                        (SELECT COUNT(*) FROM messages m JOIN inbound_events i ON m.id=i.message_id
+                         WHERE m.conversation_id=c.id AND m.id>COALESCE(p.read_through,0)),
+                        EXISTS(SELECT 1 FROM fixture_groups g WHERE g.conversation_id=c.id)
+                 FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+                 WHERE c.id=?1",
+                [chat],
+                read_summary,
+            )
+            .optional()?
+            .ok_or(Error::MissingReference)
     }
 
     pub fn update_conversation(
@@ -264,28 +312,7 @@ impl Store {
                     after.map(|a| a.id),
                     limit as i64 + 1
                 ],
-                |r| {
-                    let latest: i64 = r.get(8)?;
-                    Ok(ChatSummary {
-                        id: r.get(0)?,
-                        label: r.get(1)?,
-                        kind: if r.get(10)? {
-                            ConversationKind::FixtureGroup
-                        } else {
-                            ConversationKind::Direct
-                        },
-                        preferences: Preferences {
-                            revision: r.get(2)?,
-                            pinned: r.get(3)?,
-                            archived: r.get(4)?,
-                            muted: r.get(5)?,
-                            marked_unread: r.get(6)?,
-                            read_through: r.get(7)?,
-                        },
-                        latest: (latest > 0).then_some(latest),
-                        unread: r.get(9)?,
-                    })
-                },
+                read_summary,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = if rows.len() > limit {

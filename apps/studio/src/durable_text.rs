@@ -12,6 +12,7 @@ pub(crate) mod message_stars;
 mod new_chat;
 pub(crate) mod reading_position;
 mod search;
+pub(crate) mod unread;
 pub(crate) use search::Hit;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -435,6 +436,7 @@ impl DurableText {
         for (id, row) in progress.queued {
             let state = self.chats.entry(id).or_default();
             self.controls.mark_inbox_dirty();
+            self.controls.refresh_summary(id);
             state.reveal = Some(row);
             state.refresh = true;
             state.notice = Some("Saved locally. Refreshing history…");

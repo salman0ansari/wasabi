@@ -129,6 +129,18 @@ pub(crate) fn selection_generation(ctx: &Context) -> u64 {
 /// selecting the already active chat must still navigate to the conversation.
 pub fn open_chat(ui: &Ui, model: &mut Model, id: u64) {
     model.select(id);
+    announce_selection(ui, model, id);
+}
+
+pub(crate) fn open_saved_chat(ui: &Ui, model: &mut Model, id: u64) {
+    if model.chats.iter().any(|chat| chat.id == id) {
+        model.active = id;
+        model.jump_to = None;
+        announce_selection(ui, model, id);
+    }
+}
+
+fn announce_selection(ui: &Ui, model: &Model, id: u64) {
     if model.active == id {
         let generation = selection_generation(ui.ctx()).wrapping_add(1);
         ui.data_mut(|data| {
@@ -292,7 +304,7 @@ impl Studio {
                                 .map(|chat| chat.name.clone())
                                 .unwrap_or_default();
                             if ui.button(format!("Review {name}")).clicked() {
-                                open_chat(ui, &mut self.model, id);
+                                open_saved_chat(ui, &mut self.model, id);
                             }
                         }
                         let label = if durable.uncertain_key(id).is_some() {
@@ -505,7 +517,7 @@ impl Studio {
                         if let Some(durable) = &mut self.durable {
                             durable.cancel_pending_open();
                         }
-                        open_chat(ui, &mut self.model, chat);
+                        open_saved_chat(ui, &mut self.model, chat);
                         command_palette::focus_after_layout(ctx, Id::new(("draft", chat)));
                         self.conversation = true;
                     }
