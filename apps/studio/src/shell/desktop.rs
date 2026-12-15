@@ -59,6 +59,7 @@ impl ThemeChoice {
 
 struct Icons {
     chats: TextureHandle,
+    starred: TextureHandle,
     system: TextureHandle,
     light: TextureHandle,
     dark: TextureHandle,
@@ -78,6 +79,10 @@ impl Icons {
             chats: load(
                 "studio-chats",
                 include_bytes!("../../assets/ui/icons/messages-square.rgba"),
+            ),
+            starred: load(
+                "studio-starred",
+                include_bytes!("../../assets/ui/icons/star.rgba"),
             ),
             system: load(
                 "studio-system",
@@ -106,6 +111,11 @@ impl Icons {
             ThemeChoice::Dark => &self.dark,
         }
     }
+}
+
+pub(super) enum RailNav {
+    Chats,
+    Starred,
 }
 
 pub(super) struct Desktop {
@@ -226,15 +236,16 @@ impl Desktop {
         (sidebar, chat)
     }
 
-    /// Returns a real request to focus the visible conversation search.
+    /// Both destinations are functional SQLite views.
     pub(super) fn rail(
         &mut self,
         ui: &Ui,
         rect: Rect,
         p: Palette,
         dark: bool,
+        starred: bool,
         interactive: bool,
-    ) -> (bool, Option<ThemeChoice>) {
+    ) -> (Option<RailNav>, Option<ThemeChoice>) {
         let icons = self.icons.get_or_insert_with(|| Icons::new(ui.ctx()));
         let background = if dark {
             Color32::from_rgb(25, 31, 30)
@@ -256,14 +267,24 @@ impl Desktop {
             Color32::WHITE,
         );
 
-        let nav = icon_button(
+        let chats = icon_button(
             ui,
             Id::new("desktop-chats"),
             pos2(x, rect.top() + 92.0),
             "Chats · Focus search",
             &icons.chats,
             p,
-            true,
+            !starred,
+            interactive,
+        );
+        let stars = icon_button(
+            ui,
+            Id::new("desktop-starred"),
+            pos2(x, rect.top() + 138.0),
+            "Starred",
+            &icons.starred,
+            p,
+            starred,
             interactive,
         );
         let theme = icon_button(
@@ -303,10 +324,14 @@ impl Desktop {
                 },
             );
         }
-        (
-            nav.clicked(),
-            (selection != self.theme).then_some(selection),
-        )
+        let route = if stars.clicked() {
+            Some(RailNav::Starred)
+        } else if chats.clicked() {
+            Some(RailNav::Chats)
+        } else {
+            None
+        };
+        (route, (selection != self.theme).then_some(selection))
     }
 }
 
@@ -325,7 +350,7 @@ pub(super) fn history_button(label: &'static str, p: Palette) -> egui::Button<'s
         .min_size(vec2(0.0, 26.0))
 }
 
-pub(super) fn header(ui: &Ui, p: Palette) {
+pub(super) fn header(ui: &Ui, p: Palette, title: &'static str) {
     let rect = ui.max_rect();
     // set_fonts takes effect on the next egui pass, including first launch.
     let family = FontFamily::Name(SEMIBOLD.into());
@@ -337,7 +362,7 @@ pub(super) fn header(ui: &Ui, p: Palette) {
     ui.painter().text(
         rect.left_center() + vec2(20.0, 0.0),
         Align2::LEFT_CENTER,
-        "Chats",
+        title,
         FontId::new(22.0, family),
         p.ink,
     );

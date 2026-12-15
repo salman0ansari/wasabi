@@ -248,6 +248,12 @@ pub(crate) fn focus_search(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+pub(crate) fn focus_all_search(ctx: &egui::Context) {
+    let target = inbox_input_id(ctx, "focus-all");
+    ctx.data_mut(|data| data.insert_temp(target, true));
+    focus_search(ctx);
+}
+
 pub(crate) fn reveal_local_chat(ctx: &egui::Context, chat: u64) {
     let target = inbox_input_id(ctx, "reveal");
     ctx.data_mut(|data| data.insert_temp(target, chat));
@@ -270,8 +276,13 @@ fn render(
     let search = layout_id.with("query");
     let reveal_id = inbox_input_id(ui.ctx(), "reveal");
     let reveal = ui.data_mut(|data| data.remove_temp::<u64>(reveal_id));
+    let all_id = inbox_input_id(ui.ctx(), "focus-all");
+    let focus_all = interactive
+        && ui
+            .data_mut(|data| data.remove_temp::<bool>(all_id))
+            .unwrap_or_default();
     let mut favourites_toggle = false;
-    if reveal.is_some() {
+    if reveal.is_some() || focus_all {
         state.filter = Filter::All;
         if state.favourites
             && let Some(store) = &mut durable
@@ -283,10 +294,16 @@ fn render(
             && let Some(store) = &mut durable
         {
             state.archived = false;
-            state.other_query = std::mem::take(&mut model.query);
+            if reveal.is_some() {
+                state.other_query = std::mem::take(&mut model.query);
+            } else {
+                std::mem::swap(&mut model.query, &mut state.other_query);
+            }
             store.select_archive_tray(false);
         }
-        model.query.clear();
+        if reveal.is_some() {
+            model.query.clear();
+        }
     }
     let focus_id = inbox_input_id(ui.ctx(), "focus");
     let focus_requested = ui
@@ -390,8 +407,13 @@ fn render(
         state.filter
     };
     ui.add_space(8.0);
-    let reset =
-        edited || escape || switched || archive_toggle || favourites_toggle || reveal.is_some();
+    let reset = edited
+        || escape
+        || switched
+        || archive_toggle
+        || favourites_toggle
+        || reveal.is_some()
+        || focus_all;
     if reset {
         state.cursor = None;
     }
@@ -503,7 +525,8 @@ fn render(
     let mut open = None;
     // An event collected against the previous scope must not act on a
     // different row just because the scope changed this frame.
-    let navigate = interactive && !archive_toggle && !favourites_toggle && reveal.is_none();
+    let navigate =
+        interactive && !archive_toggle && !favourites_toggle && reveal.is_none() && !focus_all;
     if navigate && (next || back) {
         let active = model.active_id().map(|chat| Target {
             chat,

@@ -435,6 +435,30 @@ impl DurableText {
         anchor: u64,
         context: MessageContext,
     ) -> bool {
+        self.install_context_view(current, anchor, context, None)
+    }
+
+    pub(super) fn install_starred_window(
+        &mut self,
+        current: &Chat,
+        anchor: u64,
+        context: MessageContext,
+    ) -> bool {
+        if self.install_context_view(current, anchor, context, Some(anchor)) {
+            self.navigation.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn install_context_view(
+        &mut self,
+        current: &Chat,
+        anchor: u64,
+        context: MessageContext,
+        explicit_hit: Option<u64>,
+    ) -> bool {
         if context.anchor as u64 != anchor
             || context.rows.len() > 201
             || !context.rows.iter().any(|row| row.id as u64 == anchor)
@@ -467,7 +491,7 @@ impl DurableText {
         self.navigation.earlier = earlier::EarlierState::default();
         self.navigation.view = Some(ContextView {
             chat,
-            anchor: None,
+            anchor: explicit_hit,
             phases,
             images,
         });

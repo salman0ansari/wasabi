@@ -10,6 +10,8 @@ use wasabi_backend::{ConversationId, Error as StoreError, MessageContext, Messag
 
 use super::DurableText;
 
+pub(super) mod rail;
+
 const PAGE: usize = 12;
 const MARKERS: usize = 100;
 const CACHE: usize = 192;

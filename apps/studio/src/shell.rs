@@ -117,7 +117,7 @@ pub struct Studio {
     durable: Option<crate::durable_text::DurableText>,
     desktop: desktop::Desktop,
     desktop_preferences: Option<desktop::preferences::Sync>,
-    focus_chat_search: bool,
+    starred_sidebar: bool,
     close_blocked: bool,
     discard_on_close: bool,
 }
@@ -441,6 +441,26 @@ impl Studio {
         self.desktop.theme = choice;
     }
 
+    fn leave_starred_sidebar(&mut self) -> bool {
+        let was_starred = std::mem::take(&mut self.starred_sidebar);
+        if was_starred && let Some(durable) = &mut self.durable {
+            durable.leave_starred_rail();
+        }
+        was_starred
+    }
+
+    fn focus_conversation_search(&mut self, ctx: &Context) {
+        let all_chats = self.leave_starred_sidebar();
+        if let Some(durable) = &mut self.durable {
+            durable.cancel_pending_open();
+        }
+        if all_chats {
+            inbox::focus_all_search(ctx);
+        } else {
+            inbox::focus_search(ctx);
+        }
+    }
+
     pub fn show(&mut self, ctx: &Context) {
         if self.view_session.enter(ctx) {
             // Retire only pending conversation input from the old instance.
@@ -451,6 +471,7 @@ impl Studio {
         let desktop_mode = self.durable.is_some() && ctx.screen_rect().width() >= 900.0;
         if !desktop_mode {
             self.desktop.dragging = false;
+            self.leave_starred_sidebar();
         }
         if let (Some(durable), Some(options)) = (&self.durable, &mut self.desktop_preferences) {
             options.poll(
@@ -567,6 +588,7 @@ impl Studio {
                 let input_owned = dialog_open || message_menu;
                 match command {
                     Some(command_palette::Action::OpenChat(chat)) => {
+                        self.leave_starred_sidebar();
                         if let Some(durable) = &mut self.durable {
                             durable.cancel_pending_open();
                         }
@@ -578,7 +600,7 @@ impl Studio {
                     }
                     Some(command_palette::Action::FocusGlobalSearch) => {
                         self.back(ui);
-                        inbox::focus_search(ctx);
+                        self.focus_conversation_search(ctx);
                     }
                     Some(command_palette::Action::FocusActiveSearch) => {
                         if let Some(chat) = self.model.active_id() {
@@ -608,6 +630,13 @@ impl Studio {
                     });
                 }
 
+                if self.starred_sidebar
+                    && !input_owned
+                    && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K))
+                {
+                    self.focus_conversation_search(ctx);
+                }
+
                 if !split
                     && self.conversation
                     && !input_owned
@@ -628,10 +657,25 @@ impl Studio {
                         screen.min,
                         pos2(screen.left() + desktop::RAIL, screen.bottom()),
                     );
-                    let (focus_search, theme) =
-                        self.desktop
-                            .rail(ui, rail, p, self.model.dark, !input_owned);
-                    self.focus_chat_search |= focus_search;
+                    let (route, theme) = self.desktop.rail(
+                        ui,
+                        rail,
+                        p,
+                        self.model.dark,
+                        self.starred_sidebar,
+                        !input_owned,
+                    );
+                    match route {
+                        Some(desktop::RailNav::Chats) => self.focus_conversation_search(ctx),
+                        Some(desktop::RailNav::Starred) if !self.starred_sidebar => {
+                            if let Some(durable) = &mut self.durable {
+                                durable.enter_starred_rail();
+                                self.starred_sidebar = true;
+                                ctx.request_repaint();
+                            }
+                        }
+                        _ => {}
+                    }
                     if let Some(theme) = theme {
                         self.set_theme(theme);
                     }
@@ -645,8 +689,18 @@ impl Studio {
                     let (top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
                     let mut header = child(ui, "brand", top);
                     if desktop_mode {
-                        desktop::header(&header, p);
-                        if let Some(durable) = &mut self.durable {
+                        desktop::header(
+                            &header,
+                            p,
+                            if self.starred_sidebar {
+                                "Starred"
+                            } else {
+                                "Chats"
+                            },
+                        );
+                        if !self.starred_sidebar
+                            && let Some(durable) = &mut self.durable
+                        {
                             let center = top.right_center() - vec2(61.0, 0.0);
                             let target = Rect::from_center_size(center, vec2(96.0, 28.0));
                             let new_chat = Rect::from_center_size(
@@ -676,13 +730,26 @@ impl Studio {
                         toggle_theme =
                             brand_header(&mut header, self.model.dark, p, self.durable.is_some());
                     }
-                    let mut pane = child(ui, "inbox", body);
+                    let mut pane = child(
+                        ui,
+                        if self.starred_sidebar {
+                            "starred"
+                        } else {
+                            "inbox"
+                        },
+                        body,
+                    );
                     if let Some(durable) = &mut self.durable {
-                        if !input_owned && std::mem::take(&mut self.focus_chat_search) {
-                            durable.cancel_pending_open();
-                            inbox::focus_search(ctx);
+                        if self.starred_sidebar {
+                            let interactive = !input_owned
+                                && !ctx.memory(|memory| memory.any_popup_open())
+                                && !starred_open_interrupted(ctx, body, self.model.active_id());
+                            let mut padded =
+                                child(&mut pane, "starred-list", body.shrink2(vec2(20., 0.)));
+                            durable.show_starred_rail(&mut padded, &mut self.model, interactive);
+                        } else {
+                            inbox::show_durable(&mut pane, &mut self.model, durable, !input_owned);
                         }
-                        inbox::show_durable(&mut pane, &mut self.model, durable, !input_owned);
                     } else {
                         inbox::show(&mut pane, &mut self.model);
                     }
@@ -704,8 +771,16 @@ impl Studio {
                     && let Some(durable) = &mut self.durable
                 {
                     match workspace_empty(ui, rect, p, self.model.chats.is_empty(), !input_owned) {
-                        EmptyAction::NewChat => durable.open_new_chat_dialog(ctx),
-                        EmptyAction::Groups => durable.open_group_dialog(ctx),
+                        EmptyAction::NewChat => {
+                            self.starred_sidebar = false;
+                            durable.leave_starred_rail();
+                            durable.open_new_chat_dialog(ctx);
+                        }
+                        EmptyAction::Groups => {
+                            self.starred_sidebar = false;
+                            durable.leave_starred_rail();
+                            durable.open_group_dialog(ctx);
+                        }
                         EmptyAction::None => {}
                     }
                 }
@@ -807,6 +882,7 @@ impl Studio {
                         }
                         let eligible = !input_owned
                             && !live_dialog
+                            && !self.starred_sidebar
                             && self.model.query.trim().is_empty()
                             && !timeline::find_open(ctx, chat)
                             && !ctx.input(|input| input.viewport().close_requested());
@@ -931,6 +1007,32 @@ impl Studio {
         command_palette::finish_focus(ctx);
         self.save_local(ctx);
     }
+}
+
+fn starred_open_interrupted(ctx: &Context, sidebar: Rect, active: Option<u64>) -> bool {
+    // Don't finish a deferred row open over a new composer/Find edit or a
+    // pointer action in the workspace about to open its own menu.
+    let editor_owns_input = active.is_some_and(|chat| {
+        composer::owns_keyboard(ctx, chat) || timeline::find_owns_keyboard(ctx, chat)
+    });
+    ctx.input(|input| {
+        input.viewport().close_requested()
+            || input.events.iter().any(|event| match event {
+                egui::Event::PointerButton { pos, .. } => !sidebar.contains(*pos),
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
+                egui::Event::Cut | egui::Event::Copy => editor_owns_input,
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    editor_owns_input
+                        || (*key == Key::F && modifiers.matches_exact(Modifiers::COMMAND))
+                }
+                _ => false,
+            })
+    })
 }
 
 enum EmptyAction {
@@ -1097,6 +1199,9 @@ fn back_button(ui: &Ui, rect: Rect, p: Palette) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod starred_sidebar_tests;
 
 #[cfg(test)]
 mod workspace_acceptance;

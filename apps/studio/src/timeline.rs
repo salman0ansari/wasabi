@@ -96,6 +96,14 @@ pub(crate) fn find_open(ctx: &egui::Context, chat: u64) -> bool {
     ctx.data(|data| data.get_temp::<Find>(id).is_some())
 }
 
+pub(crate) fn find_owns_keyboard(ctx: &egui::Context, chat: u64) -> bool {
+    let id = find_id(ctx, chat).with("query");
+    find_open(ctx, chat)
+        && ctx.memory(|memory| {
+            memory.has_focus(id) || (memory.focused().is_none() && memory.had_focus_last_frame(id))
+        })
+}
+
 /// Cancel an asynchronous restore before a pointer/wheel interaction with
 /// this pane. Recording below is stricter: the ScrollArea must consume it.
 pub(crate) fn reading_interaction(ctx: &egui::Context, rect: Rect) -> bool {
