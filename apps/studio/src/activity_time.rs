@@ -8,14 +8,24 @@ pub(crate) const REFRESH: Duration = Duration::from_secs(60);
 
 pub(crate) struct SystemZone {
     zone: TimeZone,
-    checked: Instant,
+    checked: Option<Instant>,
 }
 
 impl SystemZone {
     pub(crate) fn discover() -> Self {
         Self {
             zone: Self::or_utc(TimeZone::try_system().ok()),
-            checked: Instant::now(),
+            checked: Some(Instant::now()),
+        }
+    }
+
+    /// Compile-visible only to the permit-guarded hidden diagnostic. No
+    /// ambient timezone setup or later rediscovery happens in this mode.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fixed_utc() -> Self {
+        Self {
+            zone: TimeZone::UTC,
+            checked: None,
         }
     }
 
@@ -24,9 +34,12 @@ impl SystemZone {
     }
 
     pub(crate) fn refresh(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.checked) >= REFRESH {
+        let Some(checked) = self.checked else {
+            return;
+        };
+        if now.saturating_duration_since(checked) >= REFRESH {
             self.zone = Self::or_utc(TimeZone::try_system().ok());
-            self.checked = now;
+            self.checked = Some(now);
         }
     }
 
@@ -101,6 +114,17 @@ mod tests {
 
     fn stamp(clock: &FrameClock<'_>, value: &str) -> ActivityStamp {
         clock.format(instant(value).as_millisecond())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn diagnostic_zone_never_participates_in_ambient_zone_refresh() {
+        let mut zone = SystemZone::fixed_utc();
+        assert!(zone.checked.is_none());
+        zone.refresh(Instant::now() + 2 * REFRESH);
+        assert!(zone.checked.is_none());
+        let clock = FrameClock::at(instant("2026-01-03T09:00Z"), &zone.zone);
+        assert_eq!(stamp(&clock, "2026-01-03T08:30Z").label, "08:30 UTC");
     }
 
     #[test]

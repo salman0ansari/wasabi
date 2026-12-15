@@ -28,6 +28,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 use queued_text_edit::project_message_sql;
 
+#[cfg(target_os = "linux")]
+pub mod closed_inbound;
 mod conversation_identity;
 pub mod desktop_preferences;
 pub mod forward_text;
