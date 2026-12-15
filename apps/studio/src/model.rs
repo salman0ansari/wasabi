@@ -1,8 +1,10 @@
-//! Disposable UI state for Studio. No account, storage or transport is opened.
-//! IDs belong to this in-memory fixture only. Local drafts, replies and
-//! reactions stay in their own chat and disappear when Studio closes.
+//! Local-only chat state. IDs and messages are scoped to one Studio profile,
+//! with no transport or account handles in the model.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Message {
     pub id: u64,
     pub author: String,
@@ -11,11 +13,13 @@ pub struct Message {
     pub day: String,
     pub time: String,
     pub starred: bool,
+    pub edited: bool,
     pub reaction: Option<String>,
     pub reply_to: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Chat {
     pub id: u64,
     pub name: String,
@@ -41,6 +45,27 @@ pub struct Model {
 }
 
 impl Model {
+    // Called only after the profile decoder validates IDs and references.
+    pub(crate) fn from_local_state(
+        dark: bool,
+        active: u64,
+        next_id: u64,
+        chats: Vec<Chat>,
+    ) -> Self {
+        Self {
+            dark,
+            active,
+            next_id,
+            chats,
+            query: String::new(),
+            jump_to: None,
+        }
+    }
+
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     pub fn selected(&self) -> &Chat {
         self.chats
             .iter()
@@ -91,6 +116,39 @@ impl Model {
         }
     }
 
+    pub fn edit_message(&mut self, id: u64, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let Some(message) = self.message_mut(id).filter(|m| m.mine && m.text != text) else {
+            return false;
+        };
+        message.text = text.to_owned();
+        message.edited = true;
+        true
+    }
+
+    pub fn delete_message(&mut self, id: u64) -> bool {
+        let chat = self.selected_mut();
+        let Some(index) = chat.messages.iter().position(|m| m.id == id && m.mine) else {
+            return false;
+        };
+        chat.messages.remove(index);
+        for message in &mut chat.messages {
+            if message.reply_to == Some(id) {
+                message.reply_to = None;
+            }
+        }
+        if chat.reply_to == Some(id) {
+            chat.reply_to = None;
+        }
+        if self.jump_to == Some(id) {
+            self.jump_to = None;
+        }
+        true
+    }
+
     fn message_mut(&mut self, id: u64) -> Option<&mut Message> {
         self.selected_mut()
             .messages
@@ -106,7 +164,10 @@ impl Model {
             return false;
         }
         let id = self.next_id;
-        self.next_id += 1;
+        let Some(next_id) = id.checked_add(1) else {
+            return false;
+        };
+        self.next_id = next_id;
         let chat = self.selected_mut();
         chat.draft.clear();
         let reply_to = chat
@@ -121,6 +182,7 @@ impl Model {
             day: "Today".into(),
             time: "Now".into(),
             starred: false,
+            edited: false,
             reaction: None,
             reply_to,
         });
@@ -161,6 +223,7 @@ impl Default for Model {
                         time: time.into(),
                         reaction: None,
                         starred: false,
+                        edited: false,
                         reply_to: None,
                     }
                 })
@@ -481,5 +544,68 @@ mod tests {
         m.star(1);
         m.react(1, "👍");
         assert_eq!(m.selected(), &original);
+    }
+
+    #[test]
+    fn only_current_chat_outgoing_messages_can_be_edited_or_removed() {
+        let mut m = Model::default();
+        let incoming = m
+            .selected()
+            .messages
+            .iter()
+            .find(|msg| !msg.mine)
+            .unwrap()
+            .id;
+        let own = m
+            .selected()
+            .messages
+            .iter()
+            .find(|msg| msg.mine)
+            .unwrap()
+            .id;
+        assert!(!m.edit_message(incoming, "wrong author"));
+        assert!(!m.delete_message(incoming));
+        assert!(!m.edit_message(own, "  "));
+        assert!(!m.edit_message(99999, "doesn't exist"));
+        m.select(2);
+        assert!(!m.edit_message(own, "wrong chat"));
+        assert!(!m.delete_message(own));
+        m.select(1);
+        assert!(m.edit_message(own, "  Better wording 🔆 "));
+        assert!(!m.edit_message(own, "Better wording 🔆"));
+        let edited = m
+            .selected()
+            .messages
+            .iter()
+            .find(|msg| msg.id == own)
+            .unwrap();
+        assert_eq!(edited.text, "Better wording 🔆");
+        assert!(edited.edited);
+        m.reply(own);
+        m.selected_mut().draft = "a reply".into();
+        assert!(m.send());
+        let reply_id = m.selected().messages.last().unwrap().id;
+        m.reply(own);
+        m.selected_mut().draft = "unsubmitted reply".into();
+        m.jump_to = Some(own);
+        assert!(m.delete_message(own));
+        assert!(!m.delete_message(own));
+        assert_eq!(m.selected().draft, "unsubmitted reply");
+        assert_eq!(m.selected().reply_to, None);
+        assert_eq!(m.selected().messages.last().unwrap().reply_to, None);
+        assert_eq!(m.jump_to, None);
+        assert!(m.send());
+        assert_eq!(m.selected().messages.last().unwrap().id, reply_id + 1);
+    }
+
+    #[test]
+    fn identifier_exhaustion_keeps_the_unsent_text() {
+        let mut m = Model {
+            next_id: u64::MAX,
+            ..Model::default()
+        };
+        m.selected_mut().draft = "not silently lost".into();
+        assert!(!m.send());
+        assert_eq!(m.selected().draft, "not silently lost");
     }
 }

@@ -107,3 +107,65 @@ fn changing_theme_and_resizing_keep_the_same_session_and_selection() {
     assert_eq!(window.app.model.active, window.app.model.chats[0].id);
     assert_eq!(window.app.model.chats[1].draft, "Not sent");
 }
+
+fn ask_to_close(window: &mut Window) -> bool {
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 560.0))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let out = window.ctx.run(input, |ctx| window.app.show(ctx));
+    out.viewport_output
+        .values()
+        .flat_map(|viewport| &viewport.commands)
+        .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
+}
+
+#[test]
+fn a_clean_close_flushes_a_draft_typed_in_the_real_studio_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wasabi-studio");
+    let mut window = Window::default();
+    let (store, model) = LocalSession::open_test_profile(path.clone());
+    window.app.local = Some(store);
+    window.app.model = model;
+    window.frame(1160.0, vec![]);
+    window.key(1160.0, Key::Tab, Modifiers::CTRL);
+    window.frame(1160.0, vec![Event::Text("Restored immediately".into())]);
+    assert_eq!(window.app.model.selected().draft, "Restored immediately");
+    assert!(!ask_to_close(&mut window));
+    let active = window.app.model.active;
+    drop(window);
+    let (_, restored) = LocalSession::open_test_profile(path);
+    assert_eq!(restored.active, active);
+    assert_eq!(restored.selected().draft, "Restored immediately");
+}
+
+#[test]
+fn unwriteable_profile_cancels_close_instead_of_dropping_recent_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("wasabi-studio");
+    let mut window = Window::default();
+    let (store, model) = LocalSession::open_test_profile(path.clone());
+    window.app.local = Some(store);
+    window.app.model = model;
+    // Make the destination fail without changing permissions of the runner.
+    std::fs::create_dir(path.join("state.json")).unwrap();
+    window.frame(1160.0, vec![]);
+    window.key(1160.0, Key::Tab, Modifiers::CTRL);
+    window.frame(1160.0, vec![Event::Text("Still in memory".into())]);
+    assert!(ask_to_close(&mut window));
+    assert!(window.app.close_blocked);
+    assert_eq!(window.app.model.selected().draft, "Still in memory");
+    assert!(window.app.local.as_ref().unwrap().can_retry_save());
+
+    std::fs::remove_dir(path.join("state.json")).unwrap();
+    assert!(!ask_to_close(&mut window));
+    assert!(!window.app.close_blocked);
+    assert!(path.join("state.json").is_file());
+}

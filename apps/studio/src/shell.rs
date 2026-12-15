@@ -4,7 +4,7 @@
 mod brand;
 pub use brand::{avatar, icon};
 
-use crate::{composer, inbox, model::Model, timeline};
+use crate::{composer, inbox, local_store::LocalSession, model::Model, timeline};
 use eframe::egui::{
     self, Color32, Context, CursorIcon, FontId, Id, Key, Modifiers, Rect, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
@@ -96,6 +96,9 @@ pub struct Studio {
     pub model: Model,
     theme: Option<bool>,
     conversation: bool,
+    local: Option<LocalSession>,
+    close_blocked: bool,
+    discard_on_close: bool,
 }
 
 /// An explicit open is distinct from a selection change: in compact mode
@@ -112,9 +115,73 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.show(ctx);
     }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if !self.discard_on_close
+            && let Some(local) = &mut self.local
+            && !local.flush(&self.model)
+        {
+            eprintln!("Wasabi Studio couldn't save recent local changes on exit.");
+        }
+    }
 }
 
 impl Studio {
+    pub(crate) fn open_local() -> Self {
+        let (local, model) = LocalSession::open_profile();
+        Self {
+            local: Some(local),
+            model,
+            ..Self::default()
+        }
+    }
+
+    fn local_notice(&mut self, ctx: &Context, p: Palette) {
+        let Some(local) = &mut self.local else { return };
+        let Some(warning) = local.warning() else {
+            return;
+        };
+        egui::TopBottomPanel::bottom("studio-local-profile-notice")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.tint)
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(warning).color(p.ink));
+                ui.horizontal(|ui| {
+                    if local.can_retry_save() && ui.button("Retry save").clicked() {
+                        local.flush(&self.model);
+                        ctx.request_repaint();
+                    }
+                    if self.close_blocked && ui.button("Close without saving").clicked() {
+                        self.discard_on_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+    }
+
+    fn save_local(&mut self, ctx: &Context) {
+        let Some(local) = &mut self.local else { return };
+        let warning = local.warning();
+        let was_close_blocked = self.close_blocked;
+        if !self.discard_on_close && ctx.input(|i| i.viewport().close_requested()) {
+            if !local.flush(&self.model) {
+                self.close_blocked = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        } else if let Some(delay) = local.autosave(&self.model, std::time::Instant::now()) {
+            ctx.request_repaint_after(delay);
+        }
+        if self.close_blocked && local.warning().is_none() {
+            self.close_blocked = false;
+        }
+        if local.warning() != warning || self.close_blocked != was_close_blocked {
+            ctx.request_repaint();
+        }
+    }
+
     fn back(&mut self, ui: &Ui) {
         ui.memory_mut(|mem| mem.close_popup());
         self.conversation = false;
@@ -127,6 +194,7 @@ impl Studio {
             self.theme = Some(self.model.dark);
         }
         let p = palette(self.model.dark);
+        self.local_notice(ctx, p);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.surface))
             .show(ctx, |ui| {
@@ -135,8 +203,20 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
+                let dialog_open = timeline::dialog_open(ctx);
+                if dialog_open {
+                    // Global inbox shortcuts must not move focus or switch
+                    // chats out from under an uncommitted message edit.
+                    ui.input_mut(|input| {
+                        input.consume_key(Modifiers::COMMAND, Key::K);
+                        input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+                        input.consume_key(Modifiers::CTRL, Key::Tab);
+                    });
+                }
+
                 if !split
                     && self.conversation
+                    && !dialog_open
                     && ui.input_mut(|input| {
                         input.consume_key(Modifiers::ALT, Key::ArrowLeft)
                             || input.events.iter().any(|event| {
@@ -193,6 +273,7 @@ impl Studio {
                     Stroke::new(1.0_f32, p.stroke),
                 );
             });
+        self.save_local(ctx);
     }
 }
 
