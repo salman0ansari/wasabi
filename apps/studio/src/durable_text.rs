@@ -9,6 +9,7 @@ mod forward_text;
 mod gallery;
 mod groups;
 mod local_chat_rename;
+pub(crate) mod local_reactions;
 pub(crate) mod media;
 mod media_viewer;
 pub(crate) mod message_stars;
@@ -214,6 +215,8 @@ pub(crate) struct DurableText {
     queued_text_editor: queued_text_editor::QueuedTextEditor,
     queued_cancel: queued_cancel_panel::QueuedCancelPanel,
     local_chat_rename: local_chat_rename::RenamePanel,
+    local_reactions: local_reactions::LocalReactions,
+    reaction_view: local_reactions::ViewEpoch,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -301,6 +304,8 @@ impl DurableText {
             queued_text_editor: queued_text_editor::QueuedTextEditor::default(),
             queued_cancel: queued_cancel_panel::QueuedCancelPanel::default(),
             local_chat_rename: local_chat_rename::RenamePanel::default(),
+            local_reactions: local_reactions::LocalReactions::default(),
+            reaction_view: local_reactions::ViewEpoch::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -432,7 +437,7 @@ impl DurableText {
     }
 
     pub(crate) fn scoped_editor_open(&self) -> bool {
-        self.queued_mutation_open() || self.rename_dialog_open()
+        self.queued_mutation_open() || self.rename_dialog_open() || self.local_reaction_open()
     }
 
     fn mark_queued_text_cache_dirty(&mut self, chat: u64) {

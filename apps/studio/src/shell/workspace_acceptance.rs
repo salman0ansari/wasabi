@@ -737,3 +737,254 @@ fn exact_workspace_chat_menu_renames_a_duplicate_without_losing_draft_quote_or_r
     assert_eq!(db.page(original.id, None, 8).unwrap(), history);
     assert_eq!(db.reading_position(original.id).unwrap(), reading);
 }
+
+#[test]
+fn workspace_local_reaction_is_cold_read_exact_and_cannot_uncancel_or_send() {
+    use wasabi_backend::{
+        SendText,
+        local_chats::CreateLocalChat,
+        message_reactions::LocalReaction,
+        queued_text_cancel::{CancelQueuedText, CancelQueuedTextOutcome},
+        reading_positions::ReadingPosition,
+    };
+
+    const CHAT: &str = "Reaction fixture";
+    const HISTORY: &str = "Canceled history can still be annotated";
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("explicit-local-react");
+    let png = root.path().join("should-not-open.png");
+    minimal_png(&png);
+    let mut empty = Window::open(&path, ThemeChoice::Light);
+    empty.wait_label("No chats yet", Area::Workspace);
+    empty.check_empty();
+    empty.clean_close();
+
+    let mut db = Store::open(&path).unwrap();
+    let chat = db
+        .create_local_chat(CreateLocalChat {
+            request_key: [91_u8; 16],
+            label: CHAT,
+        })
+        .unwrap();
+    let quote = receive(&mut db, chat.id as u64);
+    let message = db
+        .enqueue_text(SendText {
+            conversation: chat.id,
+            request_key: "reaction-holder",
+            text: HISTORY,
+            reply_to: Some(quote),
+            now_ms: 3,
+        })
+        .unwrap();
+    let preparation = db
+        .prepare_queued_text_cancel(chat.id, message)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.cancel_queued_text(CancelQueuedText {
+            expected: preparation.version,
+            now_ms: 4
+        })
+        .unwrap(),
+        CancelQueuedTextOutcome::CanceledLocally
+    );
+    let saved = db
+        .save_draft(db.draft(chat.id).unwrap().version, DRAFT, Some(quote))
+        .unwrap();
+    db.save_reading_position(
+        db.reading_position(chat.id).unwrap().version,
+        ReadingPosition::Latest,
+    )
+    .unwrap();
+    let reading = db.reading_position(chat.id).unwrap();
+    let history = db.page(chat.id, None, 10).unwrap();
+    let prefs = db.conversation_preferences(chat.id).unwrap();
+    let initial = db.local_message_reaction(chat.id, message).unwrap();
+    assert_eq!(initial.reaction, None);
+
+    let mut app = Window::open(&path, ThemeChoice::Light);
+    app.click(CHAT, Area::Sidebar);
+    app.wait(|w| {
+        w.selected()
+            .is_some_and(|chat| chat.draft == DRAFT && chat.reply_to == Some(quote as u64))
+    });
+    let bubble = app.wait_label(HISTORY, Area::Workspace);
+    app.pointer(bubble, PointerButton::Secondary);
+    app.wait_label("Local reaction…", Area::Workspace);
+    for never in [
+        "Forward text…",
+        "Edit queued text…",
+        "Cancel local delivery…",
+    ] {
+        assert!(app.text(never, Area::Workspace).is_none());
+    }
+    app.click("Local reaction…", Area::Workspace);
+    app.wait_label("🔥  Fire", Area::Any);
+    app.frame(
+        vec![],
+        vec![DroppedFile {
+            path: Some(png),
+            ..Default::default()
+        }],
+        false,
+    );
+    assert!(
+        app.app.durable.as_ref().is_some_and(|durable| {
+            durable.local_reaction_open() && !durable.image_dialog_open()
+        })
+    );
+    app.key(Key::F, Modifiers::COMMAND);
+    assert!(!timeline::find_open(&app.ctx, chat.id as u64));
+    assert_eq!(
+        db.local_message_reaction(chat.id, message).unwrap(),
+        initial
+    );
+
+    // A carried/held Enter has no choice owner. No reaction, message or
+    // delivery change follows menu opening or a held key.
+    for repeat in [false, true, true] {
+        app.frame(
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                modifiers: Modifiers::NONE,
+                pressed: true,
+                repeat,
+            }],
+            vec![],
+            false,
+        );
+    }
+    app.frame(
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            modifiers: Modifiers::NONE,
+            pressed: false,
+            repeat: false,
+        }],
+        vec![],
+        false,
+    );
+    assert_eq!(
+        db.local_message_reaction(chat.id, message).unwrap(),
+        initial
+    );
+    assert_eq!(db.page(chat.id, None, 10).unwrap(), history);
+
+    app.click("🔥  Fire", Area::Any);
+    app.wait_label("Local reaction updated.", Area::Any);
+    app.click("Done", Area::Any);
+    assert_eq!(
+        db.local_message_reaction(chat.id, message)
+            .unwrap()
+            .reaction,
+        Some(LocalReaction::Fire)
+    );
+    app.wait_label("🔥", Area::Workspace);
+    app.wait(|w| {
+        w.text_where(Area::Workspace, |label| label.contains("Canceled locally"))
+            .is_some()
+    });
+    assert_eq!(db.page(chat.id, None, 10).unwrap(), history);
+    assert_eq!(db.draft(chat.id).unwrap(), saved);
+    app.clean_close();
+
+    // No in-memory preview cache survives. The first displayed badge is
+    // from a newly started ordered worker with the exact stored row scope.
+    let mut cold = Window::open(&path, ThemeChoice::Dark);
+    cold.click(CHAT, Area::Sidebar);
+    cold.wait_label("🔥", Area::Workspace);
+    let bubble = cold.wait_label(HISTORY, Area::Workspace);
+    cold.pointer(bubble, PointerButton::Secondary);
+    cold.wait_label("Local reaction…", Area::Workspace);
+    for never in [
+        "Forward text…",
+        "Edit queued text…",
+        "Cancel local delivery…",
+    ] {
+        assert!(cold.text(never, Area::Workspace).is_none());
+    }
+    cold.click("Local reaction…", Area::Workspace);
+    cold.wait_label("Remove local reaction", Area::Any);
+    // Use actual held arrows to reach and remain at the final Remove row.
+    // With an eager focus anchor, pinned egui moves again at end_pass.
+    for repeat in [false, true, true, true, true, true, true] {
+        cold.frame(
+            vec![Event::Key {
+                key: Key::ArrowDown,
+                physical_key: Some(Key::ArrowDown),
+                modifiers: Modifiers::NONE,
+                pressed: true,
+                repeat,
+            }],
+            vec![],
+            false,
+        );
+    }
+    cold.frame(
+        vec![Event::Key {
+            key: Key::ArrowDown,
+            physical_key: Some(Key::ArrowDown),
+            modifiers: Modifiers::NONE,
+            pressed: false,
+            repeat: false,
+        }],
+        vec![],
+        false,
+    );
+    // Real neutral frame is required before assigning native focus.
+    cold.frame(vec![], vec![], false);
+    assert!(
+        cold.app
+            .durable
+            .as_ref()
+            .is_some_and(|store| store.local_reaction_open())
+    );
+    assert_eq!(
+        db.local_message_reaction(chat.id, message)
+            .unwrap()
+            .reaction,
+        Some(LocalReaction::Fire)
+    );
+    cold.key(Key::Enter, Modifiers::NONE);
+    cold.wait_label("Local reaction updated.", Area::Any);
+    cold.click("Done", Area::Any);
+    cold.wait(|w| w.text("🔥", Area::Workspace).is_none());
+    assert_eq!(
+        db.local_message_reaction(chat.id, message)
+            .unwrap()
+            .reaction,
+        None
+    );
+    assert_eq!(
+        db.local_message_reaction(chat.id, quote).unwrap().reaction,
+        None
+    );
+    assert_eq!(cold.selected_id(), Some(chat.id as u64));
+    assert!(
+        cold.selected()
+            .is_some_and(|row| row.draft == DRAFT && row.reply_to == Some(quote as u64))
+    );
+    cold.clean_close();
+
+    let mut no_badge = Window::open(&path, ThemeChoice::Light);
+    no_badge.click(CHAT, Area::Sidebar);
+    no_badge.wait_label(HISTORY, Area::Workspace);
+    no_badge.wait(|w| {
+        w.app.durable.as_ref().is_some_and(|store| {
+            store.verified_local_reaction_absent(&w.ctx, &w.app.model, message)
+        })
+    });
+    assert!(no_badge.text("🔥", Area::Workspace).is_none());
+    no_badge.wait(|w| {
+        w.text_where(Area::Workspace, |label| label.contains("Canceled locally"))
+            .is_some()
+    });
+    no_badge.clean_close();
+    assert_eq!(db.page(chat.id, None, 10).unwrap(), history);
+    assert_eq!(db.draft(chat.id).unwrap(), saved);
+    assert_eq!(db.reading_position(chat.id).unwrap(), reading);
+    assert_eq!(db.conversation_preferences(chat.id).unwrap(), prefs);
+}

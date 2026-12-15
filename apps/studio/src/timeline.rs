@@ -66,6 +66,10 @@ fn caption(ui: &Ui, pos: Pos2, width: f32, text: &str, size: f32, color: Color32
 }
 
 fn menu_row(ui: &mut Ui, label: &str, p: &Palette) -> bool {
+    menu_response(ui, label, p).clicked()
+}
+
+fn menu_response(ui: &mut Ui, label: &str, p: &Palette) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let active = response.hovered() || response.has_focus();
@@ -80,7 +84,7 @@ fn menu_row(ui: &mut Ui, label: &str, p: &Palette) -> bool {
         14.,
         if active { p.accent } else { p.ink },
     );
-    response.clicked()
+    response
 }
 
 pub fn dialog_open(ctx: &egui::Context) -> bool {
@@ -394,6 +398,8 @@ fn day_marker(ui: &mut Ui, day: &str, p: &Palette) {
         .galley(pill.center() - text.size() * 0.5, text, p.muted);
 }
 
+use crate::durable_text::local_reactions;
+
 const PAD: f32 = 13.;
 const QUOTE: f32 = 47.;
 const NAME: f32 = 19.;
@@ -616,7 +622,24 @@ impl<'a> Row<'a> {
                 action = Some(Action::Jump(id));
             }
         }
-        if let Some(reaction) = &m.reaction {
+        if let ActionMenu::Durable {
+            reaction_badge: Some(reaction),
+            ..
+        } = menu
+        {
+            // Use the non-message side gutter; never replace a delivery
+            // chip, existing badge interaction or the reading row height.
+            let x = if m.mine {
+                bubble.left() - 15.
+            } else {
+                bubble.right() + 15.
+            };
+            let badge = Rect::from_center_size(pos2(x, bubble.bottom() - 11.), vec2(26., 19.));
+            local_reactions::draw_badge(ui, badge, m.id, reaction);
+        }
+        if matches!(menu, ActionMenu::Sample)
+            && let Some(reaction) = &m.reaction
+        {
             let x = if m.mine {
                 bubble.right() - 24.
             } else {
@@ -655,6 +678,8 @@ enum ActionMenu {
         reply: bool,
         forward: bool,
         queued_text_actions: bool,
+        reaction_target: Option<local_reactions::Target>,
+        reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
         chat: u64,
         selection: u64,
         star: StarMenu,
@@ -667,6 +692,7 @@ struct DurableMessageMenu {
     chat: u64,
     selection: u64,
     popup: Id,
+    reaction_target: Option<local_reactions::Target>,
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
@@ -689,6 +715,7 @@ pub(crate) enum DurableMessageIntent {
     Forward(u64),
     QueuedEdit(u64),
     QueuedCancel(u64),
+    LocalReaction(local_reactions::Target),
 }
 
 #[derive(Clone, Copy)]
@@ -701,6 +728,7 @@ enum Action {
     DurableForward(u64),
     QueuedEdit(u64),
     QueuedCancel(u64),
+    LocalReaction(local_reactions::Target),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -745,7 +773,10 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
     };
     if opened
         && let ActionMenu::Durable {
-            chat, selection, ..
+            chat,
+            selection,
+            reaction_target,
+            ..
         } = menu
     {
         let scope = message_menu_id(ui.ctx());
@@ -756,6 +787,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                     chat,
                     selection,
                     popup,
+                    reaction_target,
                 },
             );
         });
@@ -786,6 +818,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 reply,
                 forward,
                 queued_text_actions,
+                reaction_target,
                 star,
                 notice,
                 ..
@@ -805,6 +838,20 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 }
                 if queued_text_actions && menu_row(ui, "Cancel local delivery…", p) {
                     action = Some(Action::QueuedCancel(m.id));
+                }
+                if let Some(target) = reaction_target {
+                    let owner = message_menu_id(ui.ctx());
+                    let owned = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|menu| {
+                            menu.popup == popup && menu.reaction_target == Some(target)
+                        });
+                    if owned {
+                        let button = menu_response(ui, local_reactions::MENU, p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            action = Some(Action::LocalReaction(target));
+                        }
+                    }
                 }
                 ui.separator();
                 match if opened { StarMenu::Checking } else { star } {
@@ -914,7 +961,28 @@ pub(crate) fn preserve_earlier_scroll(ctx: &egui::Context, chat: u64) {
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text::DurableText>) {
-    draw_timeline(ui, model, durable, ViewPlan::None, false, false, &mut None);
+    draw_timeline(
+        ui,
+        model,
+        durable,
+        ViewPlan::None,
+        TimelineOptions::default(),
+    );
+}
+
+#[derive(Default)]
+pub(crate) struct TimelineOptions {
+    pub(crate) observe: bool,
+    pub(crate) queued_text_actions: bool,
+    pub(crate) reactions_allowed: bool,
+    pub(crate) reaction_rows: Option<local_reactions::Visible>,
+}
+
+#[derive(Default)]
+pub(crate) struct TimelineOutput {
+    pub(crate) reading: ViewChange,
+    pub(crate) intent: Option<DurableMessageIntent>,
+    pub(crate) reaction_rows: Option<local_reactions::Visible>,
 }
 
 pub(crate) fn show_reading(
@@ -922,20 +990,9 @@ pub(crate) fn show_reading(
     model: &mut Model,
     durable: &crate::durable_text::DurableText,
     plan: ViewPlan,
-    observe: bool,
-    allow_queued_text_actions: bool,
-) -> (ViewChange, Option<DurableMessageIntent>) {
-    let mut intent = None;
-    let reading = draw_timeline(
-        ui,
-        model,
-        Some(durable),
-        plan,
-        observe,
-        allow_queued_text_actions,
-        &mut intent,
-    );
-    (reading, intent)
+    options: TimelineOptions,
+) -> TimelineOutput {
+    draw_timeline(ui, model, Some(durable), plan, options)
 }
 
 #[derive(Clone, Copy)]
@@ -952,13 +1009,17 @@ fn draw_timeline(
     model: &mut Model,
     durable: Option<&crate::durable_text::DurableText>,
     plan: ViewPlan,
-    observe: bool,
-    allow_queued_text_actions: bool,
-    intent: &mut Option<DurableMessageIntent>,
-) -> ViewChange {
+    options: TimelineOptions,
+) -> TimelineOutput {
+    let TimelineOptions {
+        observe,
+        queued_text_actions: allow_queued_text_actions,
+        reactions_allowed,
+        mut reaction_rows,
+    } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
-    let queue_dialog = durable.is_some_and(|session| session.queued_mutation_open());
+    let queue_dialog = durable.is_some_and(|session| session.scoped_editor_open());
     let target = if queue_dialog
         || durable
             .is_some_and(|session| session.message_stars_open() || session.forward_dialog_open())
@@ -987,7 +1048,10 @@ fn draw_timeline(
         if durable.is_none() {
             message_dialog::show(ui, model, &p);
         }
-        return ViewChange::default();
+        return TimelineOutput {
+            reaction_rows,
+            ..TimelineOutput::default()
+        };
     };
     let flash = Id::new(("flash-message", chat.id));
     let now = ui.input(|input| input.time);
@@ -1119,7 +1183,12 @@ fn draw_timeline(
                 if ui.is_rect_visible(bubble.expand(18.)) {
                     let menu = durable.map_or(ActionMenu::Sample, |session| {
                         let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
+                        let (reaction_target, reaction_badge) = reaction_rows
+                            .as_mut()
+                            .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
                         ActionMenu::Durable {
+                            reaction_target: reaction_target.filter(|_| reactions_allowed),
+                            reaction_badge,
                             reply: allow_reply,
                             forward: allow_forward
                                 && !row.image
@@ -1137,7 +1206,7 @@ fn draw_timeline(
                         .draw(ui, &p, bubble, highlighted == Some(m.id), menu)
                         .or(action);
                 }
-                if m.reaction.is_some() {
+                if durable.is_none() && m.reaction.is_some() {
                     ui.add_space(16.);
                 }
             }
@@ -1245,6 +1314,7 @@ fn draw_timeline(
     } else {
         None
     };
+    let mut intent = None;
     match action {
         Some(Action::Reply(id)) => {
             if durable.is_some() {
@@ -1259,10 +1329,11 @@ fn draw_timeline(
         Some(Action::Jump(id)) => model.jump_to = Some(id),
         Some(Action::React(id, emoji)) => model.react(id, emoji),
         Some(Action::Star(id)) => model.star(id),
-        Some(Action::DurableStar(action)) => *intent = Some(DurableMessageIntent::Star(action)),
-        Some(Action::DurableForward(id)) => *intent = Some(DurableMessageIntent::Forward(id)),
-        Some(Action::QueuedEdit(id)) => *intent = Some(DurableMessageIntent::QueuedEdit(id)),
-        Some(Action::QueuedCancel(id)) => *intent = Some(DurableMessageIntent::QueuedCancel(id)),
+        Some(Action::DurableStar(action)) => intent = Some(DurableMessageIntent::Star(action)),
+        Some(Action::DurableForward(id)) => intent = Some(DurableMessageIntent::Forward(id)),
+        Some(Action::QueuedEdit(id)) => intent = Some(DurableMessageIntent::QueuedEdit(id)),
+        Some(Action::QueuedCancel(id)) => intent = Some(DurableMessageIntent::QueuedCancel(id)),
+        Some(Action::LocalReaction(id)) => intent = Some(DurableMessageIntent::LocalReaction(id)),
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {
@@ -1276,7 +1347,11 @@ fn draw_timeline(
     if durable.is_none() {
         message_dialog::show(ui, model, &p);
     }
-    ViewChange { position }
+    TimelineOutput {
+        reading: ViewChange { position },
+        intent,
+        reaction_rows,
+    }
 }
 
 #[cfg(test)]
