@@ -15,6 +15,7 @@ whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "
 
 [features]
 closed-fixture-host = []
+link-intent-contract = []
 
 [[bin]]
 name = "wasabi-closed-fixture-host"

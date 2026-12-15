@@ -266,3 +266,32 @@ impl ClosedFixture {
         completed
     }
 }
+
+#[cfg(all(test, feature = "link-intent-contract"))]
+#[test]
+fn actual_unlinked_ephemeral_client_is_observed_but_link_requests_stay_refused() {
+    use wasabi_upstream_client_contract::link_intent::{
+        AttemptGeneration, ClientObservation, LinkDisposition, LinkIntent, LinkRefusal,
+        observe_client, refuse_closed_intent,
+    };
+
+    let fixture = ClosedFixture::start();
+    let attempt = AttemptGeneration::new(17).unwrap();
+    assert_eq!(
+        observe_client(&fixture.client),
+        ClientObservation::NoSocketOrLoginObserved
+    );
+    assert_eq!(
+        refuse_closed_intent(LinkIntent::Request(attempt)).disposition,
+        LinkDisposition::Refused(LinkRefusal::ClosedFixture)
+    );
+    assert_eq!(
+        refuse_closed_intent(LinkIntent::Revoke(attempt)).disposition,
+        LinkDisposition::Refused(LinkRefusal::ClosedFixture)
+    );
+    assert_eq!(
+        observe_client(&fixture.client),
+        ClientObservation::NoSocketOrLoginObserved
+    );
+    assert!(fixture.stop() > 0);
+}
