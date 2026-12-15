@@ -5,17 +5,21 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{self, Response, Ui};
 use wasabi_backend::application::{Error, LocalApplication, PreferenceResult, Ticket};
-use wasabi_backend::inbox_state::{Change, Filter, Page, Preferences};
+use wasabi_backend::inbox_state::{Change, ChatSummary, Filter, Page, Preferences};
 
+use super::unread::{Badge, Snapshot};
 use crate::model::Model;
 
 const INBOX_LIMIT: usize = 100;
+const SUMMARY_LIMIT: usize = 4;
+const CONFLICT: &str = "Preferences changed elsewhere. Latest values loaded; retry if needed.";
 
 #[derive(Default)]
 struct Tracked {
     observed: Preferences,
     verified: bool,
-    read: Option<Ticket<Preferences>>,
+    read: Option<Ticket<ChatSummary>>,
+    unread: Option<Snapshot>,
     refresh: bool,
     read_failed: bool,
     write: Option<Ticket<PreferenceResult>>,
@@ -55,8 +59,8 @@ impl ChatControls {
             .filter_map(|(&id, state)| (!state.verified).then_some(id))
             .collect();
         for id in unresolved {
-            let prefs = app.conversation_preferences(id as i64)?.wait()?;
-            self.apply_archive_preferences(model, id, prefs);
+            let row = app.conversation_summary(id as i64)?.wait()?;
+            self.apply_chat_summary(model, &row);
         }
         Ok(())
     }
@@ -76,6 +80,7 @@ impl ChatControls {
         self.states.entry(id).or_insert_with(|| Tracked {
             observed,
             verified: true,
+            refresh: true,
             ..Tracked::default()
         });
     }
@@ -104,24 +109,54 @@ impl ChatControls {
             .any(|state| state.verified && state.observed.archived)
     }
 
-    pub(super) fn apply_archive_preferences(
-        &mut self,
-        model: &mut Model,
-        id: u64,
-        prefs: Preferences,
-    ) -> bool {
-        let state = self.states.entry(id).or_default();
-        if prefs.revision < state.observed.revision {
+    pub(super) fn unread_badge(&self, id: u64) -> Option<Badge> {
+        self.states.get(&id)?.unread.map(Snapshot::badge)
+    }
+
+    pub(super) fn unread_loading(&self, id: u64) -> bool {
+        self.states
+            .get(&id)
+            .is_some_and(|state| state.refresh || state.read.is_some())
+    }
+
+    pub(super) fn mark_inbox_dirty(&mut self) {
+        self.refresh_inbox = true;
+    }
+
+    pub(super) fn refresh_summary(&mut self, id: u64) {
+        if let Some(state) = self.states.get_mut(&id) {
+            state.refresh = true;
+            state.read_failed = false;
+        }
+    }
+
+    pub(super) fn apply_chat_summary(&mut self, model: &mut Model, row: &ChatSummary) -> bool {
+        let state = self.states.entry(row.id as u64).or_default();
+        if row.preferences.revision < state.observed.revision {
             return false;
         }
-        if Self::observe(state, model, id, prefs) {
+        if Self::observe_summary(state, model, row) {
             self.archive_epoch = self.archive_epoch.wrapping_add(1);
         }
         true
     }
 
-    pub(super) fn mark_inbox_dirty(&mut self) {
-        self.refresh_inbox = true;
+    fn observe_summary(state: &mut Tracked, model: &mut Model, row: &ChatSummary) -> bool {
+        let id = row.id as u64;
+        let snapshot = Snapshot::from_summary(row);
+        if row.preferences.revision < state.observed.revision
+            || state.unread.is_some_and(|prior| {
+                prior.revision == snapshot.revision && prior.latest > snapshot.latest
+            })
+        {
+            return false;
+        }
+        let archive_changed = Self::observe(state, model, id, row.preferences);
+        state.unread = Some(snapshot);
+        if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
+            chat.unread = snapshot.count;
+        }
+        archive_changed
     }
 
     fn observe(state: &mut Tracked, model: &mut Model, id: u64, prefs: Preferences) -> bool {
@@ -144,7 +179,7 @@ impl ChatControls {
             let id = row.id as u64;
             if let Some(state) = self.states.get_mut(&id) {
                 rank.insert(id, index);
-                if Self::observe(state, model, id, row.preferences) {
+                if Self::observe_summary(state, model, &row) {
                     self.archive_epoch = self.archive_epoch.wrapping_add(1);
                 }
             }
@@ -193,6 +228,16 @@ impl ChatControls {
             return false;
         };
         let popup = anchor.id.with(chat);
+        if !ui.is_enabled() {
+            // A previously opened popup is not a second input surface
+            // while a gallery, saved-star modal, or other overlay owns it.
+            ui.memory_mut(|memory| {
+                if memory.is_popup_open(popup) {
+                    memory.close_popup();
+                }
+            });
+            return false;
+        }
         if anchor.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
             if ui.memory(|memory| memory.is_popup_open(popup)) && state.write.is_none() {
@@ -239,6 +284,24 @@ impl ChatControls {
                 let archive_clicked = ui
                     .add_enabled(can_write, egui::Button::new(archive))
                     .clicked();
+                let unread = state
+                    .unread
+                    .filter(|unread| unread.revision == prefs.revision);
+                let unread_change = if prefs.archived {
+                    None
+                } else if let Some(unread) = unread {
+                    let (label, change) = unread.action();
+                    ui.add_enabled(can_change, egui::Button::new(label))
+                        .clicked()
+                        .then_some(MenuAction::Preference(change))
+                } else {
+                    ui.weak(if state.refresh || state.read.is_some() {
+                        "Checking local unread status…"
+                    } else {
+                        "Unread status unavailable"
+                    });
+                    None
+                };
                 ui.separator();
                 let gallery = ui
                     .add_enabled(
@@ -258,7 +321,7 @@ impl ChatControls {
                 } else if gallery {
                     Some(MenuAction::Gallery)
                 } else {
-                    None
+                    unread_change
                 }
             },
         )
@@ -279,6 +342,11 @@ impl ChatControls {
 
     pub(super) fn poll(&mut self, app: &LocalApplication, model: &mut Model) -> bool {
         let mut pending = false;
+        let mut reads = self
+            .states
+            .values()
+            .filter(|state| state.read.is_some())
+            .count();
         for (&id, state) in &mut self.states {
             if let Some(result) = state.write.as_ref().and_then(Ticket::poll) {
                 state.write = None;
@@ -288,15 +356,15 @@ impl ChatControls {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
                         state.notice = None;
+                        state.refresh = true;
                         self.refresh_inbox = true;
                     }
                     Ok(PreferenceResult::Refresh(prefs)) => {
                         if Self::observe(state, model, id, prefs) {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
-                        state.notice = Some(
-                            "Preferences changed elsewhere. Latest values loaded; retry if needed.",
-                        );
+                        state.notice = Some(CONFLICT);
+                        state.refresh = true;
                         self.refresh_inbox = true;
                     }
                     Err(_) => {
@@ -308,17 +376,20 @@ impl ChatControls {
             }
             if let Some(result) = state.read.as_ref().and_then(Ticket::poll) {
                 state.read = None;
+                reads -= 1;
                 match result {
-                    Ok(prefs) => {
-                        if prefs.revision > state.observed.revision {
+                    Ok(row) if row.id == id as i64 => {
+                        if row.preferences.revision > state.observed.revision {
                             self.refresh_inbox = true;
                         }
-                        if Self::observe(state, model, id, prefs) {
+                        if Self::observe_summary(state, model, &row) {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
-                        state.notice = None;
+                        if state.notice != Some(CONFLICT) {
+                            state.notice = None;
+                        }
                     }
-                    Err(_) => {
+                    _ => {
                         state.read_failed = true;
                         state.notice = Some(
                             "Could not read saved chat preferences. Reopen the menu to try again.",
@@ -326,11 +397,16 @@ impl ChatControls {
                     }
                 }
             }
-            if state.refresh && state.read.is_none() && state.write.is_none() {
-                match app.conversation_preferences(id as i64) {
+            if reads < SUMMARY_LIMIT
+                && state.refresh
+                && state.read.is_none()
+                && state.write.is_none()
+            {
+                match app.conversation_summary(id as i64) {
                     Ok(ticket) => {
                         state.read = Some(ticket);
                         state.refresh = false;
+                        reads += 1;
                     }
                     Err(Error::QueueFull) => {}
                     Err(_) => {

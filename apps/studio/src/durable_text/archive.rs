@@ -49,24 +49,24 @@ impl DurableText {
     }
 
     fn attach_archive_page(&mut self, model: &mut Model, page: Page) {
-        for ChatSummary {
-            id,
-            label,
-            kind,
-            preferences,
-            latest,
-            unread,
-        } in page.rows
-        {
-            let Ok(id) = u64::try_from(id) else { continue };
+        for row in page.rows {
+            let Ok(id) = u64::try_from(row.id) else {
+                continue;
+            };
             if id == 0
-                || !preferences.archived
-                || !self
-                    .controls
-                    .apply_archive_preferences(model, id, preferences)
+                || !row.preferences.archived
+                || !self.controls.apply_chat_summary(model, &row)
             {
                 continue;
             }
+            let ChatSummary {
+                label,
+                kind,
+                preferences,
+                latest,
+                unread,
+                ..
+            } = row;
             if kind == ConversationKind::FixtureGroup {
                 self.attach_archived_group(model, id, label, preferences, latest.is_some(), unread);
             } else if !model.chats.iter().any(|chat| chat.id == id) {
@@ -90,9 +90,6 @@ impl DurableText {
                     reply_to: None,
                 });
                 self.chats.entry(id).or_default();
-            }
-            if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
-                chat.unread = usize::try_from(unread).unwrap_or_default();
             }
             self.archive.hydrated.insert(id);
             if self.archive.seen.insert(id) {
@@ -213,4 +210,4 @@ impl DurableText {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

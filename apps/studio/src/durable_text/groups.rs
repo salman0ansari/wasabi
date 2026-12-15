@@ -745,17 +745,19 @@ impl DurableText {
     }
 
     fn apply_group_page(&mut self, model: &mut Model, page: Page) {
-        for ChatSummary {
-            id,
-            label,
-            kind,
-            preferences,
-            latest,
-            unread,
-        } in page.rows
-        {
-            if kind == ConversationKind::FixtureGroup && id > 0 {
-                let id = id as u64;
+        for row in page.rows {
+            if row.kind == ConversationKind::FixtureGroup
+                && row.id > 0
+                && self.controls.apply_chat_summary(model, &row)
+            {
+                let id = row.id as u64;
+                let ChatSummary {
+                    label,
+                    preferences,
+                    latest,
+                    unread,
+                    ..
+                } = row;
                 self.attach_group(model, id, label, Some(preferences), unread);
                 if latest.is_some() {
                     self.groups.have_history.insert(id);
@@ -859,7 +861,7 @@ impl DurableText {
         }
         if let Some(chat) = self.groups.show(&self.app, ctx, model, self.broken) {
             self.clear_history_view();
-            shell::open_chat(ui, model, chat);
+            shell::open_saved_chat(ui, model, chat);
         }
     }
 }

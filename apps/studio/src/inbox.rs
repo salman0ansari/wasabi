@@ -1,6 +1,6 @@
 //! Local inbox. Rows refer to model data, but focus and activation always use stable IDs.
 use crate::activity_time::{self, FrameClock};
-use crate::durable_text::{DurableText, Hit};
+use crate::durable_text::{DurableText, Hit, unread::Badge};
 use crate::model::{Chat, Model};
 use crate::shell;
 use eframe::egui::{
@@ -88,10 +88,11 @@ fn project_rows(
     // Keep the model's recency order inside each pin partition. No history scan at rest.
     for pinned in [true, false] {
         for (c, chat) in chats.iter().enumerate() {
-            if chat.pinned != pinned
-                || !passes_filter(chat, filter)
-                || visible.is_some_and(|visible| !visible.contains(&chat.id))
-            {
+            let included = visible.map_or_else(
+                || passes_filter(chat, filter),
+                |visible| visible.contains(&chat.id),
+            );
+            if chat.pinned != pinned || !included {
                 continue;
             }
             if needle.is_empty() {
@@ -332,7 +333,7 @@ fn render(
         });
         false
     } else {
-        filters(ui, &mut state.filter, model)
+        filters(ui, &mut state.filter, model, durable.as_deref())
     };
     let filter = if state.archived {
         Filter::All
@@ -347,11 +348,28 @@ fn render(
 
     let needle = model.query.trim().to_lowercase();
     let mut visible_ids = None;
+    let mut unread_unknown = false;
     if let Some(store) = &mut durable {
         if state.archived {
             store.archive_page_controls(ui);
         } else {
             store.local_chat_page_controls(ui);
+        }
+        if filter == Filter::Unread {
+            let mut unknown = model.chats.iter().filter(|chat| {
+                !store.archived_locally(chat.id) && store.unread_badge(chat.id).is_none()
+            });
+            unread_unknown = unknown.clone().next().is_some();
+            if unread_unknown {
+                let notice = if unknown.any(|chat| store.unread_loading(chat.id)) {
+                    "Checking local unread status…"
+                } else {
+                    "Unread status unavailable for some chats."
+                };
+                ui.indent("unread-status", |ui| {
+                    ui.weak(notice);
+                });
+            }
         }
         if reset || focused_shortcut {
             store.cancel_pending_open();
@@ -360,7 +378,10 @@ fn render(
             .chats
             .iter()
             .filter(|chat| {
-                passes_filter(chat, filter) && store.archive_contains(chat.id, state.archived)
+                store.archive_contains(chat.id, state.archived)
+                    && (filter != Filter::Groups || chat.group)
+                    && (filter != Filter::Unread
+                        || store.unread_badge(chat.id).is_some_and(Badge::visible))
             })
             .map(|chat| chat.id)
             .collect();
@@ -476,7 +497,7 @@ fn render(
             Filter::Unread => "No unread chats",
             Filter::Groups => "No group chats",
         };
-        if !has_search_status && !archive_waiting {
+        if !has_search_status && !archive_waiting && !unread_unknown {
             ui.painter().text(
                 ui.available_rect_before_wrap().center(),
                 Align2::CENTER_CENTER,
@@ -553,22 +574,7 @@ fn render(
             if model.active != target.chat || target.message.is_none() {
                 store.clear_history_view();
             }
-            let unread = state
-                .archived
-                .then(|| {
-                    model
-                        .chats
-                        .iter()
-                        .find(|chat| chat.id == target.chat)
-                        .map(|chat| chat.unread)
-                })
-                .flatten();
-            shell::open_chat(ui, model, target.chat);
-            if let Some(unread) = unread
-                && model.active == target.chat
-            {
-                model.selected_mut().unread = unread;
-            }
+            shell::open_saved_chat(ui, model, target.chat);
             if let Some(message) = target.message {
                 store.open_search_hit(target.chat, message);
             }
@@ -681,12 +687,26 @@ fn search_bar(ui: &mut egui::Ui, id: egui::Id, model: &mut Model, durable: bool)
     edit.changed()
 }
 
-fn filters(ui: &mut egui::Ui, active: &mut Filter, model: &Model) -> bool {
+fn filters(
+    ui: &mut egui::Ui,
+    active: &mut Filter,
+    model: &Model,
+    durable: Option<&DurableText>,
+) -> bool {
     let p = shell::palette(model.dark);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let mut x = rect.left() + INSET;
     let mut changed = false;
-    let unread = model.chats.iter().filter(|chat| chat.unread != 0).count();
+    let unread = model
+        .chats
+        .iter()
+        .filter(|chat| {
+            durable.map_or(chat.unread != 0, |store| {
+                store.archive_contains(chat.id, false)
+                    && store.unread_badge(chat.id).is_some_and(Badge::visible)
+            })
+        })
+        .count();
     for (filter, label) in [
         (Filter::All, "All"),
         (Filter::Unread, "Unread"),
@@ -784,7 +804,16 @@ fn paint_row(
         Row::Heading(..) => return,
     };
     let selected = model.active == chat.id && hit.is_none();
-    let unread = chat.unread > 0 && hit.is_none();
+    let badge = if hit.is_some() {
+        Badge::None
+    } else if let Some(paint) = durable {
+        paint.store.unread_badge(chat.id).unwrap_or(Badge::None)
+    } else if chat.unread > 0 {
+        Badge::Count(chat.unread)
+    } else {
+        Badge::None
+    };
+    let unread = badge.visible();
     let draft = hit.is_none() && !chat.draft.trim().is_empty();
     let message = hit.or_else(|| chat.messages.last());
     let preview = if draft {
@@ -819,10 +848,10 @@ fn paint_row(
         response.clone().on_hover_text(iso);
     }
     response.widget_info(|| {
-        let mut label = if unread {
-            format!("{}, {} unread, {}", chat.name, chat.unread, preview)
-        } else {
-            format!("{}, {}", chat.name, preview)
+        let mut label = match badge {
+            Badge::Count(count) => format!("{}, {} unread, {}", chat.name, count, preview),
+            Badge::Manual => format!("{}, marked unread locally, {}", chat.name, preview),
+            Badge::None => format!("{}, {}", chat.name, preview),
         };
         if let Some(iso) = exact_time {
             use std::fmt::Write as _;
@@ -865,11 +894,11 @@ fn paint_row(
     );
 
     let mut end = right;
-    if unread {
-        let count = if chat.unread > 99 {
+    if let Badge::Count(count) = badge {
+        let count = if count > 99 {
             "99+".into()
         } else {
-            chat.unread.to_string()
+            count.to_string()
         };
         let badge = painter.layout_no_wrap(count, FontId::proportional(11.5), p.on_accent);
         let width = (badge.size().x + 10.0).max(19.0);
@@ -877,6 +906,9 @@ fn paint_row(
         painter.rect_filled(pill, 10, p.accent);
         painter.galley(pill.center() - badge.size() / 2.0, badge, p.on_accent);
         end -= width + 8.0;
+    } else if badge == Badge::Manual {
+        painter.circle_filled(pos2(right - 4.0, preview_y), 4.0, p.accent);
+        end -= 14.0;
     }
     if hit.is_none() && chat.pinned {
         let point = pos2(end - 7.0, preview_y);
