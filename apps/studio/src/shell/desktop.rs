@@ -1,0 +1,411 @@
+//! Compact desktop chrome for SQLite mode. The rail exposes only actions
+//! that work, and the adjustable splitter never changes chat identity.
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, Context, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Ui, WidgetInfo, WidgetType, pos2, vec2,
+};
+
+use super::{Palette, brand};
+
+pub(super) const RAIL: f32 = 56.0;
+pub(super) const DEFAULT_SIDEBAR: f32 = 336.0;
+const MIN_SIDEBAR: f32 = 270.0;
+const MAX_SIDEBAR: f32 = 460.0;
+const MIN_CHAT: f32 = 510.0;
+const MAX_READING_WIDTH: f32 = 1040.0;
+const SPLITTER: &str = "desktop-sidebar-splitter";
+const SEMIBOLD: &str = "studio-inter-semibold";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    fn preference(self) -> egui::ThemePreference {
+        match self {
+            Self::System => egui::ThemePreference::System,
+            Self::Light => egui::ThemePreference::Light,
+            Self::Dark => egui::ThemePreference::Dark,
+        }
+    }
+
+    fn dark(self, ctx: &Context) -> bool {
+        match self {
+            Self::System => ctx.system_theme() == Some(egui::Theme::Dark),
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+struct Icons {
+    chats: TextureHandle,
+    system: TextureHandle,
+    light: TextureHandle,
+    dark: TextureHandle,
+    brand: TextureHandle,
+}
+
+impl Icons {
+    fn new(ctx: &Context) -> Self {
+        let load = |name, bytes| {
+            ctx.load_texture(
+                name,
+                ColorImage::from_rgba_unmultiplied([48, 48], bytes),
+                TextureOptions::LINEAR,
+            )
+        };
+        Self {
+            chats: load(
+                "studio-chats",
+                include_bytes!("../../assets/ui/icons/messages-square.rgba"),
+            ),
+            system: load(
+                "studio-system",
+                include_bytes!("../../assets/ui/icons/monitor.rgba"),
+            ),
+            light: load(
+                "studio-light",
+                include_bytes!("../../assets/ui/icons/sun.rgba"),
+            ),
+            dark: load(
+                "studio-dark",
+                include_bytes!("../../assets/ui/icons/moon.rgba"),
+            ),
+            brand: ctx.load_texture(
+                "studio-lettermark",
+                ColorImage::from(brand::icon()),
+                TextureOptions::LINEAR,
+            ),
+        }
+    }
+
+    fn appearance(&self, choice: ThemeChoice) -> &TextureHandle {
+        match choice {
+            ThemeChoice::System => &self.system,
+            ThemeChoice::Light => &self.light,
+            ThemeChoice::Dark => &self.dark,
+        }
+    }
+}
+
+pub(super) struct Desktop {
+    pub(super) theme: ThemeChoice,
+    applied: Option<ThemeChoice>,
+    fonts_ready: bool,
+    width: f32,
+    drag_offset: f32,
+    icons: Option<Icons>,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::System,
+            applied: None,
+            fonts_ready: false,
+            width: DEFAULT_SIDEBAR,
+            drag_offset: 0.0,
+            icons: None,
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn sync_theme(&mut self, ctx: &Context) -> bool {
+        if !self.fonts_ready {
+            install_fonts(ctx);
+            self.fonts_ready = true;
+            ctx.request_repaint();
+        }
+        if self.applied != Some(self.theme) {
+            ctx.set_theme(self.theme.preference());
+            self.applied = Some(self.theme);
+        }
+        self.theme.dark(ctx)
+    }
+
+    pub(super) fn sidebar_rects(
+        &mut self,
+        ui: &Ui,
+        screen: Rect,
+        p: Palette,
+        interactive: bool,
+    ) -> (Rect, Rect) {
+        let left = screen.left() + RAIL;
+        let upper = (screen.width() - RAIL - 1.0 - MIN_CHAT).clamp(MIN_SIDEBAR, MAX_SIDEBAR);
+        let width = self.width.clamp(MIN_SIDEBAR, upper);
+        let boundary = left + width;
+        let target = Rect::from_min_max(
+            pos2(boundary - 5.0, screen.top()),
+            pos2(boundary + 5.0, screen.bottom()),
+        );
+        let mut highlight = false;
+        if interactive {
+            let response = ui
+                .interact(target, Id::new(SPLITTER), Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::ResizeHorizontal)
+                .on_hover_text("Resize chats sidebar · ←/→ adjusts · Home/End sets limits");
+            response.widget_info(|| WidgetInfo::slider(true, width.into(), "Resize chats sidebar"));
+            if response.drag_started() {
+                self.drag_offset = ui
+                    .input(|input| input.pointer.press_origin())
+                    .map_or(0.0, |origin| origin.x - boundary);
+                response.request_focus();
+            }
+            if response.dragged()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                self.width = (pointer.x - left - self.drag_offset).clamp(MIN_SIDEBAR, upper);
+            }
+            if response.clicked() {
+                response.request_focus();
+            }
+            if response.has_focus() {
+                let adjusted = ui.input_mut(|input| {
+                    let modifiers = if input.modifiers.shift {
+                        Modifiers::SHIFT
+                    } else {
+                        Modifiers::NONE
+                    };
+                    let step = if modifiers.shift { 32.0 } else { 8.0 };
+                    if input.consume_key(modifiers, Key::Home) {
+                        Some(MIN_SIDEBAR)
+                    } else if input.consume_key(modifiers, Key::End) {
+                        Some(upper)
+                    } else if input.consume_key(modifiers, Key::ArrowLeft) {
+                        Some(width - step)
+                    } else if input.consume_key(modifiers, Key::ArrowRight) {
+                        Some(width + step)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(next) = adjusted {
+                    self.width = next.clamp(MIN_SIDEBAR, upper);
+                }
+            }
+            highlight = response.hovered() || response.has_focus() || response.dragged();
+        }
+        let boundary = left + self.width.clamp(MIN_SIDEBAR, upper);
+        let sidebar = Rect::from_min_max(pos2(left, screen.top()), pos2(boundary, screen.bottom()));
+        let chat = Rect::from_min_max(pos2(boundary + 1.0, screen.top()), screen.max);
+        let separator = if highlight { p.accent } else { p.stroke };
+        let thickness = if highlight { 2.0 } else { 1.0 };
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(boundary - (thickness - 1.0), screen.top()),
+                pos2(boundary + 1.0, screen.bottom()),
+            ),
+            0,
+            separator,
+        );
+        (sidebar, chat)
+    }
+
+    /// Returns a real request to focus the visible conversation search.
+    pub(super) fn rail(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        p: Palette,
+        dark: bool,
+        interactive: bool,
+    ) -> (bool, Option<ThemeChoice>) {
+        let icons = self.icons.get_or_insert_with(|| Icons::new(ui.ctx()));
+        let background = if dark {
+            Color32::from_rgb(25, 31, 30)
+        } else {
+            Color32::from_rgb(245, 247, 246)
+        };
+        ui.painter().rect_filled(rect, 0, background);
+        ui.painter().vline(
+            rect.right() - 0.5,
+            rect.y_range(),
+            Stroke::new(1.0_f32, p.stroke),
+        );
+        let x = rect.center().x;
+        image(
+            ui,
+            &icons.brand,
+            pos2(x, rect.top() + 34.0),
+            27.0,
+            Color32::WHITE,
+        );
+
+        let nav = icon_button(
+            ui,
+            Id::new("desktop-chats"),
+            pos2(x, rect.top() + 92.0),
+            "Chats · Focus search",
+            &icons.chats,
+            p,
+            true,
+            interactive,
+        );
+        let theme = icon_button(
+            ui,
+            Id::new("desktop-appearance"),
+            pos2(x, rect.bottom() - 29.0),
+            "Appearance",
+            icons.appearance(self.theme),
+            p,
+            false,
+            interactive,
+        );
+        let popup = Id::new("desktop-appearance-menu");
+        if theme.clicked() {
+            ui.memory_mut(|memory| memory.toggle_popup(popup));
+        }
+        let mut selection = self.theme;
+        if interactive {
+            // Anchor to the bottom of the rail and open upward, never outside
+            // the viewport or over the editing area.
+            egui::popup_above_or_below_widget(
+                ui,
+                popup,
+                &theme,
+                egui::AboveOrBelow::Above,
+                egui::PopupCloseBehavior::CloseOnClick,
+                |ui| {
+                    ui.set_min_width(152.0);
+                    ui.label(egui::RichText::new("Appearance").size(12.5).color(p.muted));
+                    ui.add_space(3.0);
+                    for choice in ThemeChoice::ALL {
+                        let response = ui.selectable_value(&mut selection, choice, choice.label());
+                        if response.changed() {
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                },
+            );
+        }
+        (
+            nav.clicked(),
+            (selection != self.theme).then_some(selection),
+        )
+    }
+}
+
+pub(super) fn reading_lane(rect: Rect) -> Rect {
+    Rect::from_center_size(
+        rect.center(),
+        vec2(rect.width().min(MAX_READING_WIDTH), rect.height()),
+    )
+}
+
+pub(super) fn history_button(label: &'static str, p: Palette) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label).size(12.5).color(p.ink))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.stroke))
+        .corner_radius(8)
+        .min_size(vec2(0.0, 26.0))
+}
+
+pub(super) fn header(ui: &Ui, p: Palette) {
+    let rect = ui.max_rect();
+    // set_fonts takes effect on the next egui pass, including first launch.
+    let family = FontFamily::Name(SEMIBOLD.into());
+    let family = if ui.fonts(|fonts| fonts.families().contains(&family)) {
+        family
+    } else {
+        FontFamily::Proportional
+    };
+    ui.painter().text(
+        rect.left_center() + vec2(20.0, 0.0),
+        Align2::LEFT_CENTER,
+        "Chats",
+        FontId::new(22.0, family),
+        p.ink,
+    );
+}
+
+fn image(ui: &Ui, texture: &TextureHandle, center: egui::Pos2, size: f32, tint: Color32) {
+    ui.painter().image(
+        texture.id(),
+        Rect::from_center_size(center, vec2(size, size)),
+        Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+        tint,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_button(
+    ui: &Ui,
+    id: Id,
+    center: egui::Pos2,
+    label: &'static str,
+    icon: &TextureHandle,
+    p: Palette,
+    active: bool,
+    interactive: bool,
+) -> Response {
+    let rect = Rect::from_center_size(center, vec2(38.0, 38.0));
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense).on_hover_text(label);
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Button, interactive, active, label));
+    let painter = ui.painter();
+    if active || response.hovered() {
+        painter.rect_filled(rect, 10, if active { p.tint } else { p.hover });
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect, 10, Stroke::new(1.4_f32, p.accent), StrokeKind::Inside);
+    }
+    image(
+        ui,
+        icon,
+        center,
+        19.0,
+        if active { p.accent } else { p.muted },
+    );
+    response
+}
+
+fn install_fonts(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    let regular = "studio-inter";
+    fonts.font_data.insert(
+        regular.into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../assets/ui/fonts/Inter-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        SEMIBOLD.into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../../assets/ui/fonts/Inter-SemiBold.ttf"
+        ))),
+    );
+    let fallback = fonts.families.entry(FontFamily::Proportional).or_default();
+    let mut strong = fallback.clone();
+    strong.insert(0, SEMIBOLD.into());
+    fallback.insert(0, regular.into());
+    fonts
+        .families
+        .insert(FontFamily::Name(SEMIBOLD.into()), strong);
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests;

@@ -2,7 +2,9 @@
 //! every width. Only their placement and the back affordance change.
 
 mod brand;
+mod desktop;
 pub use brand::{avatar, icon};
+pub(crate) use desktop::ThemeChoice;
 
 use crate::{composer, inbox, local_store::LocalSession, model::Model, timeline};
 use eframe::egui::{
@@ -55,7 +57,7 @@ pub fn palette(dark: bool) -> Palette {
     }
 }
 
-fn apply_theme(ctx: &Context, dark: bool) {
+fn apply_theme(ctx: &Context, dark: bool, desktop: bool) {
     let p = palette(dark);
     let mut v = if dark {
         egui::Visuals::dark()
@@ -76,6 +78,19 @@ fn apply_theme(ctx: &Context, dark: bool) {
     v.widgets.inactive.fg_stroke.color = p.ink;
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.active.weak_bg_fill = p.tint;
+    if desktop {
+        v.menu_corner_radius = 8.into();
+        v.window_corner_radius = 10.into();
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_black_alpha(44),
+        };
+        v.widgets.inactive.corner_radius = 8.into();
+        v.widgets.hovered.corner_radius = 8.into();
+        v.widgets.active.corner_radius = 8.into();
+    }
     v.interact_cursor = Some(CursorIcon::PointingHand);
     ctx.set_visuals(v);
     ctx.style_mut(|style| {
@@ -94,10 +109,12 @@ fn apply_theme(ctx: &Context, dark: bool) {
 #[derive(Default)]
 pub struct Studio {
     pub model: Model,
-    theme: Option<bool>,
+    theme: Option<(bool, bool)>,
     conversation: bool,
     local: Option<LocalSession>,
     durable: Option<crate::durable_text::DurableText>,
+    desktop: desktop::Desktop,
+    focus_chat_search: bool,
     close_blocked: bool,
     discard_on_close: bool,
 }
@@ -276,10 +293,19 @@ impl Studio {
         ui.ctx().request_repaint();
     }
 
+    pub(crate) fn set_theme(&mut self, choice: ThemeChoice) {
+        self.desktop.theme = choice;
+    }
+
     pub fn show(&mut self, ctx: &Context) {
-        if self.theme != Some(self.model.dark) {
-            apply_theme(ctx, self.model.dark);
-            self.theme = Some(self.model.dark);
+        let desktop_mode = self.durable.is_some() && ctx.screen_rect().width() >= 900.0;
+        if desktop_mode {
+            self.model.dark = self.desktop.sync_theme(ctx);
+        }
+        let rendered_theme = (self.model.dark, desktop_mode);
+        if self.theme != Some(rendered_theme) {
+            apply_theme(ctx, self.model.dark, desktop_mode);
+            self.theme = Some(rendered_theme);
         }
         let p = palette(self.model.dark);
         self.local_notice(ctx, p);
@@ -318,18 +344,40 @@ impl Studio {
                     // Leave Ctrl+K unconsumed: the now visible inbox handles focus.
                     self.back(ui);
                 }
-                let (list, chat) = panes(screen, self.conversation);
+                let (list, chat) = if desktop_mode {
+                    let rail = Rect::from_min_max(
+                        screen.min,
+                        pos2(screen.left() + desktop::RAIL, screen.bottom()),
+                    );
+                    let (focus_search, theme) =
+                        self.desktop
+                            .rail(ui, rail, p, self.model.dark, !dialog_open);
+                    self.focus_chat_search |= focus_search;
+                    if let Some(theme) = theme {
+                        self.set_theme(theme);
+                    }
+                    let (list, chat) = self.desktop.sidebar_rects(ui, screen, p, !dialog_open);
+                    (Some(list), Some(chat))
+                } else {
+                    panes(screen, self.conversation)
+                };
                 let mut toggle_theme = false;
                 if let Some(rect) = list {
                     let (top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
-                    toggle_theme = brand_header(
-                        &mut child(ui, "brand", top),
-                        self.model.dark,
-                        p,
-                        self.durable.is_some(),
-                    );
+                    let mut header = child(ui, "brand", top);
+                    if desktop_mode {
+                        desktop::header(&header, p);
+                    } else {
+                        toggle_theme =
+                            brand_header(&mut header, self.model.dark, p, self.durable.is_some());
+                    }
                     let mut pane = child(ui, "inbox", body);
                     if let Some(durable) = &mut self.durable {
+                        if std::mem::take(&mut self.focus_chat_search) {
+                            durable.cancel_pending_open();
+                            let search = pane.make_persistent_id("inbox").with("query");
+                            pane.memory_mut(|m| m.request_focus(search));
+                        }
                         inbox::show_durable(&mut pane, &mut self.model, durable);
                     } else {
                         inbox::show(&mut pane, &mut self.model);
@@ -358,14 +406,27 @@ impl Studio {
                         &mut self.model,
                         self.durable.as_mut(),
                     );
-                    let mut body = body;
+                    let mut body = if desktop_mode {
+                        desktop::reading_lane(body)
+                    } else {
+                        body
+                    };
                     if let Some(durable) = &mut self.durable {
                         let active = self.model.active;
                         let notice = durable.history_notice(active);
                         let earlier = durable.earlier_control(self.model.selected());
                         if notice.is_some() || earlier.is_some() {
                             let (strip, messages) = body.split_top_bottom_at_y(body.top() + 38.0);
-                            ui.painter().rect_filled(strip, 0, p.surface);
+                            if !desktop_mode {
+                                ui.painter().rect_filled(strip, 0, p.surface);
+                            }
+                            let button = |label| {
+                                if desktop_mode {
+                                    desktop::history_button(label, p)
+                                } else {
+                                    egui::Button::new(label)
+                                }
+                            };
                             let mut label =
                                 child(ui, "search-history", strip.shrink2(vec2(12., 4.)));
                             label.horizontal_centered(|ui| {
@@ -373,7 +434,7 @@ impl Studio {
                                     && ui
                                         .add_enabled(
                                             !durable.history_pending(active),
-                                            egui::Button::new("Return to latest"),
+                                            button("Return to latest"),
                                         )
                                         .clicked()
                                 {
@@ -384,7 +445,7 @@ impl Studio {
                                     && ui
                                         .add_enabled(
                                             !durable.history_pending(active),
-                                            egui::Button::new("Load earlier messages"),
+                                            button("Load earlier messages"),
                                         )
                                         .clicked()
                                 {
@@ -440,7 +501,7 @@ impl Studio {
                     self.conversation = true;
                     composer::focus(ui, id);
                 }
-                if let (Some(left), Some(right)) = (list, chat) {
+                if !desktop_mode && let (Some(left), Some(right)) = (list, chat) {
                     ui.painter().rect_filled(
                         Rect::from_min_max(left.right_top(), right.left_bottom()),
                         0,
@@ -448,7 +509,11 @@ impl Studio {
                     );
                 }
                 ui.painter().hline(
-                    screen.x_range(),
+                    if desktop_mode {
+                        screen.left() + desktop::RAIL..=screen.right()
+                    } else {
+                        screen.left()..=screen.right()
+                    },
                     screen.top() + HEADER - 0.5,
                     Stroke::new(1.0_f32, p.stroke),
                 );

@@ -30,6 +30,19 @@ mkdir -- "$stage/$name"
 install -m 0755 -- "$binary" "$stage/$name/wasabi-studio"
 install -m 0755 -- "$script_dir/setup.sh" "$stage/$name/setup.sh"
 install -m 0644 -- "$script_dir/wasabi-studio.desktop" "$script_dir/wasabi-studio.svg" "$repo/LICENSE" "$stage/$name/"
+
+# Distribute the complete licenses alongside the fonts and icons embedded
+# in the binary; the root application license does not replace them.
+ui_assets="$crate/assets/ui"
+(
+    printf 'Wasabi Studio bundled UI asset notices\n\n'
+    cat -- "$ui_assets/SOURCES.tsv"
+    printf '\nInter font license\n\n'
+    cat -- "$ui_assets/fonts/LICENSE.txt"
+    printf '\nLucide icon license and notices\n\n'
+    cat -- "$ui_assets/icons/LICENSE.txt"
+) > "$stage/$name/THIRD-PARTY-NOTICES.txt"
+
 (
     cd -- "$stage"
     LC_ALL=C tar --sort=name --format=gnu --mtime='@0' --owner=0 --group=0 --numeric-owner \

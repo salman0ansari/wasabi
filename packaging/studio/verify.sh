@@ -12,7 +12,7 @@ expected=$(cd -- "${archive%/*}" && sha256sum -- "$name")
 [[ $(cat -- "$archive.sha256") == "$expected" ]] || fail "archive checksum mismatch"
 
 # Accept only the exact package contents, without special files or links.
-expected_members=("$bundle/" "$bundle/LICENSE" "$bundle/setup.sh" "$bundle/wasabi-studio" "$bundle/wasabi-studio.desktop" "$bundle/wasabi-studio.svg")
+expected_members=("$bundle/" "$bundle/LICENSE" "$bundle/THIRD-PARTY-NOTICES.txt" "$bundle/setup.sh" "$bundle/wasabi-studio" "$bundle/wasabi-studio.desktop" "$bundle/wasabi-studio.svg")
 expected_list=$(printf '%s\n' "${expected_members[@]}")
 [[ $(tar -tzf "$archive") == "$expected_list" ]] || fail "unexpected archive entries"
 tar -tvzf "$archive" | awk 'NR == 1 { if (substr($1,1,1) != "d") exit 1; next } { if (substr($1,1,1) != "-") exit 1 }' \
@@ -22,6 +22,8 @@ test_root=$(mktemp -d -- "${TMPDIR:-/tmp}/wasabi-studio-test.XXXXXXXX")
 trap 'find "$test_root" -depth -delete' EXIT
 tar --no-same-owner -xzf "$archive" -C "$test_root"
 src=$test_root/$bundle
+grep -q 'Sil Open Font License\|SIL Open Font License' "$src/THIRD-PARTY-NOTICES.txt" || fail "missing Inter font notice"
+grep -q 'ISC License' "$src/THIRD-PARTY-NOTICES.txt" || fail "missing Lucide license"
 
 # Includes shell and Desktop Entry metacharacters, not only spaces.
 special=$(printf ' %b' '\x24\x60\x22\x25\x27\x20\x5c')

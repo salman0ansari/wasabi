@@ -50,12 +50,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
+    let (size, minimum) = if studio.is_some() {
+        ([1280.0, 800.0], [920.0, 600.0])
+    } else {
+        ([1160.0, 760.0], [360.0, 440.0])
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_app_id(id)
-            .with_inner_size([1160.0, 760.0])
-            .with_min_inner_size([360.0, 440.0])
+            .with_inner_size(size)
+            .with_min_inner_size(minimum)
             .with_icon(shell::icon()),
         ..Default::default()
     };
