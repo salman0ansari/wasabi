@@ -184,13 +184,20 @@ impl Studio {
         }
         let chat = self.model.active;
         egui::TopBottomPanel::bottom("studio-text-preview-notice")
-            .frame(egui::Frame::new().fill(p.surface)
-                .stroke(Stroke::new(1.0_f32, p.stroke))
-                .inner_margin(egui::Margin::symmetric(12, 6)))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.stroke))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new(
-                    "SQLite text preview · Delivery off · Latest 100 per chat · Drafts are temporary"
-                ).size(12.5).color(p.muted));
+                ui.label(
+                    egui::RichText::new(
+                        "SQLite text preview · Delivery off · Drafts are temporary",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                );
                 if waiting_to_close && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
                 }
@@ -262,6 +269,9 @@ impl Studio {
 
     fn back(&mut self, ui: &Ui) {
         ui.memory_mut(|mem| mem.close_popup());
+        if let Some(durable) = &mut self.durable {
+            durable.cancel_pending_open();
+        }
         self.conversation = false;
         ui.ctx().request_repaint();
     }
@@ -318,7 +328,17 @@ impl Studio {
                         p,
                         self.durable.is_some(),
                     );
-                    inbox::show(&mut child(ui, "inbox", body), &mut self.model);
+                    let mut pane = child(ui, "inbox", body);
+                    if let Some(durable) = &mut self.durable {
+                        inbox::show_durable(&mut pane, &mut self.model, durable);
+                    } else {
+                        inbox::show(&mut pane, &mut self.model);
+                    }
+                }
+                if let Some(durable) = &mut self.durable
+                    && durable.poll_history_view(&mut self.model)
+                {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(24));
                 }
                 if let Some(rect) = chat {
                     ui.painter().rect_filled(rect, 0, p.canvas);
@@ -335,6 +355,34 @@ impl Studio {
                         &mut self.model,
                         self.durable.as_mut(),
                     );
+                    let mut body = body;
+                    if let Some(durable) = &mut self.durable {
+                        let active = self.model.active;
+                        if let Some(notice) = durable.history_notice(active) {
+                            let (strip, messages) = body.split_top_bottom_at_y(body.top() + 38.0);
+                            ui.painter().rect_filled(strip, 0, p.surface);
+                            let mut label =
+                                child(ui, "search-history", strip.shrink2(vec2(12., 4.)));
+                            label.horizontal_centered(|ui| {
+                                if durable.context_chat(active).is_some()
+                                    && ui
+                                        .add_enabled(
+                                            !durable.history_pending(active),
+                                            egui::Button::new("Return to latest"),
+                                        )
+                                        .clicked()
+                                {
+                                    durable.return_latest(active);
+                                    ctx.request_repaint();
+                                }
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(notice).color(p.muted))
+                                        .truncate(),
+                                );
+                            });
+                            body = messages;
+                        }
+                    }
                     let height = composer::height(&self.model).clamp(0.0, body.height());
                     let (messages, input) = body.split_top_bottom_at_y(body.bottom() - height);
                     timeline::show(

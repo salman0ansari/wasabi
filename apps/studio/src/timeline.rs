@@ -632,7 +632,10 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
     let target = model.jump_to.take();
-    let chat = model.chats.iter().find(|c| c.id == model.active);
+    let historical = durable.and_then(|session| session.context_chat(model.active));
+    let chat = historical
+        .map(|(chat, _)| chat)
+        .or_else(|| model.chats.iter().find(|c| c.id == model.active));
     let Some(chat) = chat.filter(|chat| !chat.messages.is_empty()) else {
         let label = if chat.is_some() {
             "No messages yet"
@@ -668,10 +671,15 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     let mut action = None;
     // Disable stickiness during an explicit jump: otherwise a previous
     // bottom anchor would override the search/quote target in this frame.
-    let output = egui::ScrollArea::vertical()
-        .id_salt(("conversation", chat.id))
+    let scroll = egui::ScrollArea::vertical();
+    let scroll = if let Some((_, anchor)) = historical {
+        scroll.id_salt(("historical-context", chat.id, anchor))
+    } else {
+        scroll.id_salt(("conversation", chat.id))
+    };
+    let output = scroll
         .auto_shrink([false, false])
-        .stick_to_bottom(target.is_none())
+        .stick_to_bottom(target.is_none() && historical.is_none())
         .animated(false)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
@@ -716,7 +724,9 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                 ui.scroll_to_cursor(Some(Align::Max));
             }
         });
-    if output.content_size.y - output.state.offset.y - output.inner_rect.height() > 72. {
+    if historical.is_none()
+        && output.content_size.y - output.state.offset.y - output.inner_rect.height() > 72.
+    {
         let center = output.inner_rect.right_bottom() - vec2(35., 32.);
         ui.painter().circle_filled(center, 17., p.surface);
         ui.painter().circle_stroke(center, 17., (1., p.stroke));
