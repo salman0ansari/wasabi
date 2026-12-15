@@ -141,7 +141,7 @@ pub(crate) fn stored_name(
         .then_some((original, revision))
 }
 
-fn read_name(
+pub(crate) fn read_name(
     conn: &Connection,
     profile: [u8; 16],
     chat: ConversationId,

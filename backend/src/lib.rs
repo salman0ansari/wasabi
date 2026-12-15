@@ -45,6 +45,7 @@ pub mod queued_text_edit;
 pub mod reading_positions;
 pub mod receipts;
 mod search;
+pub mod workspace_message_pins;
 pub use inbound::{InboundReceipt, InboundText};
 pub use message_context::MessageContext;
 pub use search::{
@@ -53,7 +54,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 20;
+const SCHEMA: i64 = 21;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -824,6 +825,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 19 {
         tx.execute_batch(message_reactions::MIGRATION)?;
         tx.pragma_update(None, "user_version", 20)?;
+        current = 20;
+    }
+    if current == 20 {
+        tx.execute_batch(workspace_message_pins::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 21)?;
     }
     tx.commit()?;
     Ok(())
