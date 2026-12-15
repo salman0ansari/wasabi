@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use crate::shell::{Studio, ThemeChoice};
 use eframe::egui::{
     Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2,
@@ -9,10 +11,12 @@ use std::{
 };
 use wasabi_backend::{
     Delivery, SearchText, SearchVisibility, SendText, Store, VisibleSearchText,
+    local_chats::CreateLocalChat,
     reading_positions::{ReadingOffset, ReadingOutcome, ReadingPosition},
 };
 
-const CHAT: i64 = 1;
+const CHAT_TITLE: &str = "A real empty workspace chat";
+const OTHER_TITLE: &str = "Workspace FTS scope control";
 const BEFORE: &str = "breakwaterold";
 const AFTER: &str = "seaglassnew";
 const DRAFT: &str = "Unsent quoted composer fixture";
@@ -26,7 +30,7 @@ struct Window {
 
 impl Window {
     fn open(path: &Path, theme: ThemeChoice) -> Self {
-        let mut studio = Studio::open_durable(path).unwrap();
+        let mut studio = Studio::open_workspace(path).unwrap();
         studio.set_theme(theme);
         Self {
             studio,
@@ -147,14 +151,33 @@ fn text_ids(store: &Store, query: &str, chat: Option<i64>) -> Vec<i64> {
 }
 
 #[test]
-fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through_reopen() {
+fn real_workspace_queued_edit_menu_preserves_draft_reading_and_exact_search_through_reopen() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("studio-edit");
-    drop(Studio::open_durable(&path).unwrap());
+    let blank_workspace = Studio::open_workspace(&path).unwrap();
+    assert!(blank_workspace.model.chats.is_empty());
+    assert!(blank_workspace.model.active_id().is_none());
+    drop(blank_workspace);
+
     let mut store = Store::open(&path).unwrap();
+    let chat = store
+        .create_local_chat(CreateLocalChat {
+            request_key: [81; 16],
+            label: CHAT_TITLE,
+        })
+        .unwrap()
+        .id;
+    let other = store
+        .create_local_chat(CreateLocalChat {
+            request_key: [82; 16],
+            label: OTHER_TITLE,
+        })
+        .unwrap()
+        .id;
+    assert_ne!(chat, other);
     let quote = store
         .enqueue_text(SendText {
-            conversation: CHAT,
+            conversation: chat,
             request_key: "edit-fixture-quote",
             text: "A retained original quote",
             reply_to: None,
@@ -163,7 +186,7 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
         .unwrap();
     let message = store
         .enqueue_text(SendText {
-            conversation: CHAT,
+            conversation: chat,
             request_key: "edit-fixture-original",
             text: BEFORE,
             reply_to: Some(quote),
@@ -171,11 +194,11 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
         })
         .unwrap();
     let draft = store
-        .save_draft(store.draft(CHAT).unwrap().version, DRAFT, Some(quote))
+        .save_draft(store.draft(chat).unwrap().version, DRAFT, Some(quote))
         .unwrap();
     let ReadingOutcome::Applied(history) = store
         .save_reading_position(
-            store.reading_position(CHAT).unwrap().version,
+            store.reading_position(chat).unwrap().version,
             ReadingPosition::Anchor {
                 message: quote,
                 offset: ReadingOffset::new(-6).unwrap(),
@@ -191,21 +214,21 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
     else {
         panic!("fixture latest write")
     };
-    let read_preferences = store.conversation_preferences(CHAT).unwrap();
-    assert_eq!(text_ids(&store, BEFORE, Some(CHAT)), [message]);
+    let read_preferences = store.conversation_preferences(chat).unwrap();
+    assert_eq!(text_ids(&store, BEFORE, Some(chat)), [message]);
     assert!(text_ids(&store, AFTER, None).is_empty());
 
     let mut window = Window::open(&path, ThemeChoice::Light);
-    window.click("Mira Kapoor", |p| p.x < 400.);
+    window.click(CHAT_TITLE, |p| p.x < 400.);
     assert!(crate::inbox::ordinary_all_route(&window.ctx));
-    assert_eq!(window.studio.model.active, CHAT as u64);
+    assert_eq!(window.studio.model.active, chat as u64);
     let row = window.wait(BEFORE, true, |p| p.x > 800.);
     window.click_at(row, PointerButton::Secondary);
     window.click("Edit queued text…", |_| true);
     window.wait("Current queued text", true, |_| true);
     window.key(Key::Enter, Modifiers::NONE);
     assert_eq!(
-        store.context_around(CHAT, message, 0).unwrap().rows[0].body,
+        store.context_around(chat, message, 0).unwrap().rows[0].body,
         BEFORE
     );
     window.click("Edit text", |_| true);
@@ -216,11 +239,11 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
     window.frame(vec![Event::Paste(AFTER.into())]);
     window.key(Key::Enter, Modifiers::NONE);
     window.key(Key::Enter, Modifiers::COMMAND);
-    let before = store.context_around(CHAT, message, 0).unwrap();
+    let before = store.context_around(chat, message, 0).unwrap();
     assert_eq!(before.rows[0].body, BEFORE);
     assert!(!before.rows[0].edited_locally);
-    assert_eq!(store.draft(CHAT).unwrap(), draft);
-    assert_eq!(store.page(CHAT, None, 10).unwrap().len(), 2);
+    assert_eq!(store.draft(chat).unwrap(), draft);
+    assert_eq!(store.page(chat, None, 10).unwrap().len(), 2);
 
     // Enter above can type into the isolated field but is never Save. Use
     // an exact replacement and require a separate fresh pointer activation.
@@ -228,13 +251,13 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
     window.frame(vec![Event::Paste(AFTER.into())]);
     window.click("Save local edit", |_| true);
     window.wait("Edited locally.", true, |_| true);
-    assert_eq!(window.studio.model.active, CHAT as u64);
+    assert_eq!(window.studio.model.active, chat as u64);
     window.click("Done", |_| true);
     window.wait("Edited locally ·", false, |p| p.x > 440.);
     assert_eq!(window.studio.model.selected().draft, DRAFT);
     assert_eq!(window.studio.model.selected().reply_to, Some(quote as u64));
     let row = store
-        .context_around(CHAT, message, 0)
+        .context_around(chat, message, 0)
         .unwrap()
         .rows
         .pop()
@@ -243,14 +266,14 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
     assert_eq!(row.reply_to, Some(quote));
     assert_eq!(row.delivery, Delivery::Queued);
     assert!(row.edited_locally);
-    assert!(text_ids(&store, BEFORE, Some(CHAT)).is_empty());
-    assert_eq!(text_ids(&store, AFTER, Some(CHAT)), [message]);
-    assert!(text_ids(&store, AFTER, Some(2)).is_empty());
+    assert!(text_ids(&store, BEFORE, Some(chat)).is_empty());
+    assert_eq!(text_ids(&store, AFTER, Some(chat)), [message]);
+    assert!(text_ids(&store, AFTER, Some(other)).is_empty());
     let current_match = store
         .search_visible_messages(VisibleSearchText {
             query: AFTER,
             visibility: SearchVisibility::Inbox,
-            conversation: Some(CHAT),
+            conversation: Some(chat),
             before: None,
             limit: 8,
         })
@@ -260,14 +283,18 @@ fn real_studio_queued_edit_menu_preserves_draft_reading_and_exact_search_through
     drop(store);
 
     let mut reopened = Window::open(&path, ThemeChoice::Dark);
-    reopened.click("Mira Kapoor", |p| p.x < 400.);
+    reopened.click(CHAT_TITLE, |p| p.x < 400.);
     reopened.wait("Edited locally ·", false, |p| p.x > 440.);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.context_around(CHAT, message, 0).unwrap().rows, [row]);
-    assert_eq!(store.draft(CHAT).unwrap(), draft);
-    assert_eq!(store.reading_position(CHAT).unwrap(), latest);
+    assert_eq!(reopened.studio.model.active, chat as u64);
+    assert_eq!(store.context_around(chat, message, 0).unwrap().rows, [row]);
+    assert!(text_ids(&store, BEFORE, Some(chat)).is_empty());
+    assert_eq!(text_ids(&store, AFTER, Some(chat)), [message]);
+    assert!(text_ids(&store, AFTER, Some(other)).is_empty());
+    assert_eq!(store.draft(chat).unwrap(), draft);
+    assert_eq!(store.reading_position(chat).unwrap(), latest);
     assert_eq!(
-        store.conversation_preferences(CHAT).unwrap(),
+        store.conversation_preferences(chat).unwrap(),
         read_preferences
     );
 }
