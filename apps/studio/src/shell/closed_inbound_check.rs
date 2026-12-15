@@ -18,6 +18,7 @@ use wasabi_backend::{
     application::{Error as WorkerError, Ticket},
     closed_inbound::{ClosedFixtureStep, ClosedInboundReceipt},
     drafts::Draft,
+    reading_positions::ReadingPosition,
 };
 
 use super::Studio;
@@ -413,6 +414,10 @@ fn persisted(path: &Path, chat: ConversationId, ids: [MessageId; 2]) -> Checked<
         "Could not read the diagnostic summary.",
     )?;
     let draft = checked(store.draft(chat), "Could not read the diagnostic draft.")?;
+    let reading = checked(
+        store.reading_position(chat),
+        "Could not read the diagnostic reading position.",
+    )?;
     let rows = checked(
         store.page(chat, None, 4),
         "Could not read the diagnostic history.",
@@ -431,6 +436,8 @@ fn persisted(path: &Path, chat: ConversationId, ids: [MessageId; 2]) -> Checked<
             && summary.unread == 2
             && summary.preferences.read_through == 0
             && !summary.preferences.marked_unread
+            && reading.position == ReadingPosition::Latest
+            && reading.version.revision() == 0
             && draft.version.revision() > 0
             && draft.text == DRAFT
             && draft.reply_to == Some(ids[0])
