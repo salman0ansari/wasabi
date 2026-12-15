@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "wasabi-upstream-contract"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+description = "Isolated in-memory fixture projections for the Wasabi rewrite"
+
+# Only upstream's generated value types, not the client or protocol runtime.
+[dependencies]
+waproto = { git = "https://github.com/oxidezap/whatsapp-rust.git", rev = "e198b99849fd67638107e724153962e1a2174876", default-features = false }
+
+# The pinned crate generates a large schema. Retain a small, reproducible
+# development build without requiring local compiler environment overrides.
+[profile.dev]
+debug = 0
+incremental = false
