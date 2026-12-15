@@ -396,6 +396,22 @@ impl DurableText {
         self.profile.is_workspace()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pdf_input_root(&self) -> Option<pdf_input::PdfRoot> {
+        match &self.profile {
+            ProfileGuard::Workspace(workspace) => workspace.pdf_input_root(),
+            ProfileGuard::Preview { .. } => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pdf_copy_root(&self) -> Option<wasabi_backend::local_documents::PdfCopyRoot> {
+        match &self.profile {
+            ProfileGuard::Workspace(workspace) => workspace.pdf_copy_root(),
+            ProfileGuard::Preview { .. } => None,
+        }
+    }
+
     fn replace_rows(&mut self, chat: &mut Chat, rows: Vec<Row>) {
         for old in &chat.messages {
             self.phases.remove(&old.id);
