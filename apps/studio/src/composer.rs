@@ -69,7 +69,9 @@ fn intent(ui: &mut Ui, model: &mut Model, durable: bool, locked: bool, offline: 
     );
 
     if model.selected().reply_to.is_some() {
-        let cancel = quote(ui, body, model);
+        let cancel = ui
+            .add_enabled_ui(!locked, |ui| quote(ui, body, model))
+            .inner;
         body.min.y += QUOTE_HEIGHT;
         if cancel {
             model.cancel_reply();
@@ -151,7 +153,7 @@ fn quote(ui: &mut Ui, body: Rect, model: &Model) -> bool {
     let chat = model.selected();
     let target = chat.messages.iter().find(|m| Some(m.id) == chat.reply_to);
     let author = target.map_or("Reply", |m| if m.mine { "You" } else { &m.author });
-    let text = target.map_or("Message unavailable", |m| {
+    let text = target.map_or("Quoted message not in this view", |m| {
         m.text.lines().next().unwrap_or_default()
     });
     let preview = Rect::from_min_max(

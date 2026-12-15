@@ -2,6 +2,7 @@
 //! typed database pages, never inserts a second, optimistic copy of a row.
 
 mod chat_controls;
+mod draft_editor;
 mod groups;
 pub(crate) mod media;
 mod search;
@@ -12,10 +13,10 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use wasabi_backend::application::{Error, LocalApplication, Ticket};
-use wasabi_backend::{Delivery, Message as Row, MessageId, SendText};
+use wasabi_backend::{Delivery, Message as Row};
 
 use crate::model::{Chat, Message, Model};
 
@@ -139,21 +140,8 @@ fn prepare_profile(path: &Path) -> Result<bool, OpenError> {
     Ok(media_available)
 }
 
-struct Request {
-    key: String,
-    payload: String,
-    now_ms: i64,
-}
-
-struct Submission {
-    ticket: Ticket<MessageId>,
-    request: Request,
-}
-
 #[derive(Default)]
 struct ChatSync {
-    sending: Option<Submission>,
-    retry: Option<Request>,
     read: Option<Ticket<Vec<Row>>>,
     refresh: bool,
     reveal: Option<u64>,
@@ -171,9 +159,9 @@ pub(crate) struct DurableText {
     image_rows: HashSet<u64>,
     media: media::Media,
     media_available: bool,
-    request_scope: u128,
-    request_count: u64,
-    uncertain: BTreeMap<u64, String>,
+    media_request_scope: u128,
+    media_uncertain: BTreeMap<u64, String>,
+    drafts: draft_editor::DraftEditor,
     broken: bool,
     search: search::Search,
     navigation: search::Navigation,
@@ -208,14 +196,14 @@ impl DurableText {
             image_rows: HashSet::new(),
             media: media::Media::default(),
             media_available,
-            request_scope: u128::from_be_bytes(random),
-            request_count: 0,
-            uncertain: BTreeMap::new(),
+            media_request_scope: u128::from_be_bytes(random),
+            media_uncertain: BTreeMap::new(),
+            drafts: draft_editor::DraftEditor::new(u128::from_be_bytes(random)),
             broken: false,
             search: search::Search::default(),
             navigation: search::Navigation::default(),
         };
-        for chat in &mut model.chats {
+        for (index, chat) in model.chats.iter_mut().enumerate() {
             let id = chat.id as i64;
             chat.about = "SQLite preview · No delivery".into();
             // The sample flags are for the non-SQLite preview only.
@@ -234,6 +222,14 @@ impl DurableText {
                 .and_then(Ticket::wait)
                 .map_err(|_| OpenError("Could not load the preview's saved message history."))?;
             session.replace_rows(chat, rows);
+            if index < draft_editor::INITIAL_LIMIT {
+                let draft = session
+                    .app
+                    .draft(id)
+                    .and_then(Ticket::wait)
+                    .map_err(|_| OpenError("Could not load the preview's saved drafts."))?;
+                session.drafts.initialize(chat, draft);
+            }
             session.chats.insert(chat.id, ChatSync::default());
         }
         session
@@ -287,17 +283,18 @@ impl DurableText {
     }
 
     pub(crate) fn locked(&self, chat: u64) -> bool {
-        self.chats
-            .get(&chat)
-            .is_some_and(|state| state.sending.is_some())
+        self.drafts.locked(chat)
     }
     pub(crate) fn submitting(&self) -> bool {
-        self.groups.writing()
-            || self.controls.applying()
-            || self.chats.values().any(|state| state.sending.is_some())
+        self.groups.writing() || self.controls.applying() || self.drafts.pending()
     }
-    pub(crate) fn disabled(&self) -> bool {
-        self.broken
+    pub(crate) fn can_queue(&self, chat: u64) -> bool {
+        !self.broken && self.drafts.can_queue(chat)
+    }
+    pub(crate) fn unsaved_chat(&self, model: &Model) -> Option<u64> {
+        self.drafts
+            .unsaved_chat(model)
+            .or_else(|| self.media_uncertain.keys().next().copied())
     }
     pub(crate) fn notice(&self, chat: u64) -> Option<&'static str> {
         if self.broken {
@@ -311,6 +308,54 @@ impl DurableText {
             .or_else(|| self.controls.notice(chat))
     }
 
+    pub(crate) fn draft_controls(&mut self, ui: &mut eframe::egui::Ui, model: &mut Model) {
+        let id = model.active;
+        if let Some(notice) = self.drafts.notice(model.selected()) {
+            ui.label(notice);
+        }
+        if let Some(saved) = self.drafts.conflicting_draft(id) {
+            let summary = if saved.text.is_empty() {
+                if saved.reply_to.is_some() {
+                    "(quote only)"
+                } else {
+                    "(empty)"
+                }
+                .to_owned()
+            } else {
+                saved
+                    .text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(72)
+                    .collect()
+            };
+            ui.label(eframe::egui::RichText::new(format!("Saved version: {summary}")).weak());
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Keep my draft").clicked() {
+                    self.drafts
+                        .resolve(model.selected_mut(), false, Instant::now());
+                    ui.ctx().request_repaint();
+                }
+                if ui.button("Use saved draft").clicked() {
+                    self.drafts
+                        .resolve(model.selected_mut(), true, Instant::now());
+                    crate::composer::reset_editor(ui.ctx(), id);
+                    ui.ctx().request_repaint();
+                }
+            });
+        } else if !self.broken
+            && self.drafts.retry_available(id)
+            && ui
+                .button(self.drafts.retry_label(model.selected()))
+                .clicked()
+        {
+            self.drafts.retry(model.selected(), Instant::now());
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(crate) fn chat_preferences_menu(
         &mut self,
         ui: &mut eframe::egui::Ui,
@@ -320,7 +365,9 @@ impl DurableText {
         self.controls.menu(&self.app, ui, chat, anchor, self.broken);
     }
     pub(crate) fn uncertain_key(&self, chat: u64) -> Option<&str> {
-        self.uncertain.get(&chat).map(String::as_str)
+        self.drafts
+            .uncertain_key(chat)
+            .or_else(|| self.media_uncertain.get(&chat).map(String::as_str))
     }
     pub(crate) fn needs_refresh(&self, chat: u64) -> bool {
         !self.broken && self.chats.get(&chat).is_some_and(|state| state.read_failed)
@@ -333,101 +380,31 @@ impl DurableText {
     }
 
     pub(crate) fn submit(&mut self, model: &Model) {
-        let id = model.active;
-        if self.broken || self.locked(id) || model.selected().draft.trim().is_empty() {
-            return;
-        }
-        let Some(state) = self.chats.get_mut(&id) else {
-            return;
-        };
-        let payload = model.selected().draft.trim();
-        if payload.len() > 16_384 || payload.contains('\0') {
-            state.notice = Some("Use nonempty text of at most 16 KiB. Your draft was kept.");
-            return;
-        }
-        let request = if state
-            .retry
-            .as_ref()
-            .is_some_and(|old| old.payload == payload)
-        {
-            state.retry.take().expect("matched retry request")
-        } else {
-            let Some(counter) = self.request_count.checked_add(1) else {
-                state.notice = Some("Open the preview again to continue composing.");
-                return;
-            };
-            self.request_count = counter;
-            let key = format!("{:032x}:{counter:016x}", self.request_scope);
-            let now_ms = now_millis();
-            let Some(now_ms) = now_ms else {
-                state.notice = Some("Could not read a valid system time. Your draft was kept.");
-                return;
-            };
-            Request {
-                key,
-                payload: payload.into(),
-                now_ms,
-            }
-        };
-        let result = self.app.stage_text(SendText {
-            conversation: id as i64,
-            request_key: &request.key,
-            text: &request.payload,
-            reply_to: None,
-            now_ms: request.now_ms,
-        });
-        match result {
-            Ok(ticket) => {
-                state.retry = None;
-                state.sending = Some(Submission { ticket, request });
-                state.notice = Some("Saving to the local outbox…");
-            }
-            Err(Error::QueueFull) => {
-                state.retry = Some(request);
-                state.notice = Some("The local queue is full. Your draft was kept.")
-            }
-            Err(Error::WorkerClosed) => self.broken = true,
-            Err(_) => {
-                state.notice = Some("Use nonempty text of at most 16 KiB. Your draft was kept.")
-            }
+        if !self.broken {
+            self.drafts.request_queue(model.selected());
         }
     }
 
-    /// The frame only submits and polls. The returned chat ID identifies
-    /// the editor whose draft was acknowledged (not whichever is open next).
-    pub(crate) fn poll(&mut self, model: &mut Model) -> (Option<u64>, bool) {
-        let mut focus = None;
+    /// Only enqueues bounded worker commands and polls in a UI frame. A
+    /// successful consume is projected by refreshing authoritative history.
+    pub(crate) fn poll(&mut self, model: &mut Model, flush_drafts: bool) -> (Vec<u64>, bool) {
+        let progress =
+            self.drafts
+                .poll(&self.app, model, Instant::now(), flush_drafts, self.broken);
+        self.broken |= progress.worker_stopped;
+        let reset = progress.reset;
+        for (id, row) in progress.queued {
+            let state = self.chats.entry(id).or_default();
+            self.controls.mark_inbox_dirty();
+            state.reveal = Some(row);
+            state.refresh = true;
+            state.notice = Some("Saved locally. Refreshing history…");
+        }
         let mut pages = Vec::new();
-        let mut repaint = self.poll_groups(model);
+        let mut repaint = self.poll_groups(model) | progress.again;
         let hide_latest_reveal =
             self.context_chat(model.active).is_some() || self.history_pending(model.active);
         for (&id, state) in &mut self.chats {
-            if let Some(result) = state.sending.as_ref().and_then(|send| send.ticket.poll()) {
-                let submission = state.sending.take().expect("polled submission");
-                match result {
-                    Ok(row_id) => {
-                        self.controls.mark_inbox_dirty();
-                        if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
-                            chat.draft.clear();
-                        }
-                        if model.active == id {
-                            focus = Some(id);
-                        }
-                        state.reveal = Some(row_id as u64);
-                        state.refresh = true;
-                        state.notice = Some("Saved locally. Refreshing history…");
-                    }
-                    Err(Error::WorkerClosed) => {
-                        // Never auto-queue an uncertain operation with a new key.
-                        self.uncertain.insert(id, submission.request.key);
-                        self.broken = true;
-                    }
-                    Err(_) => {
-                        state.retry = Some(submission.request);
-                        state.notice = Some("Could not save locally. Your draft was kept.");
-                    }
-                }
-            }
             if let Some(result) = state.read.as_ref().and_then(Ticket::poll) {
                 state.read = None;
                 match result {
@@ -440,9 +417,7 @@ impl DurableText {
                             {
                                 model.jump_to = Some(row_id);
                             }
-                            if state.sending.is_none() && state.retry.is_none() {
-                                state.notice = None;
-                            }
+                            state.notice = None;
                         }
                     }
                     Err(Error::WorkerClosed) => self.broken = true,
@@ -468,15 +443,14 @@ impl DurableText {
                     }
                 }
             }
-            repaint |=
-                state.sending.is_some() || state.read.is_some() || state.refresh && !self.broken;
+            repaint |= state.read.is_some() || state.refresh && !self.broken;
         }
         for (id, rows) in pages {
             if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
                 self.replace_rows(chat, rows);
             }
         }
-        (focus, self.controls.poll(&self.app, model) || repaint)
+        (reset, self.controls.poll(&self.app, model) || repaint)
     }
 
     pub(crate) fn close(self) -> Result<(), Error> {

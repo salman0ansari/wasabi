@@ -286,7 +286,7 @@ fn studio_events_queue_only_after_ack_keep_chat_identity_and_reopen_the_database
 }
 
 #[test]
-fn queue_full_and_sql_busy_keep_the_draft_and_retry_the_same_request_key() {
+fn queue_full_and_sql_busy_keep_the_draft_until_explicit_retry() {
     let dir = profile();
     let (mut session, mut model) = DurableText::open(dir.path()).unwrap();
     let id = model.active;
@@ -307,38 +307,60 @@ fn queue_full_and_sql_busy_keep_the_draft_and_retry_the_same_request_key() {
     }
     model.selected_mut().draft = "a durable draft".into();
     session.submit(&model);
-    assert!(session.notice(id).unwrap().contains("queue is full"));
+    session.poll(&mut model, false);
+    assert!(
+        session
+            .drafts
+            .notice(model.selected())
+            .unwrap()
+            .contains("queue is full")
+    );
     assert_eq!(model.selected().draft, "a durable draft");
-    let key = session.chats[&id].retry.as_ref().unwrap().key.clone();
     lock.execute_batch("ROLLBACK").unwrap();
     blocker.wait().unwrap();
     for ticket in fillers {
         ticket.wait().unwrap();
     }
 
+    // Retrying a rejected save may save the editor, but never sends it.
+    session.drafts.retry(model.selected(), Instant::now());
+    wait(|| {
+        session.poll(&mut model, false);
+        session.drafts.notice(model.selected()) == Some("Draft saved locally")
+    });
+    let db = wasabi_backend::Store::open(dir.path()).unwrap();
+    assert!(db.page(id as i64, None, 10).unwrap().is_empty());
+
     // Hold the actual SQLite write lock past the worker's busy timeout.
     let lock = write_lock(dir.path());
     session.submit(&model);
-    assert_eq!(
-        session.chats[&id].sending.as_ref().unwrap().request.key,
-        key
-    );
+    session.poll(&mut model, false);
     wait(|| {
-        session.poll(&mut model);
-        !session.locked(id)
+        session.poll(&mut model, false);
+        !session.submitting()
     });
-    assert!(session.notice(id).unwrap().contains("Could not save"));
+    assert!(
+        session
+            .drafts
+            .notice(model.selected())
+            .unwrap()
+            .contains("Could not queue")
+    );
     assert_eq!(model.selected().draft, "a durable draft");
     assert!(model.selected().messages.is_empty());
     lock.execute_batch("ROLLBACK").unwrap();
+    for _ in 0..8 {
+        session.poll(&mut model, false);
+    }
+    assert!(db.page(id as i64, None, 10).unwrap().is_empty());
 
-    session.submit(&model);
     assert_eq!(
-        session.chats[&id].sending.as_ref().unwrap().request.key,
-        key
+        session.drafts.retry_label(model.selected()),
+        "Retry local queue"
     );
+    session.drafts.retry(model.selected(), Instant::now());
     wait(|| {
-        session.poll(&mut model);
+        session.poll(&mut model, false);
         model.selected().messages.len() == 1
     });
     assert!(model.selected().draft.is_empty());
@@ -385,7 +407,12 @@ fn closing_with_an_unpolled_accepted_ticket_drains_the_real_worker() {
     let dir = profile();
     let (mut session, mut model) = DurableText::open(dir.path()).unwrap();
     model.selected_mut().draft = "save before shutdown".into();
+    wait(|| {
+        session.poll(&mut model, true);
+        session.drafts.notice(model.selected()) == Some("Draft saved locally")
+    });
     session.submit(&model);
+    session.poll(&mut model, false); // accepts consume but cannot poll it until the next frame
     assert!(session.submitting());
     assert!(model.selected().messages.is_empty());
     session.close().unwrap();
@@ -394,4 +421,323 @@ fn closing_with_an_unpolled_accepted_ticket_drains_the_real_worker() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].body, "save before shutdown");
     assert_eq!(rows[0].delivery, Delivery::Queued);
+    assert!(db.draft(model.active as i64).unwrap().text.is_empty());
+}
+
+fn text_center_where(output: &egui::FullOutput, needle: &str, min_x: f32) -> Option<Pos2> {
+    fn visit(shape: &egui::Shape, needle: &str, min_x: f32) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle && text.pos.x >= min_x => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| visit(shape, needle, min_x)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| visit(&shape.shape, needle, min_x))
+}
+
+fn text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+    text_center_where(output, needle, 0.0)
+}
+
+fn focus_editor(ctx: &Context, chat: u64) {
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("draft", chat))));
+}
+
+#[test]
+fn studio_close_flushes_two_unsent_drafts_without_outbox_writes() {
+    let dir = profile();
+    let mut app = Studio::open_durable(dir.path()).unwrap();
+    let ctx = Context::default();
+    frame(&mut app, &ctx, vec![], false);
+    let chat_a = app.model.active;
+    let chat_b = app.model.chats[1].id;
+    click(&mut app, &ctx, pos2(100.0, 210.0), PointerButton::Primary);
+    frame(&mut app, &ctx, vec![Event::Text("line one".into())], false);
+    frame(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::Tab, Modifiers::CTRL)],
+        false,
+    );
+    assert_eq!(app.model.active, chat_b);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Text("other editor".into())],
+        false,
+    );
+
+    let close = frame(&mut app, &ctx, vec![], true);
+    assert!(
+        close.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    let db = wasabi_backend::Store::open(dir.path()).unwrap();
+    wait(|| {
+        frame(&mut app, &ctx, vec![], false);
+        db.draft(chat_a as i64).unwrap().text == "line one"
+            && db.draft(chat_b as i64).unwrap().text == "other editor"
+    });
+    let close = frame(&mut app, &ctx, vec![], true);
+    assert!(
+        !close.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    );
+    drop(app);
+    let restored = Studio::open_durable(dir.path()).unwrap();
+    for (id, text) in [(chat_a, "line one"), (chat_b, "other editor")] {
+        let chat = restored
+            .model
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .unwrap();
+        assert_eq!(chat.draft, text);
+        assert!(chat.messages.is_empty());
+        assert!(db.page(id as i64, None, 5).unwrap().is_empty());
+    }
+    assert!(!dir.path().join("state.json").exists());
+}
+
+#[test]
+fn studio_draft_conflict_offers_both_explicit_resolutions_without_queueing() {
+    let dir = profile();
+    let mut app = Studio::open_durable(dir.path()).unwrap();
+    let ctx = Context::default();
+    frame(&mut app, &ctx, vec![], false);
+    let chat = app.model.active;
+    let mut db = wasabi_backend::Store::open(dir.path()).unwrap();
+    let mut put = |text: &str| {
+        let version = db.draft(chat as i64).unwrap().version;
+        db.save_draft(version, text, None).unwrap();
+    };
+    put("saved elsewhere");
+    focus_editor(&ctx, chat);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Text("my unsaved draft".into())],
+        false,
+    );
+    frame(
+        &mut app,
+        &ctx,
+        vec![pressed(Key::Enter, Modifiers::NONE)],
+        false,
+    );
+    let mut keep = None;
+    wait(|| {
+        let out = frame(&mut app, &ctx, vec![], false);
+        keep = text_center(&out, "Keep my draft");
+        keep.is_some()
+    });
+    assert_eq!(app.model.selected().draft, "my unsaved draft");
+    click(&mut app, &ctx, keep.unwrap(), PointerButton::Primary);
+    let db_read = wasabi_backend::Store::open(dir.path()).unwrap();
+    wait(|| {
+        frame(&mut app, &ctx, vec![], false);
+        db_read.draft(chat as i64).unwrap().text == "my unsaved draft"
+    });
+    assert!(db_read.page(chat as i64, None, 10).unwrap().is_empty());
+
+    // The worker ack for the explicit Keep may arrive after the store write.
+    frame(&mut app, &ctx, vec![], false);
+    put("newer saved version");
+    focus_editor(&ctx, chat);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Text(" another edit".into())],
+        false,
+    );
+    frame(&mut app, &ctx, vec![], true);
+    let mut accept = None;
+    wait(|| {
+        let out = frame(&mut app, &ctx, vec![], false);
+        accept = text_center(&out, "Use saved draft");
+        accept.is_some()
+    });
+    let first = accept.unwrap();
+    let stabilized = frame(&mut app, &ctx, vec![Event::PointerMoved(first)], false);
+    let second = text_center(&stabilized, "Use saved draft").unwrap();
+    let clicked = click(&mut app, &ctx, second, PointerButton::Primary);
+    assert_eq!(
+        app.model.selected().draft,
+        "newer saved version",
+        "{first:?} -> {second:?}: {:?}",
+        texts(&clicked)
+    );
+    assert_eq!(
+        db_read.draft(chat as i64).unwrap().text,
+        "newer saved version"
+    );
+    assert!(db_read.page(chat as i64, None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn studio_reply_menu_persists_scoped_quote_then_atomically_queues_it() {
+    let dir = profile();
+    let (session, model) = DurableText::open(dir.path()).unwrap();
+    let chat = model.active;
+    session.close().unwrap();
+    let mut db = wasabi_backend::Store::open(dir.path()).unwrap();
+    let receipt = db
+        .ingest_text(wasabi_backend::InboundText {
+            stream_key: "draft-quote-test",
+            sequence: 1,
+            event_key: "draft-quote-fixture",
+            conversation: chat as i64,
+            text: "Reference from this chat",
+            reply_to: None,
+            created_ms: 3_600_001,
+        })
+        .unwrap();
+    let wasabi_backend::InboundReceipt::Applied(message) = receipt else {
+        panic!("expected new receive")
+    };
+    let ctx = Context::default();
+    let mut app = Studio::open_durable(dir.path()).unwrap();
+    frame(&mut app, &ctx, vec![], false);
+    let output = frame(&mut app, &ctx, vec![], false);
+    let bubble = text_center_where(&output, "Reference from this chat", 355.0).unwrap();
+    click(&mut app, &ctx, bubble, PointerButton::Secondary);
+    let menu = frame(&mut app, &ctx, vec![], false);
+    let labels = texts(&menu);
+    assert!(
+        labels.iter().any(|label| label == "Copy text"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "Edit message" || label == "Star")
+    );
+    click(
+        &mut app,
+        &ctx,
+        text_center(&menu, "Reply").unwrap(),
+        PointerButton::Primary,
+    );
+    assert_eq!(app.model.selected().reply_to, Some(message as u64));
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::Text("A durable reply".into())],
+        false,
+    );
+    frame(&mut app, &ctx, vec![], true);
+    wait(|| {
+        frame(&mut app, &ctx, vec![], false);
+        db.draft(chat as i64).unwrap().reply_to == Some(message)
+            && db.draft(chat as i64).unwrap().text == "A durable reply"
+    });
+    drop(app);
+
+    let mut reopened = Studio::open_durable(dir.path()).unwrap();
+    let ctx = Context::default();
+    frame(&mut reopened, &ctx, vec![], false);
+    assert_eq!(reopened.model.selected().reply_to, Some(message as u64));
+    assert_eq!(reopened.model.selected().draft, "A durable reply");
+    focus_editor(&ctx, chat);
+    frame(&mut reopened, &ctx, vec![], false);
+    frame(
+        &mut reopened,
+        &ctx,
+        vec![pressed(Key::Enter, Modifiers::NONE)],
+        false,
+    );
+    wait(|| {
+        frame(&mut reopened, &ctx, vec![], false);
+        reopened.model.selected().messages.len() == 2
+    });
+    let rows = db.page(chat as i64, None, 10).unwrap();
+    assert_eq!(rows[0].body, "A durable reply");
+    assert_eq!(rows[0].reply_to, Some(message));
+    assert_eq!(rows[0].delivery, Delivery::Queued);
+    let consumed = db.draft(chat as i64).unwrap();
+    assert!(consumed.text.is_empty());
+    assert!(consumed.reply_to.is_none());
+    assert!(reopened.model.selected().reply_to.is_none());
+}
+
+#[test]
+fn rapid_edits_while_an_older_save_is_in_flight_queue_only_the_explicit_snapshot() {
+    let dir = profile();
+    let (mut session, mut model) = DurableText::open(dir.path()).unwrap();
+    let id = model.active as i64;
+    let lock = write_lock(dir.path());
+    model.selected_mut().draft = "older autosave".into();
+    session.poll(&mut model, true);
+    assert!(session.submitting());
+    assert!(!session.locked(model.active));
+
+    model.selected_mut().draft = "exact newer draft".into();
+    session.submit(&model);
+    assert!(session.locked(model.active));
+    lock.execute_batch("ROLLBACK").unwrap();
+    wait(|| {
+        session.poll(&mut model, false);
+        model.selected().messages.len() == 1
+    });
+    let db = wasabi_backend::Store::open(dir.path()).unwrap();
+    let rows = db.page(id, None, 9).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].body, "exact newer draft");
+    assert!(db.draft(id).unwrap().text.is_empty());
+}
+
+#[test]
+fn worker_rejects_a_foreign_chat_quote_without_changing_the_draft_or_outbox() {
+    let dir = profile();
+    let (mut session, mut model) = DurableText::open(dir.path()).unwrap();
+    let first = model.active as i64;
+    let other = model.chats[1].id as i64;
+    let mut db = wasabi_backend::Store::open(dir.path()).unwrap();
+    let wasabi_backend::InboundReceipt::Applied(foreign) = db
+        .ingest_text(wasabi_backend::InboundText {
+            stream_key: "wrong-quote-test",
+            sequence: 1,
+            event_key: "wrong-quote-fixture",
+            conversation: other,
+            text: "Other chat body",
+            reply_to: None,
+            created_ms: 3_600_001,
+        })
+        .unwrap()
+    else {
+        panic!("expected new receive")
+    };
+    model.selected_mut().draft = "Keep this local edit".into();
+    model.selected_mut().reply_to = Some(foreign as u64);
+    session.submit(&model);
+    wait(|| {
+        session.poll(&mut model, false);
+        session
+            .drafts
+            .notice(model.selected())
+            .is_some_and(|note| note.contains("quoted message"))
+    });
+    let saved = db.draft(first).unwrap();
+    assert!(saved.text.is_empty());
+    assert!(saved.reply_to.is_none());
+    assert!(db.page(first, None, 9).unwrap().is_empty());
+    assert_eq!(model.selected().draft, "Keep this local edit");
+
+    model.cancel_reply();
+    session.drafts.retry(model.selected(), Instant::now());
+    wait(|| {
+        session.poll(&mut model, false);
+        session.drafts.notice(model.selected()) == Some("Draft saved locally")
+    });
+    let saved = db.draft(first).unwrap();
+    assert_eq!(saved.text, "Keep this local edit");
+    assert!(saved.reply_to.is_none());
+    assert!(db.page(first, None, 9).unwrap().is_empty());
 }

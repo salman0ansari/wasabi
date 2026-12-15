@@ -66,6 +66,14 @@ impl Window {
     }
 
     fn frame(&mut self, events: Vec<Event>, dropped_files: Vec<DroppedFile>) -> FullOutput {
+        self.frame_with_close(events, dropped_files, false)
+    }
+    fn frame_with_close(
+        &mut self,
+        events: Vec<Event>,
+        dropped_files: Vec<DroppedFile>,
+        close_requested: bool,
+    ) -> FullOutput {
         self.time += 1. / 60.;
         let modifiers = events
             .iter()
@@ -74,17 +82,23 @@ impl Window {
                 _ => None,
             })
             .unwrap_or_default();
-        let output = self.ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-                time: Some(self.time),
-                events,
-                dropped_files,
-                modifiers,
-                ..Default::default()
-            },
-            |ctx| self.app.show(ctx),
-        );
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            dropped_files,
+            modifiers,
+            ..Default::default()
+        };
+        if close_requested {
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let output = self.ctx.run(input, |ctx| self.app.show(ctx));
         for (id, delta) in &output.textures_delta.set {
             if delta.image.size() == [160, 90] {
                 assert!(matches!(&delta.image, egui::ImageData::Color(image)
@@ -207,6 +221,7 @@ fn dropped_png_preview_gates_queue_and_reopens_bytes_through_the_real_studio_fra
         window.frame(vec![Event::Text("Leave this draft alone".into())], vec![]);
         assert_eq!(window.app.model.selected().draft, "Leave this draft alone");
         assert!(!profile.join(CACHE).exists());
+        window.wait("Draft saved locally");
 
         window.drop_paths(&[&path]);
         window.wait("Caption (required)");
@@ -266,6 +281,10 @@ fn dropped_png_preview_gates_queue_and_reopens_bytes_through_the_real_studio_fra
 
         drop(window);
         let mut reopened = Window::new(&profile, size, dark);
+        assert_eq!(
+            reopened.app.model.selected().draft,
+            "Leave this draft alone"
+        );
         reopened.click_label("View PNG preview");
         reopened.wait("Queued PNG");
         reopened.wait("Close");
@@ -509,4 +528,37 @@ fn group_modal_owns_input_and_an_ignored_drop_is_not_processed_after_close() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn close_never_silently_discards_a_pending_png_caption_or_a_saved_text_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("close-profile");
+    let path = root.path().join("fixture.png");
+    fs::write(&path, png()).unwrap();
+    let mut window = Window::new(&profile, [1280., 800.], false);
+    let active = window.app.model.active as i64;
+    window.click_label("Write a message");
+    window.frame(vec![Event::Text("Keep the text draft".into())], vec![]);
+    window.wait("Draft saved locally");
+    window.drop_paths(&[&path]);
+    window.wait("Caption (required)");
+    window.click_label("Add a caption for this local image");
+    window.frame(vec![Event::Text("Separate unsent caption".into())], vec![]);
+    let close = window.frame_with_close(vec![], vec![], true);
+    let blocked = |output: &FullOutput| {
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose))
+    };
+    assert!(blocked(&close));
+    window.wait("The PNG caption is not saved. Queue or cancel it");
+    assert!(window.has("Separate unsent caption"));
+    window.click_label("Cancel");
+    assert!(!blocked(&window.frame_with_close(vec![], vec![], true)));
+    drop(window);
+    let db = Store::open(&profile).unwrap();
+    assert!(db.page(active, None, 1).unwrap().is_empty());
+    assert_eq!(db.draft(active).unwrap().text, "Keep the text draft");
 }

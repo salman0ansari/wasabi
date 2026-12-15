@@ -174,32 +174,38 @@ impl Studio {
         let Some(durable) = &mut self.durable else {
             return;
         };
+        let closing = ctx.input(|i| i.viewport().close_requested());
         let pending_before = durable.submitting() || durable.image_queue_pending();
         durable.update_media(ctx);
-        let (reset, poll_again) = durable.poll(&mut self.model);
-        if let Some(chat) = reset {
+        let (reset, poll_again) = durable.poll(&mut self.model, closing && !self.discard_on_close);
+        for chat in reset {
             composer::reset_editor(ctx, chat);
-            // Acknowledge without stealing focus from a newly opened search.
-            ctx.memory_mut(|memory| {
-                if memory.focused().is_none() {
-                    memory.request_focus(Id::new(("draft", chat)));
-                }
-            });
+            // Clear undo/caret for every acknowledged editor. Only the active
+            // one may receive focus, and never steal it from a search.
+            if chat == self.model.active {
+                ctx.memory_mut(|memory| {
+                    if memory.focused().is_none() {
+                        memory.request_focus(Id::new(("draft", chat)));
+                    }
+                });
+            }
         }
         if poll_again {
             ctx.request_repaint_after(std::time::Duration::from_millis(24));
         }
         let pending = durable.submitting() || durable.image_queue_pending();
-        let has_drafts =
-            self.model.chats.iter().any(|chat| !chat.draft.is_empty()) || durable.has_media_draft();
-        let closing = ctx.input(|i| i.viewport().close_requested());
+        let unsaved_chat = durable.unsaved_chat(&self.model);
+        let has_media_draft = durable.has_media_draft();
         let waiting_to_close = closing && (pending_before || pending);
-        if !self.discard_on_close && closing && (waiting_to_close || has_drafts) {
+        if !self.discard_on_close
+            && closing
+            && (waiting_to_close || unsaved_chat.is_some() || has_media_draft)
+        {
             self.close_blocked = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        if !pending && !has_drafts {
-            self.close_blocked = false;
+            if has_media_draft {
+                durable.show_blocked_media_close(ctx);
+            }
         }
         let chat = self.model.active;
         egui::TopBottomPanel::bottom("studio-text-preview-notice")
@@ -213,7 +219,7 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.;
                     ui.label(
-                        egui::RichText::new("SQLite preview · Delivery off · Drafts are temporary")
+                        egui::RichText::new("SQLite preview · Delivery off")
                             .size(12.5)
                             .color(p.muted),
                     );
@@ -231,14 +237,38 @@ impl Studio {
                         durable.open_group_dialog(ctx);
                     }
                 });
-                if waiting_to_close && pending {
+                durable.draft_controls(ui, &mut self.model);
+                if self.close_blocked && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
-                }
-                if self.close_blocked && !pending && has_drafts {
-                    ui.label("Unsent drafts in this preview are temporary.");
-                    if ui.button("Close without temporary drafts").clicked() {
-                        self.discard_on_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if self.close_blocked {
+                    if has_media_draft {
+                        ui.label("The PNG caption must be queued or discarded before closing.");
+                    } else if let Some(id) = unsaved_chat {
+                        ui.label("There are unsaved edits or an unverified queue request.");
+                        if id != chat {
+                            let name = self
+                                .model
+                                .chats
+                                .iter()
+                                .find(|chat| chat.id == id)
+                                .map(|chat| chat.name.clone())
+                                .unwrap_or_default();
+                            if ui.button(format!("Review {name}")).clicked() {
+                                open_chat(ui, &mut self.model, id);
+                            }
+                        }
+                        let label = if durable.uncertain_key(id).is_some() {
+                            "Close without verifying local queue"
+                        } else {
+                            "Close without unsaved edits"
+                        };
+                        if ui.button(label).clicked() {
+                            self.discard_on_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else {
+                        ui.label("Local changes are saved. You can close now.");
+                        self.close_blocked = false;
                     }
                 }
                 if let Some(notice) = durable.notice(chat) {
@@ -530,12 +560,8 @@ impl Studio {
                     if let Some(durable) = &mut self.durable {
                         let locked =
                             media_dialog || group_dialog || durable.locked(self.model.active);
-                        if composer::durable(
-                            &mut composer,
-                            &mut self.model,
-                            locked,
-                            durable.disabled(),
-                        ) {
+                        let offline = !durable.can_queue(self.model.active);
+                        if composer::durable(&mut composer, &mut self.model, locked, offline) {
                             durable.submit(&self.model);
                             ctx.request_repaint();
                         }
@@ -573,6 +599,9 @@ impl Studio {
             });
         if let Some(durable) = &mut self.durable {
             durable.media_dialog(ctx, p);
+            if ctx.input(|input| !input.events.is_empty()) {
+                ctx.request_repaint();
+            }
         }
         self.save_local(ctx);
     }
