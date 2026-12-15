@@ -146,7 +146,7 @@ impl DurableText {
         Ok((durable, model))
     }
 
-    fn verify_closed_inbound_fixture(
+    pub(super) fn verify_closed_inbound_fixture(
         &self,
         fixture: &ClosedInboundFixture,
         slot: ClosedWorkspaceSlot,
