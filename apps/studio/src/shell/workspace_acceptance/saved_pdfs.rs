@@ -256,9 +256,15 @@ fn explicit_pdf_save_and_cold_no_clobber_copy_preserve_the_conversation() {
     assert_eq!(saved.byte_size, original.len() as u64);
     assert_eq!(saved.conversation, profile.chat);
     assert!(!profile.path.join("attachments-v1").exists());
-    window.click("Close", MODAL);
+    // The receipt can appear while the shelf is still loading. Wait for
+    // the exact stored row before targeting Close in the centered modal.
+    window.wait_label(&format!("PDF #{}", saved.id.get()), MODAL);
+    let close = window.wait_label("Close", MODAL);
+    window.frame(vec![Event::PointerMoved(close)], vec![], false);
+    let close = window.wait_label("Close", MODAL);
+    window.pointer(close, PointerButton::Primary);
+    assert!(!tray_open(&window), "settled shelf Close must dismiss it");
     window.wait_label(DRAFT, Area::Workspace);
-    assert!(!tray_open(&window));
     assert_eq!(selection_generation(&window.ctx), selection);
     profile.conversation_unchanged();
     window.clean_close();
