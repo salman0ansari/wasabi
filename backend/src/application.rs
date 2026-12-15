@@ -33,6 +33,7 @@ mod queued_text_cancel;
 mod queued_text_edit;
 mod reading_positions;
 mod visible_search;
+mod workspace_message_pins;
 pub use groups::{FixtureGroupApplicationError, FixtureGroupTicket};
 pub use inbox::PreferenceResult;
 pub use polls::{FixturePollApplicationError, FixturePollTicket};
@@ -194,6 +195,7 @@ enum Command {
     ),
     Search(Search, Reply<SearchPage>),
     VisibleSearch(visible_search::Request),
+    WorkspaceMessagePins(workspace_message_pins::Request),
     Context(ConversationId, MessageId, usize, Reply<MessageContext>),
     #[cfg(test)]
     Hold(Receiver<()>, SyncSender<()>),
@@ -258,6 +260,7 @@ impl LocalApplication {
                             let _ = reply.send(store.search_messages(request.borrowed()));
                         }
                         Command::VisibleSearch(request) => request.run(&store),
+                        Command::WorkspaceMessagePins(request) => request.run(&mut store),
                         Command::Context(chat, anchor, radius, reply) => {
                             let _ = reply.send(store.context_around(chat, anchor, radius));
                         }

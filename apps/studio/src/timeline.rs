@@ -398,7 +398,7 @@ fn day_marker(ui: &mut Ui, day: &str, p: &Palette) {
         .galley(pill.center() - text.size() * 0.5, text, p.muted);
 }
 
-use crate::durable_text::local_reactions;
+use crate::durable_text::{local_reactions, workspace_message_pin::PinVisit, workspace_pin_set};
 
 const PAD: f32 = 13.;
 const QUOTE: f32 = 47.;
@@ -679,6 +679,7 @@ enum ActionMenu {
         forward: bool,
         queued_text_actions: bool,
         reaction_target: Option<local_reactions::Target>,
+        workspace_pin_target: Option<workspace_pin_set::Target>,
         reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
         chat: u64,
         selection: u64,
@@ -693,6 +694,7 @@ struct DurableMessageMenu {
     selection: u64,
     popup: Id,
     reaction_target: Option<local_reactions::Target>,
+    workspace_pin_target: Option<workspace_pin_set::Target>,
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
@@ -716,6 +718,7 @@ pub(crate) enum DurableMessageIntent {
     QueuedEdit(u64),
     QueuedCancel(u64),
     LocalReaction(local_reactions::Target),
+    WorkspacePin(workspace_pin_set::Target),
 }
 
 #[derive(Clone, Copy)]
@@ -729,6 +732,7 @@ enum Action {
     QueuedEdit(u64),
     QueuedCancel(u64),
     LocalReaction(local_reactions::Target),
+    WorkspacePin(workspace_pin_set::Target),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -776,6 +780,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
             chat,
             selection,
             reaction_target,
+            workspace_pin_target,
             ..
         } = menu
     {
@@ -788,6 +793,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                     selection,
                     popup,
                     reaction_target,
+                    workspace_pin_target,
                 },
             );
         });
@@ -819,6 +825,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 forward,
                 queued_text_actions,
                 reaction_target,
+                workspace_pin_target,
                 star,
                 notice,
                 ..
@@ -850,6 +857,20 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                         let button = menu_response(ui, local_reactions::MENU, p);
                         if !opened && local_reactions::menu_activated(ui, button) {
                             action = Some(Action::LocalReaction(target));
+                        }
+                    }
+                }
+                if let Some(target) = workspace_pin_target {
+                    let owner = message_menu_id(ui.ctx());
+                    let owned = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|menu| {
+                            menu.popup == popup && menu.workspace_pin_target == Some(target)
+                        });
+                    if owned {
+                        let button = menu_response(ui, workspace_pin_set::ACTION, p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            action = Some(Action::WorkspacePin(target));
                         }
                     }
                 }
@@ -976,6 +997,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) queued_text_actions: bool,
     pub(crate) reactions_allowed: bool,
     pub(crate) reaction_rows: Option<local_reactions::Visible>,
+    pub(crate) workspace_pin_visit: Option<PinVisit>,
 }
 
 #[derive(Default)]
@@ -1016,6 +1038,7 @@ fn draw_timeline(
         queued_text_actions: allow_queued_text_actions,
         reactions_allowed,
         mut reaction_rows,
+        workspace_pin_visit,
     } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -1188,6 +1211,8 @@ fn draw_timeline(
                             .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
                         ActionMenu::Durable {
                             reaction_target: reaction_target.filter(|_| reactions_allowed),
+                            workspace_pin_target: workspace_pin_visit
+                                .and_then(|visit| session.workspace_pin_target(visit, chat.id, m)),
                             reaction_badge,
                             reply: allow_reply,
                             forward: allow_forward
@@ -1334,6 +1359,9 @@ fn draw_timeline(
         Some(Action::QueuedEdit(id)) => intent = Some(DurableMessageIntent::QueuedEdit(id)),
         Some(Action::QueuedCancel(id)) => intent = Some(DurableMessageIntent::QueuedCancel(id)),
         Some(Action::LocalReaction(id)) => intent = Some(DurableMessageIntent::LocalReaction(id)),
+        Some(Action::WorkspacePin(target)) => {
+            intent = Some(DurableMessageIntent::WorkspacePin(target))
+        }
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {
