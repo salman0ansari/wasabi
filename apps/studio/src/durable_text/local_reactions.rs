@@ -787,7 +787,7 @@ pub(crate) fn draw_badge(ui: &Ui, rect: egui::Rect, message: u64, reaction: Loca
         rect,
         9,
         palette.surface,
-        egui::Stroke::new(1., palette.stroke),
+        egui::Stroke::new(1_f32, palette.stroke),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
