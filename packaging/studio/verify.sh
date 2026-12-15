@@ -37,7 +37,11 @@ printf 'keep incumbent executable' > "$bin/wasabi"
 printf 'keep incumbent launcher' > "$data/applications/wasabi.desktop"
 printf 'keep incumbent data' > "$home/.local/share/wasabi/control"
 printf 'keep incumbent settings' > "$xconfig/wasabi/control"
-incumbent=("$bin/wasabi" "$data/applications/wasabi.desktop" "$home/.local/share/wasabi/control" "$xconfig/wasabi/control")
+# Preserve an opaque Studio-profile sentinel too: packaging manages only its
+# install record, never chat state, even on reinstall/recovery.
+(umask 077; mkdir -p -- "$data/wasabi-studio")
+printf '{"synthetic-profile-sentinel":true}\n' > "$data/wasabi-studio/state.json"
+incumbent=("$data/wasabi-studio/state.json" "$bin/wasabi" "$data/applications/wasabi.desktop" "$home/.local/share/wasabi/control" "$xconfig/wasabi/control")
 before=$(sha256sum -- "${incumbent[@]}")
 clean=(env -i PATH=/usr/bin:/bin "HOME=$home" "XDG_DATA_HOME=$data" "XDG_CONFIG_HOME=$xconfig" "XDG_CACHE_HOME=$home/.cache")
 
@@ -110,6 +114,11 @@ PROBE
     install -m 0755 -- "$test_root/original-bin" "$bin/wasabi-studio"
 fi
 
+chmod 0640 -- "$icon"
+refuses "${clean[@]}" "$src/setup.sh" install
+refuses "${clean[@]}" "$src/setup.sh" uninstall
+[[ $(stat -c %a -- "$icon") == 640 ]] || fail "modified permissions were not preserved"
+chmod 0644 -- "$icon"
 "${clean[@]}" "$src/setup.sh" uninstall
 "${clean[@]}" "$src/setup.sh" uninstall
 for path in "${studio[@]}"; do
@@ -124,5 +133,104 @@ default_launcher=$home/.local/share/applications/wasabi-studio.desktop
 [[ -f $default_launcher && ! -e $entry ]] || fail "default launcher not installed at the standard path"
 "${clean[@]}" XDG_DATA_HOME= "$src/setup.sh" uninstall
 [[ ! -e $default_launcher && ! -e $bin/wasabi-studio ]] || fail "default uninstall was incomplete"
-[[ $(sha256sum -- "${incumbent[@]}") == "$before" ]] || fail "incumbent client files changed"
-printf 'Verified archive integrity, offline binary startup, launcher, and install/remove in a synthetic profile.\n'
+
+# The fixture below intercepts exactly one move. Never change setup's real
+# executable or require a production fault-injection flag.
+hooks=$test_root/hooks
+control=$home/.local/state/wasabi-studio-package
+mkdir -- "$hooks"
+cat > "$hooks/mv" <<'HOOK'
+#!/usr/bin/env bash
+set -eu
+destination=${!#}
+if [[ $destination == "$PROBE_DESTINATION" && $PROBE_ACTION == 'before' ]]; then
+    kill -KILL "$PPID"
+    exit 1
+fi
+/usr/bin/mv "$@"
+if [[ $destination == "$PROBE_DESTINATION" ]]; then
+    case $PROBE_ACTION in
+        after) kill -KILL "$PPID"; exit 1 ;;
+        hold)
+            : > "$PROBE_READY"
+            for _ in {1..150}; do
+                [[ ! -f $PROBE_RELEASE ]] || exit 0
+                sleep 0.02
+            done
+            exit 1
+            ;;
+    esac
+fi
+HOOK
+cat > "$hooks/flock" <<'HOOK'
+#!/usr/bin/env bash
+set -eu
+if [[ -n ${PROBE_WAITING:-} ]]; then
+    # Try the *same* configured lock before waiting, and report only actual
+    # contention. If the install were not locked, the barrier below would fail.
+    if /usr/bin/flock -n "$@"; then
+        printf 'uncontended\n' > "$PROBE_WAITING"
+        exit 0
+    fi
+    printf 'contended\n' > "$PROBE_WAITING"
+fi
+exec /usr/bin/flock "$@"
+HOOK
+chmod +x -- "$hooks/"{mv,flock}
+probe=("${clean[@]}" "PATH=$hooks:/usr/bin:/bin" "PROBE_READY=$test_root/ready" "PROBE_RELEASE=$test_root/release")
+
+# Interrupted first install: only the binary was written. Refuse other XDG
+# profiles and a modified target, then complete within the original profile.
+refuses "${probe[@]}" "PROBE_DESTINATION=$bin/wasabi-studio" PROBE_ACTION=after "$src/setup.sh" install
+[[ -f $control/pending && -f $bin/wasabi-studio && ! -e $entry ]] || fail "did not reach the partial install checkpoint"
+refuses "${clean[@]}" XDG_DATA_HOME= "$src/setup.sh" install
+printf 'changed after interrupted install' > "$bin/wasabi-studio"
+refuses "${clean[@]}" "$src/setup.sh" install
+refuses "${clean[@]}" "$src/setup.sh" uninstall
+[[ $(cat -- "$bin/wasabi-studio") == 'changed after interrupted install' ]] || fail "recovery overwrote user changes"
+install -m 0755 -- "$src/wasabi-studio" "$bin/wasabi-studio"
+"${clean[@]}" "$src/setup.sh" install
+[[ ! -e $control/pending && $(sha256sum -- "${studio[@]}") == "$first" ]] || fail "first install recovery did not converge"
+
+# Install/update interruption just before publishing the ownership record.
+# Use a different (harmless) prior launcher and preserve the actual old
+# manifest while the replacement bytes are already installed.
+prior=$test_root/previous
+mkdir -- "$prior"
+cp -- "$src/"{setup.sh,wasabi-studio,wasabi-studio.desktop,wasabi-studio.svg} "$prior/"
+printf 'X-Wasabi-Package-Test=previous\n' >> "$prior/wasabi-studio.desktop"
+"${clean[@]}" "$prior/setup.sh" install
+previous_record=$(cat -- "$record")
+refuses "${probe[@]}" "PROBE_DESTINATION=$record" PROBE_ACTION=before "$src/setup.sh" install
+[[ -f $control/pending && $(cat -- "$record") == "$previous_record" ]] || fail "did not reach the pre-manifest update checkpoint"
+cmp -- "$src/wasabi-studio.desktop" "$entry"
+"${clean[@]}" "$src/setup.sh" uninstall
+[[ ! -e $control/pending && ! -e $record && ! -e $entry && ! -e $icon && ! -e $bin/wasabi-studio ]] \
+    || fail "partial update uninstall left package artifacts"
+
+# Hold an installer mid-commit and start a separate remover. File-lock query
+# proves a competing process cannot enter while the install is held.
+"${probe[@]}" "PROBE_DESTINATION=$bin/wasabi-studio" PROBE_ACTION=hold "$src/setup.sh" install &
+installer=$!
+for _ in {1..150}; do
+    [[ ! -f $test_root/ready ]] || break
+    sleep 0.02
+done
+[[ -f $test_root/ready ]] || fail "installer did not reach lock barrier"
+refuses flock -n "$control" true
+"${clean[@]}" "PATH=$hooks:/usr/bin:/bin" "PROBE_WAITING=$test_root/waiting" "$src/setup.sh" uninstall &
+remover=$!
+for _ in {1..150}; do
+    [[ ! -s $test_root/waiting ]] || break
+    sleep 0.02
+done
+: > "$test_root/release"
+wait "$installer" || fail "installer failed during serial test"
+wait "$remover" || fail "remover failed during serial test"
+[[ -f $test_root/waiting && $(cat -- "$test_root/waiting") == contended ]] \
+    || fail "remover did not observe the installer lock"
+[[ ! -e $control/pending && ! -e $record && ! -e $entry && ! -e $icon && ! -e $bin/wasabi-studio ]] \
+    || fail "serialized uninstall did not finish"
+
+[[ $(sha256sum -- "${incumbent[@]}") == "$before" ]] || fail "existing profile or incumbent client files changed"
+printf 'Verified archive, offline startup, launcher, idempotent install/remove, interruption recovery and serialization.\n'
