@@ -1,0 +1,291 @@
+//! User-local conversation preferences and monotonic read markers. Never
+//! emit a network receipt; an incoming row only becomes read when the caller
+//! explicitly advances the same conversation through a durable message ID.
+
+use std::fmt;
+
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+
+use crate::{ConversationId, Error, MessageId, Store};
+
+pub(crate) const MIGRATION: &str = include_str!("../migrations/0005-inbox-state.sql");
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preferences {
+    pub revision: i64,
+    pub pinned: bool,
+    pub archived: bool,
+    pub muted: bool,
+    pub marked_unread: bool,
+    pub read_through: MessageId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Pin(bool),
+    Archive(bool),
+    Mute(bool),
+    MarkUnread(bool),
+    ReadThrough(MessageId),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    Inbox,
+    Unread,
+    Archived,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatSummary {
+    pub id: ConversationId,
+    pub label: String,
+    pub preferences: Preferences,
+    pub latest: Option<MessageId>,
+    pub unread: i64,
+}
+
+impl fmt::Debug for ChatSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatSummary")
+            .field("id", &self.id)
+            .field("latest", &self.latest)
+            .field("unread", &self.unread)
+            .field("preferences", &self.preferences)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    filter: Filter,
+    pinned: bool,
+    latest: MessageId,
+    id: ConversationId,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Page {
+    pub rows: Vec<ChatSummary>,
+    pub next: Option<Cursor>,
+}
+
+#[derive(Debug)]
+pub enum UpdateError {
+    Stale { current: Preferences },
+    Store(Error),
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale { .. } => f.write_str("Conversation changed; refresh it before retrying"),
+            Self::Store(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+impl From<Error> for UpdateError {
+    fn from(value: Error) -> Self {
+        Self::Store(value)
+    }
+}
+
+impl From<rusqlite::Error> for UpdateError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Store(value.into())
+    }
+}
+
+fn read_prefs(conn: &rusqlite::Connection, chat: ConversationId) -> crate::Result<Preferences> {
+    conn.query_row(
+        "SELECT COALESCE(p.revision,0), COALESCE(p.pinned,0),
+                COALESCE(p.archived,0), COALESCE(p.muted,0),
+                COALESCE(p.mark_unread,0), COALESCE(p.read_through,0)
+         FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+         WHERE c.id=?1",
+        [chat],
+        |r| {
+            Ok(Preferences {
+                revision: r.get(0)?,
+                pinned: r.get(1)?,
+                archived: r.get(2)?,
+                muted: r.get(3)?,
+                marked_unread: r.get(4)?,
+                read_through: r.get(5)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(Error::MissingReference)
+}
+
+impl Store {
+    pub fn conversation_preferences(&self, chat: ConversationId) -> crate::Result<Preferences> {
+        if chat <= 0 {
+            return Err(Error::Invalid("conversation"));
+        }
+        read_prefs(&self.conn, chat)
+    }
+
+    pub fn update_conversation(
+        &mut self,
+        chat: ConversationId,
+        expected_revision: i64,
+        change: Change,
+    ) -> Result<Preferences, UpdateError> {
+        if chat <= 0 || expected_revision < 0 {
+            return Err(Error::Invalid("conversation revision").into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = read_prefs(&tx, chat)?;
+        if old.revision != expected_revision {
+            return Err(UpdateError::Stale { current: old });
+        }
+        let mut new = old;
+        match change {
+            Change::Pin(pinned) => new.pinned = pinned,
+            Change::Archive(archived) => new.archived = archived,
+            Change::Mute(muted) => new.muted = muted,
+            Change::MarkUnread(mark) => new.marked_unread = mark,
+            Change::ReadThrough(id) => {
+                if id <= 0 {
+                    return Err(Error::Invalid("read marker").into());
+                }
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND conversation_id=?2)",
+                    params![id, chat],
+                    |r| r.get(0),
+                )?;
+                if !valid {
+                    return Err(Error::MissingReference.into());
+                }
+                if id >= old.read_through {
+                    new.read_through = id;
+                    new.marked_unread = false;
+                }
+            }
+        }
+        if new != old {
+            new.revision = old
+                .revision
+                .checked_add(1)
+                .ok_or(Error::Invalid("conversation revision"))?;
+            tx.execute(
+                "INSERT INTO conversation_preferences(
+                   conversation_id,revision,pinned,archived,muted,mark_unread,read_through
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(conversation_id) DO UPDATE SET
+                    revision=excluded.revision,
+                    pinned=excluded.pinned,
+                    archived=excluded.archived,
+                    muted=excluded.muted,
+                    mark_unread=excluded.mark_unread,
+                    read_through=excluded.read_through",
+                params![
+                    chat,
+                    new.revision,
+                    new.pinned,
+                    new.archived,
+                    new.muted,
+                    new.marked_unread,
+                    new.read_through
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// Stable keyset within a stationary inbox, latest row first with pinned
+    /// first. A caller refreshes from the first page after a composition
+    /// or sort-key change. Never treat an unread badge as a read receipt.
+    pub fn list_conversations(
+        &self,
+        filter: Filter,
+        after: Option<Cursor>,
+        limit: usize,
+    ) -> crate::Result<Page> {
+        if !(1..=200).contains(&limit) {
+            return Err(Error::Invalid("inbox limit"));
+        }
+        if after.is_some_and(|position| position.filter != filter) {
+            return Err(Error::Invalid("inbox cursor scope"));
+        }
+        let category = match filter {
+            Filter::Inbox => 0,
+            Filter::Unread => 1,
+            Filter::Archived => 2,
+        };
+        let mut stmt = self.conn.prepare(
+            "WITH base AS (
+                 SELECT c.id, c.label, COALESCE(p.revision,0) AS revision,
+                        COALESCE(p.pinned,0) AS pin, COALESCE(p.archived,0) AS archive,
+                        COALESCE(p.muted,0) AS mute, COALESCE(p.mark_unread,0) AS mark,
+                        COALESCE(p.read_through,0) AS read_through,
+                        COALESCE((SELECT m.id FROM messages m WHERE m.conversation_id=c.id
+                                  ORDER BY m.id DESC LIMIT 1),0) AS latest
+                 FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+                 WHERE COALESCE(p.archived,0)=(?1=2)
+             ), inbox AS (
+                 SELECT b.*, (SELECT COUNT(*) FROM messages m
+                              JOIN inbound_events i ON m.id=i.message_id
+                              WHERE m.conversation_id=b.id AND m.id>b.read_through) AS unread
+                 FROM base b
+                 WHERE ?2 IS NULL OR pin<?2 OR (pin=?2 AND
+                       (latest<?3 OR (latest=?3 AND id>?4)))
+             )
+             SELECT id,label,revision,pin,archive,mute,mark,read_through,latest,unread
+             FROM inbox WHERE ?1<>1 OR mark=1 OR unread>0
+             ORDER BY pin DESC, latest DESC, id ASC LIMIT ?5",
+        )?;
+        let mut rows = stmt
+            .query_map(
+                params![
+                    category,
+                    after.map(|a| a.pinned),
+                    after.map(|a| a.latest),
+                    after.map(|a| a.id),
+                    limit as i64 + 1
+                ],
+                |r| {
+                    let latest: i64 = r.get(8)?;
+                    Ok(ChatSummary {
+                        id: r.get(0)?,
+                        label: r.get(1)?,
+                        preferences: Preferences {
+                            revision: r.get(2)?,
+                            pinned: r.get(3)?,
+                            archived: r.get(4)?,
+                            muted: r.get(5)?,
+                            marked_unread: r.get(6)?,
+                            read_through: r.get(7)?,
+                        },
+                        latest: (latest > 0).then_some(latest),
+                        unread: r.get(9)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            rows.last().map(|c| Cursor {
+                filter,
+                pinned: c.preferences.pinned,
+                latest: c.latest.unwrap_or(0),
+                id: c.id,
+            })
+        } else {
+            None
+        };
+        Ok(Page { rows, next })
+    }
+}
+
+#[cfg(test)]
+mod tests;

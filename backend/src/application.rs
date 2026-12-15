@@ -9,7 +9,13 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use crate::{ConversationId, Error as StoreError, Message, MessageId, SendText, Store};
+use crate::{
+    ConversationId, Error as StoreError, Message, MessageContext, MessageId, SearchPage,
+    SearchText, SendText, Store,
+};
+
+mod inbox;
+pub use inbox::PreferenceResult;
 
 const CAPACITY: usize = 16;
 
@@ -99,7 +105,26 @@ impl Text {
     }
 }
 
+struct Search {
+    query: String,
+    conversation: Option<ConversationId>,
+    before: Option<MessageId>,
+    limit: usize,
+}
+
+impl Search {
+    fn borrowed(&self) -> SearchText<'_> {
+        SearchText {
+            query: &self.query,
+            conversation: self.conversation,
+            before: self.before,
+            limit: self.limit,
+        }
+    }
+}
+
 enum Command {
+    Inbox(inbox::Request),
     Track(ConversationId, String, Reply<()>),
     Stage(Text, Reply<MessageId>),
     Page(
@@ -108,6 +133,8 @@ enum Command {
         usize,
         Reply<Vec<Message>>,
     ),
+    Search(Search, Reply<SearchPage>),
+    Context(ConversationId, MessageId, usize, Reply<MessageContext>),
     #[cfg(test)]
     Hold(Receiver<()>, SyncSender<()>),
 }
@@ -137,6 +164,7 @@ impl LocalApplication {
                 }
                 while let Ok(command) = inbox.recv() {
                     match command {
+                        Command::Inbox(request) => request.run(&mut store),
                         Command::Track(chat, label, reply) => {
                             let _ = reply.send(store.put_conversation(chat, &label));
                         }
@@ -145,6 +173,12 @@ impl LocalApplication {
                         }
                         Command::Page(chat, before, limit, reply) => {
                             let _ = reply.send(store.page(chat, before, limit));
+                        }
+                        Command::Search(request, reply) => {
+                            let _ = reply.send(store.search_messages(request.borrowed()));
+                        }
+                        Command::Context(chat, anchor, radius, reply) => {
+                            let _ = reply.send(store.context_around(chat, anchor, radius));
                         }
                         #[cfg(test)]
                         Command::Hold(resume, reached) => {
@@ -202,6 +236,30 @@ impl LocalApplication {
         limit: usize,
     ) -> Result<Ticket<Vec<Message>>> {
         self.submit(|reply| Command::Page(conversation, before, limit, reply))
+    }
+
+    /// Submit one bounded read. Query, scope, and page anchor belong to this
+    /// ticket only; the worker never remembers or reuses a previous cursor.
+    pub fn search_messages(&self, request: SearchText<'_>) -> Result<Ticket<SearchPage>> {
+        request.validate()?;
+        let search = Search {
+            query: request.query.into(),
+            conversation: request.conversation,
+            before: request.before,
+            limit: request.limit,
+        };
+        self.submit(|reply| Command::Search(search, reply))
+    }
+
+    /// Nonblocking submission of an exact message-context read.
+    pub fn context_around(
+        &self,
+        chat: ConversationId,
+        message: MessageId,
+        radius: usize,
+    ) -> Result<Ticket<MessageContext>> {
+        crate::message_context::validate(chat, message, radius)?;
+        self.submit(|reply| Command::Context(chat, message, radius, reply))
     }
 
     fn submit<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<Ticket<T>> {

@@ -31,19 +31,36 @@ pub struct SearchPage {
     pub next_before: Option<MessageId>,
 }
 
+impl SearchText<'_> {
+    // Validate borrowed input before the worker allocates its owned command.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.conversation.is_some_and(|id| id <= 0)
+            || self.before.is_some_and(|id| id <= 0)
+            || !(1..=MAX_RESULTS).contains(&self.limit)
+        {
+            return Err(Error::Invalid("search scope, cursor or limit"));
+        }
+        if self.query.len() > MAX_QUERY_BYTES
+            || self
+                .query
+                .chars()
+                .any(|c| c.is_control() && !c.is_whitespace())
+        {
+            return Err(Error::Invalid("search query"));
+        }
+        if self.query.split_whitespace().nth(MAX_TERMS).is_some() {
+            return Err(Error::Invalid("search term count"));
+        }
+        Ok(())
+    }
+}
+
 /// All whitespace-delimited chunks with word content are ANDed as quoted
 /// literals. The tokenizer may split punctuation inside a chunk; those
 /// sub-tokens stay adjacent. Punctuation-only input has no searchable terms.
-fn expression(query: &str, conversation: Option<ConversationId>) -> Result<Option<String>> {
-    if query.len() > MAX_QUERY_BYTES || query.chars().any(|c| c.is_control() && !c.is_whitespace())
-    {
-        return Err(Error::Invalid("search query"));
-    }
+fn expression(query: &str, conversation: Option<ConversationId>) -> Option<String> {
     let mut result = String::new();
-    for (i, part) in query.split_whitespace().enumerate() {
-        if i >= MAX_TERMS {
-            return Err(Error::Invalid("search term count"));
-        }
+    for part in query.split_whitespace() {
         if !part.chars().any(char::is_alphanumeric) {
             continue;
         }
@@ -60,24 +77,19 @@ fn expression(query: &str, conversation: Option<ConversationId>) -> Result<Optio
         result.push('"');
     }
     if result.is_empty() {
-        return Ok(None);
+        return None;
     }
     if let Some(chat) = conversation {
         // This is generated from a validated integer, never caller syntax.
         result.push_str(&format!(" AND chat_scope : \"c{chat}\""));
     }
-    Ok(Some(result))
+    Some(result)
 }
 
 impl Store {
     pub fn search_messages(&self, cmd: SearchText<'_>) -> Result<SearchPage> {
-        if cmd.conversation.is_some_and(|id| id <= 0)
-            || cmd.before.is_some_and(|id| id <= 0)
-            || !(1..=MAX_RESULTS).contains(&cmd.limit)
-        {
-            return Err(Error::Invalid("search scope, cursor or limit"));
-        }
-        let Some(terms) = expression(cmd.query, cmd.conversation)? else {
+        cmd.validate()?;
+        let Some(terms) = expression(cmd.query, cmd.conversation) else {
             return Ok(SearchPage {
                 rows: Vec::new(),
                 next_before: None,
