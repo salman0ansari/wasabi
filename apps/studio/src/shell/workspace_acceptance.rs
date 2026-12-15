@@ -2,6 +2,7 @@
 //! shell after the empty SQLite Workspace implementation freezes. No profile
 //! marker, CLI flag, filesystem permissions or migration assumptions here.
 use super::{Studio, ThemeChoice};
+use crate::timeline;
 use eframe::egui::{
     Context, DroppedFile, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
     Shape, ViewportCommand, ViewportEvent, ViewportId, pos2, vec2,
@@ -390,6 +391,7 @@ fn minimal_png(path: &Path) {
 
 #[test]
 fn a_new_empty_workspace_cannot_inherit_find_reply_or_dropped_png_input() {
+    const OLD_QUERY: &str = "Search from the old workspace only";
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old-workspace");
     let new_path = dir.path().join("new-workspace");
@@ -404,18 +406,24 @@ fn a_new_empty_workspace_cannot_inherit_find_reply_or_dropped_png_input() {
 
     let mut window = Window::open(&old_path, ThemeChoice::Light);
     window.click(LABEL, Area::Sidebar);
-    let bubble = window.wait_label(BODY, Area::Workspace);
+    window.wait_label(BODY, Area::Workspace);
     window.key(Key::F, Modifiers::COMMAND);
     window.wait_label("Find in chat", Area::Workspace);
+    assert!(timeline::find_open(&window.ctx, old_id));
+    window.type_text(OLD_QUERY);
+    window.wait_label(OLD_QUERY, Area::Workspace);
     // Leave a real timeline menu and Find state in the same egui Context.
+    let bubble = window.wait_label(BODY, Area::Workspace);
     window.pointer(bubble, PointerButton::Secondary);
     let previous_reply = window.wait_label("Reply", Area::Workspace);
+    assert!(timeline::find_open(&window.ctx, old_id));
 
     assert!(!new_path.exists());
     let old_app = std::mem::replace(&mut window.app, Studio::open_workspace(&new_path).unwrap());
     drop(old_app);
     window.frame(vec![], vec![], false);
     window.check_empty();
+    assert!(!timeline::find_open(&window.ctx, old_id));
     window.pointer(previous_reply, PointerButton::Primary);
     window.key(Key::F, Modifiers::COMMAND);
     window.type_text("Not a workspace draft");
@@ -438,15 +446,23 @@ fn a_new_empty_workspace_cannot_inherit_find_reply_or_dropped_png_input() {
     );
 
     // New explicit creation with a clean composer cannot apply retained
-    // input from the empty pane or the old profile, even if local IDs recycle.
+    // input from the empty pane or the old profile. Deliberately exercise
+    // two independent profiles with the same numeric conversation ID.
     let id = window.create(&new_path, "Second workspace fixture");
+    assert_eq!(id, old_id);
     window.wait_label("Write a message", Area::Workspace);
     let selected = window.selected().unwrap();
     assert!(selected.draft.is_empty());
     assert!(selected.reply_to.is_none());
+    assert!(!timeline::find_open(&window.ctx, id));
     assert!(window.text("Find in chat", Area::Workspace).is_none());
+    assert!(window.text(OLD_QUERY, Area::Workspace).is_none());
     assert!(window.text("PNG attachment", Area::Any).is_none());
     assert!(db.page(id as i64, None, 10).unwrap().is_empty());
+    window.key(Key::F, Modifiers::COMMAND);
+    window.wait_label("Find in chat", Area::Workspace);
+    assert!(timeline::find_open(&window.ctx, id));
+    assert!(window.text(OLD_QUERY, Area::Workspace).is_none());
     assert_eq!(
         old_store
             .conversation_summary(old_id as i64)
