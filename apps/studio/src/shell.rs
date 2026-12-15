@@ -486,8 +486,8 @@ impl Studio {
             self.desktop.dragging = false;
             self.leave_starred_sidebar();
         }
-        let ordinary_visible = !self.starred_sidebar
-            && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
+        let ordinary_visible =
+            !self.starred_sidebar && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
         if let Some(durable) = &mut self.durable {
             durable.prune_workspace_pin_set(ctx, &self.model, ordinary_visible);
             if let Some(visit) = durable.tick_workspace_pin(ctx, &self.model, ordinary_visible) {
@@ -866,11 +866,15 @@ impl Studio {
                         let (strip, messages) = body.split_top_bottom_at_y(
                             body.top() + crate::durable_text::workspace_message_pin::BANNER_HEIGHT,
                         );
-                        let mut pin = child(ui, "workspace-local-pin", strip.shrink2(vec2(12., 3.)));
+                        let mut pin =
+                            child(ui, "workspace-local-pin", strip.shrink2(vec2(12., 3.)));
                         if let Some(visit) =
                             durable.workspace_pin_visit(ctx, &self.model, !self.starred_sidebar)
                             && let Some(expected) = durable.workspace_pin_banner(
-                                &mut pin, &self.model, visit, !input_owned,
+                                &mut pin,
+                                &self.model,
+                                visit,
+                                !input_owned,
                             )
                         {
                             durable.begin_workspace_pin_set(

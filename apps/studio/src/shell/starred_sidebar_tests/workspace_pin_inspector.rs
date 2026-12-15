@@ -1,4 +1,7 @@
-use super::{Area, Event, Id, Key, Modifiers, PointerButton, Store, ThemeChoice, Window, direct, message, pos2, vec2};
+use super::{
+    Area, Event, Id, Key, Modifiers, PointerButton, Store, ThemeChoice, Window, direct, message,
+    pos2, vec2,
+};
 use crate::{shell::selection_generation, timeline};
 use eframe::egui::MouseWheelUnit;
 use wasabi_backend::inbox_state::Change;
@@ -20,7 +23,12 @@ fn request(window: &mut Window) {
             modifiers: Modifiers::NONE,
         }]);
     }
-    window.app.durable.as_ref().unwrap().wait_for_workspace_pin_reveal_for_test();
+    window
+        .app
+        .durable
+        .as_ref()
+        .unwrap()
+        .wait_for_workspace_pin_reveal_for_test();
 }
 
 fn open_test_profile(path: &std::path::Path, many: bool) -> (Window, Store, i64, i64, i64) {
@@ -32,7 +40,12 @@ fn open_test_profile(path: &std::path::Path, many: bool) -> (Window, Store, i64,
     if many {
         let mut reading_id = quote;
         for n in 0..115 {
-            let id = message(&mut db, chat, &format!("pin-fixture-row-{n}"), "Ordinary timeline row");
+            let id = message(
+                &mut db,
+                chat,
+                &format!("pin-fixture-row-{n}"),
+                "Ordinary timeline row",
+            );
             if n == 80 {
                 reading_id = id;
             }
@@ -43,15 +56,24 @@ fn open_test_profile(path: &std::path::Path, many: bool) -> (Window, Store, i64,
                 message: reading_id,
                 offset: ReadingOffset::new(-5).unwrap(),
             },
-        ).unwrap();
+        )
+        .unwrap();
     }
-    db.set_workspace_pin(db.workspace_pin(chat).unwrap().state.version, Some(old)).unwrap();
-    db.update_conversation(chat, 0, Change::MarkUnread(true)).unwrap();
+    db.set_workspace_pin(db.workspace_pin(chat).unwrap().state.version, Some(old))
+        .unwrap();
+    db.update_conversation(chat, 0, Change::MarkUnread(true))
+        .unwrap();
     let mut window = Window::open(path, ThemeChoice::Light);
     window.click(ROOM, Area::Sidebar);
-    window.wait(|window| window.app.model.active_id() == Some(chat as u64)
-        && window.app.durable.as_ref().is_some_and(|store| !store.locked(chat as u64))
-        && timeline::visible_timeline_message(&window.ctx, chat as u64).is_some());
+    window.wait(|window| {
+        window.app.model.active_id() == Some(chat as u64)
+            && window
+                .app
+                .durable
+                .as_ref()
+                .is_some_and(|store| !store.locked(chat as u64))
+            && timeline::visible_timeline_message(&window.ctx, chat as u64).is_some()
+    });
     (window, db, chat, old, quote)
 }
 
@@ -61,7 +83,9 @@ fn real_workspace_inspector_returns_to_unchanged_older_reading_position() {
     let path = dir.path().join("pin-reading");
     let (window, db, chat, old, quote) = open_test_profile(&path, true);
     drop(window);
-    let draft = db.save_draft(db.draft(chat).unwrap().version, DRAFT, Some(quote)).unwrap();
+    let draft = db
+        .save_draft(db.draft(chat).unwrap().version, DRAFT, Some(quote))
+        .unwrap();
     let reading = db.reading_position(chat).unwrap();
     let selection = chat as u64;
     let mut window = Window::open(&path, ThemeChoice::Light);
@@ -88,16 +112,26 @@ fn real_workspace_inspector_returns_to_unchanged_older_reading_position() {
     window.app.model.jump_to = Some(newest);
     window.frame(vec![
         Event::PointerMoved(pos2(698., 414.)),
-        Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0., 201.), modifiers: Modifiers::NONE },
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., 201.),
+            modifiers: Modifiers::NONE,
+        },
     ]);
-    assert_eq!(window.app.model.jump_to, Some(newest), "the cover must not consume an ordinary jump");
+    assert_eq!(
+        window.app.model.jump_to,
+        Some(newest),
+        "the cover must not consume an ordinary jump"
+    );
     // The fixture's deliberate test sentinel is not an app navigation action.
     window.app.model.jump_to = None;
     window.key(Key::Escape, Modifiers::NONE);
-    window.wait(|window| window.text("Close pinned message", Area::Any).is_none()
-        && timeline::visible_timeline_message(&window.ctx, selection).is_some_and(|(visible, top)| {
-            visible == position.0 && (top - position.1).abs() <= 1.5
-        }));
+    window.wait(|window| {
+        window.text("Close pinned message", Area::Any).is_none()
+            && timeline::visible_timeline_message(&window.ctx, selection).is_some_and(
+                |(visible, top)| visible == position.0 && (top - position.1).abs() <= 1.5,
+            )
+    });
 
     assert_eq!(selection_generation(&window.ctx), generation);
     assert_eq!(window.app.model.active_id(), Some(selection));
@@ -128,7 +162,11 @@ fn ready_pin_reply_yields_to_actual_composer_and_find_keys_without_consuming_the
     window.frame(vec![]);
 
     for (key, modifiers, draft) in [
-        (Key::Backspace, Modifiers::NONE, DRAFT.strip_suffix('t').unwrap()),
+        (
+            Key::Backspace,
+            Modifiers::NONE,
+            DRAFT.strip_suffix('t').unwrap(),
+        ),
         (Key::Z, Modifiers::COMMAND, DRAFT),
     ] {
         request(&mut window);

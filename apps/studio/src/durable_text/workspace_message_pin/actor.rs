@@ -2,13 +2,17 @@ use super::{
     BannerIntent, FocusBookmark, Foreground, Marker, PinSnapshot, PinState, PinTarget, PinVisit,
     ReadFailure, RevealAnswer, Stamp, WorkspaceMessagePin,
 };
-use crate::{command_palette, composer, durable_text::DurableText, inbox, model::Model, shell, timeline};
+use crate::{
+    command_palette, composer, durable_text::DurableText, inbox, model::Model, shell, timeline,
+};
 use eframe::egui::{Context, Event, Id, Ui};
 use std::{num::NonZeroU128, time::Duration};
 use wasabi_backend::{
     Error as StoreError,
     application::{Error, LocalApplication, Ticket},
-    workspace_message_pins::{self as stored, WorkspacePinReveal, WorkspacePinSnapshot, WorkspacePinVersion},
+    workspace_message_pins::{
+        self as stored, WorkspacePinReveal, WorkspacePinSnapshot, WorkspacePinVersion,
+    },
 };
 
 const POLL: Duration = Duration::from_millis(24);
@@ -66,7 +70,13 @@ impl WorkspacePinUi {
         };
     }
 
-    fn tick(&mut self, app: &LocalApplication, ctx: &Context, visit: Option<PinVisit>, foreground: Foreground) {
+    fn tick(
+        &mut self,
+        app: &LocalApplication,
+        ctx: &Context,
+        visit: Option<PinVisit>,
+        foreground: Foreground,
+    ) {
         if self.state.visit != visit {
             self.read = None;
             self.reveal = None;
@@ -79,9 +89,11 @@ impl WorkspacePinUi {
         if foreground == Foreground::OtherOwner {
             self.reveal = None;
         }
-        if let Some((stamp, answer)) = self.read.as_ref().and_then(|(stamp, ticket)| {
-            ticket.poll().map(|answer| (*stamp, answer))
-        }) {
+        if let Some((stamp, answer)) = self
+            .read
+            .as_ref()
+            .and_then(|(stamp, ticket)| ticket.poll().map(|answer| (*stamp, answer)))
+        {
             self.read = None;
             match answer {
                 // Scope could vanish after the verified layout read. This
@@ -91,20 +103,35 @@ impl WorkspacePinUi {
                         self.state.marker = Marker::Inactive;
                     }
                 }
-                answer => self.state.finish_read(stamp, answer.map(|snapshot| PinSnapshot {
-                    state: marker(snapshot.state), summary: snapshot.summary,
-                }).map_err(failure)),
+                answer => self.state.finish_read(
+                    stamp,
+                    answer
+                        .map(|snapshot| PinSnapshot {
+                            state: marker(snapshot.state),
+                            summary: snapshot.summary,
+                        })
+                        .map_err(failure),
+                ),
             }
         }
-        if let Some((stamp, answer)) = self.reveal.as_ref().and_then(|(stamp, ticket)| {
-            ticket.poll().map(|answer| (*stamp, answer))
-        }) {
+        if let Some((stamp, answer)) = self
+            .reveal
+            .as_ref()
+            .and_then(|(stamp, ticket)| ticket.poll().map(|answer| (*stamp, answer)))
+        {
             self.reveal = None;
-            let answer = answer.map(|result| match result {
-                WorkspacePinReveal::Exact { state, context } => RevealAnswer::Exact { state: marker(state), context },
-                WorkspacePinReveal::Stale(state) => RevealAnswer::Stale(marker(state)),
-                WorkspacePinReveal::Unavailable(state) => RevealAnswer::Unavailable(marker(state)),
-            }).map_err(failure);
+            let answer = answer
+                .map(|result| match result {
+                    WorkspacePinReveal::Exact { state, context } => RevealAnswer::Exact {
+                        state: marker(state),
+                        context,
+                    },
+                    WorkspacePinReveal::Stale(state) => RevealAnswer::Stale(marker(state)),
+                    WorkspacePinReveal::Unavailable(state) => {
+                        RevealAnswer::Unavailable(marker(state))
+                    }
+                })
+                .map_err(failure);
             self.state.finish_reveal(stamp, answer, foreground);
         }
         if self.read.is_some() || self.reveal.is_some() {
@@ -116,11 +143,18 @@ impl WorkspacePinUi {
 impl DurableText {
     fn workspace_pin_scope(&self, ctx: &Context, model: &Model, visible: bool) -> Option<PinVisit> {
         let chat = model.active_chat()?;
-        if !visible || !self.is_workspace() || self.broken || chat.group
-            || !self.local_chat_is_loaded(chat.id) || !self.archive_contains(chat.id, false)
-            || !inbox::ordinary_all_route(ctx) || !model.query.trim().is_empty()
+        if !visible
+            || !self.is_workspace()
+            || self.broken
+            || chat.group
+            || !self.local_chat_is_loaded(chat.id)
+            || !self.archive_contains(chat.id, false)
+            || !inbox::ordinary_all_route(ctx)
+            || !model.query.trim().is_empty()
             || timeline::find_open(ctx, chat.id)
-            || self.context_chat(chat.id).is_some_and(|(_, anchor)| anchor.is_some())
+            || self
+                .context_chat(chat.id)
+                .is_some_and(|(_, anchor)| anchor.is_some())
             || ctx.input(|input| input.viewport().close_requested())
         {
             return None;
@@ -134,20 +168,32 @@ impl DurableText {
         })
     }
 
-    pub(crate) fn workspace_pin_visit(&self, ctx: &Context, model: &Model, visible: bool) -> Option<PinVisit> {
+    pub(crate) fn workspace_pin_visit(
+        &self,
+        ctx: &Context,
+        model: &Model,
+        visible: bool,
+    ) -> Option<PinVisit> {
         let scope = self.workspace_pin_scope(ctx, model, visible)?;
         (self.workspace_message_pin.scope == Some(scope))
             .then_some(self.workspace_message_pin.visit)
             .flatten()
     }
 
-    pub(crate) fn workspace_pin_menu_visit(&self, ctx: &Context, model: &Model, visible: bool) -> Option<PinVisit> {
+    pub(crate) fn workspace_pin_menu_visit(
+        &self,
+        ctx: &Context,
+        model: &Model,
+        visible: bool,
+    ) -> Option<PinVisit> {
         let visit = self.workspace_pin_visit(ctx, model, visible)?;
         // A mutation's editor independently reads the current Store
         // snapshot. Its own accepted mutation invalidates this banner,
         // so banner loading must not take away an open editor's visit.
-        (!self.pin_competing_dialog(ctx) && self.pin_view_settled(model, visit)
-            && self.context_chat(visit.chat as u64).is_none()).then_some(visit)
+        (!self.pin_competing_dialog(ctx)
+            && self.pin_view_settled(model, visit)
+            && self.context_chat(visit.chat as u64).is_none())
+        .then_some(visit)
     }
 
     /// Stable extent even on the first meaningful selected frame, before
@@ -158,14 +204,21 @@ impl DurableText {
     }
 
     fn pin_competing_dialog(&self, ctx: &Context) -> bool {
-        self.image_dialog_open() || self.group_dialog_open() || self.new_chat_dialog_open()
-            || self.message_stars_open() || self.forward_dialog_open()
-            || self.queued_mutation_open() || self.rename_dialog_open() || self.local_reaction_open()
-            || timeline::dialog_open(ctx) || command_palette::is_open(ctx)
+        self.image_dialog_open()
+            || self.group_dialog_open()
+            || self.new_chat_dialog_open()
+            || self.message_stars_open()
+            || self.forward_dialog_open()
+            || self.queued_mutation_open()
+            || self.rename_dialog_open()
+            || self.local_reaction_open()
+            || timeline::dialog_open(ctx)
+            || command_palette::is_open(ctx)
     }
 
     fn pin_has_foreign_owner(&self, ctx: &Context, visit: PinVisit) -> bool {
-        self.pin_competing_dialog(ctx) || self.workspace_pin_set_open()
+        self.pin_competing_dialog(ctx)
+            || self.workspace_pin_set_open()
             || timeline::durable_message_menu_open(ctx, visit.chat as u64, visit.selection)
             || ctx.memory(|memory| memory.any_popup_open())
     }
@@ -186,7 +239,12 @@ impl DurableText {
 
     /// Resolve before the normal frame can take a scroll/restore/jump or
     /// process a key. Nothing from this guard is consumed as an input event.
-    pub(crate) fn tick_workspace_pin(&mut self, ctx: &Context, model: &Model, visible: bool) -> Option<PinVisit> {
+    pub(crate) fn tick_workspace_pin(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        visible: bool,
+    ) -> Option<PinVisit> {
         let scope = self.workspace_pin_scope(ctx, model, visible);
         let visit = self.workspace_message_pin.synchronize_scope(scope);
         let blocked = visit.is_none_or(|visit| {
@@ -195,24 +253,42 @@ impl DurableText {
                 || (!already_open && !self.pin_view_settled(model, visit))
                 || (self.workspace_message_pin.reveal.is_some() && pin_open_interrupted(ctx))
         });
-        let foreground = if blocked { Foreground::OtherOwner } else { Foreground::Free };
-        self.workspace_message_pin.tick(&self.app, ctx, visit, foreground);
+        let foreground = if blocked {
+            Foreground::OtherOwner
+        } else {
+            Foreground::Free
+        };
+        self.workspace_message_pin
+            .tick(&self.app, ctx, visit, foreground);
         visit.filter(|visit| self.workspace_message_pin.state.covers_chat(*visit))
     }
 
     pub(crate) fn workspace_pin_banner(
-        &mut self, ui: &mut Ui, model: &Model, visit: PinVisit, input_allowed: bool,
+        &mut self,
+        ui: &mut Ui,
+        model: &Model,
+        visit: PinVisit,
+        input_allowed: bool,
     ) -> Option<WorkspacePinVersion> {
         let ctx = ui.ctx();
-        let foreground = if input_allowed && !self.pin_has_foreign_owner(ctx, visit)
-            && self.pin_view_settled(model, visit) { Foreground::Free } else { Foreground::OtherOwner };
+        let foreground = if input_allowed
+            && !self.pin_has_foreign_owner(ctx, visit)
+            && self.pin_view_settled(model, visit)
+        {
+            Foreground::Free
+        } else {
+            Foreground::OtherOwner
+        };
         let allow_remove = self.context_chat(visit.chat as u64).is_none();
         let old_focus = composer::owns_keyboard(ctx, visit.chat as u64).then_some(FocusBookmark {
-            visit, widget: Id::new(("draft", visit.chat as u64)),
+            visit,
+            widget: Id::new(("draft", visit.chat as u64)),
         });
         let pin = &mut self.workspace_message_pin;
         let mut reveal_pressed = false;
-        let intent = pin.state.banner(ui, visit, foreground, allow_remove, &mut reveal_pressed);
+        let intent = pin
+            .state
+            .banner(ui, visit, foreground, allow_remove, &mut reveal_pressed);
         let focus = old_focus.or(pin.press_focus.take().filter(|saved| saved.visit == visit));
         // A pointer press can blur the editor before egui reports clicked
         // on release. Remember only for this button's actual owned gesture.
@@ -226,17 +302,34 @@ impl DurableText {
                     ui.ctx().request_repaint();
                 }
             }
-            BannerIntent::Reveal { visit, expected_version, target } => {
-                if let Some(request) = pin.state.begin_reveal(visit, &expected_version, target, foreground, focus) {
+            BannerIntent::Reveal {
+                visit,
+                expected_version,
+                target,
+            } => {
+                if let Some(request) =
+                    pin.state
+                        .begin_reveal(visit, &expected_version, target, foreground, focus)
+                {
                     match self.app.reveal_workspace_pin(request.expected_version) {
                         Ok(ticket) => pin.reveal = Some((request.stamp, ticket)),
-                        Err(error) => pin.state.finish_reveal(request.stamp, Err(failure(error)), foreground),
+                        Err(error) => {
+                            pin.state
+                                .finish_reveal(request.stamp, Err(failure(error)), foreground)
+                        }
                     }
                     ui.ctx().request_repaint();
                 }
             }
-            BannerIntent::Remove { visit, expected_version } => {
-                if allow_remove && pin.state.allows_removal(visit, &expected_version, foreground) {
+            BannerIntent::Remove {
+                visit,
+                expected_version,
+            } => {
+                if allow_remove
+                    && pin
+                        .state
+                        .allows_removal(visit, &expected_version, foreground)
+                {
                     return Some(expected_version);
                 }
             }
@@ -257,13 +350,21 @@ impl DurableText {
     }
 
     pub(crate) fn paint_workspace_pin_cover(&mut self, ctx: &Context, visit: PinVisit) {
-        let Some(closed) = self.workspace_message_pin.state.inspector(ctx, visit, Foreground::Free) else {
+        let Some(closed) = self
+            .workspace_message_pin
+            .state
+            .inspector(ctx, visit, Foreground::Free)
+        else {
             return;
         };
-        if let Some(bookmark) = closed.restore_focus.filter(|bookmark| bookmark.visit == visit) {
+        if let Some(bookmark) = closed
+            .restore_focus
+            .filter(|bookmark| bookmark.visit == visit)
+        {
             ctx.memory_mut(|memory| {
                 let may_restore = memory.focused().is_none_or(|id| {
-                    id == bookmark.widget || closed.cover_focus.is_some_and(|cover| cover.contains(&id))
+                    id == bookmark.widget
+                        || closed.cover_focus.is_some_and(|cover| cover.contains(&id))
                 });
                 if may_restore {
                     memory.request_focus(bookmark.widget);
@@ -275,9 +376,17 @@ impl DurableText {
 
     #[cfg(test)]
     pub(crate) fn wait_for_workspace_pin_reveal_for_test(&self) {
-        let (stamp, _) = self.workspace_message_pin.reveal.as_ref().expect("explicit click queued a reveal");
+        let (stamp, _) = self
+            .workspace_message_pin
+            .reveal
+            .as_ref()
+            .expect("explicit click queued a reveal");
         // Exact real FIFO barrier, without consuming or copying the reveal.
-        self.app.conversation_summary(stamp.visit.chat).unwrap().wait().unwrap();
+        self.app
+            .conversation_summary(stamp.visit.chat)
+            .unwrap()
+            .wait()
+            .unwrap();
     }
 }
 
@@ -285,10 +394,18 @@ fn pin_open_interrupted(ctx: &Context) -> bool {
     ctx.input(|input| {
         !input.raw.dropped_files.is_empty()
             || input.viewport().close_requested()
-            || input.events.iter().any(|event| matches!(event,
-                Event::PointerButton { .. } | Event::MouseWheel { .. }
-                | Event::Text(_) | Event::Paste(_) | Event::Ime(_) | Event::Cut | Event::Copy
-                | Event::Key { pressed: true, .. }
-            ))
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::PointerButton { .. }
+                        | Event::MouseWheel { .. }
+                        | Event::Text(_)
+                        | Event::Paste(_)
+                        | Event::Ime(_)
+                        | Event::Cut
+                        | Event::Copy
+                        | Event::Key { pressed: true, .. }
+                )
+            })
     })
 }

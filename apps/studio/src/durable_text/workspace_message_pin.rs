@@ -399,8 +399,8 @@ impl<V: Clone + Eq> WorkspaceMessagePin<V> {
                         }
                         if allow_remove
                             && ui
-                            .add_enabled(ready, egui::Button::new("Remove pin").frame(false))
-                            .clicked()
+                                .add_enabled(ready, egui::Button::new("Remove pin").frame(false))
+                                .clicked()
                         {
                             return Some(BannerIntent::Remove {
                                 visit,
@@ -424,7 +424,9 @@ impl<V: Clone + Eq> WorkspaceMessagePin<V> {
                     PinTarget::Unavailable => {
                         ui.label("Pinned message unavailable");
                         (allow_remove
-                            && ui.add_enabled(ready, egui::Button::new("Remove pin")).clicked())
+                            && ui
+                                .add_enabled(ready, egui::Button::new("Remove pin"))
+                                .clicked())
                         .then(|| BannerIntent::Remove {
                             visit,
                             expected_version: snapshot.state.version.clone(),
