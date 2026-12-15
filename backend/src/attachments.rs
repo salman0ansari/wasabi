@@ -167,20 +167,21 @@ pub struct AttachmentCache {
 
 /// Retains the selected profile's directory identity without opening or
 /// creating an attachment cache. Owned only by the app/store, never callers.
-pub(crate) struct AttachmentProfile(OwnedFd);
+pub(crate) struct AttachmentProfile(OwnedFd, (u64, u64));
 
 impl AttachmentProfile {
     pub(crate) fn capture(profile: &Path) -> Result<Self> {
-        Ok(Self(open_profile(profile)?))
+        let dir = open_profile(profile)?;
+        let stat = fstat(&dir)?;
+        Ok(Self(dir, (stat.st_dev, stat.st_ino)))
     }
 
     pub(crate) fn duplicate(&self) -> Result<Self> {
-        Ok(Self(self.0.try_clone()?))
+        Ok(Self(self.0.try_clone()?, self.1))
     }
 
-    pub(crate) fn identity(&self) -> Result<(u64, u64)> {
-        let identity = fstat(&self.0)?;
-        Ok((identity.st_dev, identity.st_ino))
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        self.1
     }
 
     pub(crate) fn still_at(&self, path: &Path) -> Result<bool> {
