@@ -476,6 +476,7 @@ impl Studio {
                 durable.prune_workspace_pin_set(ctx, &self.model, false);
                 durable.drop_workspace_pin_view();
                 durable.revoke_group_info(ctx);
+                durable.prune_message_info(ctx, &self.model, false);
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -491,6 +492,7 @@ impl Studio {
             !self.starred_sidebar && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
         if let Some(durable) = &mut self.durable {
             durable.prune_workspace_pin_set(ctx, &self.model, ordinary_visible);
+            durable.prune_message_info(ctx, &self.model, ordinary_visible);
             if let Some(visit) = durable.tick_workspace_pin(ctx, &self.model, ordinary_visible) {
                 // Draw a distinct read-only cover. Do not run the ordinary
                 // timeline at all: even its disabled draw takes jump/prepend,
@@ -499,7 +501,14 @@ impl Studio {
                     .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
                     .show(ctx, |_| {});
                 durable.revoke_group_info(ctx);
+                durable.prune_message_info(ctx, &self.model, false);
                 durable.paint_workspace_pin_cover(ctx, visit);
+                return;
+            }
+            if durable.message_info_open() {
+                // An actual metadata modal on an inert canvas, before
+                // ordinary timeline, reading restore, draft or raw inputs.
+                durable.show_message_info_cover(ctx, palette(self.model.dark));
                 return;
             }
         }
@@ -972,6 +981,14 @@ impl Studio {
                             && self.model.query.trim().is_empty()
                             && !timeline::find_open(ctx, chat)
                             && !ctx.input(|input| input.viewport().close_requested());
+                        let ordinary_visible = !self.starred_sidebar;
+                        let message_info_visit = if !live_dialog {
+                            // Check settledness before ordinary keyboard/pointer
+                            // handling can clear an opening reading restore.
+                            durable.prepare_message_info_menu(ctx, &self.model, ordinary_visible)
+                        } else {
+                            None
+                        };
                         let plan = durable.prepare_reading_view(
                             ctx,
                             &self.model,
@@ -991,7 +1008,6 @@ impl Studio {
                                 &self.model,
                                 !self.starred_sidebar,
                             );
-                        let ordinary_visible = !self.starred_sidebar;
                         let workspace_pin_visit =
                             if !live_dialog && durable.workspace_pin_set_can_open() {
                                 durable.workspace_pin_menu_visit(ctx, &self.model, ordinary_visible)
@@ -1015,6 +1031,12 @@ impl Studio {
                                 reactions_allowed: !live_dialog && reactions_allowed,
                                 reaction_rows,
                                 workspace_pin_visit,
+                                message_info_visit: message_info_visit.filter(|_| {
+                                    matches!(
+                                        plan,
+                                        crate::durable_text::reading_position::ViewPlan::None
+                                    )
+                                }),
                             },
                         );
                         durable.project_local_reactions(
@@ -1073,6 +1095,16 @@ impl Studio {
                                 if !live_dialog =>
                             {
                                 durable.begin_workspace_pin_from_timeline(
+                                    ctx,
+                                    &self.model,
+                                    ordinary_visible,
+                                    target,
+                                );
+                            }
+                            Some(timeline::DurableMessageIntent::MessageInfo(target))
+                                if !live_dialog =>
+                            {
+                                durable.begin_message_info(
                                     ctx,
                                     &self.model,
                                     ordinary_visible,
@@ -1186,6 +1218,11 @@ impl Studio {
                 conversation_visible && !self.starred_sidebar,
             );
             durable.show_workspace_pin_set(
+                ctx,
+                &self.model,
+                conversation_visible && !self.starred_sidebar,
+            );
+            durable.finish_message_info_focus(
                 ctx,
                 &self.model,
                 conversation_visible && !self.starred_sidebar,
