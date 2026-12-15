@@ -10,11 +10,16 @@ license = "MIT"
 description = "Independent, local-only Wasabi desktop design preview"
 
 [dependencies]
+wasabi-backend = { path = "../../backend" }
+getrandom = "0.4"
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+
+[dev-dependencies]
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
 
 [profile.dev]
 debug = 0

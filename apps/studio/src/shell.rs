@@ -97,6 +97,7 @@ pub struct Studio {
     theme: Option<bool>,
     conversation: bool,
     local: Option<LocalSession>,
+    durable: Option<crate::durable_text::DurableText>,
     close_blocked: bool,
     discard_on_close: bool,
 }
@@ -117,6 +118,11 @@ impl eframe::App for Studio {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(session) = self.durable.take()
+            && session.close().is_err()
+        {
+            eprintln!("Wasabi Studio's database worker did not shut down cleanly.");
+        }
         if !self.discard_on_close
             && let Some(local) = &mut self.local
             && !local.flush(&self.model)
@@ -134,6 +140,78 @@ impl Studio {
             model,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn open_durable(
+        path: &std::path::Path,
+    ) -> Result<Self, crate::durable_text::OpenError> {
+        let (durable, model) = crate::durable_text::DurableText::open(path)?;
+        Ok(Self {
+            durable: Some(durable),
+            model,
+            ..Self::default()
+        })
+    }
+
+    fn update_durable(&mut self, ctx: &Context, p: Palette) {
+        let Some(durable) = &mut self.durable else {
+            return;
+        };
+        let pending_before = durable.submitting();
+        let (reset, poll_again) = durable.poll(&mut self.model);
+        if let Some(chat) = reset {
+            composer::reset_editor(ctx, chat);
+            // Acknowledge without stealing focus from a newly opened search.
+            ctx.memory_mut(|memory| {
+                if memory.focused().is_none() {
+                    memory.request_focus(Id::new(("draft", chat)));
+                }
+            });
+        }
+        if poll_again {
+            ctx.request_repaint_after(std::time::Duration::from_millis(24));
+        }
+        let pending = durable.submitting();
+        let has_drafts = self.model.chats.iter().any(|chat| !chat.draft.is_empty());
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        let waiting_to_close = closing && (pending_before || pending);
+        if !self.discard_on_close && closing && (waiting_to_close || has_drafts) {
+            self.close_blocked = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if !pending && !has_drafts {
+            self.close_blocked = false;
+        }
+        let chat = self.model.active;
+        egui::TopBottomPanel::bottom("studio-text-preview-notice")
+            .frame(egui::Frame::new().fill(p.surface)
+                .stroke(Stroke::new(1.0_f32, p.stroke))
+                .inner_margin(egui::Margin::symmetric(12, 6)))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(
+                    "SQLite text preview · Delivery off · Latest 100 per chat · Drafts are temporary"
+                ).size(12.5).color(p.muted));
+                if waiting_to_close && pending {
+                    ui.label("Saving locally. Close again when the operation finishes.");
+                }
+                if self.close_blocked && !pending && has_drafts {
+                    ui.label("Unsent drafts in this preview are temporary.");
+                    if ui.button("Close without temporary drafts").clicked() {
+                        self.discard_on_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                if let Some(notice) = durable.notice(chat) {
+                    ui.label(notice);
+                }
+                if let Some(key) = durable.uncertain_key(chat) {
+                    ui.label(egui::RichText::new(format!("Unverified request: {key}")).weak());
+                }
+                if durable.needs_refresh(chat) && ui.button("Refresh history").clicked() {
+                    durable.refresh(chat);
+                    ctx.request_repaint();
+                }
+            });
     }
 
     fn local_notice(&mut self, ctx: &Context, p: Palette) {
@@ -195,6 +273,7 @@ impl Studio {
         }
         let p = palette(self.model.dark);
         self.local_notice(ctx, p);
+        self.update_durable(ctx, p);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.surface))
             .show(ctx, |ui| {
@@ -233,7 +312,12 @@ impl Studio {
                 let mut toggle_theme = false;
                 if let Some(rect) = list {
                     let (top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
-                    toggle_theme = brand_header(&mut child(ui, "brand", top), self.model.dark, p);
+                    toggle_theme = brand_header(
+                        &mut child(ui, "brand", top),
+                        self.model.dark,
+                        p,
+                        self.durable.is_some(),
+                    );
                     inbox::show(&mut child(ui, "inbox", body), &mut self.model);
                 }
                 if let Some(rect) = chat {
@@ -246,11 +330,33 @@ impl Studio {
                         }
                         top.min.x += 50.0;
                     }
-                    timeline::header(&mut child(ui, "identity", top), &mut self.model);
+                    timeline::header(
+                        &mut child(ui, "identity", top),
+                        &mut self.model,
+                        self.durable.is_some(),
+                    );
                     let height = composer::height(&self.model).clamp(0.0, body.height());
                     let (messages, input) = body.split_top_bottom_at_y(body.bottom() - height);
-                    timeline::show(&mut child(ui, "messages", messages), &mut self.model);
-                    composer::show(&mut child(ui, "composer", input), &mut self.model);
+                    timeline::show(
+                        &mut child(ui, "messages", messages),
+                        &mut self.model,
+                        self.durable.as_ref(),
+                    );
+                    let mut composer = child(ui, "composer", input);
+                    if let Some(durable) = &mut self.durable {
+                        let locked = durable.locked(self.model.active);
+                        if composer::durable(
+                            &mut composer,
+                            &mut self.model,
+                            locked,
+                            durable.disabled(),
+                        ) {
+                            durable.submit(&self.model);
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        composer::show(&mut composer, &mut self.model);
+                    }
                 }
                 if toggle_theme {
                     self.model.dark = !self.model.dark;
@@ -305,7 +411,7 @@ fn icon_button(ui: &Ui, rect: Rect, label: &'static str, p: Palette) -> bool {
     response.on_hover_text(label).clicked()
 }
 
-fn brand_header(ui: &mut Ui, dark: bool, p: Palette) -> bool {
+fn brand_header(ui: &mut Ui, dark: bool, p: Palette, durable: bool) -> bool {
     let rect = ui.max_rect();
     let center = rect.center();
     let painter = ui.painter();
@@ -313,7 +419,11 @@ fn brand_header(ui: &mut Ui, dark: bool, p: Palette) -> bool {
     painter.text(
         pos2(rect.left() + 135.0, center.y + 1.0),
         egui::Align2::LEFT_CENTER,
-        "Local preview",
+        if durable {
+            "Text preview"
+        } else {
+            "Local preview"
+        },
         FontId::proportional(13.0),
         p.muted,
     );

@@ -81,7 +81,7 @@ pub fn dialog_open(ctx: &egui::Context) -> bool {
     message_dialog::is_open(ctx)
 }
 
-pub fn header(ui: &mut Ui, model: &mut Model) {
+pub fn header(ui: &mut Ui, model: &mut Model, durable: bool) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
     let Some(chat) = model.chats.iter().find(|c| c.id == model.active) else {
@@ -103,7 +103,7 @@ pub fn header(ui: &mut Ui, model: &mut Model) {
     let y = area.center().y;
     let face = pos2(area.left() + pad + 20., y);
     let more = pos2(area.right() - pad - 16., y);
-    let lens = more - vec2(38., 0.);
+    let lens = if durable { more } else { more - vec2(38., 0.) };
     avatar(ui.painter(), face, 20., chat, model.dark);
     let x = face.x + 32.;
     let max = lens.x - x - 20.;
@@ -118,6 +118,9 @@ pub fn header(ui: &mut Ui, model: &mut Model) {
         ui.data_mut(|d| d.insert_temp(id, Find::default()));
         ui.memory_mut(|m| m.request_focus(id.with("query")));
         ui.ctx().request_repaint();
+    }
+    if durable {
+        return;
     }
     let options = control(ui, more, "Chat options", &p);
     for dx in [-6., 0., 6.] {
@@ -325,7 +328,14 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn measure(ui: &Ui, chat: &'a Chat, index: usize, max_width: f32, p: &Palette) -> Self {
+    fn measure(
+        ui: &Ui,
+        chat: &'a Chat,
+        index: usize,
+        max_width: f32,
+        p: &Palette,
+        status: Option<&str>,
+    ) -> Self {
         let m = &chat.messages[index];
         let linked = index > 0 && grouped(&chat.messages[index - 1], m);
         let next = chat
@@ -349,12 +359,16 @@ impl<'a> Row<'a> {
         let body = ui
             .painter()
             .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
-        let stamp = format!(
-            "{}{}{}",
-            if m.starred { "★  " } else { "" },
-            if m.edited { "Edited · " } else { "" },
-            m.time
-        );
+        let stamp = if let Some(status) = status {
+            format!("{} · {status}", m.time)
+        } else {
+            format!(
+                "{}{}{}",
+                if m.starred { "★  " } else { "" },
+                if m.edited { "Edited · " } else { "" },
+                m.time
+            )
+        };
         let meta = ui
             .painter()
             .layout_no_wrap(stamp, FontId::proportional(11.5), p.muted);
@@ -389,7 +403,14 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn draw(&self, ui: &mut Ui, p: &Palette, bubble: Rect, highlighted: bool) -> Option<Action> {
+    fn draw(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        bubble: Rect,
+        highlighted: bool,
+        durable: bool,
+    ) -> Option<Action> {
         let m = self.message;
         let paint = ui.painter();
         let fill = if m.mine { p.tint } else { p.surface };
@@ -431,7 +452,11 @@ impl<'a> Row<'a> {
             p.muted,
         );
 
-        let mut action = actions(ui, p, bubble, m);
+        let mut action = if durable {
+            None
+        } else {
+            actions(ui, p, bubble, m)
+        };
         if let Some((rect, id)) = quoted {
             let response = ui
                 .interact(rect, ui.make_persistent_id(("quote", m.id)), Sense::click())
@@ -589,7 +614,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
     .flatten()
 }
 
-pub fn show(ui: &mut Ui, model: &mut Model) {
+pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text::DurableText>) {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
     let target = model.jump_to.take();
@@ -607,7 +632,9 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
             FontId::proportional(16.),
             p.muted,
         );
-        message_dialog::show(ui, model, &p);
+        if durable.is_none() {
+            message_dialog::show(ui, model, &p);
+        }
         return;
     };
     let flash = Id::new(("flash-message", chat.id));
@@ -649,7 +676,8 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
                         14.
                     });
                 }
-                let row = Row::measure(ui, chat, index, max_body, &p);
+                let status = durable.and_then(|store| store.status(m.id));
+                let row = Row::measure(ui, chat, index, max_body, &p, status);
                 let (slot, _) = ui.allocate_exact_size(vec2(width, row.size.y), Sense::hover());
                 let x = if m.mine {
                     slot.right() - row.size.x - inset
@@ -662,7 +690,7 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
                 }
                 if ui.is_rect_visible(bubble.expand(18.)) {
                     action = row
-                        .draw(ui, &p, bubble, highlighted == Some(m.id))
+                        .draw(ui, &p, bubble, highlighted == Some(m.id), durable.is_some())
                         .or(action);
                 }
                 if m.reaction.is_some() {
@@ -706,7 +734,9 @@ pub fn show(ui: &mut Ui, model: &mut Model) {
     if action.is_some() {
         ui.ctx().request_repaint();
     }
-    message_dialog::show(ui, model, &p);
+    if durable.is_none() {
+        message_dialog::show(ui, model, &p);
+    }
 }
 
 #[cfg(test)]
@@ -756,11 +786,11 @@ mod tests {
                 .show(ctx, |ui| {
                     let (top, body) = ui.max_rect().split_top_bottom_at_y(68.);
                     let mut bar = ui.new_child(UiBuilder::new().max_rect(top));
-                    header(&mut bar, model);
+                    header(&mut bar, model, false);
                     let mut pane = ui.new_child(UiBuilder::new().max_rect(body));
                     pane.set_clip_rect(body);
                     let id = pane.make_persistent_id(Id::new(("conversation", model.active)));
-                    show(&mut pane, model);
+                    show(&mut pane, model, None);
                     if let Some(state) = egui::scroll_area::State::load(ctx, id) {
                         offset = state.offset.y;
                     }
