@@ -26,6 +26,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use wasabi_backend::local_documents::PdfFileProof;
 
 #[cfg(test)]
 mod tests;
@@ -274,6 +275,21 @@ impl ReadStamp {
         self.metadata.size
     }
 
+    /// Transfer the already-checked inode observation to the document
+    /// worker for an independent before/after byte-read comparison.
+    /// This copies only fixed-size metadata; it does not reopen or stat.
+    pub(crate) fn file_proof(&self, observed: VisitStamp) -> Result<PdfFileProof, Refusal> {
+        self.lease.check(observed)?;
+        PdfFileProof::new(
+            self.metadata.identity.device,
+            self.metadata.identity.inode,
+            self.metadata.size,
+            self.metadata.mtime.0,
+            self.metadata.mtime.1,
+        )
+        .map_err(|_| Refusal::Unavailable)
+    }
+
     /// Verify after a bounded worker copy, before exposing a typed ready
     /// result. The saved hash is of the bytes actually copied. This does
     /// not claim filesystem write exclusion against another local process.
@@ -311,10 +327,15 @@ struct FileStamp {
 impl FileStamp {
     fn for_file(file: impl AsFd, initial: bool) -> Result<Self, Refusal> {
         let metadata = fstat(file).map_err(|_| Refusal::Unavailable)?;
+        Self::from_stat(&metadata, geteuid().as_raw(), initial)
+    }
+
+    fn from_stat(metadata: &Stat, owner: u32, initial: bool) -> Result<Self, Refusal> {
         let size = u64::try_from(metadata.st_size).map_err(|_| Refusal::NotAllowed)?;
         // A name replacement may unlink the original *after* it was pinned.
         // Never accept an alias or an originally unlinked/special input.
         if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile
+            || metadata.st_uid != owner
             || metadata.st_nlink > 1
             || (initial && metadata.st_nlink != 1)
             || !(1..=MAX_PDF_BYTES).contains(&size)
@@ -322,7 +343,7 @@ impl FileStamp {
             return Err(Refusal::NotAllowed);
         }
         Ok(Self {
-            identity: DirectoryIdentity::from_stat(&metadata),
+            identity: DirectoryIdentity::from_stat(metadata),
             size,
             mtime: (metadata.st_mtime, metadata.st_mtime_nsec),
         })
@@ -338,14 +359,14 @@ enum FilesystemPolicy {
 
 impl FilesystemPolicy {
     fn allows(self, magic: u64) -> bool {
-        // Exact Linux XFS, ext*, Btrfs. The trusted Workspace authority
-        // and mount namespace are still prerequisites, not learned from
-        // a filesystem signature. FUSE/network/pseudo are not fallbacks.
-        matches!(magic, 0x5846_5342 | 0xef53 | 0x9123_683e)
+        // Linux XFS, ext*, Btrfs and local volatile tmpfs. The trusted
+        // Workspace authority and mount namespace are still prerequisites,
+        // not learned from a signature. FUSE/network/pseudo stay refused.
+        matches!(magic, 0x5846_5342 | 0xef53 | 0x9123_683e | 0x0102_1994)
             || match self {
                 Self::Native => false,
                 #[cfg(test)]
-                Self::PrivateFixture => matches!(magic, 0x0102_1994 | 0x794c_7630),
+                Self::PrivateFixture => magic == 0x794c_7630,
             }
     }
 }

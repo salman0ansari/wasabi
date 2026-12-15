@@ -24,7 +24,10 @@ fn identity_of_file(file: impl AsFd) -> DirectoryIdentity {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::in_temporary_directory(tempfile::tempdir().unwrap())
+    }
+
+    fn in_temporary_directory(temp: tempfile::TempDir) -> Self {
         let parent = temp.path().join("explicit-parent");
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -242,7 +245,8 @@ fn wrong_proc_root_or_noncanonical_worker_link_has_no_fallback() {
     for bad in ["15/task/26", "14/task/0", "14/task/+2", "14/task/026", "14/task/26/fd"] {
         assert!(thread_fd_path(bad.as_bytes(), 14).is_none());
     }
-    assert!(!FilesystemPolicy::Native.allows(0x0102_1994)); // tmpfs
+    assert!(FilesystemPolicy::Native.allows(0x0102_1994)); // local volatile tmpfs
+    assert!(!FilesystemPolicy::Native.allows(0x794c_7630)); // overlay
     assert!(!FilesystemPolicy::Native.allows(0x6573_5546)); // FUSE
     assert!(!FilesystemPolicy::Native.allows(0x6969)); // NFS
     assert!(!FilesystemPolicy::Native.allows(u64::try_from(PROC_SUPER_MAGIC).unwrap()));
@@ -334,4 +338,44 @@ fn a_live_read_stamp_rejects_a_same_size_in_place_change_and_revocation() {
         proof.check_after_read(&file, stamp(1)),
         Err(Refusal::ScopeEnded)
     );
+}
+
+#[test]
+fn native_opener_round_trips_one_owned_sibling_on_real_tmpfs() {
+    // Real kernel tmpfs, not a fake root or the private test policy. The
+    // only created filesystem objects live in this owned fixture folder.
+    let fixture = Fixture::in_temporary_directory(tempfile::tempdir_in("/dev/shm").unwrap());
+    let fs = fstatfs(&fixture.root.0.directory).unwrap();
+    assert_eq!(u64::try_from(fs.f_type).unwrap(), 0x0102_1994);
+    let path = fixture.input();
+    let selected = stamp(1);
+    let mut visit = fixture.root.visit(selected);
+    let opened = visit
+        .admit(&fixture.root, selected, &path)
+        .unwrap()
+        .open_on_worker(&fixture.root, selected)
+        .unwrap();
+    let (mut file, proof) = opened.into_worker_file(selected).unwrap();
+    assert!(proof.file_proof(selected).is_ok());
+    assert!(matches!(proof.file_proof(stamp(2)), Err(Refusal::ScopeEnded)));
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_PDF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, ORIGINAL);
+    proof.check_after_read(&file, selected).unwrap();
+}
+
+#[test]
+fn typed_observation_rejects_a_mismatched_file_owner_without_changing_ownership() {
+    let fixture = Fixture::new();
+    let candidate = File::open(fixture.input()).unwrap();
+    let metadata = fstat(&candidate).unwrap();
+    let owner = geteuid().as_raw();
+    assert!(FileStamp::from_stat(&metadata, owner, true).is_ok());
+    assert!(matches!(
+        FileStamp::from_stat(&metadata, owner ^ 1, true),
+        Err(Refusal::NotAllowed)
+    ));
 }
