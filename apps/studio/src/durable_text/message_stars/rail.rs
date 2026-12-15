@@ -1,6 +1,6 @@
-//! Draft controller for a nonmodal, SQLite-only Starred sidebar. The caller
-//! supplies the real session/pane owner and overlay gate; no shell hook is
-//! part of this module. It cannot select a chat or write a profile.
+//! Nonmodal, SQLite-only Starred sidebar and its scoped Studio handoff.
+//! Browsing uses read-only tickets; only an explicit, reverified row click
+//! may hand a historical view to the existing saved-chat route.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -533,6 +533,36 @@ impl DurableText {
 
     pub(crate) fn leave_starred_rail(&mut self) {
         self.starred_rail.leave();
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn wait_for_starred_activation_for_test(&mut self) {
+        for _ in 0..3 {
+            let job = self
+                .starred_rail
+                .opening
+                .as_ref()
+                .expect("click started opening");
+            let owner = job.owner;
+            let final_ticket = matches!(job.read, OpenRead::Star(..));
+            // The real FIFO worker completes every earlier request before
+            // this exact read. Leave the final result unclaimed for Studio.
+            self.app
+                .conversation_summary(job.action.star.conversation())
+                .unwrap()
+                .wait()
+                .unwrap();
+            if final_ticket {
+                return;
+            }
+            assert!(
+                self.starred_rail
+                    .poll(&self.app, owner, true)
+                    .opened
+                    .is_none()
+            );
+        }
+        panic!("star opening did not reach its final read");
     }
 
     pub(crate) fn show_starred_rail(&mut self, ui: &mut Ui, model: &mut Model, interactive: bool) {

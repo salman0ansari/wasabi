@@ -306,3 +306,93 @@ fn gallery_and_saved_stars_keep_keyboard_ownership_over_starred_sidebar() {
     window.key(Key::K, Modifiers::COMMAND);
     window.wait(|window| !window.app.starred_sidebar);
 }
+
+#[test]
+fn ready_starred_result_yields_to_focused_composer_and_find_edit_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace");
+    drop(Studio::open_workspace(&path).unwrap());
+    let mut db = Store::open(&path).unwrap();
+    let ordinary = direct(&mut db, 1, ORDINARY) as u64;
+    let target = direct(&mut db, 2, "Another chat with a saved star");
+    message(&mut db, ordinary as i64, "ordinary-note", ORDINARY_BODY);
+    let id = message(&mut db, target, "other-chat-star", STAR);
+    db.set_message_star(db.message_star(target, id).unwrap().version, true)
+        .unwrap();
+
+    let mut window = Window::open(&path, ThemeChoice::Light);
+    window.click(ORDINARY, Area::Sidebar);
+    window.wait(|window| {
+        window
+            .app
+            .durable
+            .as_ref()
+            .is_some_and(|session| !session.locked(ordinary))
+    });
+    let generation = super::selection_generation(&window.ctx);
+    let composer = Id::new(("draft", ordinary));
+    window
+        .ctx
+        .memory_mut(|memory| memory.request_focus(composer));
+    window.text_input(DRAFT);
+    assert_eq!(window.app.model.selected().draft, DRAFT);
+    // egui uses the supplied frame time for its undo stability window.
+    window.time += 2.;
+    window.frame(vec![]);
+
+    window.starred();
+    for (key, modifiers, expected) in [
+        (
+            Key::Backspace,
+            Modifiers::NONE,
+            DRAFT.strip_suffix('t').unwrap(),
+        ),
+        (Key::Z, Modifiers::COMMAND, DRAFT),
+    ] {
+        window.click(STAR, Area::Sidebar);
+        window
+            .app
+            .durable
+            .as_mut()
+            .unwrap()
+            .wait_for_starred_activation_for_test();
+        // Do not click the composer: a separate pointer guard would then
+        // mask a regression in keyboard-only activation ownership.
+        window
+            .ctx
+            .memory_mut(|memory| memory.request_focus(composer));
+        window.key(key, modifiers);
+        assert_eq!(window.app.model.active_id(), Some(ordinary));
+        assert_eq!(super::selection_generation(&window.ctx), generation);
+        assert_eq!(window.app.model.selected().draft, expected);
+    }
+
+    window.key(Key::F, Modifiers::COMMAND);
+    window.label("Find in chat", Area::Workspace);
+    window.text_input("An ordinary beaconX");
+    window.label("An ordinary beaconX", Area::Workspace);
+    window.click(STAR, Area::Sidebar);
+    window
+        .app
+        .durable
+        .as_mut()
+        .unwrap()
+        .wait_for_starred_activation_for_test();
+    let find = Id::new((
+        "find-in-chat",
+        super::view_session_id(&window.ctx),
+        ordinary,
+    ))
+    .with("query");
+    window.ctx.memory_mut(|memory| memory.request_focus(find));
+    window.key(Key::Backspace, Modifiers::NONE);
+    window.label("1 / 1", Area::Workspace);
+    assert_eq!(window.app.model.active_id(), Some(ordinary));
+    assert_eq!(super::selection_generation(&window.ctx), generation);
+    assert_eq!(window.app.model.selected().draft, DRAFT);
+
+    // The same valid result still opens on a fresh click with no competing
+    // editor input. The cancels above did not merely break row activation.
+    window.click(STAR, Area::Sidebar);
+    window.wait(|window| window.app.model.active_id() == Some(target as u64));
+}

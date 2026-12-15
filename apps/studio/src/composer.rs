@@ -33,6 +33,13 @@ fn editor_id(chat: u64) -> Id {
     Id::new(("draft", chat))
 }
 
+pub(crate) fn owns_keyboard(ctx: &egui::Context, chat: u64) -> bool {
+    let id = editor_id(chat);
+    ctx.memory(|memory| {
+        memory.has_focus(id) || (memory.focused().is_none() && memory.had_focus_last_frame(id))
+    })
+}
+
 pub fn focus(ui: &mut Ui, chat: u64) {
     ui.memory_mut(|mem| mem.request_focus(editor_id(chat)));
 }

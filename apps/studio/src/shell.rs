@@ -1012,21 +1012,23 @@ impl Studio {
 fn starred_open_interrupted(ctx: &Context, sidebar: Rect, active: Option<u64>) -> bool {
     // Don't finish a deferred row open over a new composer/Find edit or a
     // pointer action in the workspace about to open its own menu.
-    let composer_focused =
-        active.is_some_and(|chat| ctx.memory(|memory| memory.has_focus(Id::new(("draft", chat)))));
+    let editor_owns_input = active.is_some_and(|chat| {
+        composer::owns_keyboard(ctx, chat) || timeline::find_owns_keyboard(ctx, chat)
+    });
     ctx.input(|input| {
         input.viewport().close_requested()
             || input.events.iter().any(|event| match event {
                 egui::Event::PointerButton { pos, .. } => !sidebar.contains(*pos),
                 egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
+                egui::Event::Cut | egui::Event::Copy => editor_owns_input,
                 egui::Event::Key {
                     key,
                     pressed: true,
                     modifiers,
                     ..
                 } => {
-                    (*key == Key::F && modifiers.matches_exact(Modifiers::COMMAND))
-                        || (*key == Key::Enter && composer_focused)
+                    editor_owns_input
+                        || (*key == Key::F && modifiers.matches_exact(Modifiers::COMMAND))
                 }
                 _ => false,
             })
