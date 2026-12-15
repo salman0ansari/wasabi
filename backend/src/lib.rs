@@ -20,13 +20,14 @@ use std::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 mod inbound;
+pub mod inbox_state;
 pub mod receipts;
 mod search;
 pub use inbound::{InboundReceipt, InboundText};
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 4;
+const SCHEMA: i64 = 5;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -545,6 +546,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 3 {
         tx.execute_batch(search::MIGRATION)?;
         tx.pragma_update(None, "user_version", 4)?;
+    }
+    if current < 5 {
+        tx.execute_batch(inbox_state::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 5)?;
     }
     tx.commit()?;
     Ok(())
