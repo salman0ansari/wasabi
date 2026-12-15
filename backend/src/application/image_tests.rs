@@ -382,3 +382,243 @@ fn close_drains_the_accepted_thumbnail_and_its_database_scope_lookup() {
     app.close().unwrap();
     assert_eq!(&pending.wait().unwrap().unwrap(), prepared.thumbnail());
 }
+
+#[test]
+fn gallery_actor_reads_metadata_without_media_permit_or_draft_mutation() {
+    use crate::application::DraftOutcome;
+
+    let (_root, path, app) = app();
+    let image = prepare_fixture(&app, 114);
+    let first = app
+        .queue_image(&image, intent("gallery-image"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let draft = app.draft(1).unwrap().wait().unwrap();
+    let DraftOutcome::Applied(saved) = app
+        .save_draft(draft.version, "Unsaved in the composer", Some(first))
+        .unwrap()
+        .wait()
+        .unwrap()
+    else {
+        panic!("expected draft update");
+    };
+    let (resume, busy) = hold(&app);
+    assert!(matches!(
+        app.thumbnail_image(1, first),
+        Err(Error::ImageBusy)
+    ));
+    let page = app.image_page(1, None, 32).unwrap().wait().unwrap();
+    assert_eq!(
+        page.rows.as_slice(),
+        &[image_gallery::ImageEntry {
+            message: first,
+            image: image.reference(),
+        }]
+    );
+    assert_eq!(page.next_before, None);
+    assert_eq!(app.draft(1).unwrap().wait().unwrap(), saved);
+    assert!(
+        app.image_page(2, None, 32)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    resume.send(()).unwrap();
+    busy.wait().unwrap();
+    app.close().unwrap();
+    let reopened = LocalApplication::start(path).unwrap();
+    assert_eq!(
+        reopened.image_page(1, None, 32).unwrap().wait().unwrap(),
+        page
+    );
+    assert_eq!(reopened.draft(1).unwrap().wait().unwrap(), saved);
+    assert_eq!(
+        reopened
+            .thumbnail_image(1, first)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .unwrap()
+            .dimensions(),
+        (2, 1)
+    );
+    assert!(
+        reopened
+            .thumbnail_image(2, first)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn gallery_actor_backpressure_and_canceled_tickets_do_not_mutate_storage() {
+    use crate::application::CAPACITY;
+
+    let (_root, path, app) = app();
+    let (resume, gate) = sync_channel(1);
+    let (reached, entered) = sync_channel(1);
+    app.commands
+        .as_ref()
+        .unwrap()
+        .send(Command::Hold(gate, reached))
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    for _ in 0..CAPACITY {
+        drop(app.image_page(1, None, 1).unwrap());
+    }
+    assert!(matches!(app.image_page(1, None, 1), Err(Error::QueueFull)));
+    assert!(matches!(
+        app.image_page(2, Some(ImageCursor::new(1, 99).unwrap()), 1),
+        Err(Error::Local(StoreError::Invalid(_)))
+    ));
+    assert!(matches!(
+        app.image_page(1, None, image_gallery::MAX_IMAGE_PAGE + 1),
+        Err(Error::Local(StoreError::Invalid(_)))
+    ));
+    resume.send(()).unwrap();
+    app.close().unwrap();
+
+    assert!(!path.join(MEDIA).exists());
+    let reopened = LocalApplication::start(path).unwrap();
+    let empty = reopened.image_page(1, None, 32).unwrap().wait().unwrap();
+    assert!(empty.rows.is_empty() && empty.next_before.is_none());
+    assert!(
+        reopened
+            .page(1, None, 32)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reopened
+            .draft(1)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .version
+            .revision(),
+        0
+    );
+}
+
+#[test]
+fn expanded_preview_actor_is_scoped_single_flight_and_drains_on_close() {
+    let (_dir, _path, app) = app();
+    let mut fixture = Vec::new();
+    let mut png = png::Encoder::new(&mut fixture, 1600, 40);
+    png.set_color(png::ColorType::Rgba);
+    let mut png = png.write_header().unwrap();
+    png.write_image_data(&[10, 50, 2, 171].repeat(1600 * 40))
+        .unwrap();
+    png.finish().unwrap();
+    let prepared = app
+        .prepare_png(ImageInput::Fixture(fixture), LIMIT)
+        .unwrap()
+        .wait()
+        .unwrap();
+    let message = app
+        .queue_image(&prepared, intent("expanded-scoped"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let expanded = PreviewSize::Expanded;
+
+    assert!(matches!(
+        app.preview_image(0, message, expanded),
+        Err(Error::Local(StoreError::Invalid(_)))
+    ));
+    assert!(matches!(
+        app.preview_image(1, -1, expanded),
+        Err(Error::Local(StoreError::Invalid(_)))
+    ));
+    assert!(
+        app.preview_image(2, message, expanded)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        app.preview_image(1, i64::MAX, expanded)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .is_none()
+    );
+    let reference = app
+        .stage_text(SendText {
+            conversation: 1,
+            request_key: "expanded-text",
+            text: "Ordinary synthetic text",
+            reply_to: None,
+            now_ms: 1,
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(
+        app.preview_image(1, reference, expanded)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .is_none()
+    );
+
+    let pending = app.preview_image(1, message, expanded).unwrap();
+    assert!(matches!(
+        app.preview_image(1, message, expanded),
+        Err(Error::ImageBusy)
+    ));
+    assert!(matches!(
+        app.thumbnail_image(1, message),
+        Err(Error::ImageBusy)
+    ));
+    assert!(matches!(app.read_image(1, message), Err(Error::ImageBusy)));
+    assert_eq!(app.page(1, None, 3).unwrap().wait().unwrap().len(), 2);
+    app.close().unwrap();
+    let larger = pending.wait().unwrap().unwrap();
+    assert_eq!(larger.dimensions(), (1280, 32));
+    assert!(
+        larger
+            .rgba()
+            .chunks_exact(4)
+            .all(|pixel| pixel == [10, 50, 2, 171])
+    );
+    assert_eq!(prepared.thumbnail().dimensions(), (320, 8));
+}
+
+#[test]
+fn expanded_preview_actor_refuses_corruption_and_canceled_reads_do_not_queue() {
+    let (_dir, path, app) = app();
+    let prepared = prepare_fixture(&app, 101);
+    let message = app
+        .queue_image(&prepared, intent("expanded-corrupt"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    tamper(&path, &prepared, png(101));
+    let result = app
+        .preview_image(1, message, PreviewSize::Expanded)
+        .unwrap()
+        .wait();
+    assert!(matches!(
+        result,
+        Err(Error::ImagePreview(image_preview::Error::Attachment(
+            attachments::Error::Corrupt
+        )))
+    ));
+    let pending = app
+        .preview_image(1, message, PreviewSize::Expanded)
+        .unwrap();
+    drop(pending);
+    assert_eq!(app.page(1, None, 3).unwrap().wait().unwrap().len(), 1);
+    app.close().unwrap();
+    let db = Store::open(&path).unwrap();
+    assert_eq!(db.page(1, None, 3).unwrap().len(), 1);
+}

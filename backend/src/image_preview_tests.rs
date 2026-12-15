@@ -372,3 +372,205 @@ fn excessive_chunk_counts_fail_before_decode_even_below_the_byte_cap() {
         Err(Error::ResourceLimit)
     ));
 }
+
+fn submit_expanded(cache: &AttachmentCache, encoded: &[u8]) -> Result<ImagePreview> {
+    let staged = cache.stage(encoded, Kind::Png, encoded.len() as u64)?;
+    preview_exact_size(
+        cache,
+        staged.id,
+        staged.kind,
+        staged.size,
+        PreviewSize::Expanded,
+    )
+}
+
+#[test]
+fn expanded_maximum_square_and_asymmetric_rotation_have_one_bounded_output() {
+    let (_profile, cache) = cache();
+    assert_eq!(PreviewSize::Thumbnail.max_edge(), MAX_PREVIEW_EDGE);
+    assert_eq!(PreviewSize::Expanded.max_edge(), 1280);
+    assert_eq!(MAX_EXPANDED_BYTES, 6_553_600);
+    assert_eq!(
+        attachments::MAX_ATTACHMENT_BYTES as usize + SOURCE_SAMPLE_BYTES,
+        48 * 1024 * 1024
+    );
+    assert_eq!(SOURCE_SAMPLE_BYTES + MAX_EXPANDED_BYTES, 40_108_032);
+
+    let side = 1344;
+    let source = asym_pixels(side, side);
+    let encoded = png(side, side, &source);
+    let expanded = submit_expanded(&cache, &encoded).unwrap();
+    assert_eq!(expanded.dimensions(), (1280, 1280));
+    assert_eq!(expanded.rgba().len(), MAX_EXPANDED_BYTES);
+    assert_eq!(pixel(&expanded, 0, 0), [255, 20, 0, 255]);
+    assert_eq!(pixel(&expanded, 1279, 0), [5, 250, 35, 220]);
+    assert_eq!(pixel(&expanded, 0, 1279), [20, 35, 250, 178]);
+    assert_eq!(pixel(&expanded, 1279, 1279), [230, 220, 17, 255]);
+    drop(expanded);
+
+    let raw = png(1536, 1024, &asym_pixels(1536, 1024));
+    let rotated = after_ihdr(&raw, &png_chunk(b"eXIf", &tiff(6)));
+    let expanded = submit_expanded(&cache, &rotated).unwrap();
+    assert_eq!(expanded.dimensions(), (853, 1280));
+    assert_eq!(expanded.orientation(), OrientationStatus::Applied);
+    assert_eq!(expanded.rgba().len(), 853 * 1280 * 4);
+    assert_eq!(pixel(&expanded, 0, 0), [20, 35, 250, 178]);
+    assert_eq!(pixel(&expanded, 852, 0), [255, 20, 0, 255]);
+    assert_eq!(pixel(&expanded, 0, 1279), [230, 220, 17, 255]);
+    assert_eq!(pixel(&expanded, 852, 1279), [5, 250, 35, 220]);
+}
+
+#[test]
+fn expanded_thumb_equivalence_and_straight_alpha_hold_under_every_orientation() {
+    let (_profile, cache) = cache();
+    let pixels = [
+        255, 88, 44, 0, 13, 44, 224, 97, 23, 50, 2, 255, 55, 90, 188, 160, 1, 2, 3, 1, 19, 38, 17,
+        255,
+    ];
+    let raw = png(3, 2, &pixels);
+    for tag in 1..=8 {
+        let encoded = after_ihdr(&raw, &png_chunk(b"eXIf", &tiff(tag)));
+        let expanded = submit_expanded(&cache, &encoded).unwrap();
+        let thumb = submit(&cache, &encoded, Kind::Png).unwrap();
+        assert_eq!(expanded, thumb, "EXIF orientation {tag}");
+    }
+    let exact = submit_expanded(&cache, &raw).unwrap();
+    assert_eq!(exact.dimensions(), (3, 2));
+    assert_eq!(exact.rgba()[..4], [0, 0, 0, 0]);
+    assert_eq!(exact.rgba()[4..], pixels[4..]);
+
+    let alpha_edge = [255, 50, 10, 0, 0, 0, 255, 255].repeat(1280);
+    let one_row = png(2560, 1, &alpha_edge);
+    let preview = submit_expanded(&cache, &one_row).unwrap();
+    assert_eq!(preview.dimensions(), (1280, 1));
+    assert!(
+        preview
+            .rgba()
+            .chunks_exact(4)
+            .all(|pixel| pixel == [0, 0, 255, 128])
+    );
+}
+
+#[test]
+fn expanded_checksum_and_prescan_refuse_corrupt_png_payloads_without_affecting_thumbnail() {
+    let (_profile, cache) = cache();
+    let raw = png(3, 2, &asym_pixels(3, 2));
+    assert!(submit_expanded(&cache, &raw).is_ok());
+
+    let oversized_exif = after_ihdr(&raw, &png_chunk(b"eXIf", &vec![0; EXPANDED_EXIF_BYTES + 1]));
+    assert!(matches!(
+        submit_expanded(&cache, &oversized_exif),
+        Err(Error::ResourceLimit)
+    ));
+    assert!(submit(&cache, &oversized_exif, Kind::Png).is_ok());
+
+    let mut invalid_crc = png_chunk(b"eXIf", &tiff(6));
+    *invalid_crc.last_mut().unwrap() ^= 1;
+    let damaged_metadata = after_ihdr(&raw, &invalid_crc);
+    assert!(matches!(
+        submit_expanded(&cache, &damaged_metadata),
+        Err(Error::InvalidImage)
+    ));
+    assert!(submit(&cache, &damaged_metadata, Kind::Png).is_ok());
+
+    // Keep the container CRC valid while deliberately breaking only the zlib
+    // Adler-32 field. The staging digest will match the malformed file, so a
+    // successful store verification alone would not reject this specific PNG.
+    assert_eq!(&raw[37..41], b"IDAT");
+    let len = u32::from_be_bytes(raw[33..37].try_into().unwrap()) as usize;
+    let mut idat = raw[41..41 + len].to_vec();
+    assert_eq!(&raw[41 + len + 8..41 + len + 12], b"IEND");
+    *idat.last_mut().unwrap() ^= 1;
+    let broken_idat = [
+        raw[..33].as_ref(),
+        &png_chunk(b"IDAT", &idat),
+        &raw[45 + len..],
+    ]
+    .concat();
+    assert!(matches!(
+        submit_expanded(&cache, &broken_idat),
+        Err(Error::InvalidImage)
+    ));
+    assert!(submit(&cache, &broken_idat, Kind::Png).is_ok());
+
+    let mut animation = Vec::new();
+    let mut encoder = png::Encoder::new(&mut animation, 3, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_animated(2, 0).unwrap();
+    let mut encoder = encoder.write_header().unwrap();
+    encoder.write_image_data(&[0; 24]).unwrap();
+    encoder.write_image_data(&[0; 24]).unwrap();
+    encoder.finish().unwrap();
+    assert!(matches!(
+        submit_expanded(&cache, &animation),
+        Err(Error::Animation)
+    ));
+
+    let mut ihdr = raw[16..29].to_vec();
+    ihdr[..4].copy_from_slice(&4096_u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&4096_u32.to_be_bytes());
+    let huge = [&raw[..8], &png_chunk(b"IHDR", &ihdr), &raw[33..]].concat();
+    assert!(matches!(
+        submit_expanded(&cache, &huge),
+        Err(Error::ResourceLimit)
+    ));
+}
+
+#[test]
+fn expanded_reverifies_exact_bound_size_bytes_and_kind() {
+    let (profile, cache) = cache();
+    let raw = png(2, 1, &[1, 2, 3, 255, 8, 5, 6, 128]);
+    let staging = cache.stage(&raw[..], Kind::Png, raw.len() as u64).unwrap();
+    let expanded =
+        |size| preview_exact_size(&cache, staging.id, Kind::Png, size, PreviewSize::Expanded);
+    for wrong in [
+        0,
+        staging.size - 1,
+        staging.size + 1,
+        attachments::MAX_ATTACHMENT_BYTES + 1,
+    ] {
+        assert!(matches!(
+            expanded(wrong),
+            Err(Error::Attachment(attachments::Error::Corrupt))
+        ));
+    }
+    assert!(matches!(
+        preview_exact_size(
+            &cache,
+            staging.id,
+            Kind::Jpeg,
+            staging.size,
+            PreviewSize::Expanded
+        ),
+        Err(Error::UnsupportedJpeg)
+    ));
+    let path = profile
+        .path()
+        .join("attachments-v1")
+        .join(staging.id.to_string());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut substituted = raw.clone();
+    substituted[43] ^= 1;
+    fs::write(&path, substituted).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(matches!(
+        expanded(staging.size),
+        Err(Error::Attachment(attachments::Error::Corrupt))
+    ));
+}
+
+#[test]
+fn expanded_exact_source_pixel_limit_decodes_without_a_second_full_raster() {
+    let (_profile, cache) = cache();
+    let (w, h) = (4096, 2048);
+    assert_eq!(u64::from(w) * u64::from(h), MAX_SOURCE_PIXELS);
+    let raw = [19, 81, 43, 121].repeat(MAX_SOURCE_PIXELS as usize);
+    assert_eq!(raw.len(), SOURCE_SAMPLE_BYTES);
+    let encoded = png(w, h, &raw);
+    drop(raw);
+    let preview = submit_expanded(&cache, &encoded).unwrap();
+    assert_eq!(preview.dimensions(), (1280, 640));
+    assert_eq!(preview.rgba().len(), 1280 * 640 * 4);
+    assert_eq!(pixel(&preview, 0, 0), [19, 81, 43, 121]);
+    assert_eq!(pixel(&preview, 1279, 639), [19, 81, 43, 121]);
+}

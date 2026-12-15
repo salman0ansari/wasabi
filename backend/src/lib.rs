@@ -9,6 +9,8 @@ pub mod attachments;
 pub mod delivery_driver;
 pub mod drafts;
 #[cfg(target_os = "linux")]
+pub mod image_gallery;
+#[cfg(target_os = "linux")]
 pub mod image_message;
 #[cfg(target_os = "linux")]
 pub mod image_preview;

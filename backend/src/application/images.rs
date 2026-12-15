@@ -16,8 +16,9 @@ use std::{
 use crate::{
     ConversationId, MessageId, SendText, Store,
     attachments::{self, AttachmentProfile, Kind, MAX_ATTACHMENT_BYTES},
+    image_gallery::{self, ImageCursor, ImagePage},
     image_message::{ImageReference, SendImage},
-    image_preview::{self, ImagePreview},
+    image_preview::{self, ImagePreview, PreviewSize},
 };
 
 use super::{Command, Error, LocalApplication, Reply, Result, StoreError, Ticket};
@@ -150,11 +151,15 @@ impl Access {
 pub(super) enum Request {
     Reference(ConversationId, MessageId, Reply<Option<ImageReference>>),
     Queue(QueuedImage, Reply<MessageId>),
+    Gallery(ConversationId, Option<ImageCursor>, usize, Reply<ImagePage>),
 }
 
 impl Request {
     pub(super) fn run(self, store: &mut Store) {
         match self {
+            Self::Gallery(chat, before, limit, reply) => {
+                let _ = reply.send(store.image_page(chat, before, limit));
+            }
             Self::Reference(chat, message, reply) => {
                 let _ = reply.send(store.image_reference(chat, message));
             }
@@ -188,8 +193,9 @@ type MediaReply<T> = SyncSender<Result<T>>;
 enum Job {
     Prepare(ImageInput, u64, MediaReply<PreparedImage>),
     Read(Ticket<Option<ImageReference>>, MediaReply<Option<Vec<u8>>>),
-    Thumbnail(
+    Preview(
         Ticket<Option<ImageReference>>,
+        PreviewSize,
         MediaReply<Option<ImagePreview>>,
     ),
     #[cfg(test)]
@@ -232,10 +238,10 @@ impl Worker {
                             });
                             complete(permit, reply, result);
                         }
-                        Job::Thumbnail(reference, reply) => {
+                        Job::Preview(reference, preset, reply) => {
                             let result = reference.wait().and_then(|reference| {
                                 reference
-                                    .map(|reference| preview(&access, reference, &permit))
+                                    .map(|reference| preview(&access, reference, preset, &permit))
                                     .transpose()
                             });
                             complete(permit, reply, result);
@@ -376,14 +382,20 @@ fn read(access: &Access, reference: ImageReference, permit: &Permit) -> Result<V
     Ok(data)
 }
 
-fn preview(access: &Access, reference: ImageReference, permit: &Permit) -> Result<ImagePreview> {
+fn preview(
+    access: &Access,
+    reference: ImageReference,
+    preset: PreviewSize,
+    permit: &Permit,
+) -> Result<ImagePreview> {
     permit.check()?;
     let cache = checked(access.profile.open_cache(false))?;
-    image_preview::thumbnail_with_size(
+    image_preview::preview_exact_size(
         &cache,
         reference.id,
         reference.kind,
-        Some(reference.byte_size),
+        reference.byte_size,
+        preset,
     )
     .map_err(Error::ImagePreview)
 }
@@ -447,6 +459,18 @@ impl LocalApplication {
         self.submit(|reply| Command::Images(Request::Queue(request, reply)))
     }
 
+    /// Read one bounded metadata page on the SQLite actor. Like the timeline,
+    /// this does not reserve the image worker, open content, or mutate state.
+    pub fn image_page(
+        &self,
+        chat: ConversationId,
+        before: Option<ImageCursor>,
+        limit: usize,
+    ) -> Result<Ticket<ImagePage>> {
+        image_gallery::validate(chat, before, limit)?;
+        self.submit(|reply| Command::Images(Request::Gallery(chat, before, limit, reply)))
+    }
+
     /// Read verified bytes only for the supplied conversation/message.
     pub fn read_image(
         &self,
@@ -463,7 +487,21 @@ impl LocalApplication {
         chat: ConversationId,
         message: MessageId,
     ) -> Result<ImageTicket<Option<ImagePreview>>> {
-        self.image_lookup(chat, message, Job::Thumbnail)
+        self.preview_image(chat, message, PreviewSize::Thumbnail)
+    }
+
+    /// Explicit bounded raster of the referenced still PNG. This is not an
+    /// original-file export. A foreign, unknown or text row yields no image.
+    /// At most one media request or unconsumed result occupies the read slot.
+    pub fn preview_image(
+        &self,
+        chat: ConversationId,
+        message: MessageId,
+        preset: PreviewSize,
+    ) -> Result<ImageTicket<Option<ImagePreview>>> {
+        self.image_lookup(chat, message, |reference, reply| {
+            Job::Preview(reference, preset, reply)
+        })
     }
 
     fn image_lookup<T>(

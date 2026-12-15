@@ -14,9 +14,15 @@ use image::{DynamicImage, RgbaImage, metadata::Orientation};
 use crate::attachments::{self, AttachmentCache, AttachmentId, Kind};
 
 pub const MAX_PREVIEW_EDGE: u32 = 320;
+pub const MAX_EXPANDED_EDGE: u32 = 1280;
+pub const MAX_EXPANDED_BYTES: usize = (MAX_EXPANDED_EDGE * MAX_EXPANDED_EDGE * 4) as usize;
 pub const MAX_SOURCE_EDGE: u32 = 4096;
 pub const MAX_SOURCE_PIXELS: u64 = 8 * 1024 * 1024;
 const PNG_WORK_BYTES: usize = 16 * 1024 * 1024;
+const EXPANDED_PNG_WORK_BYTES: usize = 2 * 1024 * 1024;
+const EXPANDED_EXIF_BYTES: usize = 64 * 1024;
+// These control owned buffers, not allocator overhead or process RSS.
+const SOURCE_SAMPLE_BYTES: usize = MAX_SOURCE_PIXELS as usize * 4;
 const MAX_CONTAINER_PARTS: usize = 4096;
 
 #[derive(Debug)]
@@ -58,6 +64,29 @@ impl From<attachments::Error> for Error {
 }
 
 type Result<T> = std::result::Result<T, Error>;
+
+/// Fixed output profiles; callers cannot request arbitrary raster sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewSize {
+    Thumbnail,
+    Expanded,
+}
+
+impl PreviewSize {
+    pub const fn max_edge(self) -> u32 {
+        match self {
+            Self::Thumbnail => MAX_PREVIEW_EDGE,
+            Self::Expanded => MAX_EXPANDED_EDGE,
+        }
+    }
+
+    const fn decoder_budget(self) -> usize {
+        match self {
+            Self::Thumbnail => PNG_WORK_BYTES,
+            Self::Expanded => EXPANDED_PNG_WORK_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrientationStatus {
@@ -124,9 +153,40 @@ pub(crate) fn thumbnail_with_size(
     if expected_size.is_some_and(|expected| expected != encoded.len() as u64) {
         return Err(attachments::Error::Corrupt.into());
     }
-    let decoded = decode_png(&encoded)?;
+    let decoded = decode_png(&encoded, PreviewSize::Thumbnail)?;
     drop(encoded);
     decoded.thumbnail()
+}
+
+pub(crate) fn preview_exact_size(
+    cache: &AttachmentCache,
+    id: AttachmentId,
+    kind: Kind,
+    expected_size: u64,
+    preset: PreviewSize,
+) -> Result<ImagePreview> {
+    if preset == PreviewSize::Thumbnail {
+        return thumbnail_with_size(cache, id, kind, Some(expected_size));
+    }
+    if kind != Kind::Png {
+        return Err(Error::UnsupportedJpeg);
+    }
+    if !(1..=attachments::MAX_ATTACHMENT_BYTES).contains(&expected_size) {
+        return Err(attachments::Error::Corrupt.into());
+    }
+    // Cache verification fills our exact, bounded compressed buffer using
+    // one sealed fd. During decode, this and source samples total at most
+    // 16+32 MiB. png's separate work budget is best effort, not an RSS cap.
+    let mut encoded = buffer(
+        expected_size as usize,
+        attachments::MAX_ATTACHMENT_BYTES as usize,
+    )?;
+    cache.read_into_exact(id, kind, &mut encoded)?;
+    let decoded = decode_png(&encoded, preset)?;
+    // The compressed buffer and decoder are gone before output allocation.
+    // Peak explicit raster buffers in the render stage: 32+6.25 MiB.
+    drop(encoded);
+    decoded.expanded()
 }
 
 fn check_dimensions(w: u32, h: u32) -> Result<()> {
@@ -189,6 +249,23 @@ struct Decoded {
 }
 
 impl Decoded {
+    fn raster_shape(&self, edge: u32) -> Result<(u32, u32, usize)> {
+        let (w, h) = (self.width, self.height);
+        let longer = w.max(h);
+        let scale = |n: u32| {
+            if longer <= edge {
+                n
+            } else {
+                ((n * edge + longer / 2) / longer).max(1)
+            }
+        };
+        let channels = self.layout.stride();
+        if self.samples.len() != w as usize * h as usize * channels {
+            return Err(Error::InvalidImage);
+        }
+        Ok((scale(w), scale(h), channels))
+    }
+
     fn thumbnail(self) -> Result<ImagePreview> {
         let (w, h) = (self.width, self.height);
         let longer = w.max(h);
@@ -253,6 +330,81 @@ impl Decoded {
             orientation: self.status,
         })
     }
+
+    fn expanded(self) -> Result<ImagePreview> {
+        let (out_w, out_h, channels) = self.raster_shape(MAX_EXPANDED_EDGE)?;
+        let transposed = matches!(
+            self.orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        );
+        let (width, height) = if transposed {
+            (out_h, out_w)
+        } else {
+            (out_w, out_h)
+        };
+        let mut rgba = buffer(width as usize * height as usize * 4, MAX_EXPANDED_BYTES)?;
+        for y in 0..out_h {
+            for x in 0..out_w {
+                let (dx, dy) = match self.orientation {
+                    Orientation::NoTransforms => (x, y),
+                    Orientation::FlipHorizontal => (out_w - 1 - x, y),
+                    Orientation::FlipVertical => (x, out_h - 1 - y),
+                    Orientation::Rotate180 => (out_w - 1 - x, out_h - 1 - y),
+                    Orientation::Rotate90 => (out_h - 1 - y, x),
+                    Orientation::Rotate270 => (y, out_w - 1 - x),
+                    Orientation::Rotate90FlipH => (y, x),
+                    Orientation::Rotate270FlipH => (out_h - 1 - y, out_w - 1 - x),
+                };
+                let o = (dy * width + dx) as usize * 4;
+                rgba[o..o + 4].copy_from_slice(&self.area_sample(x, y, out_w, out_h, channels));
+            }
+        }
+        Ok(ImagePreview {
+            width,
+            height,
+            rgba,
+            orientation: self.status,
+        })
+    }
+
+    fn area_sample(&self, x: u32, y: u32, out_w: u32, out_h: u32, channels: usize) -> [u8; 4] {
+        let (w, h) = (self.width, self.height);
+        if (w, h) == (out_w, out_h) {
+            let at = (y * w + x) as usize * channels;
+            let rgba = self.layout.rgba(&self.samples[at..at + channels]);
+            return if rgba[3] == 0 { [0; 4] } else { rgba };
+        }
+        let (x0, x1) = (x * w / out_w, (x + 1) * w / out_w);
+        let (y0, y1) = (y * h / out_h, (y + 1) * h / out_h);
+        let count = u64::from((x1 - x0) * (y1 - y0));
+        let mut premul = [0_u64; 3];
+        let mut alpha = 0_u64;
+        for src_y in y0..y1 {
+            for src_x in x0..x1 {
+                let i = (src_y * w + src_x) as usize * channels;
+                let [r, g, b, a] = self.layout.rgba(&self.samples[i..i + channels]);
+                let a = u64::from(a);
+                for (sum, ch) in premul.iter_mut().zip([r, g, b]) {
+                    *sum += u64::from(ch) * a;
+                }
+                alpha += a;
+            }
+        }
+        let a8 = ((alpha + count / 2) / count) as u8;
+        if a8 == 0 {
+            return [0; 4];
+        }
+        let channel = |sum| ((sum + alpha / 2) / alpha) as u8;
+        [
+            channel(premul[0]),
+            channel(premul[1]),
+            channel(premul[2]),
+            a8,
+        ]
+    }
 }
 
 fn orientation(metadata: Option<&[u8]>) -> (Orientation, OrientationStatus) {
@@ -265,16 +417,19 @@ fn orientation(metadata: Option<&[u8]>) -> (Orientation, OrientationStatus) {
     }
 }
 
-fn decode_png(encoded: &[u8]) -> Result<Decoded> {
+fn decode_png(encoded: &[u8], preset: PreviewSize) -> Result<Decoded> {
     // Check the whole bounded container for animation tags before scanning
     // compressed data. Reject duplicate/early IEND and bytes after the stream.
-    png_still(encoded)?;
-    let mut decoder = png::Decoder::new_with_limits(
-        Cursor::new(encoded),
-        png::Limits {
-            bytes: PNG_WORK_BYTES,
-        },
-    );
+    png_still(encoded, preset)?;
+    let mut options = png::DecodeOptions::default();
+    if preset == PreviewSize::Expanded {
+        options.set_ignore_checksums(false);
+        options.set_skip_ancillary_crc_failures(false);
+    }
+    let mut decoder = png::Decoder::new_with_options(Cursor::new(encoded), options);
+    decoder.set_limits(png::Limits {
+        bytes: preset.decoder_budget(),
+    });
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -292,7 +447,7 @@ fn decode_png(encoded: &[u8]) -> Result<Decoded> {
     };
     let mut samples = buffer(
         reader.output_buffer_size().ok_or(Error::ResourceLimit)?,
-        width as usize * height as usize * layout.stride(),
+        (width as usize * height as usize * layout.stride()).min(SOURCE_SAMPLE_BYTES),
     )?;
     let output = reader.next_frame(&mut samples).map_err(png_error)?;
     if (output.width, output.height) != (width, height) || output.buffer_size() != samples.len() {
@@ -319,7 +474,7 @@ fn png_error(error: png::DecodingError) -> Error {
     }
 }
 
-fn png_still(encoded: &[u8]) -> Result<()> {
+fn png_still(encoded: &[u8], preset: PreviewSize) -> Result<()> {
     let mut rest = encoded
         .strip_prefix(b"\x89PNG\r\n\x1a\n")
         .ok_or(Error::InvalidImage)?;
@@ -344,6 +499,9 @@ fn png_still(encoded: &[u8]) -> Result<()> {
             b"IHDR" => return Err(Error::InvalidImage),
             _ if index == 0 => return Err(Error::InvalidImage),
             b"acTL" | b"fcTL" | b"fdAT" => return Err(Error::Animation),
+            b"eXIf" if preset == PreviewSize::Expanded && size > EXPANDED_EXIF_BYTES => {
+                return Err(Error::ResourceLimit);
+            }
             b"IDAT" => has_data = true,
             b"IEND" => {
                 return if size == 0 && has_data && after.is_empty() {
