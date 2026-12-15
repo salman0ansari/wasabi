@@ -1,4 +1,9 @@
-# wasabi
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="packaging/studio/branding/wasabi-logo-dark.svg">
+    <img src="packaging/studio/branding/wasabi-logo-light.svg" width="258" alt="Wasabi">
+  </picture>
+</h1>
 
 **Current release: 0.4.0-beta.1 — public beta**
 
