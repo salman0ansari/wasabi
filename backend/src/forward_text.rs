@@ -7,9 +7,10 @@ use std::fmt;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
+use crate::queued_text_edit::forward_source_fingerprint;
 use crate::{
-    ConversationId, Error, MessageId, Result, SendText, Store, insert_text_outbox,
-    validate_request_key, validate_time,
+    ConversationId, Error, MAX_MESSAGE_TEXT_BYTES, MessageId, Result, SendText, Store,
+    insert_text_outbox, validate_request_key, validate_time,
 };
 
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0016-forward-text.sql");
@@ -129,27 +130,33 @@ pub(crate) fn validate_destination(chat: ConversationId) -> Result<()> {
     Ok(())
 }
 
-fn read_source(conn: &Connection, chat: ConversationId, message: MessageId) -> Result<String> {
+fn read_source(
+    conn: &Connection,
+    chat: ConversationId,
+    message: MessageId,
+) -> Result<(String, i64)> {
     // Only validated timeline text. Images (regardless of cache presence)
     // and detached/corrupt timeline rows are ineligible. Polls have their
     // own table/IDs and are not message rows. Do not fetch a quote or author.
-    let body = conn
+    let (body, revision) = conn
         .query_row(
-            "SELECT m.body FROM messages m
+            "SELECT COALESCE(e.body,m.body), COALESCE(e.revision,0)
+             FROM messages m
+             LEFT JOIN message_text_edits e ON e.message_id=m.id AND e.conversation_id=m.conversation_id
              WHERE m.conversation_id=?1 AND m.id=?2
-               AND length(CAST(m.body AS BLOB)) BETWEEN 1 AND 16384
+               AND length(CAST(COALESCE(e.body,m.body) AS BLOB)) BETWEEN 1 AND ?3
                AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
                AND ((EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id))
                     <> (EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=m.id)))",
-            params![chat, message],
-            |row| row.get::<_, String>(0),
+            params![chat, message, MAX_MESSAGE_TEXT_BYTES as i64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?
         .ok_or(Error::MissingReference)?;
     if body.trim().is_empty() || body.contains('\0') {
         return Err(Error::Invalid("forward source text"));
     }
-    Ok(body)
+    Ok((body, revision))
 }
 
 fn require_destination(conn: &Connection, chat: ConversationId) -> Result<()> {
@@ -214,12 +221,12 @@ impl Store {
         message: MessageId,
     ) -> Result<ForwardSource> {
         validate_source(chat, message)?;
-        let body = read_source(&self.conn, chat, message)?;
+        let (body, revision) = read_source(&self.conn, chat, message)?;
         Ok(ForwardSource {
             profile: self.profile,
             conversation: chat,
             message,
-            body_digest: Sha256::digest(body.as_bytes()).into(),
+            body_digest: forward_source_fingerprint(&body, revision),
         })
     }
 
@@ -254,8 +261,8 @@ impl Store {
         }
 
         require_destination(&tx, cmd.destination.conversation)?;
-        let body = read_source(&tx, cmd.source.conversation, cmd.source.message)?;
-        let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+        let (body, revision) = read_source(&tx, cmd.source.conversation, cmd.source.message)?;
+        let digest = forward_source_fingerprint(&body, revision);
         if digest != cmd.source.body_digest {
             return Err(Error::Conflict);
         }

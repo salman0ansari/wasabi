@@ -26,6 +26,8 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
+use queued_text_edit::project_message_sql;
+
 mod conversation_identity;
 pub mod desktop_preferences;
 pub mod forward_text;
@@ -36,6 +38,7 @@ pub mod inbox_state;
 pub mod local_chats;
 mod message_context;
 pub mod message_stars;
+pub mod queued_text_edit;
 pub mod reading_positions;
 pub mod receipts;
 mod search;
@@ -47,7 +50,8 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 16;
+const SCHEMA: i64 = 17;
+const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -185,6 +189,9 @@ pub struct Message {
     /// This local row was produced by explicit text forwarding. It carries
     /// no origin identity, original quote, or remote delivery information.
     pub forwarded_locally: bool,
+    /// The queued local text was changed before its first claim. The body
+    /// above is its effective text, not a remote edit or erasure claim.
+    pub edited_locally: bool,
     /// A queued local image is not eligible for the text fixture driver.
     #[cfg(target_os = "linux")]
     pub image: Option<image_message::ImageReference>,
@@ -214,9 +221,7 @@ impl SendText<'_> {
         if self.conversation <= 0 || self.reply_to.is_some_and(|id| id <= 0) {
             return Err(Error::Invalid("conversation or quote"));
         }
-        if self.text.trim().is_empty() || self.text.len() > 16_384 || self.text.contains('\0') {
-            return Err(Error::Invalid("message text"));
-        }
+        validate_message_text(self.text)?;
         validate_request_key(self.request_key)?;
         validate_time(self.now_ms)?;
         Ok(())
@@ -415,18 +420,18 @@ impl Store {
         // The inclusive bound keeps every query indexable, including the
         // newest page. Input validation guarantees no underflow.
         let through = before.map_or(i64::MAX, |id| id - 1);
-        let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
-                    CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
-                         WHEN i.message_id IS NULL THEN o.phase ELSE NULL END,
-                    a.digest, a.kind, a.byte_size,
-                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
-             FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
-             LEFT JOIN inbound_events i ON m.id=i.message_id
-             LEFT JOIN message_images a ON a.message_id=m.id
-             WHERE m.conversation_id=?1 AND m.id<=?2
-             ORDER BY m.id DESC LIMIT ?3",
-        )?;
+        let mut stmt = self.conn.prepare(project_message_sql!(
+            "",
+            "CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+                      WHEN i.message_id IS NULL THEN o.phase ELSE NULL END,
+                 a.digest, a.kind, a.byte_size,
+                 EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
+            "FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
+                 LEFT JOIN inbound_events i ON m.id=i.message_id
+                 LEFT JOIN message_images a ON a.message_id=m.id",
+            "WHERE m.conversation_id=?1 AND m.id<=?2
+                 ORDER BY m.id DESC LIMIT ?3",
+        ))?;
         let rows = stmt.query_map(
             params![conversation, through, limit as i64],
             decode_message_with_image,
@@ -455,16 +460,19 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         expire(&tx, now_ms)?;
         let row = tx.query_row(
-            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase, o.attempt,
-                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
-             FROM outbox o JOIN messages m ON m.id=o.message_id
-             WHERE o.phase IN (0,2) AND o.ready_ms<=?1
-               AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
-               AND NOT EXISTS (
-                  SELECT 1 FROM messages older JOIN outbox predecessor ON predecessor.message_id=older.id
-                  WHERE older.conversation_id=m.conversation_id AND older.id<m.id
-                    AND predecessor.phase IN (0,1,2,3))
-             ORDER BY m.id LIMIT 1",
+            project_message_sql!(
+                "",
+                "o.phase, o.attempt,
+                 EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
+                "FROM outbox o JOIN messages m ON m.id=o.message_id",
+                "WHERE o.phase IN (0,2) AND o.ready_ms<=?1
+                   AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
+                   AND NOT EXISTS (
+                      SELECT 1 FROM messages older JOIN outbox predecessor ON predecessor.message_id=older.id
+                      WHERE older.conversation_id=m.conversation_id AND older.id<m.id
+                        AND predecessor.phase IN (0,1,2,3))
+                 ORDER BY m.id LIMIT 1",
+            ),
             [now_ms], |r| Ok((decode_message(r, 7)?, r.get::<_,i64>(6)?)),
         ).optional()?;
         let claim = if let Some((mut message, attempt)) = row {
@@ -545,6 +553,13 @@ fn expire(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     )
 }
 
+fn validate_message_text(text: &str) -> Result<()> {
+    if text.len() > MAX_MESSAGE_TEXT_BYTES || text.trim().is_empty() || text.contains('\0') {
+        return Err(Error::Invalid("message text"));
+    }
+    Ok(())
+}
+
 fn validate_request_key(request_key: &str) -> Result<()> {
     if request_key.is_empty()
         || request_key.len() > 96
@@ -573,6 +588,7 @@ fn decode_message(row: &Row<'_>, forwarded_at: usize) -> rusqlite::Result<Messag
         created_ms: row.get(4)?,
         delivery: Delivery::parse(row, 5)?,
         forwarded_locally: row.get(forwarded_at)?,
+        edited_locally: row.get(forwarded_at + 1)?,
         #[cfg(target_os = "linux")]
         image: None,
     })
@@ -761,6 +777,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 15 {
         tx.execute_batch(forward_text::MIGRATION)?;
         tx.pragma_update(None, "user_version", 16)?;
+        current = 16;
+    }
+    if current == 16 {
+        tx.execute_batch(queued_text_edit::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 17)?;
     }
     tx.commit()?;
     Ok(())

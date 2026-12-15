@@ -3,6 +3,7 @@
 
 use rusqlite::params;
 
+use crate::queued_text_edit::project_message_sql;
 use crate::{ConversationId, Error, Message, MessageId, Result, Store, decode_message_with_image};
 
 const MAX_RADIUS: usize = 100;
@@ -34,7 +35,7 @@ impl Store {
         radius: usize,
     ) -> Result<MessageContext> {
         validate(chat, message, radius)?;
-        let mut stmt = self.conn.prepare_cached(
+        let mut stmt = self.conn.prepare_cached(project_message_sql!(
             "WITH anchor AS (
                  SELECT id FROM messages WHERE conversation_id=?1 AND id=?2
              ), older AS (
@@ -47,18 +48,17 @@ impl Store {
                  ORDER BY id ASC LIMIT ?3
              ), context_ids AS (
                  SELECT id FROM older UNION ALL SELECT id FROM anchor UNION ALL SELECT id FROM newer
-             )
-             SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
-                    CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
-                         WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
-                         ELSE NULL END, a.digest, a.kind, a.byte_size,
-                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
-             FROM context_ids c JOIN messages m ON m.id=c.id
+             )",
+            "CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+                  WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
+                  ELSE NULL END, a.digest, a.kind, a.byte_size,
+             EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
+            "FROM context_ids c JOIN messages m ON m.id=c.id
              LEFT JOIN outbox o ON m.id=o.message_id
              LEFT JOIN inbound_events i ON m.id=i.message_id
-             LEFT JOIN message_images a ON a.message_id=m.id
-             ORDER BY m.id ASC",
-        )?;
+             LEFT JOIN message_images a ON a.message_id=m.id",
+            "ORDER BY m.id ASC",
+        ))?;
         let rows = stmt.query_map(
             params![chat, message, radius as i64],
             decode_message_with_image,

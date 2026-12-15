@@ -6,6 +6,7 @@ use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 use super::{SearchText, expression};
+use crate::queued_text_edit::project_message_sql;
 use crate::{ConversationId, Error, Message, MessageId, Result, Store, decode_message_with_image};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,24 +82,25 @@ impl VisibleSearchText<'_> {
 // an apparently empty result. Retain those orphaned postings and let the
 // strict row decoder refuse them. Healthy rows use the same delivery/image
 // projections and FTS ordering as unscoped results.
-const VISIBLE_SQL: &str =
-    "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
-           CASE WHEN c.id IS NULL THEN NULL
-                WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
-                WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
-                ELSE NULL END, a.digest, a.kind, a.byte_size,
-                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
-    FROM message_fts
-    LEFT JOIN messages m ON m.id=message_fts.rowid
-    LEFT JOIN conversations c ON c.id=m.conversation_id
-    LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
-    LEFT JOIN outbox o ON m.id=o.message_id
-    LEFT JOIN inbound_events i ON m.id=i.message_id
-    LEFT JOIN message_images a ON a.message_id=m.id
-    WHERE message_fts MATCH ?1 AND message_fts.rowid<=?2
+const VISIBLE_SQL: &str = project_message_sql!(
+    "",
+    "CASE WHEN c.id IS NULL THEN NULL
+          WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+          WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
+          ELSE NULL END, a.digest, a.kind, a.byte_size,
+     EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
+    "FROM message_fts
+     LEFT JOIN messages m ON m.id=message_fts.rowid
+     LEFT JOIN conversations c ON c.id=m.conversation_id
+     LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+     LEFT JOIN outbox o ON m.id=o.message_id
+     LEFT JOIN inbound_events i ON m.id=i.message_id
+     LEFT JOIN message_images a ON a.message_id=m.id",
+    "WHERE message_fts MATCH ?1 AND message_fts.rowid<=?2
         AND (?3 IS NULL OR m.conversation_id=?3 OR m.id IS NULL)
         AND (c.id IS NULL OR COALESCE(p.archived,0)=?4)
-    ORDER BY message_fts.rowid DESC LIMIT ?5";
+     ORDER BY message_fts.rowid DESC LIMIT ?5",
+);
 
 impl Store {
     pub fn search_visible_messages(&self, cmd: VisibleSearchText<'_>) -> Result<VisibleSearchPage> {
