@@ -260,6 +260,7 @@ impl Studio {
                         && !durable.image_dialog_open()
                         && !durable.group_dialog_open()
                         && !durable.new_chat_dialog_open()
+                        && !durable.message_stars_open()
                         && !timeline::dialog_open(ctx)
                         && ui.button("Local groups").clicked()
                     {
@@ -431,9 +432,18 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
+                let selection = selection_generation(ctx);
                 if let Some(durable) = &mut self.durable {
                     durable.remember_new_chat_focus(ctx);
+                    let chat = if split || self.conversation {
+                        self.model.active
+                    } else {
+                        0
+                    };
+                    durable.update_message_stars(ctx, chat, selection, None);
                 }
+                let message_menu = self.durable.is_some()
+                    && timeline::durable_message_menu_open(ctx, self.model.active, selection);
                 let new_dialog = self
                     .durable
                     .as_ref()
@@ -443,12 +453,18 @@ impl Studio {
                     .as_ref()
                     .is_some_and(|session| session.group_dialog_open());
                 let edit_dialog = timeline::dialog_open(ctx);
+                let star_dialog = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|session| session.message_stars_open());
                 let palette_was_open = command_palette::is_open(ctx);
                 if (split || self.conversation)
                     && !palette_was_open
                     && !edit_dialog
                     && !group_dialog
                     && !new_dialog
+                    && !star_dialog
+                    && !message_menu
                     && let Some(durable) = &mut self.durable
                 {
                     durable.media_drop(ctx, self.model.active);
@@ -459,17 +475,21 @@ impl Studio {
                     .is_some_and(|session| session.image_dialog_open());
                 // Existing dialogs own keyboard and Escape when acquiring or
                 // maintaining a pending edit, PNG, or group interaction.
-                let foreign_dialog = edit_dialog || media_dialog || group_dialog || new_dialog;
+                let foreign_dialog =
+                    edit_dialog || media_dialog || group_dialog || new_dialog || star_dialog;
                 if new_dialog && let Some(durable) = &mut self.durable {
-                    let available =
-                        !(media_dialog || group_dialog || edit_dialog || palette_was_open);
+                    let available = !(media_dialog
+                        || group_dialog
+                        || edit_dialog
+                        || star_dialog
+                        || palette_was_open);
                     durable.new_chat_dialog(ui, &mut self.model, available);
                 }
                 let command = command_palette::show(
                     ctx,
                     &self.model,
                     p,
-                    self.durable.is_some() && !foreign_dialog,
+                    self.durable.is_some() && !foreign_dialog && !message_menu,
                     |id| {
                         self.durable
                             .as_ref()
@@ -479,6 +499,7 @@ impl Studio {
                 let palette_owns_input =
                     palette_was_open || command.is_some() || command_palette::is_open(ctx);
                 let dialog_open = foreign_dialog || palette_owns_input;
+                let input_owned = dialog_open || message_menu;
                 match command {
                     Some(command_palette::Action::OpenChat(chat)) => {
                         if let Some(durable) = &mut self.durable {
@@ -498,12 +519,13 @@ impl Studio {
                     }
                     None => {}
                 }
-                if dialog_open {
+                if input_owned {
                     // Global inbox shortcuts must not move focus or switch
                     // chats out from under an uncommitted message edit.
                     ui.input_mut(|input| {
                         input.consume_key(Modifiers::COMMAND, Key::K);
-                        if media_dialog || group_dialog || new_dialog {
+                        if media_dialog || group_dialog || new_dialog || star_dialog || message_menu
+                        {
                             input.consume_key(Modifiers::COMMAND, Key::F);
                             input.consume_key(Modifiers::CTRL, Key::Period);
                         }
@@ -514,7 +536,7 @@ impl Studio {
 
                 if !split
                     && self.conversation
-                    && !dialog_open
+                    && !input_owned
                     && ui.input_mut(|input| {
                         input.consume_key(Modifiers::ALT, Key::ArrowLeft)
                             || input.events.iter().any(|event| {
@@ -534,12 +556,12 @@ impl Studio {
                     );
                     let (focus_search, theme) =
                         self.desktop
-                            .rail(ui, rail, p, self.model.dark, !dialog_open);
+                            .rail(ui, rail, p, self.model.dark, !input_owned);
                     self.focus_chat_search |= focus_search;
                     if let Some(theme) = theme {
                         self.set_theme(theme);
                     }
-                    let (list, chat) = self.desktop.sidebar_rects(ui, screen, p, !dialog_open);
+                    let (list, chat) = self.desktop.sidebar_rects(ui, screen, p, !input_owned);
                     (Some(list), Some(chat))
                 } else {
                     panes(screen, self.conversation)
@@ -558,7 +580,7 @@ impl Studio {
                                 vec2(72.0, 28.0),
                             );
                             if header
-                                .add_enabled_ui(!dialog_open, |ui| {
+                                .add_enabled_ui(!input_owned, |ui| {
                                     ui.put(new_chat, desktop::history_button("New chat", p))
                                 })
                                 .inner
@@ -567,7 +589,7 @@ impl Studio {
                                 durable.open_new_chat_dialog(ctx);
                             }
                             if header
-                                .add_enabled_ui(!dialog_open, |ui| {
+                                .add_enabled_ui(!input_owned, |ui| {
                                     ui.put(target, desktop::history_button("Local groups", p))
                                 })
                                 .inner
@@ -582,17 +604,20 @@ impl Studio {
                     }
                     let mut pane = child(ui, "inbox", body);
                     if let Some(durable) = &mut self.durable {
-                        if std::mem::take(&mut self.focus_chat_search) {
+                        if !input_owned && std::mem::take(&mut self.focus_chat_search) {
                             durable.cancel_pending_open();
                             let search = pane.make_persistent_id("inbox").with("query");
                             pane.memory_mut(|m| m.request_focus(search));
                         }
-                        inbox::show_durable(&mut pane, &mut self.model, durable, !dialog_open);
+                        inbox::show_durable(&mut pane, &mut self.model, durable, !input_owned);
                     } else {
                         inbox::show(&mut pane, &mut self.model);
                     }
                 }
-                if let Some(durable) = &mut self.durable {
+                if !star_dialog
+                    && !message_menu
+                    && let Some(durable) = &mut self.durable
+                {
                     if durable.poll_history_view(&mut self.model) {
                         ctx.request_repaint_after(std::time::Duration::from_millis(24));
                     }
@@ -605,7 +630,7 @@ impl Studio {
                     let (mut top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
                     ui.painter().rect_filled(top, 0, p.surface);
                     if !split {
-                        if back_button(ui, top, p) {
+                        if !input_owned && back_button(ui, top, p) {
                             self.back(ui);
                         }
                         top.min.x += 50.0;
@@ -614,6 +639,7 @@ impl Studio {
                         &mut child(ui, "identity", top),
                         &mut self.model,
                         self.durable.as_mut(),
+                        input_owned,
                     );
                     let mut body = if desktop_mode {
                         desktop::reading_lane(body)
@@ -684,7 +710,14 @@ impl Studio {
                     let mut viewport = child(ui, "messages", messages);
                     if let Some(durable) = &mut self.durable {
                         let chat = self.model.active;
-                        let eligible = !dialog_open
+                        let selection = selection_generation(ctx);
+                        durable.update_message_stars(ctx, chat, selection, None);
+                        let live_dialog = dialog_open || durable.image_dialog_open();
+                        if live_dialog {
+                            viewport.disable();
+                        }
+                        let eligible = !input_owned
+                            && !live_dialog
                             && self.model.query.trim().is_empty()
                             && !timeline::find_open(ctx, chat)
                             && !ctx.input(|input| input.viewport().close_requested());
@@ -696,14 +729,24 @@ impl Studio {
                                 || self.model.jump_to.is_some(),
                         );
                         let capture = eligible && !durable.history_pending(chat);
-                        let sample = timeline::show_reading(
+                        let (sample, star) = timeline::show_reading(
                             &mut viewport,
                             &mut self.model,
                             durable,
                             plan,
                             capture,
                         );
-                        durable.record_reading(chat, sample);
+                        if star.is_none() {
+                            durable.record_reading(chat, sample);
+                        } else if !live_dialog {
+                            if matches!(
+                                star,
+                                Some(crate::durable_text::message_stars::StarIntent::OpenSaved)
+                            ) {
+                                ctx.memory_mut(|memory| memory.close_popup());
+                            }
+                            durable.update_message_stars(ctx, chat, selection, star);
+                        }
                     } else {
                         timeline::show(&mut viewport, &mut self.model, None);
                     }
@@ -712,6 +755,13 @@ impl Studio {
                         let locked = media_dialog
                             || group_dialog
                             || new_dialog
+                            || durable.image_dialog_open()
+                            || durable.message_stars_open()
+                            || timeline::durable_message_menu_open(
+                                ctx,
+                                self.model.active,
+                                selection_generation(ctx),
+                            )
                             || palette_owns_input
                             || durable.locked(self.model.active);
                         let offline = !durable.can_queue(self.model.active);
@@ -724,6 +774,7 @@ impl Studio {
                     }
                 } else if let Some(durable) = &mut self.durable {
                     durable.pause_reading_visit();
+                    durable.update_message_stars(ctx, 0, selection_generation(ctx), None);
                 }
                 if toggle_theme {
                     self.model.dark = !self.model.dark;
@@ -757,6 +808,15 @@ impl Studio {
             durable.media_dialog(ctx, p);
             if !(durable.image_dialog_open()
                 || durable.group_dialog_open()
+                || durable.new_chat_dialog_open()
+                || timeline::dialog_open(ctx)
+                || command_palette::is_open(ctx))
+            {
+                durable.show_saved_stars(ctx, self.model.active);
+            }
+            if !(durable.image_dialog_open()
+                || durable.group_dialog_open()
+                || durable.message_stars_open()
                 || timeline::dialog_open(ctx))
             {
                 durable.finish_new_chat_focus(ctx);

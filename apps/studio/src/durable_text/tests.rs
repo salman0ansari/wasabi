@@ -614,11 +614,8 @@ fn studio_reply_menu_persists_scoped_quote_then_atomically_queues_it() {
         labels.iter().any(|label| label == "Copy text"),
         "{labels:?}"
     );
-    assert!(
-        !labels
-            .iter()
-            .any(|label| label == "Edit message" || label == "Star")
-    );
+    assert!(!labels.iter().any(|label| label == "Edit message"));
+    assert!(labels.iter().any(|label| label == "Saved stars…"));
     click(
         &mut app,
         &ctx,
