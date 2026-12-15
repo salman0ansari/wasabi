@@ -38,6 +38,7 @@ pub mod inbox_state;
 pub mod local_chats;
 mod message_context;
 pub mod message_stars;
+pub mod queued_text_cancel;
 pub mod queued_text_edit;
 pub mod reading_positions;
 pub mod receipts;
@@ -50,7 +51,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 17;
+const SCHEMA: i64 = 18;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -161,6 +162,8 @@ pub enum Delivery {
     Confirmed = 4,
     Rejected = 5,
     Received = 6,
+    /// Local terminal state before the first claim; not a stored phase or remote outcome.
+    CanceledLocally = 7,
 }
 
 impl Delivery {
@@ -173,6 +176,7 @@ impl Delivery {
             4 => Ok(Self::Confirmed),
             5 => Ok(Self::Rejected),
             6 => Ok(Self::Received),
+            7 => Ok(Self::CanceledLocally),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
         }
     }
@@ -423,7 +427,12 @@ impl Store {
         let mut stmt = self.conn.prepare(project_message_sql!(
             "",
             "CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
-                      WHEN i.message_id IS NULL THEN o.phase ELSE NULL END,
+                      WHEN i.message_id IS NULL AND typeof(o.phase)='integer' AND o.phase=0
+                           AND typeof(o.attempt)='integer' AND o.attempt=0
+                           AND o.leased_ms IS NULL AND o.deadline_ms IS NULL
+                           AND typeof(o.canceled_local_ms)='integer' AND o.canceled_local_ms>=0 THEN 7
+                      WHEN i.message_id IS NULL AND typeof(o.phase)='integer'
+                           AND o.phase BETWEEN 0 AND 5 AND o.canceled_local_ms IS NULL THEN o.phase ELSE NULL END,
                  a.digest, a.kind, a.byte_size,
                  EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
             "FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
@@ -448,7 +457,8 @@ impl Store {
 
     /// Claim an eligible text row atomically. Images stay queued locally
     /// until a media driver exists; they block later work in that chat only.
-    /// Unresolved rows do not stall another conversation.
+    /// Unresolved rows do not stall another conversation. Invalid predecessor
+    /// state must not masquerade as a terminal row that releases later work.
     pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64) -> Result<Option<Claimed>> {
         validate_time(now_ms)?;
         let deadline_ms = now_ms
@@ -465,12 +475,19 @@ impl Store {
                 "o.phase, o.attempt,
                  EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
                 "FROM outbox o JOIN messages m ON m.id=o.message_id",
-                "WHERE o.phase IN (0,2) AND o.ready_ms<=?1
+                "WHERE o.phase IN (0,2) AND o.ready_ms<=?1 AND o.canceled_local_ms IS NULL
                    AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
                    AND NOT EXISTS (
                       SELECT 1 FROM messages older JOIN outbox predecessor ON predecessor.message_id=older.id
                       WHERE older.conversation_id=m.conversation_id AND older.id<m.id
-                        AND predecessor.phase IN (0,1,2,3))
+                        AND NOT (typeof(predecessor.phase)='integer'
+                            AND predecessor.phase IN (4,5)
+                            AND predecessor.canceled_local_ms IS NULL)
+                        AND NOT (typeof(predecessor.canceled_local_ms)='integer'
+                            AND predecessor.canceled_local_ms>=0
+                            AND typeof(predecessor.phase)='integer' AND predecessor.phase=0
+                            AND typeof(predecessor.attempt)='integer' AND predecessor.attempt=0
+                            AND predecessor.leased_ms IS NULL AND predecessor.deadline_ms IS NULL))
                  ORDER BY m.id LIMIT 1",
             ),
             [now_ms], |r| Ok((decode_message(r, 7)?, r.get::<_,i64>(6)?)),
@@ -479,10 +496,14 @@ impl Store {
             let attempt = attempt
                 .checked_add(1)
                 .ok_or(Error::Invalid("lease attempt"))?;
-            tx.execute(
-                "UPDATE outbox SET phase=1, attempt=?2, leased_ms=?3, deadline_ms=?4 WHERE message_id=?1",
+            let changed = tx.execute(
+                "UPDATE outbox SET phase=1, attempt=?2, leased_ms=?3, deadline_ms=?4
+                 WHERE message_id=?1 AND canceled_local_ms IS NULL",
                 params![message.id, attempt, now_ms, deadline_ms],
             )?;
+            if changed != 1 {
+                return Err(Error::Conflict);
+            }
             let token = LeaseToken {
                 profile: self.profile,
                 message: message.id,
@@ -516,7 +537,8 @@ impl Store {
         };
         let changed = self.conn.execute(
             "UPDATE outbox SET phase=?1, ready_ms=?2, leased_ms=NULL, deadline_ms=NULL
-             WHERE message_id=?3 AND phase=1 AND attempt=?4 AND leased_ms<=?5 AND deadline_ms>?5",
+             WHERE message_id=?3 AND phase=1 AND attempt=?4 AND leased_ms<=?5 AND deadline_ms>?5
+               AND canceled_local_ms IS NULL",
             params![phase as i64, ready, token.message, token.attempt, now_ms],
         )?;
         if changed != 1 {
@@ -536,7 +558,8 @@ impl Store {
             Reconciled::NonAcceptanceConfirmed => Delivery::Queued,
         };
         let changed = self.conn.execute(
-            "UPDATE outbox SET phase=?1, ready_ms=?2 WHERE message_id=?3 AND phase=3",
+            "UPDATE outbox SET phase=?1, ready_ms=?2
+             WHERE message_id=?3 AND phase=3 AND canceled_local_ms IS NULL",
             params![phase as i64, now_ms, message],
         )?;
         if changed != 1 {
@@ -548,7 +571,8 @@ impl Store {
 
 fn expire(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE outbox SET phase=3, leased_ms=NULL, deadline_ms=NULL WHERE phase=1 AND deadline_ms<=?1",
+        "UPDATE outbox SET phase=3, leased_ms=NULL, deadline_ms=NULL
+         WHERE phase=1 AND deadline_ms<=?1 AND canceled_local_ms IS NULL",
         [now_ms],
     )
 }
@@ -782,6 +806,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 16 {
         tx.execute_batch(queued_text_edit::MIGRATION)?;
         tx.pragma_update(None, "user_version", 17)?;
+        current = 17;
+    }
+    if current == 17 {
+        tx.execute_batch(queued_text_cancel::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 18)?;
     }
     tx.commit()?;
     Ok(())

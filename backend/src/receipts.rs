@@ -254,18 +254,25 @@ fn require_confirmed(conn: &Connection, scope: FixtureReceiptScope) -> Result<()
     }
     let status = conn
         .query_row(
-            "SELECT o.phase, EXISTS(SELECT 1 FROM inbound_events WHERE message_id=m.id)
+            "SELECT o.phase, EXISTS(SELECT 1 FROM inbound_events WHERE message_id=m.id),
+                    o.canceled_local_ms IS NOT NULL
              FROM messages m LEFT JOIN outbox o ON o.message_id=m.id
              WHERE m.conversation_id=?1 AND m.id=?2",
             params![scope.conversation, scope.message],
-            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()?;
     match status {
         None => Err(E::MissingMessage),
-        Some((None, true)) => Err(E::NotOutgoing),
-        Some((Some(phase), false)) if phase == Delivery::Confirmed as i64 => Ok(()),
-        Some((Some(_), false)) => Err(E::NotAccepted),
+        Some((None, true, false)) => Err(E::NotOutgoing),
+        Some((Some(phase), false, false)) if phase == Delivery::Confirmed as i64 => Ok(()),
+        Some((Some(_), false, _)) => Err(E::NotAccepted),
         Some(_) => Err(E::Storage),
     }
 }
