@@ -152,6 +152,28 @@ pub struct SendText<'a> {
     pub now_ms: i64,
 }
 
+impl SendText<'_> {
+    fn validate(&self) -> Result<()> {
+        if self.conversation <= 0 || self.reply_to.is_some_and(|id| id <= 0) {
+            return Err(Error::Invalid("conversation or quote"));
+        }
+        if self.text.trim().is_empty() || self.text.len() > 16_384 || self.text.contains('\0') {
+            return Err(Error::Invalid("message text"));
+        }
+        if self.request_key.is_empty()
+            || self.request_key.len() > 96
+            || !self
+                .request_key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-:".contains(&c))
+        {
+            return Err(Error::Invalid("request key"));
+        }
+        validate_time(self.now_ms)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeaseToken {
     profile: [u8; 16],
@@ -281,22 +303,7 @@ impl Store {
     /// Stores the local message and its pending delivery in one commit.
     /// A caller retrying the same token and payload gets the original row.
     pub fn enqueue_text(&mut self, cmd: SendText<'_>) -> Result<MessageId> {
-        if cmd.conversation <= 0 || cmd.reply_to.is_some_and(|id| id <= 0) {
-            return Err(Error::Invalid("conversation or quote"));
-        }
-        if cmd.text.trim().is_empty() || cmd.text.len() > 16_384 || cmd.text.contains('\0') {
-            return Err(Error::Invalid("message text"));
-        }
-        if cmd.request_key.is_empty()
-            || cmd.request_key.len() > 96
-            || !cmd
-                .request_key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-:".contains(&c))
-        {
-            return Err(Error::Invalid("request key"));
-        }
-        validate_time(cmd.now_ms)?;
+        cmd.validate()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -524,6 +531,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+pub mod application;
 
 #[cfg(test)]
 mod tests;
