@@ -1,0 +1,845 @@
+//! Local inbox. Rows refer to model data, but focus and activation always use stable IDs.
+use crate::model::{Chat, Model};
+use crate::shell;
+use eframe::egui::{
+    self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind,
+    WidgetInfo, WidgetType, pos2, vec2,
+};
+
+const INSET: f32 = 20.0;
+const ROW_HEIGHT: f32 = 72.0;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Unread,
+    Groups,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Target {
+    chat: u64,
+    message: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Inbox {
+    filter: Filter,
+    cursor: Option<Target>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    Heading(&'static str, usize),
+    Chat(usize),
+    Message(usize, usize),
+}
+
+impl Row {
+    fn target(self, chats: &[Chat]) -> Option<Target> {
+        match self {
+            Self::Heading(..) => None,
+            Self::Chat(c) => Some(Target {
+                chat: chats[c].id,
+                message: None,
+            }),
+            Self::Message(c, m) => Some(Target {
+                chat: chats[c].id,
+                message: Some(chats[c].messages[m].id),
+            }),
+        }
+    }
+
+    fn height(self) -> f32 {
+        if matches!(self, Self::Heading(..)) {
+            32.0
+        } else {
+            ROW_HEIGHT
+        }
+    }
+}
+
+fn visible(chats: &[Chat], filter: Filter, needle: &str) -> Vec<Row> {
+    let mut direct = Vec::new();
+    let mut groups = Vec::new();
+    let mut messages = Vec::new();
+    // Keep the model's recency order inside each pin partition. No history scan at rest.
+    for pinned in [true, false] {
+        for (c, chat) in chats.iter().enumerate() {
+            if chat.pinned != pinned
+                || (filter == Filter::Unread && chat.unread == 0)
+                || (filter == Filter::Groups && !chat.group)
+            {
+                continue;
+            }
+            if needle.is_empty() {
+                direct.push(Row::Chat(c));
+                continue;
+            }
+            if chat.name.to_lowercase().contains(needle) {
+                let section = if chat.group { &mut groups } else { &mut direct };
+                section.push(Row::Chat(c));
+            }
+            for (m, message) in chat.messages.iter().enumerate().rev() {
+                if message.text.to_lowercase().contains(needle) {
+                    messages.push(Row::Message(c, m));
+                }
+            }
+        }
+    }
+    if needle.is_empty() {
+        return direct;
+    }
+    let mut rows = Vec::new();
+    for (label, results) in [
+        ("Chats", direct),
+        ("Groups", groups),
+        ("Messages", messages),
+    ] {
+        if !results.is_empty() {
+            rows.push(Row::Heading(label, results.len()));
+            rows.extend(results);
+        }
+    }
+    rows
+}
+
+fn step(
+    rows: &[Row],
+    chats: &[Chat],
+    from: Option<Target>,
+    backwards: bool,
+    chats_only: bool,
+) -> Option<Target> {
+    let targets = rows
+        .iter()
+        .filter_map(|r| r.target(chats))
+        .filter(|t| !chats_only || t.message.is_none());
+    let mut first = None;
+    let mut previous = None;
+    let mut take_next = false;
+    for target in targets {
+        first.get_or_insert(target);
+        if take_next {
+            return Some(target);
+        }
+        if Some(target) == from {
+            if backwards {
+                if previous.is_some() {
+                    return previous;
+                }
+            } else {
+                take_next = true;
+            }
+        }
+        previous = Some(target);
+    }
+    if backwards { previous } else { first }
+}
+
+/// Match offsets in folded text do not address the source (e.g. dotted capital I).
+fn match_range(text: &str, needle: &str) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let start = text.to_lowercase().find(needle)?;
+    let mut left = None;
+    let mut folded = 0;
+    for (i, c) in text.char_indices() {
+        folded += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if folded > start {
+            left.get_or_insert(i);
+        }
+        if folded >= start + needle.len() {
+            return Some(left?..i + c.len_utf8());
+        }
+    }
+    None
+}
+
+fn excerpt(text: &str, needle: &str) -> String {
+    let skip = match_range(text, needle).map_or(0, |hit| {
+        let before = &text[..hit.start];
+        let Some((start, _)) = before.char_indices().rev().nth(11) else {
+            return 0;
+        };
+        // Start on a word boundary where possible, otherwise show a little context.
+        before[start..]
+            .find(char::is_whitespace)
+            .map_or(start, |off| {
+                before.len() - before[start + off..].trim_start().len()
+            })
+    });
+    let mut result = String::new();
+    if skip != 0 {
+        result.push('…');
+    }
+    result.extend(
+        text[skip..]
+            .chars()
+            .take(140)
+            .map(|c| if c.is_control() { ' ' } else { c }),
+    );
+    result
+}
+
+pub fn show(ui: &mut egui::Ui, model: &mut Model) {
+    let state_id = ui.make_persistent_id("inbox");
+    let mut state = ui
+        .data_mut(|d| d.get_temp::<Inbox>(state_id))
+        .unwrap_or_default();
+    let search = state_id.with("query");
+    if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+        ui.memory_mut(|m| m.request_focus(search));
+    }
+    let focused = ui.memory(|m| m.has_focus(search));
+    // egui may surrender edit focus before the widget sees Escape.
+    let escape = (focused || ui.memory(|m| m.had_focus_last_frame(search)))
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    let up = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+    let down = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+    let back = ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab));
+    let next = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab));
+    if escape {
+        model.query.clear();
+        ui.memory_mut(|m| m.surrender_focus(search));
+    }
+
+    ui.add_space(12.0);
+    let edited = search_bar(ui, search, model);
+    ui.add_space(8.0);
+    let switched = filters(ui, &mut state.filter, model);
+    ui.add_space(8.0);
+    let reset = edited || escape || switched;
+    if reset {
+        state.cursor = None;
+    }
+
+    let needle = model.query.trim().to_lowercase();
+    let rows = visible(&model.chats, state.filter, &needle);
+    let mut open = None;
+    if next || back {
+        let active = Target {
+            chat: model.active,
+            message: None,
+        };
+        open = step(&rows, &model.chats, Some(active), back, true);
+        state.cursor = open;
+    } else if up || down {
+        state.cursor = step(&rows, &model.chats, state.cursor, up, false);
+    } else if enter {
+        open = match state.cursor {
+            Some(cursor) => rows
+                .iter()
+                .any(|r| r.target(&model.chats) == Some(cursor))
+                .then_some(cursor),
+            None => step(&rows, &model.chats, None, false, false),
+        };
+    }
+
+    if rows.is_empty() {
+        let label = match state.filter {
+            _ if !needle.is_empty() => "No matching chats or messages",
+            Filter::All => "No chats yet",
+            Filter::Unread => "No unread chats",
+            Filter::Groups => "No group chats",
+        };
+        ui.painter().text(
+            ui.available_rect_before_wrap().center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            shell::palette(model.dark).muted,
+        );
+    } else {
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("inbox-list")
+            .auto_shrink([false, false]);
+        if reset {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show_viewport(ui, |ui, viewport| {
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            let mut y = 0.0;
+            for row in rows {
+                let height = row.height();
+                let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, height));
+                let target = row.target(&model.chats);
+                let current = state.cursor.is_some() && target == state.cursor;
+                if current && (up || down || next || back) {
+                    ui.scroll_to_rect(rect, None);
+                }
+                // Only visible rows incur text layout, painting and interaction costs.
+                if y + height > viewport.top() && y < viewport.bottom() {
+                    if let Row::Heading(label, count) = row {
+                        ui.painter().text(
+                            rect.left_center() + vec2(INSET, 0.0),
+                            Align2::LEFT_CENTER,
+                            format!("{label} · {count}"),
+                            FontId::proportional(13.0),
+                            shell::palette(model.dark).accent,
+                        );
+                    } else if let Some(target) = target {
+                        let id = state_id.with(target);
+                        let response = ui
+                            .interact(rect.shrink2(vec2(8.0, 1.0)), id, Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        paint_row(ui, model, row, &response, current && focused, &needle);
+                        if response.clicked() {
+                            open = Some(target);
+                        }
+                    }
+                }
+                y += height;
+            }
+            ui.set_height(y);
+        });
+    }
+    if let Some(target) = open {
+        state.cursor = Some(target);
+        shell::open_chat(ui, model, target.chat);
+        model.jump_to = target.message;
+    }
+    ui.data_mut(|d| d.insert_temp(state_id, state));
+}
+
+fn search_bar(ui: &mut egui::Ui, id: egui::Id, model: &mut Model) -> bool {
+    let p = shell::palette(model.dark);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let rect = rect.shrink2(vec2(INSET, 0.0));
+    let p0 = rect.left_center() + vec2(18.0, -1.0);
+    let stroke = Stroke::new(1.6_f32, p.muted);
+    ui.painter().rect_filled(rect, 11, p.hover);
+    ui.painter().circle_stroke(p0, 5.8, stroke);
+    ui.painter()
+        .line_segment([p0 + vec2(4.0, 4.0), p0 + vec2(8.5, 8.5)], stroke);
+    let input = Rect::from_min_max(rect.min + vec2(36.0, 0.0), rect.max - vec2(40.0, 0.0));
+    let field = ui
+        .interact(rect, id.with("focus"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::Text);
+    field.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Focus search (Ctrl+K)"));
+    let edit = ui.put(
+        input,
+        egui::TextEdit::singleline(&mut model.query)
+            .id(id)
+            .font(FontId::proportional(16.0))
+            .vertical_align(egui::Align::Center)
+            .text_color(p.ink)
+            .frame(false)
+            .hint_text(egui::RichText::new("Search chats or messages").color(p.muted))
+            .margin(egui::Margin::ZERO)
+            .desired_width(input.width()),
+    );
+    if field.clicked() {
+        edit.request_focus();
+    }
+    if edit.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 11, Stroke::new(1.3_f32, p.accent), StrokeKind::Inside);
+    }
+    let end = rect.right_center() - vec2(20.0, 0.0);
+    if model.query.is_empty() {
+        if !edit.has_focus() {
+            ui.painter().text(
+                end - vec2(5.0, 0.0),
+                Align2::CENTER_CENTER,
+                "Ctrl K",
+                FontId::proportional(11.0),
+                p.muted,
+            );
+        }
+    } else {
+        let clear = ui
+            .interact(
+                Rect::from_center_size(end, vec2(32.0, 32.0)),
+                id.with("clear"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Clear search");
+        clear.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Clear search"));
+        for delta in [vec2(4.5, 4.5), vec2(4.5, -4.5)] {
+            ui.painter()
+                .line_segment([end - delta, end + delta], stroke);
+        }
+        if clear.clicked() {
+            model.query.clear();
+            edit.request_focus();
+            return true;
+        }
+    }
+    edit.changed()
+}
+
+fn filters(ui: &mut egui::Ui, active: &mut Filter, model: &Model) -> bool {
+    let p = shell::palette(model.dark);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let mut x = rect.left() + INSET;
+    let mut changed = false;
+    let unread = model.chats.iter().filter(|chat| chat.unread != 0).count();
+    for (filter, label) in [
+        (Filter::All, "All"),
+        (Filter::Unread, "Unread"),
+        (Filter::Groups, "Groups"),
+    ] {
+        let text = if filter == Filter::Unread && unread > 0 {
+            if unread > 999 {
+                "Unread  999+".into()
+            } else {
+                format!("Unread  {unread}")
+            }
+        } else {
+            label.to_owned()
+        };
+        let selected = *active == filter;
+        let galley = ui.painter().layout_no_wrap(
+            text,
+            FontId::proportional(13.0),
+            if selected { p.on_accent } else { p.ink },
+        );
+        let pill = Rect::from_min_size(
+            pos2(x, rect.top()),
+            vec2(galley.size().x + 26.0, rect.height()),
+        );
+        let response = ui
+            .interact(
+                pill,
+                ui.make_persistent_id(("filter", label)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
+        });
+        let fill = if selected {
+            p.accent
+        } else if response.hovered() {
+            p.hover
+        } else {
+            p.surface
+        };
+        ui.painter().rect_filled(pill, 16, fill);
+        if !selected || response.has_focus() {
+            ui.painter().rect_stroke(
+                pill,
+                16,
+                Stroke::new(
+                    1.0_f32,
+                    if response.has_focus() {
+                        p.accent
+                    } else {
+                        p.stroke
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        ui.painter()
+            .galley(pill.center() - galley.size() / 2.0, galley, p.ink);
+        if !selected && response.clicked() {
+            *active = filter;
+            changed = true;
+        }
+        x = pill.right() + 7.0;
+    }
+    changed
+}
+
+fn paint_row(
+    ui: &egui::Ui,
+    model: &Model,
+    row: Row,
+    response: &egui::Response,
+    cursor: bool,
+    needle: &str,
+) {
+    let (chat, hit) = match row {
+        Row::Chat(c) => (&model.chats[c], None),
+        Row::Message(c, m) => (&model.chats[c], Some(&model.chats[c].messages[m])),
+        Row::Heading(..) => return,
+    };
+    let selected = model.active == chat.id && hit.is_none();
+    let unread = chat.unread > 0 && hit.is_none();
+    let draft = hit.is_none() && !chat.draft.trim().is_empty();
+    let message = hit.or_else(|| chat.messages.last());
+    let preview = if draft {
+        format!("Draft: {}", excerpt(&chat.draft, ""))
+    } else if let Some(msg) = message {
+        let text = excerpt(&msg.text, if hit.is_some() { needle } else { "" });
+        if msg.mine || chat.group {
+            format!("{}: {text}", msg.author)
+        } else {
+            text
+        }
+    } else {
+        "No messages yet".to_owned()
+    };
+    let time = message.map_or("", |msg| {
+        if msg.day == "Today" {
+            &msg.time
+        } else {
+            &msg.day
+        }
+    });
+    response.widget_info(|| {
+        let label = if unread {
+            format!("{}, {} unread, {}", chat.name, chat.unread, preview)
+        } else {
+            format!("{}, {}", chat.name, preview)
+        };
+        WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
+    });
+
+    let p = shell::palette(model.dark);
+    let painter = ui.painter();
+    let rect = response.rect;
+    if selected || response.hovered() {
+        painter.rect_filled(rect, 12, if selected { p.tint } else { p.hover });
+    }
+    if cursor || response.has_focus() {
+        painter.rect_stroke(rect, 12, Stroke::new(1.4_f32, p.accent), StrokeKind::Inside);
+    }
+
+    let center = rect.left_center() + vec2(35.0, 0.0);
+    shell::avatar(painter, center, 23.0, chat, model.dark);
+    let left = center.x + 35.0;
+    let right = rect.right() - 12.0;
+    let title_y = center.y - 10.5;
+    let preview_y = center.y + 11.0;
+    let stamp = painter.text(
+        pos2(right, title_y),
+        Align2::RIGHT_CENTER,
+        time,
+        FontId::proportional(12.0),
+        if unread { p.accent } else { p.muted },
+    );
+    line(
+        painter,
+        pos2(left, title_y),
+        stamp.left() - left - 8.0,
+        &chat.name,
+        15.5,
+        p.ink,
+        Some((needle, &p)),
+    );
+
+    let mut end = right;
+    if unread {
+        let count = if chat.unread > 99 {
+            "99+".into()
+        } else {
+            chat.unread.to_string()
+        };
+        let badge = painter.layout_no_wrap(count, FontId::proportional(11.5), p.on_accent);
+        let width = (badge.size().x + 10.0).max(19.0);
+        let pill = Rect::from_center_size(pos2(right - width / 2.0, preview_y), vec2(width, 19.0));
+        painter.rect_filled(pill, 10, p.accent);
+        painter.galley(pill.center() - badge.size() / 2.0, badge, p.on_accent);
+        end -= width + 8.0;
+    }
+    if hit.is_none() && chat.pinned {
+        let point = pos2(end - 7.0, preview_y);
+        let stroke = Stroke::new(1.45_f32, p.muted);
+        for (start, finish) in [
+            ((-3.0, -6.0), (3.0, -6.0)),
+            ((-2.0, -6.0), (-2.0, -2.0)),
+            ((2.0, -6.0), (2.0, -2.0)),
+            ((-2.0, -2.0), (-4.5, 1.0)),
+            ((2.0, -2.0), (4.5, 1.0)),
+            ((-4.5, 1.0), (4.5, 1.0)),
+            ((0.0, 1.0), (0.0, 6.0)),
+        ] {
+            painter.line_segment(
+                [
+                    point + vec2(start.0, start.1),
+                    point + vec2(finish.0, finish.1),
+                ],
+                stroke,
+            );
+        }
+        end -= 20.0;
+    }
+    if hit.is_none() && chat.muted {
+        let point = pos2(end - 7.0, preview_y);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                point + vec2(-6.0, -2.0),
+                point + vec2(0.0, -5.5),
+                point + vec2(0.0, 5.5),
+                point + vec2(-6.0, 2.0),
+            ],
+            p.muted,
+            Stroke::NONE,
+        ));
+        for sign in [-1.0, 1.0] {
+            painter.line_segment(
+                [
+                    point + vec2(3.0, -2.0 * sign),
+                    point + vec2(7.0, 2.0 * sign),
+                ],
+                Stroke::new(1.3_f32, p.muted),
+            );
+        }
+        end -= 20.0;
+    }
+    let color = if draft {
+        p.accent
+    } else if unread {
+        p.ink
+    } else {
+        p.muted
+    };
+    line(
+        painter,
+        pos2(left, preview_y),
+        end - left,
+        &preview,
+        13.5,
+        color,
+        hit.map(|_| (needle, &p)),
+    );
+}
+
+fn line(
+    painter: &egui::Painter,
+    start: Pos2,
+    width: f32,
+    text: &str,
+    size: f32,
+    color: Color32,
+    highlight: Option<(&str, &shell::Palette)>,
+) {
+    if width <= 0.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat::simple(FontId::proportional(size), color);
+    if let Some((needle, palette)) = highlight
+        && let Some(hit) = match_range(text, needle)
+    {
+        job.append(&text[..hit.start], 0.0, plain.clone());
+        job.append(
+            &text[hit.clone()],
+            0.0,
+            egui::TextFormat {
+                color: palette.accent,
+                background: palette.tint,
+                ..plain.clone()
+            },
+        );
+        job.append(&text[hit.end..], 0.0, plain);
+    } else {
+        job.append(text, 0.0, plain);
+    }
+    job.wrap.max_width = width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    painter.galley(start - vec2(0.0, galley.size().y / 2.0), galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, RawInput};
+
+    #[test]
+    fn sections_are_disjoint_and_filters_also_scope_messages() {
+        let mut m = Model::default();
+        m.chats.truncate(2);
+        let [direct, group] = m.chats.as_mut_slice() else {
+            panic!()
+        };
+        direct.group = false;
+        group.group = true;
+        direct.unread = 0;
+        group.unread = 3;
+        for chat in [direct, group] {
+            chat.name = "AlPha".to_owned();
+            chat.messages.truncate(2);
+            for msg in &mut chat.messages {
+                msg.text = "ALPHA".to_owned();
+            }
+        }
+        assert_eq!(
+            visible(&m.chats, Filter::All, "alpha"),
+            [
+                Row::Heading("Chats", 1),
+                Row::Chat(0),
+                Row::Heading("Groups", 1),
+                Row::Chat(1),
+                Row::Heading("Messages", 4),
+                Row::Message(0, 1),
+                Row::Message(0, 0),
+                Row::Message(1, 1),
+                Row::Message(1, 0),
+            ]
+        );
+        for filter in [Filter::Unread, Filter::Groups] {
+            assert_eq!(
+                visible(&m.chats, filter, "alpha"),
+                [
+                    Row::Heading("Groups", 1),
+                    Row::Chat(1),
+                    Row::Heading("Messages", 2),
+                    Row::Message(1, 1),
+                    Row::Message(1, 0),
+                ]
+            );
+            assert_eq!(visible(&m.chats, filter, ""), [Row::Chat(1)]);
+        }
+        assert!(visible(&m.chats, Filter::All, "missing").is_empty());
+    }
+
+    #[test]
+    fn cursor_skips_headings_and_tracks_identity_after_reordering() {
+        let mut m = Model::default();
+        let id = m.chats[1].id;
+        let mut rows = vec![
+            Row::Heading("Chats", 2),
+            Row::Chat(0),
+            Row::Chat(1),
+            Row::Heading("Messages", 1),
+            Row::Message(0, 0),
+        ];
+        let hit = step(&rows, &m.chats, None, true, false).unwrap();
+        assert!(hit.message.is_some());
+        assert_eq!(
+            step(&rows, &m.chats, Some(hit), false, false),
+            rows[1].target(&m.chats)
+        );
+        assert_eq!(step(&rows, &m.chats, None, true, true).unwrap().chat, id);
+        m.chats.swap(0, 1);
+        rows[4] = Row::Message(1, 0);
+        assert_eq!(
+            step(&rows, &m.chats, Some(hit), false, false).unwrap().chat,
+            id
+        );
+        assert_eq!(step(&[], &m.chats, Some(hit), false, false), None);
+    }
+
+    #[test]
+    fn long_multibyte_search_excerpts_are_single_line_and_include_context() {
+        let long = format!("{}İstanbul\nCAFÉ {}", "🫛".repeat(200), "z".repeat(500));
+        assert_eq!(&long[match_range(&long, "café").unwrap()], "CAFÉ");
+        assert_eq!(&long[match_range(&long, "i").unwrap()], "İ");
+        let text = excerpt(&long, "café");
+        assert!(text.starts_with('…'));
+        assert!(text.contains("CAFÉ"));
+        assert!(!text.contains('\n'));
+        assert_eq!(text.chars().count(), 141);
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn frame(ctx: &Context, model: &mut Model, events: Vec<Event>) -> egui::FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(308.0, 430.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| show(ui, model));
+        })
+    }
+
+    #[test]
+    fn narrow_inbox_opens_the_exact_matching_message_from_the_keyboard() {
+        for dark in [false, true] {
+            let ctx = Context::default();
+            let mut m = Model::default();
+            m.dark = dark;
+            let expected = m.chats[1].messages[0].id;
+            m.chats[1].messages[0].text = "A lighthouse on the island".into();
+            m.chats[1].messages[1].text = "That lighthouse".into();
+            frame(&ctx, &mut m, vec![]);
+            frame(&ctx, &mut m, vec![key(Key::K, Modifiers::COMMAND)]);
+            frame(&ctx, &mut m, vec![Event::Text("LIGHTHOUSE".into())]);
+            assert_eq!(m.query, "LIGHTHOUSE");
+            for _ in 0..2 {
+                frame(&ctx, &mut m, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+            }
+            frame(&ctx, &mut m, vec![key(Key::Enter, Modifiers::NONE)]);
+            assert_eq!(m.active, m.chats[1].id);
+            assert_eq!(m.jump_to, Some(expected));
+            assert_eq!(m.selected().unread, 0);
+        }
+    }
+
+    #[test]
+    fn pointer_filter_and_clear_do_not_open_a_chat_or_lose_drafts() {
+        let ctx = Context::default();
+        let mut m = Model::default();
+        let original = m.active;
+        m.selected_mut().draft = "Still writing".into();
+        let click = |m: &mut Model, pos| {
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    m,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        frame(&ctx, &mut m, vec![]);
+        click(&mut m, pos2(190.0, 80.0)); // Groups filter
+        click(&mut m, pos2(38.0, 32.0)); // Magnifier
+        let out = frame(&ctx, &mut m, vec![Event::Text("not present".into())]);
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "No matching chats or messages")));
+        click(&mut m, pos2(268.0, 32.0));
+        assert!(m.query.is_empty());
+        frame(&ctx, &mut m, vec![Event::Text("abc".into())]);
+        assert_eq!(m.query, "abc");
+        frame(&ctx, &mut m, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert_eq!(m.active, original);
+        assert_eq!(m.selected().draft, "Still writing");
+        assert!(m.query.is_empty());
+        click(&mut m, pos2(92.0, 140.0));
+        assert!(m.selected().group);
+        assert_ne!(m.active, original);
+    }
+
+    #[test]
+    fn large_inbox_paints_only_visible_rows_and_can_cycle_both_ways() {
+        let ctx = Context::default();
+        let mut m = Model::default();
+        let template = m.chats[1].clone();
+        for id in 100..10_100 {
+            m.chats.push(Chat {
+                id,
+                ..template.clone()
+            });
+        }
+        let output = frame(&ctx, &mut m, vec![]);
+        assert!(output.shapes.len() < 300);
+        frame(
+            &ctx,
+            &mut m,
+            vec![key(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT)],
+        );
+        assert_eq!(m.active, 10_099);
+        frame(&ctx, &mut m, vec![key(Key::Tab, Modifiers::CTRL)]);
+        assert_eq!(m.active, m.chats[0].id);
+    }
+}
