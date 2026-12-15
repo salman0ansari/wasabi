@@ -179,3 +179,14 @@ fn stopped_fixture_banner_does_not_claim_a_logged_out_client_and_closes_scratch(
     assert_eq!(app.shutdown(), Err(Error::Exit));
     assert!(!path.exists());
 }
+
+#[test]
+fn fixture_working_directory_is_private_from_creation() {
+    let scratch = private_scratch().expect("create isolated working directory");
+    assert_eq!(scratch.path().parent(), Some(std::path::Path::new("/tmp")));
+    let metadata = std::fs::symlink_metadata(scratch.path()).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+    assert!(std::fs::read_dir(scratch.path()).unwrap().next().is_none());
+    scratch.close().unwrap();
+}

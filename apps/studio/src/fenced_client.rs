@@ -4,7 +4,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, Read, Write},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     thread,
@@ -336,6 +336,16 @@ impl Supervisor {
     }
 }
 
+fn private_scratch() -> Result<tempfile::TempDir, Error> {
+    // No environment/caller-selected profile or worker CWD, and create
+    // owner-only at the filesystem boundary instead of tightening it later.
+    tempfile::Builder::new()
+        .prefix("wasabi-fenced-fixture-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .map_err(|_| Error::Scratch)
+}
+
 pub(crate) struct FencedStudio {
     studio: Studio,
     host: Option<Supervisor>,
@@ -352,11 +362,7 @@ impl FencedStudio {
             .and_then(|path| path.canonicalize())
             .map_err(|_| Error::Sibling)?;
         let image = stage(sibling(exe.parent().ok_or(Error::Sibling)?)?, expected)?;
-        // An environment or caller cannot choose a profile or worker CWD.
-        let scratch = tempfile::Builder::new()
-            .prefix("wasabi-fenced-fixture-")
-            .tempdir_in("/tmp")
-            .map_err(|_| Error::Scratch)?;
+        let scratch = private_scratch()?;
         let studio = Studio::open_durable(&scratch.path().join("sqlite-fixture"))
             .map_err(|_| Error::OpenStudio)?;
         let host = Supervisor::spawn(image, scratch.path())?;

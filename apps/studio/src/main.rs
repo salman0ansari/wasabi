@@ -1,6 +1,8 @@
 //! Native Studio. Preview modes are local and have no linked account.
 #![forbid(unsafe_code)]
 
+mod activity_time;
+mod command_palette;
 mod composer;
 mod durable_text;
 #[cfg(target_os = "linux")]

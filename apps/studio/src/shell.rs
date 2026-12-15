@@ -6,7 +6,7 @@ mod desktop;
 pub use brand::{avatar, icon};
 pub(crate) use desktop::ThemeChoice;
 
-use crate::{composer, inbox, local_store::LocalSession, model::Model, timeline};
+use crate::{command_palette, composer, inbox, local_store::LocalSession, model::Model, timeline};
 use eframe::egui::{
     self, Color32, Context, CursorIcon, FontId, Id, Key, Modifiers, Rect, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
@@ -174,32 +174,38 @@ impl Studio {
         let Some(durable) = &mut self.durable else {
             return;
         };
+        let closing = ctx.input(|i| i.viewport().close_requested());
         let pending_before = durable.submitting() || durable.image_queue_pending();
         durable.update_media(ctx);
-        let (reset, poll_again) = durable.poll(&mut self.model);
-        if let Some(chat) = reset {
+        let (reset, poll_again) = durable.poll(&mut self.model, closing && !self.discard_on_close);
+        for chat in reset {
             composer::reset_editor(ctx, chat);
-            // Acknowledge without stealing focus from a newly opened search.
-            ctx.memory_mut(|memory| {
-                if memory.focused().is_none() {
-                    memory.request_focus(Id::new(("draft", chat)));
-                }
-            });
+            // Clear undo/caret for every acknowledged editor. Only the active
+            // one may receive focus, and never steal it from a search.
+            if chat == self.model.active {
+                ctx.memory_mut(|memory| {
+                    if memory.focused().is_none() {
+                        memory.request_focus(Id::new(("draft", chat)));
+                    }
+                });
+            }
         }
         if poll_again {
             ctx.request_repaint_after(std::time::Duration::from_millis(24));
         }
         let pending = durable.submitting() || durable.image_queue_pending();
-        let has_drafts =
-            self.model.chats.iter().any(|chat| !chat.draft.is_empty()) || durable.has_media_draft();
-        let closing = ctx.input(|i| i.viewport().close_requested());
+        let unsaved_chat = durable.unsaved_chat(&self.model);
+        let has_media_draft = durable.has_media_draft();
         let waiting_to_close = closing && (pending_before || pending);
-        if !self.discard_on_close && closing && (waiting_to_close || has_drafts) {
+        if !self.discard_on_close
+            && closing
+            && (waiting_to_close || unsaved_chat.is_some() || has_media_draft)
+        {
             self.close_blocked = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        if !pending && !has_drafts {
-            self.close_blocked = false;
+            if has_media_draft {
+                durable.show_blocked_media_close(ctx);
+            }
         }
         let chat = self.model.active;
         egui::TopBottomPanel::bottom("studio-text-preview-notice")
@@ -213,7 +219,7 @@ impl Studio {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.;
                     ui.label(
-                        egui::RichText::new("SQLite preview · Delivery off · Drafts are temporary")
+                        egui::RichText::new("SQLite preview · Delivery off")
                             .size(12.5)
                             .color(p.muted),
                     );
@@ -231,14 +237,38 @@ impl Studio {
                         durable.open_group_dialog(ctx);
                     }
                 });
-                if waiting_to_close && pending {
+                durable.draft_controls(ui, &mut self.model);
+                if self.close_blocked && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
-                }
-                if self.close_blocked && !pending && has_drafts {
-                    ui.label("Unsent drafts in this preview are temporary.");
-                    if ui.button("Close without temporary drafts").clicked() {
-                        self.discard_on_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if self.close_blocked {
+                    if has_media_draft {
+                        ui.label("The PNG caption must be queued or discarded before closing.");
+                    } else if let Some(id) = unsaved_chat {
+                        ui.label("There are unsaved edits or an unverified queue request.");
+                        if id != chat {
+                            let name = self
+                                .model
+                                .chats
+                                .iter()
+                                .find(|chat| chat.id == id)
+                                .map(|chat| chat.name.clone())
+                                .unwrap_or_default();
+                            if ui.button(format!("Review {name}")).clicked() {
+                                open_chat(ui, &mut self.model, id);
+                            }
+                        }
+                        let label = if durable.uncertain_key(id).is_some() {
+                            "Close without verifying local queue"
+                        } else {
+                            "Close without unsaved edits"
+                        };
+                        if ui.button(label).clicked() {
+                            self.discard_on_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else {
+                        ui.label("Local changes are saved. You can close now.");
+                        self.close_blocked = false;
                     }
                 }
                 if let Some(notice) = durable.notice(chat) {
@@ -339,7 +369,9 @@ impl Studio {
                     .as_ref()
                     .is_some_and(|session| session.group_dialog_open());
                 let edit_dialog = timeline::dialog_open(ctx);
+                let palette_was_open = command_palette::is_open(ctx);
                 if (split || self.conversation)
+                    && !palette_was_open
                     && !edit_dialog
                     && !group_dialog
                     && let Some(durable) = &mut self.durable
@@ -350,7 +382,37 @@ impl Studio {
                     .durable
                     .as_ref()
                     .is_some_and(|session| session.image_dialog_open());
-                let dialog_open = edit_dialog || media_dialog || group_dialog;
+                // Existing dialogs own keyboard and Escape when acquiring or
+                // maintaining a pending edit, PNG, or group interaction.
+                let foreign_dialog = edit_dialog || media_dialog || group_dialog;
+                let command = command_palette::show(
+                    ctx,
+                    &self.model,
+                    p,
+                    self.durable.is_some() && !foreign_dialog,
+                );
+                let palette_owns_input =
+                    palette_was_open || command.is_some() || command_palette::is_open(ctx);
+                let dialog_open = foreign_dialog || palette_owns_input;
+                match command {
+                    Some(command_palette::Action::OpenChat(chat)) => {
+                        if let Some(durable) = &mut self.durable {
+                            durable.cancel_pending_open();
+                        }
+                        open_chat(ui, &mut self.model, chat);
+                        command_palette::focus_after_layout(ctx, Id::new(("draft", chat)));
+                        self.conversation = true;
+                    }
+                    Some(command_palette::Action::FocusGlobalSearch) => {
+                        self.back(ui);
+                        inbox::focus_search(ctx);
+                    }
+                    Some(command_palette::Action::FocusActiveSearch) => {
+                        self.conversation = true;
+                        timeline::focus_search(ctx, self.model.active);
+                    }
+                    None => {}
+                }
                 if dialog_open {
                     // Global inbox shortcuts must not move focus or switch
                     // chats out from under an uncommitted message edit.
@@ -528,14 +590,12 @@ impl Studio {
                     );
                     let mut composer = child(ui, "composer", input);
                     if let Some(durable) = &mut self.durable {
-                        let locked =
-                            media_dialog || group_dialog || durable.locked(self.model.active);
-                        if composer::durable(
-                            &mut composer,
-                            &mut self.model,
-                            locked,
-                            durable.disabled(),
-                        ) {
+                        let locked = media_dialog
+                            || group_dialog
+                            || palette_owns_input
+                            || durable.locked(self.model.active);
+                        let offline = !durable.can_queue(self.model.active);
+                        if composer::durable(&mut composer, &mut self.model, locked, offline) {
                             durable.submit(&self.model);
                             ctx.request_repaint();
                         }
@@ -573,7 +633,11 @@ impl Studio {
             });
         if let Some(durable) = &mut self.durable {
             durable.media_dialog(ctx, p);
+            if ctx.input(|input| !input.events.is_empty()) {
+                ctx.request_repaint();
+            }
         }
+        command_palette::finish_focus(ctx);
         self.save_local(ctx);
     }
 }

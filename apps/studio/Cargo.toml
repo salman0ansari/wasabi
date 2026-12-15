@@ -12,6 +12,8 @@ description = "Independent, local-only Wasabi desktop design preview"
 [dependencies]
 wasabi-backend = { path = "../../backend" }
 getrandom = "0.4"
+# Use the host's zoneinfo for DST. Do not bundle a second tz database.
+jiff = { version = "=0.2.43", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
 
 serde = { version = "1", features = ["derive"] }

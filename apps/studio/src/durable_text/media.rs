@@ -510,6 +510,14 @@ impl DurableText {
         matches!(&self.media.panel, Some(Panel::Ready(ready)) if !ready.caption.trim().is_empty())
     }
 
+    pub(crate) fn show_blocked_media_close(&mut self, ctx: &Context) {
+        if let Some(Panel::Ready(ready)) = &mut self.media.panel {
+            ready.note =
+                Some("The PNG caption is not saved. Queue or cancel it, then close again.");
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn image_queue_pending(&self) -> bool {
         matches!(&self.media.panel, Some(Panel::Saving(..)))
     }
@@ -533,7 +541,7 @@ impl DurableText {
                 ctx.request_repaint();
             }
             Outcome::Uncertain { chat, key } => {
-                self.uncertain.insert(chat, key);
+                self.media_uncertain.insert(chat, key);
                 self.broken = true;
                 ctx.request_repaint();
             }
@@ -551,7 +559,7 @@ impl DurableText {
             }
         }
         self.media
-            .render(ctx, &self.app, p, self.request_scope, self.broken);
+            .render(ctx, &self.app, p, self.media_request_scope, self.broken);
     }
 }
 

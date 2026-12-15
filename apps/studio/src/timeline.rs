@@ -81,6 +81,17 @@ pub fn dialog_open(ctx: &egui::Context) -> bool {
     message_dialog::is_open(ctx)
 }
 
+pub(crate) fn focus_search(ctx: &egui::Context, chat: u64) {
+    let id = find_id(chat);
+    ctx.data_mut(|data| {
+        if data.get_temp::<Find>(id).is_none() {
+            data.insert_temp(id, Find::default());
+        }
+    });
+    crate::command_palette::focus_after_layout(ctx, id.with("query"));
+    ctx.request_repaint();
+}
+
 pub fn header(
     ui: &mut Ui,
     model: &mut Model,
@@ -431,7 +442,7 @@ impl<'a> Row<'a> {
         p: &Palette,
         bubble: Rect,
         highlighted: bool,
-        durable: bool,
+        menu: ActionMenu,
     ) -> Option<Action> {
         let m = self.message;
         let paint = ui.painter();
@@ -447,6 +458,9 @@ impl<'a> Row<'a> {
             caption(ui, pos, width, &m.author, 13., p.accent);
             pos.y += NAME;
         }
+        // Register the general message target first, so quote and preview
+        // controls receive clicks within their own smaller, topmost hit areas.
+        let mut action = actions(ui, p, bubble, m, menu);
         let quoted = self.quote.map(|q| {
             let rect = Rect::from_min_size(pos, vec2(width, QUOTE - 6.));
             paint.rect_filled(rect, 7, p.accent.gamma_multiply(0.08));
@@ -508,13 +522,9 @@ impl<'a> Row<'a> {
             p.muted,
         );
 
-        let mut action = if view_png {
-            Some(Action::ImagePreview(m.id))
-        } else if durable {
-            None
-        } else {
-            actions(ui, p, bubble, m)
-        };
+        if view_png {
+            action = Some(Action::ImagePreview(m.id));
+        }
         if let Some((rect, id)) = quoted {
             let response = ui
                 .interact(rect, ui.make_persistent_id(("quote", m.id)), Sense::click())
@@ -557,6 +567,12 @@ impl<'a> Row<'a> {
 }
 
 #[derive(Clone, Copy)]
+enum ActionMenu {
+    Sample,
+    Durable { reply: bool },
+}
+
+#[derive(Clone, Copy)]
 enum Action {
     Jump(u64),
     Reply(u64),
@@ -576,7 +592,7 @@ fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
     }
 }
 
-fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
+fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) -> Option<Action> {
     let x = if m.mine {
         bubble.left() - 17.
     } else {
@@ -594,6 +610,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
     });
     if response.clicked() || response.secondary_clicked() {
         ui.memory_mut(|memory| memory.toggle_popup(popup));
+        ui.ctx().request_repaint();
     }
     if response.hovered() || response.has_focus() || ui.memory(|memory| memory.is_popup_open(popup))
     {
@@ -617,6 +634,15 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
         |ui| {
             ui.set_width(195.);
             let mut action = None;
+            if let ActionMenu::Durable { reply } = menu {
+                if reply && menu_row(ui, "Reply", p) {
+                    action = Some(Action::Reply(m.id));
+                }
+                if menu_row(ui, "Copy text", p) {
+                    ui.ctx().copy_text(m.text.clone());
+                }
+                return action;
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.;
                 for (emoji, label) in [
@@ -749,6 +775,9 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     } else {
         scroll.id_salt(("conversation", chat.id))
     };
+    let action_menu = durable.map_or(ActionMenu::Sample, |session| ActionMenu::Durable {
+        reply: !session.locked(model.active) && session.can_queue(model.active),
+    });
     let output = scroll
         .auto_shrink([false, false])
         .stick_to_bottom(target.is_none() && historical.is_none())
@@ -804,7 +833,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                 }
                 if ui.is_rect_visible(bubble.expand(18.)) {
                     action = row
-                        .draw(ui, &p, bubble, highlighted == Some(m.id), durable.is_some())
+                        .draw(ui, &p, bubble, highlighted == Some(m.id), action_menu)
                         .or(action);
                 }
                 if m.reaction.is_some() {
@@ -847,7 +876,13 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     }
     match action {
         Some(Action::Reply(id)) => {
-            model.reply(id);
+            if durable.is_some() {
+                // The active, scoped history page may contain a quote older
+                // than the latest window. SQLite validates its conversation.
+                model.selected_mut().reply_to = Some(id);
+            } else {
+                model.reply(id);
+            }
             crate::composer::focus(ui, model.active);
         }
         Some(Action::Jump(id)) => model.jump_to = Some(id),
