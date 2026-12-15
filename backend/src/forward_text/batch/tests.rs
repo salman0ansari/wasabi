@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     Delivery, SearchText, SendText,
     application::LocalApplication,
-    drafts::EnqueueDraft,
+    drafts::{DraftError, EnqueueDraft},
     forward_text::ForwardText,
     group_info::{GroupDescription, GroupInfoPatch, GroupTitle},
     groups::FixtureActorId,
@@ -509,7 +509,7 @@ fn reserved_finite_namespace_rejects_all_public_paths_before_and_after_batch() {
                     request_key: key,
                     now_ms: 6
                 }),
-                Err(Error::Invalid("request key"))
+                Err(DraftError::Store(Error::Invalid("request key")))
             ));
             let reserved = ForwardText {
                 request_key: key,
