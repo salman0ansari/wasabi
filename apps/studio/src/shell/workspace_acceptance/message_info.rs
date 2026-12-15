@@ -108,8 +108,7 @@ fn open_row_menu(window: &mut Window, body: &str, row: i64) {
             chat.messages
                 .iter()
                 .any(|message| message.id == row_id && message.text == body)
-        })
-            && frame.text(body, Area::MessageBody).is_some()
+        }) && frame.text(body, Area::MessageBody).is_some()
     });
     // The ordinary native menu binds an exact eligibility stamp on opening.
     // Complete the already-queued opening read on the same worker, then give
@@ -272,11 +271,23 @@ fn message_info_ready_reply_cannot_survive_escape_or_a_new_workspace_reusing_ids
     let old_row = cancel(&mut old_db, old_chat, quote);
     const SAME_PROFILE: &str = "Another local chat in the old profile";
     let sibling = chat(&mut old_db, 83, SAME_PROFILE);
-    inbound(&mut old_db, sibling, "old-other-chat", 2, "Sibling chat timeline row");
+    inbound(
+        &mut old_db,
+        sibling,
+        "old-other-chat",
+        2,
+        "Sibling chat timeline row",
+    );
 
     let mut new_db = open_empty(&new_path);
     let new_chat = chat(&mut new_db, 82, LABEL);
-    inbound(&mut new_db, new_chat, "new-prior", 1, "An independent first row");
+    inbound(
+        &mut new_db,
+        new_chat,
+        "new-prior",
+        1,
+        "An independent first row",
+    );
     let new_row = inbound(&mut new_db, new_chat, "new-latest", 2, OTHER);
     assert_eq!((old_chat, old_row), (new_chat, new_row));
 

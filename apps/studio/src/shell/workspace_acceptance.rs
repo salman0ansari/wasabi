@@ -40,9 +40,7 @@ impl Area {
             Self::Sidebar => center.x < SIDEBAR_END,
             Self::Workspace => center.x >= SIDEBAR_END,
             Self::Editor => center.x >= SIDEBAR_END && center.y > 120.,
-            Self::MessageBody => {
-                center.x >= SIDEBAR_END && (68.0..740.0).contains(&center.y)
-            }
+            Self::MessageBody => center.x >= SIDEBAR_END && (68.0..740.0).contains(&center.y),
             Self::GroupDialog => {
                 (center.x - WIDTH * 0.5).abs() < 245. && (155.0..720.0).contains(&center.y)
             }
