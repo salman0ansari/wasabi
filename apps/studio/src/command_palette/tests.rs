@@ -240,7 +240,7 @@ fn arrows_pick_the_real_chat_and_search_commands_focus_existing_controls() {
         vec![Event::Text("active find".to_owned())],
     );
     frame(&mut app, &ctx, SIZE, vec![key(Key::Enter, Modifiers::NONE)]);
-    let find = Id::new(("find-in-chat", second)).with("query");
+    let find = Id::new(("find-in-chat", crate::shell::view_session_id(&ctx), second)).with("query");
     assert!(
         ctx.memory(|m| m.has_focus(find)),
         "focus: {:?}; find: {:?}",
