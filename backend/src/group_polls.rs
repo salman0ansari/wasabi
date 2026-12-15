@@ -14,6 +14,7 @@ const MAX_OPTIONS: usize = 8;
 const MAX_QUESTION_BYTES: usize = 240;
 const MAX_LABEL_BYTES: usize = 96;
 const MAX_OPEN_MS: i64 = 31 * 86_400_000;
+pub const MAX_FIXTURE_POLL_PAGE: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixturePollScope {
@@ -147,6 +148,52 @@ impl fmt::Debug for FixturePollView {
     }
 }
 
+/// Position in one local fixture group's descending poll list. It carries
+/// scope, not permissions; every page independently checks current membership.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FixturePollCursor {
+    profile: [u8; 16],
+    conversation: ConversationId,
+    viewer: FixtureActorId,
+    last_poll: i64,
+}
+
+impl fmt::Debug for FixturePollCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixturePollCursor")
+            .field("conversation", &self.conversation)
+            .field("last_poll", &self.last_poll)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct FixturePollSummary {
+    pub scope: FixturePollScope,
+    pub question: String,
+    pub mode: FixturePollMode,
+    pub cutoff_ms: i64,
+    pub state: FixturePollState,
+}
+
+impl fmt::Debug for FixturePollSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixturePollSummary")
+            .field("scope", &self.scope)
+            .field("mode", &self.mode)
+            .field("cutoff_ms", &self.cutoff_ms)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FixturePollPage {
+    pub rows: Vec<FixturePollSummary>,
+    pub next: Option<FixturePollCursor>,
+    pub viewer_role: FixtureRole,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixturePollError {
     NotAccessible,
@@ -155,6 +202,7 @@ pub enum FixturePollError {
     InvalidOptions,
     InvalidTime,
     InvalidSelection,
+    InvalidPage,
     StaleBallot,
     Closed,
     Expired,
@@ -171,6 +219,7 @@ impl fmt::Display for FixturePollError {
             Self::InvalidOptions => "Invalid fixture poll options",
             Self::InvalidTime => "Invalid or earlier fixture poll time",
             Self::InvalidSelection => "Invalid fixture ballot selection",
+            Self::InvalidPage => "Invalid fixture poll page size or cursor scope",
             Self::StaleBallot => "The fixture ballot or roster version is no longer current",
             Self::Closed => "The local fixture poll has been closed",
             Self::Expired => "The local fixture poll has reached its cutoff",
@@ -198,17 +247,26 @@ struct Gate {
 
 impl Gate {
     fn state(&self, now_ms: i64) -> Result<FixturePollState> {
-        if now_ms < self.observed_ms {
-            return Err(E::InvalidTime);
-        }
-        Ok(if self.closed {
-            FixturePollState::ClosedByAdmin
-        } else if now_ms >= self.cutoff_ms {
-            FixturePollState::Expired
-        } else {
-            FixturePollState::Open
-        })
+        state_at(now_ms, self.observed_ms, self.cutoff_ms, self.closed)
     }
+}
+
+fn state_at(
+    now_ms: i64,
+    observed_ms: i64,
+    cutoff_ms: i64,
+    closed: bool,
+) -> Result<FixturePollState> {
+    if now_ms < observed_ms {
+        return Err(E::InvalidTime);
+    }
+    Ok(if closed {
+        FixturePollState::ClosedByAdmin
+    } else if now_ms >= cutoff_ms {
+        FixturePollState::Expired
+    } else {
+        FixturePollState::Open
+    })
 }
 
 impl Store {
@@ -241,21 +299,21 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let role = tx
-            .query_row(
-                "SELECT role FROM fixture_group_members WHERE conversation_id=?1 AND actor=?2",
-                params![cmd.conversation, actor.get()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(E::NotAccessible)?;
-        must_manage(role)?;
+        must_manage(member_role(&tx, cmd.conversation, actor)?)?;
+        // Reuse the same IMMEDIATE transaction as validation, authorization
+        // and option insertion. At exhaustion never fall back to SQLite's
+        // random rowid choice (which would break ordered discovery).
+        let highest: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM fixture_group_polls",
+            [],
+            |r| r.get(0),
+        )?;
+        let poll = highest.checked_add(1).ok_or(E::Storage)?;
         ensure_one(tx.execute(
-            "INSERT INTO fixture_group_polls(conversation_id,question,mode,created_ms,cutoff_ms,observed_ms)
-             VALUES (?1,?2,?3,?4,?5,?4)",
-            params![cmd.conversation, question, cmd.mode as i64, cmd.now_ms, cmd.cutoff_ms],
+            "INSERT INTO fixture_group_polls(id,conversation_id,question,mode,created_ms,cutoff_ms,observed_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?5)",
+            params![poll, cmd.conversation, question, cmd.mode as i64, cmd.now_ms, cmd.cutoff_ms],
         )?)?;
-        let poll = tx.last_insert_rowid();
         {
             let mut insert = tx.prepare(
                 "INSERT INTO fixture_poll_options(poll_id,ordinal,label) VALUES (?1,?2,?3)",
@@ -268,6 +326,90 @@ impl Store {
         Ok(FixturePollScope {
             conversation: cmd.conversation,
             poll,
+        })
+    }
+
+    /// Discover polls without opening their ballots or options. Identity and
+    /// state are read in the same snapshot as the current fixture membership.
+    /// Paging excludes newer inserts until an explicit first-page refresh.
+    pub fn fixture_poll_page(
+        &self,
+        conversation: ConversationId,
+        viewer: FixtureActorId,
+        now_ms: i64,
+        after: Option<FixturePollCursor>,
+        limit: usize,
+    ) -> Result<FixturePollPage> {
+        if !(1..=MAX_FIXTURE_POLL_PAGE).contains(&limit) {
+            return Err(E::InvalidPage);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let viewer_role = match member_role(&tx, conversation, viewer)? {
+            0 => FixtureRole::Member,
+            1 => FixtureRole::Admin,
+            2 => FixtureRole::Owner,
+            _ => return Err(E::Storage),
+        };
+        let upper = match after {
+            Some(c)
+                if c.profile == self.profile
+                    && c.conversation == conversation
+                    && c.viewer == viewer
+                    && c.last_poll > 0 =>
+            {
+                c.last_poll - 1
+            }
+            Some(_) => return Err(E::InvalidPage),
+            None => i64::MAX,
+        };
+        if now_ms < 0 {
+            return Err(E::InvalidTime);
+        }
+        let mut rows: Vec<FixturePollSummary> = Vec::with_capacity(limit);
+        let mut has_more = false;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id,question,mode,cutoff_ms,observed_ms,closed_ms IS NOT NULL
+                 FROM fixture_group_polls WHERE conversation_id=?1 AND id<=?2
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let mut query = stmt.query(params![conversation, upper, limit as i64 + 1])?;
+            while let Some(row) = query.next()? {
+                if rows.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                let poll: i64 = row.get(0)?;
+                let question: String = row.get(1)?;
+                if poll <= 0 || clean(&question, MAX_QUESTION_BYTES) != Some(question.as_str()) {
+                    return Err(E::Storage);
+                }
+                let cutoff_ms = row.get(3)?;
+                rows.push(FixturePollSummary {
+                    scope: FixturePollScope { conversation, poll },
+                    question,
+                    mode: decode_mode(row.get(2)?)?,
+                    cutoff_ms,
+                    state: state_at(now_ms, row.get(4)?, cutoff_ms, row.get(5)?)?,
+                });
+            }
+        }
+        let next = if has_more {
+            let last_poll = rows.last().ok_or(E::Storage)?.scope.poll;
+            Some(FixturePollCursor {
+                profile: self.profile,
+                conversation,
+                viewer,
+                last_poll,
+            })
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(FixturePollPage {
+            rows,
+            next,
+            viewer_role,
         })
     }
 
@@ -481,6 +623,27 @@ fn clean(text: &str, limit: usize) -> Option<&str> {
     let text = text.trim();
     (!text.is_empty()).then_some(text)
 }
+fn member_role(
+    conn: &Connection,
+    conversation: ConversationId,
+    actor: FixtureActorId,
+) -> Result<i64> {
+    conn.query_row(
+        "SELECT role FROM fixture_group_members WHERE conversation_id=?1 AND actor=?2",
+        params![conversation, actor.get()],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(E::NotAccessible)
+}
+
+fn decode_mode(mode: i64) -> Result<FixturePollMode> {
+    match mode {
+        0 => Ok(FixturePollMode::Single),
+        1 => Ok(FixturePollMode::Multiple),
+        _ => Err(E::Storage),
+    }
+}
 fn must_manage(role: i64) -> Result<()> {
     if role == FixtureRole::Admin as i64 || role == FixtureRole::Owner as i64 {
         Ok(())
@@ -510,15 +673,10 @@ fn gate(conn: &Connection, scope: FixturePollScope, actor: FixtureActorId) -> Re
         )
         .optional()?
         .ok_or(E::NotAccessible)?;
-    let mode = match mode {
-        0 => FixturePollMode::Single,
-        1 => FixturePollMode::Multiple,
-        _ => return Err(E::Storage),
-    };
     Ok(Gate {
         role,
         roster,
-        mode,
+        mode: decode_mode(mode)?,
         observed_ms,
         cutoff_ms,
         closed,
