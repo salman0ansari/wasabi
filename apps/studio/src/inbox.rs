@@ -1,4 +1,5 @@
 //! Local inbox. Rows refer to model data, but focus and activation always use stable IDs.
+use crate::activity_time::{self, FrameClock};
 use crate::durable_text::{DurableText, Hit};
 use crate::model::{Chat, Model};
 use crate::shell;
@@ -288,6 +289,15 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
                 .request_repaint_after(std::time::Duration::from_millis(24));
         }
     }
+    let paint_durable = durable.as_deref().map(|store| {
+        // A quiet wake also keeps date labels correct if the app sits open
+        // through local midnight, without polling on every idle frame.
+        ui.ctx().request_repaint_after(activity_time::REFRESH);
+        DurablePaint {
+            store,
+            clock: store.activity_clock(),
+        }
+    });
     let hits = durable.as_ref().map(|store| store.search_rows());
     let rows = if hits.is_some() {
         project_rows(&model.chats, state.filter, &needle, hits)
@@ -375,7 +385,7 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
                             &response,
                             current && focused,
                             &needle,
-                            durable.as_deref(),
+                            paint_durable.as_ref(),
                         );
                         if response.clicked() {
                             open = Some(target);
@@ -576,6 +586,11 @@ fn filters(ui: &mut egui::Ui, active: &mut Filter, model: &Model) -> bool {
     changed
 }
 
+struct DurablePaint<'a> {
+    store: &'a DurableText,
+    clock: FrameClock<'a>,
+}
+
 fn paint_row(
     ui: &egui::Ui,
     model: &Model,
@@ -583,7 +598,7 @@ fn paint_row(
     response: &egui::Response,
     cursor: bool,
     needle: &str,
-    durable: Option<&DurableText>,
+    durable: Option<&DurablePaint<'_>>,
 ) {
     let (chat, hit) = match row {
         Row::Chat(c) => (&model.chats[c], None),
@@ -592,7 +607,7 @@ fn paint_row(
             let Some(chat) = model.chats.iter().find(|chat| chat.id == target.chat) else {
                 return;
             };
-            let Some(hit) = durable.and_then(|store| store.search_rows().get(index)) else {
+            let Some(hit) = durable.and_then(|paint| paint.store.search_rows().get(index)) else {
                 return;
             };
             (chat, Some(&hit.message))
@@ -612,24 +627,38 @@ fn paint_row(
         } else {
             text
         }
-    } else if durable.is_some_and(|store| store.group_has_saved_history(chat.id)) {
+    } else if durable.is_some_and(|paint| paint.store.group_has_saved_history(chat.id)) {
         "Saved group history".to_owned()
     } else {
         "No messages yet".to_owned()
     };
-    let time = message.map_or("", |msg| {
-        if msg.day == "Today" {
-            &msg.time
-        } else {
-            &msg.day
-        }
-    });
+    let activity = durable.and_then(|paint| message?.created_ms.map(|ms| paint.clock.format(ms)));
+    let exact_time = activity.as_ref().and_then(|time| time.exact_utc.as_deref());
+    let time = activity.as_ref().map_or_else(
+        || {
+            message.map_or("", |msg| {
+                if msg.day == "Today" {
+                    &*msg.time
+                } else {
+                    &*msg.day
+                }
+            })
+        },
+        |time| time.label.as_str(),
+    );
+    if let Some(iso) = exact_time {
+        response.clone().on_hover_text(iso);
+    }
     response.widget_info(|| {
-        let label = if unread {
+        let mut label = if unread {
             format!("{}, {} unread, {}", chat.name, chat.unread, preview)
         } else {
             format!("{}, {}", chat.name, preview)
         };
+        if let Some(iso) = exact_time {
+            use std::fmt::Write as _;
+            let _ = write!(label, ", message time {iso}");
+        }
         WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
     });
 
@@ -981,5 +1010,128 @@ mod tests {
         assert_eq!(m.active, 10_099);
         frame(&ctx, &mut m, vec![key(Key::Tab, Modifiers::CTRL)]);
         assert_eq!(m.active, m.chats[0].id);
+    }
+
+    #[test]
+    fn sqlite_sidebar_displays_local_activity_and_exposes_exact_utc_on_hover_and_click() {
+        use jiff::{Timestamp, tz::TimeZone};
+        use wasabi_backend::{SendText, Store};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("sidebar-time");
+        drop(shell::Studio::open_durable(&profile).unwrap());
+        let zone = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+        let now = Timestamp::now().to_zoned(zone);
+        let yesterday = now.yesterday().unwrap();
+        let old = "2020-12-31T23:59:59.432Z".parse::<Timestamp>().unwrap();
+        let fixture = [(3, old), (2, yesterday.timestamp()), (1, now.timestamp())];
+        let mut store = Store::open(&profile).unwrap();
+        for (conversation, timestamp) in fixture {
+            store
+                .enqueue_text(SendText {
+                    conversation,
+                    request_key: &format!("stamp-{conversation}"),
+                    text: "Local timestamp fixture",
+                    reply_to: None,
+                    now_ms: timestamp.as_millisecond(),
+                })
+                .unwrap();
+        }
+        drop(store);
+        let mut app = shell::Studio::open_durable(&profile).unwrap();
+        assert_eq!(app.model.chats[0].id, 1);
+
+        let ctx = Context::default();
+        let expected_today = format!("{:02}:{:02}", now.hour(), now.minute());
+        let old_local = old
+            .to_zoned(TimeZone::try_system().unwrap_or(TimeZone::UTC))
+            .date()
+            .to_string();
+        let exact = old.to_string();
+        let draw = |app: &mut shell::Studio, time, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            )
+        };
+        fn locate(
+            output: &egui::FullOutput,
+            needle: &str,
+            in_sidebar: bool,
+            prefix: bool,
+        ) -> Option<Pos2> {
+            fn find(
+                shape: &egui::Shape,
+                needle: &str,
+                in_sidebar: bool,
+                prefix: bool,
+            ) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(text)
+                        if (!in_sidebar || (250. ..392.).contains(&text.pos.x))
+                            && if prefix {
+                                text.galley.text().starts_with(needle)
+                            } else {
+                                text.galley.text() == needle
+                            } =>
+                    {
+                        Some(text.pos + text.galley.size() / 2.)
+                    }
+                    egui::Shape::Vec(inner) => inner
+                        .iter()
+                        .find_map(|s| find(s, needle, in_sidebar, prefix)),
+                    _ => None,
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| find(&shape.shape, needle, in_sidebar, prefix))
+        }
+
+        draw(&mut app, 0., vec![]);
+        let display = draw(&mut app, 0.1, vec![]);
+        let today_at = locate(&display, &expected_today, true, true).unwrap();
+        let yesterday_at = locate(&display, "Yesterday", true, false).unwrap();
+        let old_at = locate(&display, &old_local, true, false).unwrap();
+        assert!(today_at.y < yesterday_at.y && yesterday_at.y < old_at.y);
+        assert!(locate(&display, &exact, false, false).is_none());
+
+        draw(&mut app, 0.2, vec![Event::PointerMoved(old_at)]);
+        draw(&mut app, 0.8, vec![]);
+        let hover = draw(&mut app, 1., vec![]);
+        assert!(locate(&hover, &exact, false, false).is_some());
+
+        let mut output = None;
+        for (time, pressed) in [(1.1, true), (1.2, false)] {
+            let frame = draw(
+                &mut app,
+                time,
+                vec![Event::PointerButton {
+                    pos: old_at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            output = Some(frame);
+        }
+        assert!(output.unwrap().platform_output.events.iter().any(|event| {
+            matches!(event, egui::output::OutputEvent::Clicked(widget) if widget.label.as_ref().is_some_and(|label| label.contains(&exact)))
+        }));
+
+        // The accurate timestamp is a derived SQLite field and can never
+        // enter the unrelated JSON preview's snapshot.
+        let message = app.model.selected().messages.first().unwrap();
+        assert_eq!(message.created_ms, Some(old.as_millisecond()));
+        let json = serde_json::to_value(message).unwrap();
+        assert!(json.get("created_ms").is_none());
+        let restored: crate::model::Message = serde_json::from_value(json).unwrap();
+        assert!(restored.created_ms.is_none());
     }
 }

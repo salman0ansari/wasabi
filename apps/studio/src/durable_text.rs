@@ -18,7 +18,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wasabi_backend::application::{Error, LocalApplication, Ticket};
 use wasabi_backend::{Delivery, Message as Row};
 
-use crate::model::{Chat, Message, Model};
+use crate::{
+    activity_time,
+    model::{Chat, Message, Model},
+};
 
 const MARKER: &str = ".wasabi-durable-text-preview";
 const MAGIC: &[u8] = b"wasabi-studio-durable-text/v1\n";
@@ -154,6 +157,7 @@ pub(crate) struct DurableText {
     _profile_lock: File,
     controls: chat_controls::ChatControls,
     groups: groups::Groups,
+    activity_zone: activity_time::SystemZone,
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
     image_rows: HashSet<u64>,
@@ -191,6 +195,7 @@ impl DurableText {
             _profile_lock: profile_lock,
             controls: chat_controls::ChatControls::default(),
             groups: groups::Groups::default(),
+            activity_zone: activity_time::SystemZone::discover(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
             image_rows: HashSet::new(),
@@ -388,6 +393,7 @@ impl DurableText {
     /// Only enqueues bounded worker commands and polls in a UI frame. A
     /// successful consume is projected by refreshing authoritative history.
     pub(crate) fn poll(&mut self, model: &mut Model, flush_drafts: bool) -> (Vec<u64>, bool) {
+        self.activity_zone.refresh(Instant::now());
         let progress =
             self.drafts
                 .poll(&self.app, model, Instant::now(), flush_drafts, self.broken);
@@ -453,6 +459,10 @@ impl DurableText {
         (reset, self.controls.poll(&self.app, model) || repaint)
     }
 
+    pub(crate) fn activity_clock(&self) -> activity_time::FrameClock<'_> {
+        self.activity_zone.now()
+    }
+
     pub(crate) fn close(self) -> Result<(), Error> {
         self.app.close()
     }
@@ -471,6 +481,7 @@ fn project_row(row: Row) -> Message {
         mine,
         day: format!("{} · UTC", civil_date(seconds / 86_400)),
         time: format!("{hours:02}:{minutes:02}"),
+        created_ms: Some(row.created_ms),
         starred: false,
         edited: false,
         reaction: None,

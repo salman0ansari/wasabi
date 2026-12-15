@@ -12,6 +12,9 @@ pub struct Message {
     pub mine: bool,
     pub day: String,
     pub time: String,
+    // Exact SQLite value, not part of the JSON preview's snapshot.
+    #[serde(skip)]
+    pub(crate) created_ms: Option<i64>,
     pub starred: bool,
     pub edited: bool,
     pub reaction: Option<String>,
@@ -181,6 +184,7 @@ impl Model {
             mine: true,
             day: "Today".into(),
             time: "Now".into(),
+            created_ms: None,
             starred: false,
             edited: false,
             reaction: None,
@@ -221,6 +225,7 @@ impl Default for Model {
                         mine: author == "You",
                         day: day.into(),
                         time: time.into(),
+                        created_ms: None,
                         reaction: None,
                         starred: false,
                         edited: false,
