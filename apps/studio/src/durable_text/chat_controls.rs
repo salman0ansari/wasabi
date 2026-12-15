@@ -1,4 +1,4 @@
-//! Pin and mute in the SQLite preview. Widget state reflects a completed
+//! Local conversation preferences in the SQLite preview. Widget state reflects a completed
 //! command or an authoritative snapshot, never an optimistic checkmark.
 
 use std::collections::BTreeMap;
@@ -14,6 +14,7 @@ const INBOX_LIMIT: usize = 100;
 #[derive(Default)]
 struct Tracked {
     observed: Preferences,
+    verified: bool,
     read: Option<Ticket<Preferences>>,
     refresh: bool,
     read_failed: bool,
@@ -27,6 +28,7 @@ pub(super) struct ChatControls {
     inbox: Option<Ticket<Page>>,
     refresh_inbox: bool,
     inbox_notice: Option<&'static str>,
+    archive_epoch: u64,
 }
 
 impl ChatControls {
@@ -40,6 +42,17 @@ impl ChatControls {
         }
         let page = app.inbox_page(Filter::Inbox, None, INBOX_LIMIT)?.wait()?;
         self.apply_page(model, page);
+        // First page absence is not a membership signal. Resolve the
+        // bounded startup model's remaining identities directly.
+        let unresolved: Vec<_> = self
+            .states
+            .iter()
+            .filter_map(|(&id, state)| (!state.verified).then_some(id))
+            .collect();
+        for id in unresolved {
+            let prefs = app.conversation_preferences(id as i64)?.wait()?;
+            self.apply_archive_preferences(model, id, prefs);
+        }
         Ok(())
     }
 
@@ -57,23 +70,67 @@ impl ChatControls {
     pub(super) fn track_inserted_group(&mut self, id: u64, observed: Preferences) {
         self.states.entry(id).or_insert_with(|| Tracked {
             observed,
+            verified: true,
             ..Tracked::default()
         });
+    }
+
+    pub(super) fn track_discovered_direct(&mut self, id: u64) {
+        let state = self.states.entry(id).or_default();
+        if !state.verified {
+            state.refresh = true;
+        }
+    }
+
+    pub(super) fn archive_epoch(&self) -> u64 {
+        self.archive_epoch
+    }
+
+    pub(super) fn is_archived(&self, id: u64) -> Option<bool> {
+        self.states
+            .get(&id)
+            .filter(|state| state.verified)
+            .map(|state| state.observed.archived)
+    }
+
+    pub(super) fn has_archived(&self) -> bool {
+        self.states
+            .values()
+            .any(|state| state.verified && state.observed.archived)
+    }
+
+    pub(super) fn apply_archive_preferences(
+        &mut self,
+        model: &mut Model,
+        id: u64,
+        prefs: Preferences,
+    ) -> bool {
+        let state = self.states.entry(id).or_default();
+        if prefs.revision < state.observed.revision {
+            return false;
+        }
+        if Self::observe(state, model, id, prefs) {
+            self.archive_epoch = self.archive_epoch.wrapping_add(1);
+        }
+        true
     }
 
     pub(super) fn mark_inbox_dirty(&mut self) {
         self.refresh_inbox = true;
     }
 
-    fn observe(state: &mut Tracked, model: &mut Model, id: u64, prefs: Preferences) {
+    fn observe(state: &mut Tracked, model: &mut Model, id: u64, prefs: Preferences) -> bool {
         if prefs.revision < state.observed.revision {
-            return;
+            return false;
         }
+        let archive_changed = prefs.archived != state.observed.archived;
+        state.verified = true;
         state.observed = prefs;
         if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
             chat.pinned = prefs.pinned;
             chat.muted = prefs.muted;
         }
+        archive_changed
     }
 
     fn apply_page(&mut self, model: &mut Model, page: Page) {
@@ -82,11 +139,13 @@ impl ChatControls {
             let id = row.id as u64;
             if let Some(state) = self.states.get_mut(&id) {
                 rank.insert(id, index);
-                Self::observe(state, model, id, row.preferences);
+                if Self::observe(state, model, id, row.preferences) {
+                    self.archive_epoch = self.archive_epoch.wrapping_add(1);
+                }
             }
         }
         // Preserve identities, drafts and timelines. The backend controls
-        // pinned and recency order. The scoped preview does not offer archive.
+        // pinned and recency order for ordinary chats.
         model
             .chats
             .sort_by_key(|chat| rank.get(&chat.id).copied().unwrap_or(usize::MAX));
@@ -96,7 +155,11 @@ impl ChatControls {
         let Some(state) = self.states.get_mut(&id) else {
             return;
         };
-        if state.write.is_some() || state.read.is_some() || state.refresh || state.observed.archived
+        if !state.verified
+            || state.write.is_some()
+            || state.read.is_some()
+            || state.refresh
+            || (state.observed.archived && !matches!(change, Change::Archive(false)))
         {
             return;
         }
@@ -141,12 +204,13 @@ impl ChatControls {
             |ui| {
                 ui.set_min_width(186.0);
                 let prefs = state.observed;
-                let can_change = !disabled
-                    && !prefs.archived
+                let can_write = !disabled
+                    && state.verified
                     && state.write.is_none()
                     && state.read.is_none()
                     && !state.refresh
                     && !state.read_failed;
+                let can_change = can_write && !prefs.archived;
                 let pin = if prefs.pinned {
                     "Unpin chat"
                 } else {
@@ -161,13 +225,20 @@ impl ChatControls {
                 let mute_clicked = ui
                     .add_enabled(can_change, egui::Button::new(mute))
                     .clicked();
+                let archive = if prefs.archived {
+                    "Restore to chats"
+                } else {
+                    "Archive locally"
+                };
+                let archive_clicked = ui
+                    .add_enabled(can_write, egui::Button::new(archive))
+                    .clicked();
                 ui.separator();
                 ui.weak("Local preference only");
                 ui.small("Doesn't change device notifications.");
-                if prefs.archived {
-                    ui.small("Archived outside this preview.");
-                }
-                if pin_clicked {
+                if archive_clicked {
+                    Some(Change::Archive(!prefs.archived))
+                } else if pin_clicked {
                     Some(Change::Pin(!prefs.pinned))
                 } else if mute_clicked {
                     Some(Change::Mute(!prefs.muted))
@@ -190,12 +261,16 @@ impl ChatControls {
                 state.write = None;
                 match result {
                     Ok(PreferenceResult::Applied(prefs)) => {
-                        Self::observe(state, model, id, prefs);
+                        if Self::observe(state, model, id, prefs) {
+                            self.archive_epoch = self.archive_epoch.wrapping_add(1);
+                        }
                         state.notice = None;
                         self.refresh_inbox = true;
                     }
                     Ok(PreferenceResult::Refresh(prefs)) => {
-                        Self::observe(state, model, id, prefs);
+                        if Self::observe(state, model, id, prefs) {
+                            self.archive_epoch = self.archive_epoch.wrapping_add(1);
+                        }
                         state.notice = Some(
                             "Preferences changed elsewhere. Latest values loaded; retry if needed.",
                         );
@@ -215,7 +290,9 @@ impl ChatControls {
                         if prefs.revision > state.observed.revision {
                             self.refresh_inbox = true;
                         }
-                        Self::observe(state, model, id, prefs);
+                        if Self::observe(state, model, id, prefs) {
+                            self.archive_epoch = self.archive_epoch.wrapping_add(1);
+                        }
                         state.notice = None;
                     }
                     Err(_) => {

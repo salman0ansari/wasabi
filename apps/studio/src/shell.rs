@@ -456,6 +456,11 @@ impl Studio {
                     &self.model,
                     p,
                     self.durable.is_some() && !foreign_dialog,
+                    |id| {
+                        self.durable
+                            .as_ref()
+                            .is_some_and(|session| session.archive_contains(id, false))
+                    },
                 );
                 let palette_owns_input =
                     palette_was_open || command.is_some() || command_palette::is_open(ctx);
@@ -568,7 +573,7 @@ impl Studio {
                             let search = pane.make_persistent_id("inbox").with("query");
                             pane.memory_mut(|m| m.request_focus(search));
                         }
-                        inbox::show_durable(&mut pane, &mut self.model, durable);
+                        inbox::show_durable(&mut pane, &mut self.model, durable, !dialog_open);
                     } else {
                         inbox::show(&mut pane, &mut self.model);
                     }

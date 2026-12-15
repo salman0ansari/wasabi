@@ -58,7 +58,16 @@ fn query_id() -> Id {
     state_id().with("query")
 }
 
+#[cfg(test)]
 fn matching<'a>(model: &'a Model, query: &str) -> Vec<Item<'a>> {
+    matching_visible(model, query, |_| true)
+}
+
+fn matching_visible<'a>(
+    model: &'a Model,
+    query: &str,
+    can_open: impl Fn(u64) -> bool,
+) -> Vec<Item<'a>> {
     let folded = query.to_lowercase();
     let words: Vec<_> = folded.split_whitespace().collect();
     let mut items = Vec::with_capacity(MAX_RESULTS);
@@ -77,6 +86,9 @@ fn matching<'a>(model: &'a Model, query: &str) -> Vec<Item<'a>> {
     for chat in &model.chats {
         if items.len() == MAX_RESULTS {
             break;
+        }
+        if !can_open(chat.id) {
+            continue;
         }
         let name = chat.name.to_lowercase();
         let kind = if chat.group { "group" } else { "direct" };
@@ -203,7 +215,13 @@ fn isolate_input(ctx: &Context) {
 
 /// Returns only an explicit action. Cancelling restores prior keyboard focus.
 /// Called before other shortcuts; modal text and input are never visible to a composer.
-pub(crate) fn show(ctx: &Context, model: &Model, p: Palette, available: bool) -> Option<Action> {
+pub(crate) fn show(
+    ctx: &Context,
+    model: &Model,
+    p: Palette,
+    available: bool,
+    can_open: impl Fn(u64) -> bool,
+) -> Option<Action> {
     let id = state_id();
     let existing = ctx.data_mut(|data| data.remove_temp::<State>(id));
     if !available {
@@ -309,7 +327,7 @@ pub(crate) fn show(ctx: &Context, model: &Model, p: Palette, available: bool) ->
                     },
                 );
             });
-            let matches = matching(model, &state.query);
+            let matches = matching_visible(model, &state.query, &can_open);
             let index = navigation.index(&matches, state.selected, edit.changed());
             state.selected = index.map(|index| matches[index].action);
             ui.add_space(7.);

@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use wasabi_backend::{Delivery, MessageContext, SearchPage, SearchText};
+use wasabi_backend::{
+    Delivery, MessageContext, SearchPage, SearchText, SearchVisibility, VisibleSearchCursor,
+    VisibleSearchPage, VisibleSearchText,
+};
 
 use super::{Chat, DurableText, Error, LocalApplication, Message, Model, PAGE_LIMIT, Row, Ticket};
 
@@ -32,6 +35,15 @@ pub(super) struct Search {
     error: Option<&'static str>,
     wake: Option<Instant>,
     batch: Option<Batch>,
+    partition: Option<Partition>,
+}
+
+struct Partition {
+    visibility: SearchVisibility,
+    revision: u64,
+    next: Option<VisibleSearchCursor>,
+    read: Option<Ticket<VisibleSearchPage>>,
+    unloaded: bool,
 }
 
 struct Batch {
@@ -48,7 +60,11 @@ impl Search {
         let query = query.trim();
         scope.sort_unstable();
         scope.dedup();
-        if self.query == query && self.global == global && self.scope == scope {
+        if self.partition.is_none()
+            && self.query == query
+            && self.global == global
+            && self.scope == scope
+        {
             return;
         }
         *self = Self {
@@ -69,6 +85,112 @@ impl Search {
         }
     }
 
+    fn update_partition(
+        &mut self,
+        query: &str,
+        visibility: SearchVisibility,
+        revision: u64,
+        mut scope: Vec<u64>,
+        now: Instant,
+    ) {
+        let query = query.trim();
+        scope.sort_unstable();
+        scope.dedup();
+        if self.query == query
+            && self.scope == scope
+            && self
+                .partition
+                .as_ref()
+                .is_some_and(|p| p.visibility == visibility && p.revision == revision)
+        {
+            return;
+        }
+        *self = Self {
+            query: query.to_owned(),
+            global: true,
+            scope,
+            partition: Some(Partition {
+                visibility,
+                revision,
+                next: None,
+                read: None,
+                unloaded: false,
+            }),
+            ..Self::default()
+        };
+        if query.is_empty() {
+            return;
+        }
+        if query.len() > 512 || query.split_whitespace().nth(16).is_some() {
+            self.error = Some("Use up to 16 search terms and 512 bytes.");
+        } else {
+            self.wake = Some(now + DEBOUNCE);
+        }
+    }
+
+    fn poll_partition(&mut self, app: &LocalApplication, now: Instant) {
+        let partition = self.partition.as_mut().expect("partition query");
+        if self.wake.is_some_and(|time| time <= now) {
+            self.wake = None;
+            match app.search_visible_messages(VisibleSearchText {
+                query: &self.query,
+                conversation: None,
+                before: partition.next,
+                limit: MATCH_PAGE,
+                visibility: partition.visibility,
+            }) {
+                Ok(ticket) => partition.read = Some(ticket),
+                Err(Error::QueueFull) => self.error = Some("Search is busy. Try again."),
+                Err(Error::Local(wasabi_backend::Error::Invalid(_))) => {
+                    self.error =
+                        Some("Use up to 16 search terms and 512 bytes, or restart this view.");
+                }
+                Err(_) => self.error = Some("Couldn't start local message search."),
+            }
+        }
+        let Some(result) = partition.read.as_ref().and_then(Ticket::poll) else {
+            return;
+        };
+        partition.read = None;
+        let Ok(page) = result else {
+            self.error = Some("Couldn't load local message results. Try again.");
+            return;
+        };
+        partition.next = page.next;
+        partition.unloaded |= page.rows.iter().any(|row| {
+            self.scope
+                .binary_search(&(row.conversation as u64))
+                .is_err()
+        });
+        self.push_hits(page.rows);
+    }
+
+    fn push_hits(&mut self, rows: Vec<Row>) {
+        for row in rows {
+            if self.rows.len() == MAX_SHOWN {
+                break;
+            }
+            if self.scope.binary_search(&(row.conversation as u64)).is_ok()
+                && !self.rows.iter().any(|hit| hit.message.id == row.id as u64)
+            {
+                self.rows.push(Hit {
+                    chat: row.conversation as u64,
+                    message: super::project_row(row),
+                });
+            }
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.wake.is_some()
+            || self.batch.is_some()
+            || self.partition.as_ref().is_some_and(|p| p.read.is_some())
+    }
+
+    fn has_more(&self) -> bool {
+        self.next.is_some() || self.partition.as_ref().is_some_and(|p| p.next.is_some())
+    }
+
     fn start(&mut self, before: Option<i64>) {
         self.error = None;
         self.batch = Some(Batch {
@@ -87,6 +209,10 @@ impl Search {
     }
 
     fn poll(&mut self, app: &LocalApplication, now: Instant) {
+        if self.partition.is_some() {
+            self.poll_partition(app, now);
+            return;
+        }
         if self.wake.is_some_and(|time| time <= now) {
             self.wake = None;
             self.start(None);
@@ -159,17 +285,7 @@ impl Search {
         } else {
             None
         };
-        for row in batch.latest {
-            if self.rows.len() == MAX_SHOWN {
-                break;
-            }
-            if !self.rows.iter().any(|hit| hit.message.id == row.id as u64) {
-                self.rows.push(Hit {
-                    chat: row.conversation as u64,
-                    message: super::project_row(row),
-                });
-            }
-        }
+        self.push_hits(batch.latest);
     }
 }
 
@@ -218,20 +334,42 @@ impl DurableText {
         self.search.update(query, global, scope, now);
         self.search.poll(&self.app, now);
     }
+    pub(crate) fn update_partition_search(
+        &mut self,
+        query: &str,
+        archived: bool,
+        scope: Vec<u64>,
+        now: Instant,
+    ) {
+        let visibility = if archived {
+            SearchVisibility::Archived
+        } else {
+            SearchVisibility::Inbox
+        };
+        self.search
+            .update_partition(query, visibility, self.controls.archive_epoch(), scope, now);
+        self.search.poll(&self.app, now);
+    }
     pub(crate) fn search_rows(&self) -> &[Hit] {
         &self.search.rows
     }
+    pub(crate) fn search_has_unloaded_chats(&self) -> bool {
+        self.search
+            .partition
+            .as_ref()
+            .is_some_and(|partition| partition.unloaded)
+    }
     pub(crate) fn search_waiting(&self) -> bool {
-        self.search.wake.is_some() || self.search.batch.is_some()
+        self.search.pending()
     }
     pub(crate) fn search_error(&self) -> Option<&'static str> {
         self.search.error
     }
     pub(crate) fn search_more(&self) -> bool {
-        !self.search_waiting() && self.search.next.is_some() && !self.search_capped()
+        !self.search_waiting() && self.search.has_more() && !self.search_capped()
     }
     pub(crate) fn search_capped(&self) -> bool {
-        self.search.rows.len() == MAX_SHOWN && self.search.next.is_some()
+        self.search.rows.len() == MAX_SHOWN && self.search.has_more()
     }
     pub(crate) fn search_can_retry(&self) -> bool {
         self.search.error.is_some()
@@ -246,7 +384,12 @@ impl DurableText {
     }
     pub(crate) fn continue_search(&mut self) {
         if !self.search_waiting() && (self.search_more() || self.search_can_retry()) {
-            self.search.start(self.search.next);
+            if self.search.partition.is_some() {
+                self.search.error = None;
+                self.search.wake = Some(Instant::now());
+            } else {
+                self.search.start(self.search.next);
+            }
         }
     }
     pub(crate) fn clear_history_view(&mut self) {
