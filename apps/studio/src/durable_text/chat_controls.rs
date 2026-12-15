@@ -36,7 +36,7 @@ impl ChatControls {
         model: &mut Model,
     ) -> Result<(), Error> {
         for chat in &model.chats {
-            self.states.insert(chat.id, Tracked::default());
+            self.states.entry(chat.id).or_default();
         }
         let page = app.inbox_page(Filter::Inbox, None, INBOX_LIMIT)?.wait()?;
         self.apply_page(model, page);
@@ -52,6 +52,13 @@ impl ChatControls {
             .get(&id)
             .and_then(|state| state.notice)
             .or(self.inbox_notice)
+    }
+
+    pub(super) fn track_inserted_group(&mut self, id: u64, observed: Preferences) {
+        self.states.entry(id).or_insert_with(|| Tracked {
+            observed,
+            ..Tracked::default()
+        });
     }
 
     pub(super) fn mark_inbox_dirty(&mut self) {

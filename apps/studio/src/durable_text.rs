@@ -2,6 +2,7 @@
 //! typed database pages, never inserts a second, optimistic copy of a row.
 
 mod chat_controls;
+mod groups;
 pub(crate) mod media;
 mod search;
 pub(crate) use search::Hit;
@@ -164,6 +165,7 @@ pub(crate) struct DurableText {
     app: LocalApplication,
     _profile_lock: File,
     controls: chat_controls::ChatControls,
+    groups: groups::Groups,
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
     image_rows: HashSet<u64>,
@@ -200,6 +202,7 @@ impl DurableText {
             app,
             _profile_lock: profile_lock,
             controls: chat_controls::ChatControls::default(),
+            groups: groups::Groups::default(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
             image_rows: HashSet::new(),
@@ -215,6 +218,8 @@ impl DurableText {
         for chat in &mut model.chats {
             let id = chat.id as i64;
             chat.about = "SQLite preview · No delivery".into();
+            // The sample flags are for the non-SQLite preview only.
+            chat.group = false;
             chat.unread = 0;
             chat.pinned = false;
             chat.muted = false;
@@ -231,6 +236,9 @@ impl DurableText {
             session.replace_rows(chat, rows);
             session.chats.insert(chat.id, ChatSync::default());
         }
+        session
+            .initialize_groups(&mut model)
+            .map_err(|_| OpenError("Could not load saved local groups."))?;
         session
             .controls
             .initialize(&session.app, &mut model)
@@ -284,7 +292,9 @@ impl DurableText {
             .is_some_and(|state| state.sending.is_some())
     }
     pub(crate) fn submitting(&self) -> bool {
-        self.controls.applying() || self.chats.values().any(|state| state.sending.is_some())
+        self.groups.writing()
+            || self.controls.applying()
+            || self.chats.values().any(|state| state.sending.is_some())
     }
     pub(crate) fn disabled(&self) -> bool {
         self.broken
@@ -388,7 +398,7 @@ impl DurableText {
     pub(crate) fn poll(&mut self, model: &mut Model) -> (Option<u64>, bool) {
         let mut focus = None;
         let mut pages = Vec::new();
-        let mut repaint = false;
+        let mut repaint = self.poll_groups(model);
         let hide_latest_reveal =
             self.context_chat(model.active).is_some() || self.history_pending(model.active);
         for (&id, state) in &mut self.chats {
