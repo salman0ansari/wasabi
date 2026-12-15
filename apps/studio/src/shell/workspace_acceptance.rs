@@ -1,0 +1,503 @@
+//! Deferred acceptance fixture, intended as a cfg(test) child of Studio's
+//! shell after the empty SQLite Workspace implementation freezes. No profile
+//! marker, CLI flag, filesystem permissions or migration assumptions here.
+use super::{Studio, ThemeChoice};
+use eframe::egui::{
+    Context, DroppedFile, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect,
+    Shape, ViewportCommand, ViewportEvent, ViewportId, pos2, vec2,
+};
+use std::{
+    ffi::OsString,
+    path::Path,
+    time::{Duration, Instant},
+};
+use wasabi_backend::{Delivery, InboundReceipt, InboundText, Store, inbox_state::Filter};
+
+const LABEL: &str = "Workshop fixture";
+const DRAFT: &str = "Private draft, not sent";
+const BODY: &str = "Workspace finding note";
+const WIDTH: f32 = 1280.;
+const SIDEBAR_END: f32 = 390.;
+
+#[derive(Clone, Copy)]
+enum Area {
+    Any,
+    Sidebar,
+    Workspace,
+}
+
+impl Area {
+    fn includes(self, x: f32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Sidebar => x < SIDEBAR_END,
+            Self::Workspace => x >= SIDEBAR_END,
+        }
+    }
+}
+
+struct Window {
+    app: Studio,
+    ctx: Context,
+    out: FullOutput,
+    now: f64,
+}
+
+impl Window {
+    fn with_app(app: Studio, theme: ThemeChoice) -> Self {
+        let mut this = Self {
+            app,
+            ctx: Context::default(),
+            out: FullOutput::default(),
+            now: 0.,
+        };
+        this.app.set_theme(theme);
+        this.frame(vec![], vec![], false);
+        this
+    }
+
+    fn open(path: &Path, theme: ThemeChoice) -> Self {
+        Self::with_app(Studio::open_workspace(path).unwrap(), theme)
+    }
+
+    fn selected(&self) -> Option<&crate::model::Chat> {
+        let active = self.app.model.active_id()?;
+        self.app.model.chats.iter().find(|chat| chat.id == active)
+    }
+
+    fn selected_id(&self) -> Option<u64> {
+        self.selected().map(|chat| chat.id)
+    }
+
+    fn frame(&mut self, events: Vec<Event>, dropped_files: Vec<DroppedFile>, close: bool) {
+        self.now += 1. / 60.;
+        let modifiers = events
+            .iter()
+            .find_map(|event| match event {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 800.))),
+            time: Some(self.now),
+            events,
+            modifiers,
+            dropped_files,
+            ..Default::default()
+        };
+        if close {
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+        }
+        self.out = self.ctx.run(input, |ctx| self.app.show(ctx));
+    }
+
+    fn text_where(&self, area: Area, predicate: impl Fn(&str) -> bool) -> Option<Pos2> {
+        fn visible_text(
+            shape: &Shape,
+            clip: Rect,
+            area: Area,
+            predicate: &impl Fn(&str) -> bool,
+        ) -> Option<Pos2> {
+            match shape {
+                Shape::Text(text) if predicate(text.galley.text()) => {
+                    let rect = clip.intersect(Rect::from_min_size(text.pos, text.galley.size()));
+                    (rect.is_positive() && area.includes(rect.center().x)).then(|| rect.center())
+                }
+                Shape::Vec(children) => children
+                    .iter()
+                    .find_map(|child| visible_text(child, clip, area, predicate)),
+                _ => None,
+            }
+        }
+        self.out
+            .shapes
+            .iter()
+            .find_map(|shape| visible_text(&shape.shape, shape.clip_rect, area, &predicate))
+    }
+
+    fn text(&self, label: &str, area: Area) -> Option<Pos2> {
+        self.text_where(area, |text| text == label)
+    }
+
+    #[track_caller]
+    fn wait(&mut self, ready: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            self.frame(vec![], vec![], false);
+            if ready(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "workspace acceptance state did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[track_caller]
+    fn wait_label(&mut self, label: &str, area: Area) -> Pos2 {
+        self.wait(|window| window.text(label, area).is_some());
+        self.text(label, area).unwrap()
+    }
+
+    fn pointer(&mut self, at: Pos2, button: PointerButton) {
+        self.frame(vec![Event::PointerMoved(at)], vec![], false);
+        for pressed in [true, false] {
+            self.frame(
+                vec![Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                vec![],
+                false,
+            );
+        }
+        self.frame(vec![], vec![], false);
+    }
+
+    #[track_caller]
+    fn click(&mut self, label: &str, area: Area) {
+        let pos = self.wait_label(label, area);
+        self.pointer(pos, PointerButton::Primary);
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.frame(
+                vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    modifiers,
+                    pressed,
+                    repeat: false,
+                }],
+                vec![],
+                false,
+            );
+        }
+    }
+
+    fn type_text(&mut self, value: &str) {
+        self.frame(vec![Event::Text(value.to_owned())], vec![], false);
+    }
+
+    fn check_empty(&self) {
+        assert_eq!(self.app.model.active_id(), None);
+        assert_eq!(self.selected_id(), None);
+        assert!(self.app.model.chats.is_empty());
+        assert!(self.app.model.jump_to.is_none());
+        for never in [
+            "Mira Kapoor",
+            "Weekend Club",
+            "Noah Reed",
+            "Write a message",
+            "Find in chat",
+            "Reply",
+            "Copy text",
+            "PNG attachment",
+            "Queue PNG locally",
+            "Forward text…",
+        ] {
+            assert!(
+                self.text(never, Area::Any).is_none(),
+                "unexpected empty-workspace widget: {never}"
+            );
+        }
+    }
+
+    fn create(&mut self, path: &Path, label: &str) -> u64 {
+        self.click("New chat", Area::Sidebar);
+        self.wait_label("Create chat", Area::Any);
+        self.type_text(label);
+        self.key(Key::Enter, Modifiers::NONE);
+        let store = Store::open(path).unwrap();
+        self.wait(|window| {
+            let Some(selected) = window.selected_id() else {
+                return false;
+            };
+            let Ok(page) = store.local_chat_page(None, 2) else {
+                return false;
+            };
+            page.rows.len() == 1
+                && page.rows[0].label == label
+                && page.rows[0].id as u64 == selected
+                && window
+                    .app
+                    .durable
+                    .as_ref()
+                    .is_some_and(|store| !store.locked(selected))
+        });
+        let id = self.selected_id().unwrap();
+        assert_eq!(store.local_chat(id as i64).unwrap().unwrap().label, label);
+        id
+    }
+
+    fn preferences(&mut self, action: &str) {
+        // Current stable desktop header anchor. Replace with accessibility
+        // widget position if the v16 shell changes header control placement.
+        self.pointer(pos2(WIDTH - 40., 34.), PointerButton::Primary);
+        self.wait(|window| {
+            window.text(action, Area::Workspace).is_some()
+                && window
+                    .text("Reading saved chat preferences…", Area::Any)
+                    .is_none()
+        });
+        self.click(action, Area::Workspace);
+    }
+
+    fn clean_close(mut self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            self.frame(vec![], vec![], true);
+            let blocked = self
+                .out
+                .viewport_output
+                .values()
+                .flat_map(|viewport| &viewport.commands)
+                .any(|command| matches!(command, ViewportCommand::CancelClose));
+            if !blocked {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "workspace never became safe to close"
+            );
+            self.frame(vec![], vec![], false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eframe::App::on_exit(&mut self.app, None);
+    }
+}
+
+fn receive(store: &mut Store, chat: u64) -> i64 {
+    let InboundReceipt::Applied(message) = store
+        .ingest_text(InboundText {
+            stream_key: "workspace-acceptance",
+            event_key: "one-incoming",
+            sequence: 1,
+            conversation: chat as i64,
+            text: BODY,
+            reply_to: None,
+            created_ms: 2,
+        })
+        .unwrap()
+    else {
+        panic!("expected one fixture input");
+    };
+    message
+}
+
+#[test]
+fn empty_workspace_creates_exact_local_chat_restores_draft_and_searches_only_chosen_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first-workspace");
+    assert!(!path.exists(), "the app must initialize this absent path");
+    let mut window = Window::open(&path, ThemeChoice::Light);
+    window.wait_label("New chat", Area::Sidebar);
+    window.wait_label("No chats yet", Area::Workspace);
+    window.wait_label("Offline workspace · Delivery off", Area::Any);
+    window.check_empty();
+    let mut db = Store::open(&path).unwrap();
+    for filter in [Filter::Inbox, Filter::Archived, Filter::Favourites] {
+        assert!(
+            db.list_conversations(filter, None, 10)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
+
+    let id = window.create(&path, LABEL);
+    // This is an explicit hit on the current workspace's composer, not
+    // a model mutation or direct editor callback.
+    window.click("Write a message", Area::Workspace);
+    window.type_text(DRAFT);
+    window.wait(|window| {
+        window
+            .selected()
+            .is_some_and(|chat| chat.id == id && chat.draft == DRAFT)
+    });
+    window.clean_close();
+    assert_eq!(db.draft(id as i64).unwrap().text, DRAFT);
+    assert!(db.draft(id as i64).unwrap().reply_to.is_none());
+    assert!(db.page(id as i64, None, 10).unwrap().is_empty());
+
+    let message = receive(&mut db, id);
+    let mut window = Window::open(&path, ThemeChoice::Dark);
+    window.wait_label("Choose a chat", Area::Workspace);
+    assert_eq!(window.app.model.active_id(), None);
+    window.click(LABEL, Area::Sidebar);
+    window.wait(|window| {
+        window
+            .selected()
+            .is_some_and(|chat| chat.id == id && chat.draft == DRAFT)
+    });
+    assert_eq!(db.conversation_summary(id as i64).unwrap().unread, 1);
+
+    window.key(Key::K, Modifiers::COMMAND);
+    window.type_text(BODY);
+    window.wait_label("Messages · 1", Area::Sidebar);
+    window.key(Key::ArrowDown, Modifiers::NONE);
+    window.key(Key::Enter, Modifiers::NONE);
+    window.wait_label("Return to latest", Area::Workspace);
+    assert_eq!(window.selected_id(), Some(id));
+
+    window.preferences("Archive locally");
+    window.wait_label("Archived", Area::Sidebar);
+    assert_eq!(window.selected_id(), Some(id));
+    assert!(db.conversation_preferences(id as i64).unwrap().archived);
+    // The ordinary Inbox search cannot still surface the now archived row.
+    window.wait_label("No matching chats or messages", Area::Sidebar);
+    window.click("Archived", Area::Sidebar);
+    window.click(LABEL, Area::Sidebar);
+    window.key(Key::K, Modifiers::COMMAND);
+    window.type_text(BODY);
+    window.wait_label("Messages · 1", Area::Sidebar);
+    window.key(Key::ArrowDown, Modifiers::NONE);
+    window.key(Key::Enter, Modifiers::NONE);
+    window.wait_label("Return to latest", Area::Workspace);
+    assert_eq!(window.selected_id(), Some(id));
+
+    let saved = db.conversation_summary(id as i64).unwrap();
+    assert_eq!((saved.unread, saved.preferences.read_through), (1, 0));
+    assert_eq!(db.draft(id as i64).unwrap().text, DRAFT);
+    let rows = db.page(id as i64, None, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].id, rows[0].delivery),
+        (message, Delivery::Received)
+    );
+}
+
+fn minimal_png(path: &Path) {
+    let output = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(output, 1, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[34, 107, 72, 255]).unwrap();
+    writer.finish().unwrap();
+}
+
+#[test]
+fn a_new_empty_workspace_cannot_inherit_find_reply_or_dropped_png_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_path = dir.path().join("old-workspace");
+    let new_path = dir.path().join("new-workspace");
+    let png_path = dir.path().join("isolated-drop.png");
+    minimal_png(&png_path);
+
+    let mut old = Window::open(&old_path, ThemeChoice::Light);
+    let old_id = old.create(&old_path, LABEL);
+    old.clean_close();
+    let mut old_store = Store::open(&old_path).unwrap();
+    receive(&mut old_store, old_id);
+
+    let mut window = Window::open(&old_path, ThemeChoice::Light);
+    window.click(LABEL, Area::Sidebar);
+    let bubble = window.wait_label(BODY, Area::Workspace);
+    window.key(Key::F, Modifiers::COMMAND);
+    window.wait_label("Find in chat", Area::Workspace);
+    // Leave a real timeline menu and Find state in the same egui Context.
+    window.pointer(bubble, PointerButton::Secondary);
+    let previous_reply = window.wait_label("Reply", Area::Workspace);
+
+    assert!(!new_path.exists());
+    let old_app = std::mem::replace(&mut window.app, Studio::open_workspace(&new_path).unwrap());
+    drop(old_app);
+    window.frame(vec![], vec![], false);
+    window.check_empty();
+    window.pointer(previous_reply, PointerButton::Primary);
+    window.key(Key::F, Modifiers::COMMAND);
+    window.type_text("Not a workspace draft");
+    window.key(Key::Enter, Modifiers::NONE);
+    window.frame(
+        vec![],
+        vec![DroppedFile {
+            path: Some(png_path),
+            ..Default::default()
+        }],
+        false,
+    );
+    window.check_empty();
+    let db = Store::open(&new_path).unwrap();
+    assert!(
+        db.list_conversations(Filter::Inbox, None, 10)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // New explicit creation with a clean composer cannot apply retained
+    // input from the empty pane or the old profile, even if local IDs recycle.
+    let id = window.create(&new_path, "Second workspace fixture");
+    window.wait_label("Write a message", Area::Workspace);
+    let selected = window.selected().unwrap();
+    assert!(selected.draft.is_empty());
+    assert!(selected.reply_to.is_none());
+    assert!(window.text("Find in chat", Area::Workspace).is_none());
+    assert!(window.text("PNG attachment", Area::Any).is_none());
+    assert!(db.page(id as i64, None, 10).unwrap().is_empty());
+    assert_eq!(
+        old_store
+            .conversation_summary(old_id as i64)
+            .unwrap()
+            .unread,
+        1
+    );
+}
+
+#[test]
+fn original_json_and_seeded_sqlite_previews_stay_separate_from_the_new_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let json_path = dir.path().join("json-test-profile");
+    let (local, model) = crate::local_store::LocalSession::open_test_profile(json_path);
+    let mut original = Studio::default();
+    original.local = Some(local);
+    original.model = model;
+    let mut original = Window::with_app(original, ThemeChoice::Light);
+    original.wait_label("Mira Kapoor", Area::Sidebar);
+    assert!(original.text("New chat", Area::Sidebar).is_none());
+
+    let preview_path = dir.path().join("seeded-preview");
+    let mut seeded = Window::with_app(
+        Studio::open_durable(&preview_path).unwrap(),
+        ThemeChoice::Light,
+    );
+    seeded.wait_label("Mira Kapoor", Area::Sidebar);
+    assert!(
+        !Store::open(&preview_path)
+            .unwrap()
+            .list_conversations(Filter::Inbox, None, 10)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // Do not attempt a live Client or helper launch in this test. Verify
+    // these original routes are still explicit and reject extra paths.
+    let args = |input: &[&str]| crate::arguments(input.iter().map(OsString::from));
+    assert!(matches!(args(&[]), Ok(crate::Run::Local)));
+    assert!(matches!(
+        args(&["--offline-workspace", "/tmp/offline-studio-test"]),
+        Ok(crate::Run::Workspace(_))
+    ));
+    assert!(matches!(
+        args(&["--fenced-client-preview"]),
+        Ok(crate::Run::FencedPreview)
+    ));
+    assert!(matches!(
+        args(&["--fenced-client-check"]),
+        Ok(crate::Run::FencedCheck)
+    ));
+    assert!(args(&["--fenced-client-preview", "/tmp/no-reuse"]).is_err());
+}

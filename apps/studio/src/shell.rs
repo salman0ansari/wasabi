@@ -1085,3 +1085,6 @@ fn back_button(ui: &Ui, rect: Rect, p: Palette) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod workspace_acceptance;
