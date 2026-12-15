@@ -18,6 +18,7 @@ use crate::{
 mod images;
 #[cfg(target_os = "linux")]
 pub use images::{ImageInput, ImageIntent, ImageTicket, PreparedImage};
+mod desktop_preferences;
 mod drafts;
 mod groups;
 mod inbox;
@@ -160,6 +161,7 @@ impl Search {
 enum Command {
     #[cfg(target_os = "linux")]
     Images(images::Request),
+    DesktopPreferences(desktop_preferences::Request),
     Drafts(drafts::Request),
     Groups(groups::Request),
     Inbox(inbox::Request),
@@ -211,6 +213,7 @@ impl LocalApplication {
                     match command {
                         #[cfg(target_os = "linux")]
                         Command::Images(request) => request.run(&mut store),
+                        Command::DesktopPreferences(request) => request.run(&mut store),
                         Command::Drafts(request) => request.run(&mut store),
                         Command::Groups(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
