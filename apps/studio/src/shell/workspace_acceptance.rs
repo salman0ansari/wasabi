@@ -15,6 +15,7 @@ use std::{
 use wasabi_backend::{Delivery, InboundReceipt, InboundText, Store, inbox_state::Filter};
 
 mod group_info;
+mod message_info;
 
 const LABEL: &str = "Workshop fixture";
 const DRAFT: &str = "Private draft, not sent";
@@ -29,6 +30,7 @@ enum Area {
     Workspace,
     Editor,
     GroupDialog,
+    MessageBody,
 }
 
 impl Area {
@@ -38,6 +40,9 @@ impl Area {
             Self::Sidebar => center.x < SIDEBAR_END,
             Self::Workspace => center.x >= SIDEBAR_END,
             Self::Editor => center.x >= SIDEBAR_END && center.y > 120.,
+            Self::MessageBody => {
+                center.x >= SIDEBAR_END && (68.0..740.0).contains(&center.y)
+            }
             Self::GroupDialog => {
                 (center.x - WIDTH * 0.5).abs() < 245. && (155.0..720.0).contains(&center.y)
             }
