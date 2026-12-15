@@ -1,0 +1,242 @@
+//! A bounded, single-owner local database worker. Desktops submit typed
+//! intents and poll response tickets without doing SQLite I/O in a frame.
+//! No remote transport, external accounts, background retries or credentials.
+
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, channel, sync_channel},
+    thread::{self, JoinHandle},
+};
+
+use crate::{ConversationId, Error as StoreError, Message, MessageId, SendText, Store};
+
+const CAPACITY: usize = 16;
+
+#[derive(Debug)]
+pub enum Error {
+    Local(StoreError),
+    QueueFull,
+    WorkerClosed,
+    CouldNotStart(std::io::Error),
+    WorkerPanicked,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local(error) => fmt::Display::fmt(error, f),
+            Self::QueueFull => f.write_str("The local work queue is full; nothing was accepted"),
+            Self::WorkerClosed => f.write_str("The local database worker is closed"),
+            Self::CouldNotStart(_) => f.write_str("Could not start the local database worker"),
+            Self::WorkerPanicked => f.write_str("The local database worker stopped unexpectedly"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Local(source) => Some(source),
+            Self::CouldNotStart(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for Error {
+    fn from(value: StoreError) -> Self {
+        Self::Local(value)
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+type Reply<T> = SyncSender<crate::Result<T>>;
+
+/// UI may drop a ticket when navigating away. That only drops the response;
+/// an already accepted command continues. A lost acknowledgment is retried
+/// with the same application request key, never an invented new identity.
+pub struct Ticket<T> {
+    reply: Receiver<crate::Result<T>>,
+}
+
+impl<T> Ticket<T> {
+    /// Poll once each frame; a ready response consumes the ticket's value.
+    pub fn poll(&self) -> Option<Result<T>> {
+        match self.reply.try_recv() {
+            Ok(result) => Some(result.map_err(Error::Local)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Error::WorkerClosed)),
+        }
+    }
+
+    /// Blocking convenience for command-line entry points and tests only.
+    pub fn wait(self) -> Result<T> {
+        self.reply
+            .recv()
+            .map_err(|_| Error::WorkerClosed)?
+            .map_err(Error::Local)
+    }
+}
+
+struct Text {
+    conversation: ConversationId,
+    request_key: String,
+    text: String,
+    reply_to: Option<MessageId>,
+    now_ms: i64,
+}
+
+impl Text {
+    fn borrowed(&self) -> SendText<'_> {
+        SendText {
+            conversation: self.conversation,
+            request_key: &self.request_key,
+            text: &self.text,
+            reply_to: self.reply_to,
+            now_ms: self.now_ms,
+        }
+    }
+}
+
+enum Command {
+    Track(ConversationId, String, Reply<()>),
+    Stage(Text, Reply<MessageId>),
+    Page(
+        ConversationId,
+        Option<MessageId>,
+        usize,
+        Reply<Vec<Message>>,
+    ),
+    #[cfg(test)]
+    Hold(Receiver<()>, SyncSender<()>),
+}
+
+pub struct LocalApplication {
+    commands: Option<SyncSender<Command>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LocalApplication {
+    /// One background owner for the connection. Call outside of render.
+    pub fn start(directory: PathBuf) -> Result<Self> {
+        let (commands, inbox) = sync_channel(CAPACITY);
+        let (ready, startup) = channel();
+        let worker = thread::Builder::new()
+            .name("wasabi-local-store".into())
+            .spawn(move || {
+                let mut store = match Store::open(&directory) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                while let Ok(command) = inbox.recv() {
+                    match command {
+                        Command::Track(chat, label, reply) => {
+                            let _ = reply.send(store.put_conversation(chat, &label));
+                        }
+                        Command::Stage(command, reply) => {
+                            let _ = reply.send(store.enqueue_text(command.borrowed()));
+                        }
+                        Command::Page(chat, before, limit, reply) => {
+                            let _ = reply.send(store.page(chat, before, limit));
+                        }
+                        #[cfg(test)]
+                        Command::Hold(resume, reached) => {
+                            let _ = reached.send(());
+                            let _ = resume.recv();
+                        }
+                    }
+                }
+            })
+            .map_err(Error::CouldNotStart)?;
+        match startup.recv() {
+            Ok(Ok(())) => Ok(Self {
+                commands: Some(commands),
+                worker: Some(worker),
+            }),
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                Err(error.into())
+            }
+            Err(_) => {
+                worker.join().map_err(|_| Error::WorkerPanicked)?;
+                Err(Error::WorkerClosed)
+            }
+        }
+    }
+
+    pub fn track_conversation(
+        &self,
+        conversation: ConversationId,
+        label: &str,
+    ) -> Result<Ticket<()>> {
+        if label.len() > 160 {
+            return Err(StoreError::Invalid("conversation label").into());
+        }
+        self.submit(|reply| Command::Track(conversation, label.into(), reply))
+    }
+
+    pub fn stage_text(&self, request: SendText<'_>) -> Result<Ticket<MessageId>> {
+        // Establish a per-command memory bound before allocating owned input.
+        request.validate()?;
+        let text = Text {
+            conversation: request.conversation,
+            request_key: request.request_key.into(),
+            text: request.text.into(),
+            reply_to: request.reply_to,
+            now_ms: request.now_ms,
+        };
+        self.submit(|reply| Command::Stage(text, reply))
+    }
+
+    pub fn page(
+        &self,
+        conversation: ConversationId,
+        before: Option<MessageId>,
+        limit: usize,
+    ) -> Result<Ticket<Vec<Message>>> {
+        self.submit(|reply| Command::Page(conversation, before, limit, reply))
+    }
+
+    fn submit<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<Ticket<T>> {
+        let (reply, result) = sync_channel(1);
+        self.commands
+            .as_ref()
+            .ok_or(Error::WorkerClosed)?
+            .try_send(command(reply))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => Error::QueueFull,
+                TrySendError::Disconnected(_) => Error::WorkerClosed,
+            })?;
+        Ok(Ticket { reply: result })
+    }
+
+    /// Drains accepted work, then joins the database owner. No stale sender
+    /// handle can extend shutdown. Do not call during a render frame.
+    pub fn close(mut self) -> Result<()> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<()> {
+        self.commands.take();
+        if let Some(worker) = self.worker.take() {
+            worker.join().map_err(|_| Error::WorkerPanicked)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalApplication {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+#[cfg(test)]
+mod tests;

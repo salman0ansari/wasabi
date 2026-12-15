@@ -12,6 +12,8 @@ description = "Local durable conversation and delivery state for the Wasabi rewr
 
 [dependencies]
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
+sha2 = "=0.10.9"
 
 [dev-dependencies]
 tempfile = "=3.26.0"

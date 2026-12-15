@@ -1,0 +1,131 @@
+//! Bounded, local search over text messages. The core writes this contentless
+//! FTS5 index in the same transaction as the append-only message. No legacy
+//! data, query-operator syntax, fuzzy matching, prefix expansion, or language-
+//! specific segmentation is assumed. Unicode61 handles case and Latin accents.
+
+use rusqlite::{Transaction, params};
+
+use crate::{ConversationId, Error, Message, MessageId, Result, Store, decode_message};
+
+pub(crate) const MIGRATION: &str = include_str!("../migrations/0004-search.sql");
+const MAX_QUERY_BYTES: usize = 512;
+const MAX_TERMS: usize = 16;
+const MAX_RESULTS: usize = 100;
+
+#[derive(Clone, Copy)]
+pub struct SearchText<'a> {
+    pub query: &'a str,
+    /// When supplied, only this durable conversation is searched.
+    pub conversation: Option<ConversationId>,
+    /// Exclusive local message ID from the previous page.
+    pub before: Option<MessageId>,
+    pub limit: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SearchPage {
+    /// Newest local message ID first, never ranked by the provider clock.
+    pub rows: Vec<Message>,
+    /// The next request uses this exclusive upper bound with the same query
+    /// and scope. It is absent when the requested view is exhausted.
+    pub next_before: Option<MessageId>,
+}
+
+/// All whitespace-delimited chunks with word content are ANDed as quoted
+/// literals. The tokenizer may split punctuation inside a chunk; those
+/// sub-tokens stay adjacent. Punctuation-only input has no searchable terms.
+fn expression(query: &str, conversation: Option<ConversationId>) -> Result<Option<String>> {
+    if query.len() > MAX_QUERY_BYTES || query.chars().any(|c| c.is_control() && !c.is_whitespace())
+    {
+        return Err(Error::Invalid("search query"));
+    }
+    let mut result = String::new();
+    for (i, part) in query.split_whitespace().enumerate() {
+        if i >= MAX_TERMS {
+            return Err(Error::Invalid("search term count"));
+        }
+        if !part.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if !result.is_empty() {
+            result.push_str(" AND ");
+        }
+        result.push_str("body : \"");
+        for c in part.chars() {
+            if c == '"' {
+                result.push('"');
+            }
+            result.push(c);
+        }
+        result.push('"');
+    }
+    if result.is_empty() {
+        return Ok(None);
+    }
+    if let Some(chat) = conversation {
+        // This is generated from a validated integer, never caller syntax.
+        result.push_str(&format!(" AND chat_scope : \"c{chat}\""));
+    }
+    Ok(Some(result))
+}
+
+impl Store {
+    pub fn search_messages(&self, cmd: SearchText<'_>) -> Result<SearchPage> {
+        if cmd.conversation.is_some_and(|id| id <= 0)
+            || cmd.before.is_some_and(|id| id <= 0)
+            || !(1..=MAX_RESULTS).contains(&cmd.limit)
+        {
+            return Err(Error::Invalid("search scope, cursor or limit"));
+        }
+        let Some(terms) = expression(cmd.query, cmd.conversation)? else {
+            return Ok(SearchPage {
+                rows: Vec::new(),
+                next_before: None,
+            });
+        };
+        let through = cmd.before.map_or(i64::MAX, |id| id - 1);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
+                    CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+                         WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
+                         ELSE NULL END
+             FROM message_fts
+             LEFT JOIN messages m ON m.id=message_fts.rowid
+             LEFT JOIN outbox o ON m.id=o.message_id
+             LEFT JOIN inbound_events i ON m.id=i.message_id
+             WHERE message_fts MATCH ?1 AND message_fts.rowid<=?2
+                 AND (?3 IS NULL OR m.conversation_id=?3 OR m.id IS NULL)
+             ORDER BY message_fts.rowid DESC LIMIT ?4",
+        )?;
+        let results = stmt.query_map(
+            params![terms, through, cmd.conversation, (cmd.limit + 1) as i64],
+            decode_message,
+        )?;
+        let mut rows = results.collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_before = if rows.len() > cmd.limit {
+            rows.pop();
+            rows.last().map(|last| last.id)
+        } else {
+            None
+        };
+        Ok(SearchPage { rows, next_before })
+    }
+}
+
+/// Call only for a newly inserted row, never for an idempotent replay.
+/// Direct virtual-table writes are compatible with trusted_schema disabled.
+pub(crate) fn index_text(
+    tx: &Transaction<'_>,
+    id: MessageId,
+    conversation: ConversationId,
+    body: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO message_fts (rowid, body, chat_scope) VALUES (?1,?2,?3)",
+        params![id, body, format!("c{conversation}")],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
