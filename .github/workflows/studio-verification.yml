@@ -1,0 +1,135 @@
+name: Studio offline verification
+
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'ci/**']
+    paths:
+      - 'apps/studio/**'
+      - 'backend/**'
+      - '.cargo/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/studio-verification.yml'
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/studio/**'
+      - 'backend/**'
+      - '.cargo/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/studio-verification.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-offline-check-${{ github.event_name == 'pull_request' && format('{0}:{1}', github.event.pull_request.head.repo.full_name, github.event.pull_request.head.ref) || format('{0}:{1}', github.repository, github.ref_name) }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    if: github.repository == 'salman0ansari/wasabi' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUST_TOOLCHAIN: nightly-2026-06-16
+      RUST_TARGET: x86_64-unknown-linux-gnu
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+
+    steps:
+      - name: Check out the exact public commit without credentials
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_COUNT: '0'
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          unset GH_TOKEN GITHUB_TOKEN GIT_ASKPASS SSH_ASKPASS
+          test ! -e .git
+          git -c init.templateDir= init --quiet
+          git -c credential.helper= -c http.extraHeader= fetch --quiet --no-tags --depth=1 \
+            https://github.com/salman0ansari/wasabi.git "$EXPECTED_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED_SHA"
+          git -c core.hooksPath=/dev/null checkout --quiet --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Check lock sources and initialize disposable build storage
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import tomllib
+
+          with Path("rust-toolchain.toml").open("rb") as file:
+              channel = tomllib.load(file)["toolchain"]["channel"]
+          if channel != os.environ["RUST_TOOLCHAIN"]:
+              raise SystemExit("Update this CI pin together with rust-toolchain.toml.")
+
+          for folder in (Path("."), Path("apps"), Path("apps/studio"), Path("backend")):
+              for name in ("config", "config.toml"):
+                  config = folder / ".cargo" / name
+                  if config.exists() or config.is_symlink():
+                      raise SystemExit(f"This job does not allow Cargo source overrides: {config}")
+
+          public_registry = "registry+https://github.com/rust-lang/crates.io-index"
+          locks = {
+              "backend/Cargo.lock": {"wasabi-backend"},
+              "apps/studio/Cargo.lock": {"wasabi-backend", "wasabi-studio"},
+          }
+          for name, expected in locks.items():
+              local_packages = set()
+              with Path(name).open("rb") as file:
+                  packages = tomllib.load(file)["package"]
+              for package in packages:
+                  source = package.get("source")
+                  if source is None:
+                      local_packages.add(package["name"])
+                  elif source != public_registry or not re.fullmatch(
+                      r"[0-9a-f]{64}", package.get("checksum", "")
+                  ):
+                      raise SystemExit(f"{name} contains a dependency outside locked crates.io.")
+              if local_packages != expected:
+                  raise SystemExit(f"{name} has an unexpected set of local packages.")
+          PY
+
+          scratch="$(mktemp -d "$RUNNER_TEMP/wasabi-verify.XXXXXXXX")"
+          mkdir -m 700 "$scratch/cargo" "$scratch/target" "$scratch/home" \
+            "$scratch/data" "$scratch/config" "$scratch/tmp"
+          printf 'WASABI_VERIFY_ROOT=%s\nCARGO_HOME=%s\nCARGO_TARGET_DIR=%s\n' \
+            "$scratch" "$scratch/cargo" "$scratch/target" >> "$GITHUB_ENV"
+
+      - name: Install the pinned public toolchain and fetch locked crates
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            --component rustfmt --component clippy
+          rustc "+$RUST_TOOLCHAIN" -vV
+          for manifest in backend/Cargo.toml apps/studio/Cargo.toml; do
+            cargo "+$RUST_TOOLCHAIN" fetch --locked --target "$RUST_TARGET" --manifest-path "$manifest"
+          done
+
+      - name: Format, test and lint the SQLite backend and native Studio offline
+        run: |
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$WASABI_VERIFY_ROOT/home"
+          export XDG_DATA_HOME="$WASABI_VERIFY_ROOT/data"
+          export XDG_CONFIG_HOME="$WASABI_VERIFY_ROOT/config"
+          export TMPDIR="$WASABI_VERIFY_ROOT/tmp"
+          unset GH_TOKEN GITHUB_TOKEN WASABI_FENCED_CLIENT_HOST_SHA256 \
+            WASABI_FENCED_CLIENT_PREFLIGHT_HOST_SHA256
+
+          for manifest in backend/Cargo.toml apps/studio/Cargo.toml; do
+            cargo "+$RUST_TOOLCHAIN" fmt --manifest-path "$manifest" --all -- --check
+            cargo "+$RUST_TOOLCHAIN" test --manifest-path "$manifest" \
+              --locked --offline --target "$RUST_TARGET" --all-targets
+            cargo "+$RUST_TOOLCHAIN" clippy --manifest-path "$manifest" \
+              --locked --offline --target "$RUST_TARGET" --all-targets -- -D warnings
+          done
