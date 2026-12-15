@@ -128,12 +128,70 @@ impl<'a> Suite<'a> {
             .is_some_and(|editor| window.context.memory(|memory| memory.has_focus(editor.id)))
     }
 
-    fn focus_editor(&mut self, focus_failure: &'static str) -> Checked<()> {
+    fn explain_editor(window: &Window, stage: &'static str, point: &'static str) {
+        // Failure-only diagnostics for script-owned synthetic frames. No
+        // body, draft, name, identity, profile path or widget ID is logged.
+        let Some(chat) = window.studio.model.active_id() else {
+            eprintln!("closed outbound editor stage={stage} point={point}: no active chat");
+            return;
+        };
+        let ctx = &window.context;
+        let expected = Id::new(("draft", chat));
+        let editor = ctx.read_response(expected);
+        let pointer = ctx.pointer_hover_pos();
+        let (any_focus, exact_focus, popup) = ctx.memory(|memory| {
+            (
+                memory.focused().is_some(),
+                memory.has_focus(expected),
+                memory.any_popup_open(),
+            )
+        });
+        let registered = editor.as_ref().map(|editor| {
+            (
+                editor.enabled(),
+                editor.sense.senses_click(),
+                editor.interact_rect.is_positive(),
+                editor.contains_pointer(),
+                editor.hovered(),
+                pointer.is_some_and(|pos| editor.interact_rect.contains(pos)),
+                pointer.is_some_and(|pos| ctx.layer_id_at(pos) == Some(editor.layer_id)),
+            )
+        });
+        let modal = window.durable().ok().map(|durable| {
+            (
+                durable.locked(chat),
+                durable.new_chat_dialog_open(),
+                durable.group_dialog_open(),
+                durable.image_dialog_open(),
+                durable.message_stars_open(),
+                durable.forward_dialog_open(),
+                durable.scoped_editor_open(),
+                crate::timeline::durable_message_menu_open(
+                    ctx,
+                    chat,
+                    crate::shell::selection_generation(ctx),
+                ),
+            )
+        });
+        eprintln!(
+            "closed outbound editor stage={stage} point={point}: window_focus={}, any_focus={any_focus}, exact_focus={exact_focus}, popup={popup}, palette={}, present_pointer={} editor(enabled,click,clip,contains,hover,inside,layer)={registered:?} owner(draft,new,group,media,stars,forward,scoped,message_menu)={modal:?}",
+            ctx.input(|input| input.focused),
+            crate::command_palette::is_open(ctx),
+            pointer.is_some(),
+        );
+    }
+
+    fn focus_editor(
+        &mut self,
+        stage: &'static str,
+        point: &'static str,
+        focus_failure: &'static str,
+    ) -> Checked<()> {
         // Actual Reply can focus the composer. If not, hit the live
         // interactive rectangle read from egui, never the moving glyphs.
         self.window.frame(Vec::new());
         if !Self::editor_has_focus(&self.window) {
-            let pos = self.window.until(
+            let location = self.window.until(
                 "The active composer did not expose an enabled, hovered text field.",
                 |window| {
                     let before = Self::editor_response(window)?;
@@ -143,7 +201,11 @@ impl<'a> Suite<'a> {
                     (after.id == before.id && after.interact_rect.contains(pos) && after.hovered())
                         .then_some(pos)
                 },
-            )?;
+            );
+            if location.is_err() {
+                Self::explain_editor(&self.window, stage, point);
+            }
+            let pos = location?;
             let button = |pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
@@ -155,13 +217,18 @@ impl<'a> Suite<'a> {
             self.window.frame(vec![button(true)]);
             self.window.frame(vec![button(false)]);
         }
-        self.window.until(focus_failure, |window| {
+        let focused = self.window.until(focus_failure, |window| {
             Self::editor_has_focus(window).then_some(())
-        })
+        });
+        if focused.is_err() {
+            Self::explain_editor(&self.window, stage, point);
+        }
+        focused
     }
 
     fn draft(
         &mut self,
+        stage: &'static str,
         text: &str,
         quote: Option<MessageId>,
         save_failure: &'static str,
@@ -176,7 +243,11 @@ impl<'a> Suite<'a> {
                 .then_some(())
             },
         )?;
-        self.focus_editor("The actual composer was not focused before typing.")?;
+        self.focus_editor(
+            stage,
+            "before-text",
+            "The actual composer was not focused before typing.",
+        )?;
         self.window.type_text(text);
         let selected = self.window.studio.model.selected();
         require(
@@ -195,7 +266,11 @@ impl<'a> Suite<'a> {
         })?;
         // If normal layout released focus on save, require another genuine
         // TextEdit hit and its exact native focus before the later Enter.
-        self.focus_editor("The saved composer did not hold focus after persistence.")
+        self.focus_editor(
+            stage,
+            "after-save",
+            "The saved composer did not hold focus after persistence.",
+        )
     }
 
     fn queue(
@@ -204,12 +279,18 @@ impl<'a> Suite<'a> {
         slot: ClosedOutboundSlot,
         quote: Option<MessageId>,
     ) -> Checked<Row> {
-        let save_failure = match slot {
-            ClosedOutboundSlot::Head => "The outgoing head draft did not save.",
-            ClosedOutboundSlot::Follower => "The outgoing quoted follower draft did not save.",
-            ClosedOutboundSlot::Independent => "The outgoing independent draft did not save.",
+        let (stage, save_failure) = match slot {
+            ClosedOutboundSlot::Head => ("head", "The outgoing head draft did not save."),
+            ClosedOutboundSlot::Follower => (
+                "follower",
+                "The outgoing quoted follower draft did not save.",
+            ),
+            ClosedOutboundSlot::Independent => (
+                "independent",
+                "The outgoing independent draft did not save.",
+            ),
         };
-        self.draft(slot.text(), quote, save_failure)?;
+        self.draft(stage, slot.text(), quote, save_failure)?;
         // No override of the real draft receipt, request key, wall time or
         // draft-to-outbox operation: Enter is handled by the real composer.
         self.window.key(Key::Enter, Modifiers::NONE);
@@ -425,6 +506,7 @@ fn prove(fixture: &ClosedInboundFixture) -> Checked<()> {
     let follower = suite.queue(a, Follower, Some(head.id))?;
     suite.reply(follower)?;
     suite.draft(
+        "retained-draft",
         UNSENT,
         Some(follower.id),
         "The retained unsent quoted draft did not save.",
