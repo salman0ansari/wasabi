@@ -494,11 +494,11 @@ fn render(
     // different row just because the scope changed this frame.
     let navigate = interactive && !archive_toggle && !favourites_toggle && reveal.is_none();
     if navigate && (next || back) {
-        let active = Target {
-            chat: model.active,
+        let active = model.active_id().map(|chat| Target {
+            chat,
             message: None,
-        };
-        open = step(&rows, &model.chats, Some(active), back, true);
+        });
+        open = step(&rows, &model.chats, active, back, true);
         state.cursor = open;
     } else if navigate && (up || down) {
         state.cursor = step(&rows, &model.chats, state.cursor, up, false);

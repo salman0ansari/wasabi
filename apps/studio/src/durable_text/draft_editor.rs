@@ -283,10 +283,12 @@ impl DraftEditor {
             again: false,
             worker_stopped: false,
         };
-        self.chats.entry(model.active).or_insert_with(|| State {
-            load: true,
-            ..State::default()
-        });
+        if let Some(chat) = model.active_id() {
+            self.chats.entry(chat).or_insert_with(|| State {
+                load: true,
+                ..State::default()
+            });
+        }
         // Iterating existing chats also finishes writes from before a chat switch.
         // No background reads are made for unseen, newly projected groups.
         for chat in &mut model.chats {

@@ -826,10 +826,10 @@ impl DurableText {
                 self.groups.roster = Some(roster);
             }
         }
-        let id = model.active;
-        if model.selected().group
-            && self.groups.started_history.insert(id)
-            && let Some(chat) = self.chats.get_mut(&id)
+        if let Some(active) = model.active_chat()
+            && active.group
+            && self.groups.started_history.insert(active.id)
+            && let Some(chat) = self.chats.get_mut(&active.id)
         {
             chat.refresh = true;
             chat.notice = Some("Loading saved group history…");

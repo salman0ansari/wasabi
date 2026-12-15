@@ -363,7 +363,7 @@ fn new_chat_modal_owns_shortcuts_drops_and_cancel_without_leaking_input() {
 #[test]
 fn an_uncertain_reply_retains_exact_key_and_a_new_selection_revokes_old_focus_owner() {
     let ctx = Context::default();
-    let owner = Selection::at(&ctx, 1);
+    let owner = Selection::at(&ctx, Some(1));
     let mut form = Form {
         intent: Some(Intent {
             key: [13; 16],
@@ -378,10 +378,10 @@ fn an_uncertain_reply_retains_exact_key_and_a_new_selection_revokes_old_focus_ow
         form.intent.as_ref().unwrap().label,
         "Original private label"
     );
-    assert!(!owner.current(&ctx, 2));
+    assert!(!owner.current(&ctx, Some(2)));
     ctx.data_mut(|data| data.insert_temp(Id::new("explicit-chat-selection"), 1u64));
     assert!(
-        !owner.current(&ctx, 1),
+        !owner.current(&ctx, Some(1)),
         "even a repeated explicit selection supersedes"
     );
 }

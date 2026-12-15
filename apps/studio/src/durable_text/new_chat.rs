@@ -24,19 +24,19 @@ const LABEL_BYTES: usize = 160;
 
 #[derive(Clone, Copy)]
 struct Selection {
-    chat: u64,
+    chat: Option<u64>,
     generation: u64,
 }
 
 impl Selection {
-    fn at(ctx: &Context, chat: u64) -> Self {
+    fn at(ctx: &Context, chat: Option<u64>) -> Self {
         Self {
             chat,
             generation: shell::selection_generation(ctx),
         }
     }
 
-    fn current(self, ctx: &Context, chat: u64) -> bool {
+    fn current(self, ctx: &Context, chat: Option<u64>) -> bool {
         self.chat == chat && self.generation == shell::selection_generation(ctx)
     }
 }
@@ -180,7 +180,7 @@ impl NewChats {
         }
         if let Some((chat, owner)) = self.form.ready.take() {
             isolate(ctx);
-            let open = available && owner.current(ctx, model.active);
+            let open = available && owner.current(ctx, model.active_id());
             if !open {
                 self.background_notice =
                     Some("Local chat saved. You stayed in your current conversation.");
@@ -328,7 +328,7 @@ impl NewChats {
             let focus = self.form.output_focus.take();
             self.close(ctx, focus);
         } else if submit {
-            self.form.submit(app, Selection::at(ctx, model.active));
+            self.form.submit(app, Selection::at(ctx, model.active_id()));
             ctx.request_repaint();
         }
         None
@@ -358,11 +358,15 @@ fn isolate(ctx: &Context) {
 }
 
 impl DurableText {
-    pub(super) fn initialize_local_chats(&mut self, model: &mut Model) {
+    pub(super) fn initialize_local_chats(&mut self, model: &mut Model) -> bool {
         match self.app.local_chat_page(None, PAGE).and_then(Ticket::wait) {
-            Ok(page) => self.attach_local_chat_page(model, page),
+            Ok(page) => {
+                self.attach_local_chat_page(model, page);
+                true
+            }
             Err(_) => {
                 self.new_chats.page_notice = Some("Couldn't load saved local chats.");
+                false
             }
         }
     }
@@ -455,8 +459,8 @@ impl DurableText {
                 self.label_local_chats(model);
             }
         }
-        let active = model.active;
-        if self.new_chats.labels.contains_key(&active)
+        if let Some(active) = model.active_id()
+            && self.new_chats.labels.contains_key(&active)
             && self.new_chats.history_started.insert(active)
             && let Some(chat) = self.chats.get_mut(&active)
         {

@@ -582,6 +582,14 @@ impl DurableText {
         self.message_stars.saved.is_some()
     }
 
+    pub(crate) fn leave_message_stars_view(&mut self) {
+        // Match the old empty-scope reset without ever handing an invalid
+        // conversation ID to the local application.
+        if self.message_stars.scope.is_some() {
+            self.message_stars = MessageStars::default();
+        }
+    }
+
     pub(crate) fn update_message_stars(
         &mut self,
         ctx: &Context,

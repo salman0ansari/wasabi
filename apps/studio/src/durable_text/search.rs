@@ -541,7 +541,7 @@ impl DurableText {
             return false;
         };
         let chat = read.chat();
-        if chat != model.active {
+        if model.active_id() != Some(chat) {
             self.navigation.pending = None;
             return false;
         }

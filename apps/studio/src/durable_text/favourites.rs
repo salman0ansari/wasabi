@@ -61,11 +61,11 @@ impl DurableText {
                 self.request_favourites_page();
             }
         }
-        let active = model.active;
         let mut read_history = false;
-        if self.favourites.lazy_history.remove(&active)
-            && model.selected().messages.is_empty()
-            && let Some(chat) = self.chats.get_mut(&active)
+        if let Some(active) = model.active_chat()
+            && self.favourites.lazy_history.remove(&active.id)
+            && active.messages.is_empty()
+            && let Some(chat) = self.chats.get_mut(&active.id)
             && chat.read.is_none()
         {
             chat.refresh = true;

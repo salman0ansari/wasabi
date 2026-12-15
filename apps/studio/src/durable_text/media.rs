@@ -550,18 +550,18 @@ impl DurableText {
         }
     }
 
-    pub(super) fn retain_media_chat(&mut self, chat: u64) {
-        self.media.active_chat = Some(chat);
+    pub(super) fn retain_media_chat(&mut self, chat: Option<u64>) {
+        self.media.active_chat = chat;
         if self
             .media
             .gallery
             .as_ref()
-            .is_some_and(|gallery| gallery.chat() != chat)
+            .is_some_and(|gallery| Some(gallery.chat()) != chat)
         {
             self.media.gallery = None;
             self.media.panel = None;
         }
-        if matches!(&self.media.panel, Some(Panel::Viewer(view)) if view.chat() != chat) {
+        if matches!(&self.media.panel, Some(Panel::Viewer(view)) if Some(view.chat()) != chat) {
             self.media.panel = None;
         }
     }

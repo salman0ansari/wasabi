@@ -141,7 +141,7 @@ pub(crate) fn open_saved_chat(ui: &Ui, model: &mut Model, id: u64) {
 }
 
 fn announce_selection(ui: &Ui, model: &Model, id: u64) {
-    if model.active == id {
+    if model.active_id() == Some(id) {
         let generation = selection_generation(ui.ctx()).wrapping_add(1);
         ui.data_mut(|data| {
             data.insert_temp(Id::new("explicit-chat-selection"), generation);
@@ -185,6 +185,21 @@ impl Studio {
         path: &std::path::Path,
     ) -> Result<Self, crate::durable_text::OpenError> {
         let (durable, model) = crate::durable_text::DurableText::open(path)?;
+        Self::open_sqlite_session(durable, model)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_workspace(
+        path: &std::path::Path,
+    ) -> Result<Self, crate::durable_text::OpenError> {
+        let (durable, model) = crate::durable_text::DurableText::open_workspace(path)?;
+        Self::open_sqlite_session(durable, model)
+    }
+
+    fn open_sqlite_session(
+        durable: crate::durable_text::DurableText,
+        model: Model,
+    ) -> Result<Self, crate::durable_text::OpenError> {
         let mut desktop = desktop::Desktop::default();
         let desktop_preferences =
             desktop::preferences::Sync::new(durable.initial_desktop_preferences()?, &mut desktop);
@@ -247,7 +262,7 @@ impl Studio {
                 durable.show_blocked_media_close(ctx);
             }
         }
-        let chat = self.model.active;
+        let chat = self.model.active_id();
         egui::TopBottomPanel::bottom("studio-text-preview-notice")
             .frame(
                 egui::Frame::new()
@@ -258,16 +273,19 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.;
-                    ui.label(
-                        egui::RichText::new("SQLite preview · Delivery off")
-                            .size(12.5)
-                            .color(p.muted),
-                    );
-                    ui.label(
-                        egui::RichText::new(durable.drop_hint())
-                            .size(12.)
-                            .color(p.muted),
-                    );
+                    let headline = if durable.is_workspace() {
+                        "Offline workspace · Delivery off"
+                    } else {
+                        "SQLite preview · Delivery off"
+                    };
+                    ui.label(egui::RichText::new(headline).size(12.5).color(p.muted));
+                    if chat.is_some() {
+                        ui.label(
+                            egui::RichText::new(durable.drop_hint())
+                                .size(12.)
+                                .color(p.muted),
+                        );
+                    }
                     if ctx.screen_rect().width() < 900.0
                         && !durable.image_dialog_open()
                         && !durable.group_dialog_open()
@@ -275,13 +293,16 @@ impl Studio {
                         && !durable.message_stars_open()
                         && !durable.forward_dialog_open()
                         && !timeline::dialog_open(ctx)
-                        && ui.button("Local groups").clicked()
                     {
-                        durable.open_group_dialog(ctx);
+                        if durable.is_workspace() && ui.button("New chat").clicked() {
+                            durable.open_new_chat_dialog(ctx);
+                        } else if ui.button("Local groups").clicked() {
+                            durable.open_group_dialog(ctx);
+                        }
                     }
                 });
                 durable.draft_controls(ui, &mut self.model);
-                let reading_notice = durable.reading_notice(chat);
+                let reading_notice = chat.and_then(|id| durable.reading_notice(id));
                 if let Some(notice) = reading_notice {
                     ui.label(egui::RichText::new(notice).size(12.5).color(p.muted));
                 }
@@ -296,7 +317,7 @@ impl Studio {
                         ui.label("The PNG caption must be queued or discarded before closing.");
                     } else if let Some(id) = unsaved_chat {
                         ui.label("There are unsaved edits or an unverified queue request.");
-                        if id != chat {
+                        if Some(id) != chat {
                             let name = self
                                 .model
                                 .chats
@@ -340,15 +361,17 @@ impl Studio {
                         self.close_blocked = false;
                     }
                 }
-                if let Some(notice) = durable.notice(chat) {
-                    ui.label(notice);
-                }
-                if let Some(key) = durable.uncertain_key(chat) {
-                    ui.label(egui::RichText::new(format!("Unverified request: {key}")).weak());
-                }
-                if durable.needs_refresh(chat) && ui.button("Refresh history").clicked() {
-                    durable.refresh(chat);
-                    ctx.request_repaint();
+                if let Some(chat) = chat {
+                    if let Some(notice) = durable.notice(chat) {
+                        ui.label(notice);
+                    }
+                    if let Some(key) = durable.uncertain_key(chat) {
+                        ui.label(egui::RichText::new(format!("Unverified request: {key}")).weak());
+                    }
+                    if durable.needs_refresh(chat) && ui.button("Refresh history").clicked() {
+                        durable.refresh(chat);
+                        ctx.request_repaint();
+                    }
                 }
             });
     }
@@ -437,6 +460,9 @@ impl Studio {
         let p = palette(self.model.dark);
         self.local_notice(ctx, p);
         self.update_durable(ctx, p);
+        if self.model.active_id().is_none() {
+            self.conversation = false;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(p.surface))
             .show(ctx, |ui| {
@@ -446,18 +472,20 @@ impl Studio {
                 }
                 let split = screen.width() >= SPLIT_AT;
                 let selection = selection_generation(ctx);
+                let selected = self.model.active_id();
                 if let Some(durable) = &mut self.durable {
                     durable.remember_new_chat_focus(ctx);
-                    let chat = if split || self.conversation {
-                        self.model.active
+                    let visible = (split || self.conversation) && selected.is_some();
+                    if let Some(chat) = selected.filter(|_| visible) {
+                        durable.update_message_stars(ctx, chat, selection, None);
                     } else {
-                        0
-                    };
-                    durable.update_message_stars(ctx, chat, selection, None);
-                    durable.poll_forward_text(ctx, &self.model, split || self.conversation);
+                        durable.leave_message_stars_view();
+                    }
+                    durable.poll_forward_text(ctx, &self.model, visible);
                 }
                 let message_menu = self.durable.is_some()
-                    && timeline::durable_message_menu_open(ctx, self.model.active, selection);
+                    && selected
+                        .is_some_and(|id| timeline::durable_message_menu_open(ctx, id, selection));
                 let new_dialog = self
                     .durable
                     .as_ref()
@@ -484,9 +512,10 @@ impl Studio {
                     && !star_dialog
                     && !forward_dialog
                     && !message_menu
+                    && let Some(chat) = selected
                     && let Some(durable) = &mut self.durable
                 {
-                    durable.media_drop(ctx, self.model.active);
+                    durable.media_drop(ctx, chat);
                 }
                 let media_dialog = self
                     .durable
@@ -530,16 +559,20 @@ impl Studio {
                             durable.cancel_pending_open();
                         }
                         open_saved_chat(ui, &mut self.model, chat);
-                        command_palette::focus_after_layout(ctx, Id::new(("draft", chat)));
-                        self.conversation = true;
+                        if self.model.active_id() == Some(chat) {
+                            command_palette::focus_after_layout(ctx, Id::new(("draft", chat)));
+                            self.conversation = true;
+                        }
                     }
                     Some(command_palette::Action::FocusGlobalSearch) => {
                         self.back(ui);
                         inbox::focus_search(ctx);
                     }
                     Some(command_palette::Action::FocusActiveSearch) => {
-                        self.conversation = true;
-                        timeline::focus_search(ctx, self.model.active);
+                        if let Some(chat) = self.model.active_id() {
+                            self.conversation = true;
+                            timeline::focus_search(ctx, chat);
+                        }
                     }
                     None => {}
                 }
@@ -654,7 +687,17 @@ impl Studio {
                         timeline::preserve_earlier_scroll(ctx, chat);
                     }
                 }
-                if let Some(rect) = chat {
+                let has_selection = self.model.active_id().is_some();
+                if let Some(rect) = chat.filter(|_| !has_selection)
+                    && let Some(durable) = &mut self.durable
+                {
+                    match workspace_empty(ui, rect, p, self.model.chats.is_empty(), !input_owned) {
+                        EmptyAction::NewChat => durable.open_new_chat_dialog(ctx),
+                        EmptyAction::Groups => durable.open_group_dialog(ctx),
+                        EmptyAction::None => {}
+                    }
+                }
+                if let Some(rect) = chat.filter(|_| has_selection) {
                     ui.painter().rect_filled(rect, 0, p.canvas);
                     let (mut top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
                     ui.painter().rect_filled(top, 0, p.surface);
@@ -814,7 +857,7 @@ impl Studio {
                     }
                 } else if let Some(durable) = &mut self.durable {
                     durable.pause_reading_visit();
-                    durable.update_message_stars(ctx, 0, selection_generation(ctx), None);
+                    durable.leave_message_stars_view();
                 }
                 if toggle_theme {
                     self.model.dark = !self.model.dark;
@@ -823,7 +866,9 @@ impl Studio {
                 if let Some(durable) = &mut self.durable {
                     durable.group_dialog(ui, &mut self.model);
                 }
-                if let Some(id) = ui.data_mut(|d| d.remove_temp::<u64>(Id::new("open-chat"))) {
+                if let Some(id) = ui.data_mut(|d| d.remove_temp::<u64>(Id::new("open-chat")))
+                    && self.model.active_id() == Some(id)
+                {
                     self.conversation = true;
                     composer::focus(ui, id);
                 }
@@ -852,10 +897,12 @@ impl Studio {
                 || durable.forward_dialog_open()
                 || timeline::dialog_open(ctx)
                 || command_palette::is_open(ctx))
+                && let Some(chat) = self.model.active_id()
             {
-                durable.show_saved_stars(ctx, self.model.active);
+                durable.show_saved_stars(ctx, chat);
             }
-            let conversation_visible = self.conversation || ctx.screen_rect().width() >= SPLIT_AT;
+            let conversation_visible = self.model.active_id().is_some()
+                && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
             durable.show_forward_text(ctx, &self.model, conversation_visible);
             if !(durable.image_dialog_open()
                 || durable.group_dialog_open()
@@ -872,6 +919,65 @@ impl Studio {
         command_palette::finish_focus(ctx);
         self.save_local(ctx);
     }
+}
+
+enum EmptyAction {
+    None,
+    NewChat,
+    Groups,
+}
+
+fn workspace_empty(
+    ui: &mut Ui,
+    rect: Rect,
+    p: Palette,
+    empty: bool,
+    interactive: bool,
+) -> EmptyAction {
+    ui.painter().rect_filled(rect, 0, p.canvas);
+    let content = Rect::from_center_size(
+        rect.center(),
+        vec2((rect.width() - 40.0).clamp(0.0, 420.0), 144.0),
+    );
+    let mut pane = child(ui, "workspace-empty", content);
+    let mut action = EmptyAction::None;
+    pane.vertical_centered(|ui| {
+        let headline = if empty {
+            "No chats yet"
+        } else {
+            "Choose a chat"
+        };
+        ui.label(
+            egui::RichText::new(headline)
+                .size(22.0)
+                .strong()
+                .color(p.ink),
+        );
+        ui.add_space(8.0);
+        let hint = if empty {
+            "Create a local chat or group to get started. Nothing is linked or delivered."
+        } else {
+            "Select a saved chat from the sidebar to open its local history."
+        };
+        ui.label(egui::RichText::new(hint).size(14.0).color(p.muted));
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - 184.0).max(0.0) / 2.0);
+            if ui
+                .add_enabled(interactive, desktop::history_button("New chat", p))
+                .clicked()
+            {
+                action = EmptyAction::NewChat;
+            }
+            if ui
+                .add_enabled(interactive, desktop::history_button("Local groups", p))
+                .clicked()
+            {
+                action = EmptyAction::Groups;
+            }
+        });
+    });
+    action
 }
 
 fn panes(screen: Rect, conversation: bool) -> (Option<Rect>, Option<Rect>) {
