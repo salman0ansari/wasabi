@@ -49,30 +49,11 @@ pub(super) fn wordmark(painter: &Painter, left: Pos2, p: Palette) {
     );
 }
 
-/// Reuse the first letter of the wordmark for the window and task switcher.
+/// Use the same Wasabi mark as the Linux launcher and new desktop rail.
 pub fn icon() -> IconData {
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for y in 0..64 {
-        for x in 0..64 {
-            let v = (vec2(x as f32, y as f32) - Vec2::splat(31.5)) / 2.0;
-            let glyph = W.windows(2).any(|pair| {
-                let line = pair[1] - pair[0];
-                let rel = v - pair[0];
-                let t = (rel.dot(line) / line.length_sq()).clamp(0.0, 1.0);
-                (rel - t * line).length() < 1.85
-            });
-            let pixel = if glyph {
-                [255, 255, 255, 255]
-            } else if v.length() < 15.6 {
-                [25, 105, 61, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            rgba.extend_from_slice(&pixel);
-        }
-    }
+    const MARK: &[u8; 64 * 64 * 4] = include_bytes!("../../assets/brand/wasabi-mark.rgba");
     IconData {
-        rgba,
+        rgba: MARK.to_vec(),
         width: 64,
         height: 64,
     }

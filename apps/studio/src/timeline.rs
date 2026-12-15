@@ -330,11 +330,13 @@ fn day_marker(ui: &mut Ui, day: &str, p: &Palette) {
 const PAD: f32 = 13.;
 const QUOTE: f32 = 47.;
 const NAME: f32 = 19.;
+const IMAGE_LINE: f32 = 33.;
 
 struct Row<'a> {
     message: &'a Message,
     quote: Option<&'a Message>,
     show_name: bool,
+    image: bool,
     corners: CornerRadius,
     body: std::sync::Arc<egui::Galley>,
     meta: std::sync::Arc<egui::Galley>,
@@ -349,6 +351,7 @@ impl<'a> Row<'a> {
         max_width: f32,
         p: &Palette,
         status: Option<&str>,
+        image: bool,
     ) -> Self {
         let m = &chat.messages[index];
         let linked = index > 0 && grouped(&chat.messages[index - 1], m);
@@ -405,11 +408,16 @@ impl<'a> Row<'a> {
             height += QUOTE;
             width = width.max(248.);
         }
+        if image {
+            height += IMAGE_LINE;
+            width = width.max(155.);
+        }
         let size = vec2(width.min(max_width) + PAD * 2., height);
         Self {
             message: m,
             quote,
             show_name,
+            image,
             corners,
             body,
             meta,
@@ -459,6 +467,40 @@ impl<'a> Row<'a> {
             pos.y += QUOTE;
             (rect, q.id)
         });
+        let view_png = if self.image {
+            let area = Rect::from_min_size(pos, vec2(width, IMAGE_LINE - 4.));
+            let button = ui
+                .interact(
+                    area,
+                    ui.make_persistent_id(("view-local-png", m.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "View PNG preview")
+            });
+            paint.rect_filled(
+                area,
+                8,
+                if button.hovered() || button.has_focus() {
+                    p.hover
+                } else {
+                    p.surface
+                },
+            );
+            caption(
+                ui,
+                pos + vec2(9., 6.),
+                width - 18.,
+                "View PNG preview",
+                13.,
+                p.accent,
+            );
+            pos.y += IMAGE_LINE;
+            button.clicked()
+        } else {
+            false
+        };
         paint.galley(pos, self.body.clone(), p.ink);
         paint.galley(
             bubble.max - vec2(PAD, 7.) - self.meta.size(),
@@ -466,7 +508,9 @@ impl<'a> Row<'a> {
             p.muted,
         );
 
-        let mut action = if durable {
+        let mut action = if view_png {
+            Some(Action::ImagePreview(m.id))
+        } else if durable {
             None
         } else {
             actions(ui, p, bubble, m)
@@ -520,6 +564,7 @@ enum Action {
     Star(u64),
     Edit(u64),
     Delete(u64),
+    ImagePreview(u64),
 }
 
 fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
@@ -726,7 +771,8 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                     });
                 }
                 let status = durable.and_then(|store| store.status(m.id));
-                let row = Row::measure(ui, chat, index, max_body, &p, status);
+                let image = durable.is_some_and(|store| store.is_image(m.id));
+                let row = Row::measure(ui, chat, index, max_body, &p, status, image);
                 let (slot, _) = ui.allocate_exact_size(vec2(width, row.size.y), Sense::hover());
                 let x = if m.mine {
                     slot.right() - row.size.x - inset
@@ -809,6 +855,9 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
         Some(Action::Star(id)) => model.star(id),
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
+        Some(Action::ImagePreview(id)) => {
+            crate::durable_text::media::view_png(ui.ctx(), model.active, id)
+        }
         None => {}
     }
     if action.is_some() {

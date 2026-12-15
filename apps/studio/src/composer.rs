@@ -116,7 +116,8 @@ fn intent(ui: &mut Ui, model: &mut Model, durable: bool, locked: bool, offline: 
         && response.has_focus()
         && !response.gained_focus()
         && plain_enter(ui);
-    if !clicked
+    if !locked
+        && !clicked
         && !submit
         && !picker_was_open
         && model.selected().reply_to.is_some()

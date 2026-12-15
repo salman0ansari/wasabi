@@ -38,14 +38,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Run::Local => (None, "wasabi · Local preview", "wasabi-studio"),
         Run::Durable(path) => (
             Some(shell::Studio::open_durable(&path)?),
-            "wasabi · SQLite text preview",
+            "wasabi · Offline SQLite preview",
             "wasabi-studio-durable-text",
         ),
         Run::Help => {
             println!(
                 "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY]\n\
                 Without flags, open the original local Studio preview.\n\
-                The optional text preview needs a separate empty/private directory and never delivers messages."
+                The optional SQLite preview needs a separate private directory and never delivers messages."
             );
             return Ok(());
         }

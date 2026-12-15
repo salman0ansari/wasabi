@@ -156,15 +156,25 @@ impl DurableText {
                         .map(|delivery| (row.id, delivery))
                 })
                 .collect();
+            let images = chat
+                .messages
+                .iter()
+                .filter(|row| self.image_rows.contains(&row.id))
+                .map(|row| row.id)
+                .collect();
             ContextView {
                 chat,
                 anchor: None,
                 phases,
+                images,
             }
         });
         let mut messages = Vec::with_capacity(count + window.chat.messages.len());
         for row in rows.into_iter().rev() {
             window.phases.insert(row.id as u64, row.delivery);
+            if row.image.is_some() {
+                window.images.insert(row.id as u64);
+            }
             messages.push(super::super::project_row(row));
         }
         // The strict descending order and exclusive bound above make ID
