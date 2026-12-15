@@ -6,12 +6,12 @@ use crate::{shell::selection_generation, timeline};
 use eframe::egui::{DroppedFile, Id, text_edit::TextEditState};
 use std::path::Path;
 use wasabi_backend::{
+    SearchText,
     group_info::{GroupDescription, GroupInfoPatch, GroupTitle, SetGroupInfoOutcome},
     group_polls::{FixtureOptionId, FixturePollMode, FixtureVoteOutcome, NewFixturePoll},
     groups::{FixtureActorId, FixtureGroupChange, FixtureRole},
     inbox_state::Filter,
     local_chats::CreateLocalChat,
-    search::SearchText,
 };
 
 const GROUP: &str = "Saturday studio";
