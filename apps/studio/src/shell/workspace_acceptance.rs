@@ -17,6 +17,7 @@ use wasabi_backend::{Delivery, InboundReceipt, InboundText, Store, inbox_state::
 mod forward_batch;
 mod group_info;
 mod message_info;
+mod saved_pdfs;
 
 const LABEL: &str = "Workshop fixture";
 const DRAFT: &str = "Private draft, not sent";
