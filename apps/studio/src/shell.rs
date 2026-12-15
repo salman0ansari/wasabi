@@ -222,6 +222,14 @@ impl Studio {
                             .size(12.)
                             .color(p.muted),
                     );
+                    if ctx.screen_rect().width() < 900.0
+                        && !durable.image_dialog_open()
+                        && !durable.group_dialog_open()
+                        && !timeline::dialog_open(ctx)
+                        && ui.button("Local groups").clicked()
+                    {
+                        durable.open_group_dialog(ctx);
+                    }
                 });
                 if waiting_to_close && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
@@ -326,8 +334,14 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
+                let group_dialog = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|session| session.group_dialog_open());
+                let edit_dialog = timeline::dialog_open(ctx);
                 if (split || self.conversation)
-                    && !timeline::dialog_open(ctx)
+                    && !edit_dialog
+                    && !group_dialog
                     && let Some(durable) = &mut self.durable
                 {
                     durable.media_drop(ctx, self.model.active);
@@ -336,13 +350,13 @@ impl Studio {
                     .durable
                     .as_ref()
                     .is_some_and(|session| session.image_dialog_open());
-                let dialog_open = timeline::dialog_open(ctx) || media_dialog;
+                let dialog_open = edit_dialog || media_dialog || group_dialog;
                 if dialog_open {
                     // Global inbox shortcuts must not move focus or switch
                     // chats out from under an uncommitted message edit.
                     ui.input_mut(|input| {
                         input.consume_key(Modifiers::COMMAND, Key::K);
-                        if media_dialog {
+                        if media_dialog || group_dialog {
                             input.consume_key(Modifiers::COMMAND, Key::F);
                             input.consume_key(Modifiers::CTRL, Key::Period);
                         }
@@ -389,6 +403,19 @@ impl Studio {
                     let mut header = child(ui, "brand", top);
                     if desktop_mode {
                         desktop::header(&header, p);
+                        if let Some(durable) = &mut self.durable {
+                            let center = top.right_center() - vec2(61.0, 0.0);
+                            let target = Rect::from_center_size(center, vec2(96.0, 28.0));
+                            if header
+                                .add_enabled_ui(!dialog_open, |ui| {
+                                    ui.put(target, desktop::history_button("Local groups", p))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                durable.open_group_dialog(ctx);
+                            }
+                        }
                     } else {
                         toggle_theme =
                             brand_header(&mut header, self.model.dark, p, self.durable.is_some());
@@ -501,7 +528,8 @@ impl Studio {
                     );
                     let mut composer = child(ui, "composer", input);
                     if let Some(durable) = &mut self.durable {
-                        let locked = media_dialog || durable.locked(self.model.active);
+                        let locked =
+                            media_dialog || group_dialog || durable.locked(self.model.active);
                         if composer::durable(
                             &mut composer,
                             &mut self.model,
@@ -518,6 +546,9 @@ impl Studio {
                 if toggle_theme {
                     self.model.dark = !self.model.dark;
                     ctx.request_repaint();
+                }
+                if let Some(durable) = &mut self.durable {
+                    durable.group_dialog(ui, &mut self.model);
                 }
                 if let Some(id) = ui.data_mut(|d| d.remove_temp::<u64>(Id::new("open-chat"))) {
                     self.conversation = true;

@@ -363,7 +363,7 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
                             &response,
                             current && focused,
                             &needle,
-                            hits.unwrap_or_default(),
+                            durable.as_deref(),
                         );
                         if response.clicked() {
                             open = Some(target);
@@ -571,7 +571,7 @@ fn paint_row(
     response: &egui::Response,
     cursor: bool,
     needle: &str,
-    durable_hits: &[Hit],
+    durable: Option<&DurableText>,
 ) {
     let (chat, hit) = match row {
         Row::Chat(c) => (&model.chats[c], None),
@@ -580,7 +580,10 @@ fn paint_row(
             let Some(chat) = model.chats.iter().find(|chat| chat.id == target.chat) else {
                 return;
             };
-            (chat, Some(&durable_hits[index].message))
+            let Some(hit) = durable.and_then(|store| store.search_rows().get(index)) else {
+                return;
+            };
+            (chat, Some(&hit.message))
         }
         Row::Heading(..) => return,
     };
@@ -597,6 +600,8 @@ fn paint_row(
         } else {
             text
         }
+    } else if durable.is_some_and(|store| store.group_has_saved_history(chat.id)) {
+        "Saved group history".to_owned()
     } else {
         "No messages yet".to_owned()
     };

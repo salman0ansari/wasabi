@@ -1,7 +1,7 @@
 //! Exercise the production Studio frame using the same dropped-file event and
 //! actual widgets as eframe. All files below are disposable synthetic fixtures.
 use super::*;
-use crate::shell::Studio;
+use crate::shell::{Studio, ThemeChoice};
 use egui::{
     DroppedFile, Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape, TextureId, Vec2,
 };
@@ -55,7 +55,13 @@ impl Window {
             textures: Default::default(),
         };
         window.app.model.dark = dark;
+        window.app.set_theme(if dark {
+            ThemeChoice::Dark
+        } else {
+            ThemeChoice::Light
+        });
         window.frame(vec![], vec![]);
+        assert_eq!(window.ctx.style().visuals.dark_mode, dark);
         window
     }
 
@@ -467,4 +473,40 @@ fn earlier_keeps_latest_and_prepended_png_types_in_the_scoped_window() {
     assert!(session.is_image(older));
     assert!(session.is_image(newest));
     assert!(!session.is_image(older + 1));
+}
+
+#[test]
+fn group_modal_owns_input_and_an_ignored_drop_is_not_processed_after_close() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("modal-profile");
+    let path = root.path().join("sample.png");
+    fs::write(&path, png()).unwrap();
+    let mut window = Window::new(&profile, [1280., 800.], true);
+    let active = window.app.model.active;
+    window.click_label("Write a message");
+    window.frame(vec![Event::Text("Keep this draft".to_owned())], vec![]);
+    window.click_label("Local groups");
+    window.wait("No saved fixture groups yet.");
+    window.drop_paths(&[&path]);
+    window.key(Key::K, Modifiers::CTRL | Modifiers::COMMAND);
+    window.wait("No saved fixture groups yet.");
+    assert!(!window.has("PNG attachment"));
+    assert_eq!(window.app.model.active, active);
+    assert_eq!(window.app.model.selected().draft, "Keep this draft");
+
+    window.key(Key::Escape, Modifiers::NONE);
+    assert!(!window.has("No saved fixture groups yet."));
+    assert!(!window.has("PNG attachment"));
+    window.drop_paths(&[&path]);
+    window.wait("PNG attachment");
+    window.wait("Queue PNG locally");
+    window.click_label("Cancel");
+    assert_eq!(window.app.model.selected().draft, "Keep this draft");
+    assert!(
+        Store::open(&profile)
+            .unwrap()
+            .page(active as i64, None, 1)
+            .unwrap()
+            .is_empty()
+    );
 }
