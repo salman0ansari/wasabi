@@ -1,0 +1,5 @@
+path	pin	source	license
+fonts/Inter-Regular.ttf	rsms/inter v4.1 https://github.com/rsms/inter/releases/tag/v4.1	extras/ttf/Inter-Regular.ttf in upstream release archive	OFL-1.1; accompanying fonts/LICENSE.txt
+fonts/Inter-SemiBold.ttf	rsms/inter v4.1 https://github.com/rsms/inter/releases/tag/v4.1	extras/ttf/Inter-SemiBold.ttf in upstream release archive	OFL-1.1; accompanying fonts/LICENSE.txt
+icons/*.svg	lucide-icons/lucide 0.468.0 (f12b0de177fbc2a6795e99be065887e72b237123)	https://github.com/lucide-icons/lucide/tree/f12b0de177fbc2a6795e99be065887e72b237123/icons	ISC/Feather notices; accompanying icons/LICENSE.txt
+icons/*.rgba	derived from corresponding pinned SVG	white stroke, transparent background, 48x48 RGBA (8 bits per component), no runtime downloads	same as corresponding SVG
