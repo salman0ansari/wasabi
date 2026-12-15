@@ -1,4 +1,4 @@
-//! The actual Studio binary with only the hidden closed-input diagnostic
+//! The actual Studio binary with only an explicit closed-fixture diagnostic
 //! argument. Every visible file is an owned synthetic process fixture.
 #![cfg(target_os = "linux")]
 
@@ -69,7 +69,7 @@ impl OwnedEnv {
                 let _ = child.kill();
                 let output = child.wait_with_output().unwrap();
                 panic!(
-                    "closed inbound diagnostic timed out; stdout={:?}, stderr={:?}",
+                    "closed Studio diagnostic timed out; stdout={:?}, stderr={:?}",
                     output.stdout, output.stderr
                 );
             }
@@ -143,6 +143,57 @@ fn closed_inbound_is_explicit_local_and_never_accepts_an_external_profile_argume
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, SUCCESS);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    env.assert_unchanged();
+}
+
+#[test]
+fn closed_outbound_uses_the_actual_composer_without_external_arguments_or_state() {
+    const OUTBOUND: &str = "--closed-outbound-check";
+    const DONE: &[u8] = b"Closed outbound check passed: local fixture settled and reopened; no provider delivery.\n";
+
+    let env = OwnedEnv::new();
+    let rejects = [
+        vec![
+            OsString::from(OUTBOUND),
+            env.dir("external-data").into_os_string(),
+        ],
+        vec![
+            OsString::from(OUTBOUND),
+            OsString::from("--target"),
+            OsString::from("synthetic-external-target"),
+        ],
+        vec![
+            OsString::from(OUTBOUND),
+            OsString::from("synthetic-external-payload"),
+        ],
+        vec![OsString::from("--closed-outbound-check=synthetic-target")],
+        vec![
+            OsString::from("--offline-workspace"),
+            env.dir("external-home").into_os_string(),
+            OsString::from(OUTBOUND),
+        ],
+    ];
+    for args in rejects {
+        let output = env.spawn(&args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+        env.assert_unchanged();
+    }
+
+    let help = env.spawn(&[OsString::from("--help")]);
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains(OUTBOUND));
+    env.assert_unchanged();
+
+    let output = env.spawn(&[OsString::from(OUTBOUND)]);
+    assert!(
+        output.status.success(),
+        "closed outbound check failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, DONE);
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     env.assert_unchanged();
 }
