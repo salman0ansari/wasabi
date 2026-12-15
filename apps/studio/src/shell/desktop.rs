@@ -10,6 +10,8 @@ use eframe::egui::{
 
 use super::{Palette, brand};
 
+pub(super) mod preferences;
+
 pub(super) const RAIL: f32 = 56.0;
 pub(super) const DEFAULT_SIDEBAR: f32 = 336.0;
 const MIN_SIDEBAR: f32 = 270.0;
@@ -112,6 +114,7 @@ pub(super) struct Desktop {
     fonts_ready: bool,
     width: f32,
     drag_offset: f32,
+    pub(super) dragging: bool,
     icons: Option<Icons>,
 }
 
@@ -123,6 +126,7 @@ impl Default for Desktop {
             fonts_ready: false,
             width: DEFAULT_SIDEBAR,
             drag_offset: 0.0,
+            dragging: false,
             icons: None,
         }
     }
@@ -158,19 +162,21 @@ impl Desktop {
             pos2(boundary + 5.0, screen.bottom()),
         );
         let mut highlight = false;
+        self.dragging = false;
         if interactive {
             let response = ui
                 .interact(target, Id::new(SPLITTER), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::ResizeHorizontal)
                 .on_hover_text("Resize chats sidebar · ←/→ adjusts · Home/End sets limits");
             response.widget_info(|| WidgetInfo::slider(true, width.into(), "Resize chats sidebar"));
+            self.dragging = response.dragged();
             if response.drag_started() {
                 self.drag_offset = ui
                     .input(|input| input.pointer.press_origin())
                     .map_or(0.0, |origin| origin.x - boundary);
                 response.request_focus();
             }
-            if response.dragged()
+            if (response.dragged() || response.drag_stopped())
                 && let Some(pointer) = response.interact_pointer_pos()
             {
                 self.width = (pointer.x - left - self.drag_offset).clamp(MIN_SIDEBAR, upper);

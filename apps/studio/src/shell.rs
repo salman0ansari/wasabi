@@ -114,9 +114,15 @@ pub struct Studio {
     local: Option<LocalSession>,
     durable: Option<crate::durable_text::DurableText>,
     desktop: desktop::Desktop,
+    desktop_preferences: Option<desktop::preferences::Sync>,
     focus_chat_search: bool,
     close_blocked: bool,
     discard_on_close: bool,
+}
+
+pub(crate) fn selection_generation(ctx: &Context) -> u64 {
+    ctx.data(|data| data.get_temp(Id::new("explicit-chat-selection")))
+        .unwrap_or_default()
 }
 
 /// An explicit open is distinct from a selection change: in compact mode
@@ -124,7 +130,11 @@ pub struct Studio {
 pub fn open_chat(ui: &Ui, model: &mut Model, id: u64) {
     model.select(id);
     if model.active == id {
-        ui.data_mut(|data| data.insert_temp(Id::new("open-chat"), id));
+        let generation = selection_generation(ui.ctx()).wrapping_add(1);
+        ui.data_mut(|data| {
+            data.insert_temp(Id::new("explicit-chat-selection"), generation);
+            data.insert_temp(Id::new("open-chat"), id);
+        });
         ui.ctx().request_repaint();
     }
 }
@@ -163,8 +173,13 @@ impl Studio {
         path: &std::path::Path,
     ) -> Result<Self, crate::durable_text::OpenError> {
         let (durable, model) = crate::durable_text::DurableText::open(path)?;
+        let mut desktop = desktop::Desktop::default();
+        let desktop_preferences =
+            desktop::preferences::Sync::new(durable.initial_desktop_preferences()?, &mut desktop);
         Ok(Self {
             durable: Some(durable),
+            desktop,
+            desktop_preferences: Some(desktop_preferences),
             model,
             ..Self::default()
         })
@@ -193,13 +208,21 @@ impl Studio {
         if poll_again {
             ctx.request_repaint_after(std::time::Duration::from_millis(24));
         }
-        let pending = durable.submitting() || durable.image_queue_pending();
+        let desktop_pending = self
+            .desktop_preferences
+            .as_ref()
+            .is_some_and(desktop::preferences::Sync::pending);
+        let desktop_unsaved = self
+            .desktop_preferences
+            .as_ref()
+            .is_some_and(desktop::preferences::Sync::unsaved);
+        let pending = durable.submitting() || durable.image_queue_pending() || desktop_pending;
         let unsaved_chat = durable.unsaved_chat(&self.model);
         let has_media_draft = durable.has_media_draft();
         let waiting_to_close = closing && (pending_before || pending);
         if !self.discard_on_close
             && closing
-            && (waiting_to_close || unsaved_chat.is_some() || has_media_draft)
+            && (waiting_to_close || unsaved_chat.is_some() || has_media_draft || desktop_unsaved)
         {
             self.close_blocked = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -231,6 +254,7 @@ impl Studio {
                     if ctx.screen_rect().width() < 900.0
                         && !durable.image_dialog_open()
                         && !durable.group_dialog_open()
+                        && !durable.new_chat_dialog_open()
                         && !timeline::dialog_open(ctx)
                         && ui.button("Local groups").clicked()
                     {
@@ -238,6 +262,9 @@ impl Studio {
                     }
                 });
                 durable.draft_controls(ui, &mut self.model);
+                if let Some(options) = &mut self.desktop_preferences {
+                    options.notice(ui, &mut self.desktop);
+                }
                 if self.close_blocked && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
                 } else if self.close_blocked {
@@ -261,6 +288,20 @@ impl Studio {
                             "Close without verifying local queue"
                         } else {
                             "Close without unsaved edits"
+                        };
+                        if ui.button(label).clicked() {
+                            self.discard_on_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else if desktop_unsaved {
+                        let label = if self
+                            .desktop_preferences
+                            .as_ref()
+                            .is_some_and(desktop::preferences::Sync::unknown)
+                        {
+                            "Close without verifying settings"
+                        } else {
+                            "Close without saving desktop settings"
                         };
                         if ui.button(label).clicked() {
                             self.discard_on_close = true;
@@ -345,6 +386,18 @@ impl Studio {
 
     pub fn show(&mut self, ctx: &Context) {
         let desktop_mode = self.durable.is_some() && ctx.screen_rect().width() >= 900.0;
+        if !desktop_mode {
+            self.desktop.dragging = false;
+        }
+        if let (Some(durable), Some(options)) = (&self.durable, &mut self.desktop_preferences) {
+            options.poll(
+                durable,
+                &mut self.desktop,
+                ctx,
+                ctx.input(|i| i.viewport().close_requested()) && !self.discard_on_close,
+                self.discard_on_close,
+            );
+        }
         if desktop_mode {
             self.model.dark = self.desktop.sync_theme(ctx);
         }
@@ -364,6 +417,13 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
+                if let Some(durable) = &mut self.durable {
+                    durable.remember_new_chat_focus(ctx);
+                }
+                let new_dialog = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|session| session.new_chat_dialog_open());
                 let group_dialog = self
                     .durable
                     .as_ref()
@@ -374,6 +434,7 @@ impl Studio {
                     && !palette_was_open
                     && !edit_dialog
                     && !group_dialog
+                    && !new_dialog
                     && let Some(durable) = &mut self.durable
                 {
                     durable.media_drop(ctx, self.model.active);
@@ -384,7 +445,12 @@ impl Studio {
                     .is_some_and(|session| session.image_dialog_open());
                 // Existing dialogs own keyboard and Escape when acquiring or
                 // maintaining a pending edit, PNG, or group interaction.
-                let foreign_dialog = edit_dialog || media_dialog || group_dialog;
+                let foreign_dialog = edit_dialog || media_dialog || group_dialog || new_dialog;
+                if new_dialog && let Some(durable) = &mut self.durable {
+                    let available =
+                        !(media_dialog || group_dialog || edit_dialog || palette_was_open);
+                    durable.new_chat_dialog(ui, &mut self.model, available);
+                }
                 let command = command_palette::show(
                     ctx,
                     &self.model,
@@ -418,7 +484,7 @@ impl Studio {
                     // chats out from under an uncommitted message edit.
                     ui.input_mut(|input| {
                         input.consume_key(Modifiers::COMMAND, Key::K);
-                        if media_dialog || group_dialog {
+                        if media_dialog || group_dialog || new_dialog {
                             input.consume_key(Modifiers::COMMAND, Key::F);
                             input.consume_key(Modifiers::CTRL, Key::Period);
                         }
@@ -468,6 +534,19 @@ impl Studio {
                         if let Some(durable) = &mut self.durable {
                             let center = top.right_center() - vec2(61.0, 0.0);
                             let target = Rect::from_center_size(center, vec2(96.0, 28.0));
+                            let new_chat = Rect::from_center_size(
+                                top.right_center() - vec2(153.0, 0.0),
+                                vec2(72.0, 28.0),
+                            );
+                            if header
+                                .add_enabled_ui(!dialog_open, |ui| {
+                                    ui.put(new_chat, desktop::history_button("New chat", p))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                durable.open_new_chat_dialog(ctx);
+                            }
                             if header
                                 .add_enabled_ui(!dialog_open, |ui| {
                                     ui.put(target, desktop::history_button("Local groups", p))
@@ -592,6 +671,7 @@ impl Studio {
                     if let Some(durable) = &mut self.durable {
                         let locked = media_dialog
                             || group_dialog
+                            || new_dialog
                             || palette_owns_input
                             || durable.locked(self.model.active);
                         let offline = !durable.can_queue(self.model.active);
@@ -633,6 +713,12 @@ impl Studio {
             });
         if let Some(durable) = &mut self.durable {
             durable.media_dialog(ctx, p);
+            if !(durable.image_dialog_open()
+                || durable.group_dialog_open()
+                || timeline::dialog_open(ctx))
+            {
+                durable.finish_new_chat_focus(ctx);
+            }
             if ctx.input(|input| !input.events.is_empty()) {
                 ctx.request_repaint();
             }

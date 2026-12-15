@@ -8,7 +8,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{ConversationId, Store};
 
 pub const MAX_FIXTURE_MEMBERS: usize = 256;
-const FIRST_ALLOCATED_CONVERSATION: i64 = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FixtureActorId(NonZeroU32);
@@ -190,13 +189,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let high: i64 =
-            tx.query_row("SELECT COALESCE(MAX(id),0) FROM conversations", [], |row| {
-                row.get(0)
-            })?;
-        let conversation = high
-            .max(FIRST_ALLOCATED_CONVERSATION - 1)
-            .checked_add(1)
+        let conversation = crate::conversation_identity::next_allocated_conversation(&tx)?
             .ok_or(FixtureGroupError::IdentityExhausted)?;
         insert_group(&tx, conversation, label, owner)?;
         tx.commit()?;

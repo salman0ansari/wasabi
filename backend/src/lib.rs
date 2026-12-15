@@ -24,11 +24,15 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
+mod conversation_identity;
+pub mod desktop_preferences;
 pub mod group_polls;
 pub mod groups;
 mod inbound;
 pub mod inbox_state;
+pub mod local_chats;
 mod message_context;
+pub mod reading_positions;
 pub mod receipts;
 mod search;
 pub use inbound::{InboundReceipt, InboundText};
@@ -36,7 +40,7 @@ pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 10;
+const SCHEMA: i64 = 13;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -709,6 +713,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 9 {
         tx.execute_batch(FIXTURE_POLL_DISCOVERY)?;
         tx.pragma_update(None, "user_version", 10)?;
+        current = 10;
+    }
+    if current == 10 {
+        tx.execute_batch(desktop_preferences::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 11)?;
+        current = 11;
+    }
+    if current == 11 {
+        tx.execute_batch(reading_positions::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 12)?;
+        current = 12;
+    }
+    if current == 12 {
+        tx.execute_batch(local_chats::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 13)?;
     }
     tx.commit()?;
     Ok(())

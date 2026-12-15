@@ -219,12 +219,22 @@ pub(crate) fn focus_search(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+pub(crate) fn reveal_local_chat(ctx: &egui::Context, chat: u64) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("reveal-local-chat"), chat));
+    ctx.request_repaint();
+}
+
 fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut DurableText>) {
     let state_id = ui.make_persistent_id("inbox");
     let mut state = ui
         .data_mut(|d| d.get_temp::<Inbox>(state_id))
         .unwrap_or_default();
     let search = state_id.with("query");
+    let reveal = ui.data_mut(|data| data.remove_temp::<u64>(egui::Id::new("reveal-local-chat")));
+    if reveal.is_some() {
+        state.filter = Filter::All;
+        model.query.clear();
+    }
     let focus_requested = ui
         .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("focus-inbox-search")))
         .unwrap_or_default();
@@ -255,13 +265,14 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
     ui.add_space(8.0);
     let switched = filters(ui, &mut state.filter, model);
     ui.add_space(8.0);
-    let reset = edited || escape || switched;
+    let reset = edited || escape || switched || reveal.is_some();
     if reset {
         state.cursor = None;
     }
 
     let needle = model.query.trim().to_lowercase();
     if let Some(store) = &mut durable {
+        store.local_chat_page_controls(ui);
         if reset || focused_shortcut {
             store.cancel_pending_open();
         }
@@ -330,6 +341,13 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
                 store.search_waiting() || store.search_error().is_some() || store.search_more()
             });
         let label = match state.filter {
+            _ if !needle.is_empty()
+                && durable
+                    .as_deref()
+                    .is_some_and(DurableText::has_more_local_chats) =>
+            {
+                "No matches in loaded chats"
+            }
             _ if !needle.is_empty() => "No matching chats or messages",
             Filter::All => "No chats yet",
             Filter::Unread => "No unread chats",
@@ -362,6 +380,15 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
                 let current = state.cursor.is_some() && target == state.cursor;
                 if current && (up || down || next || back) {
                     ui.scroll_to_rect(rect, None);
+                }
+                if reveal.is_some_and(|id| {
+                    target
+                        == Some(Target {
+                            chat: id,
+                            message: None,
+                        })
+                }) {
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
                 // Only visible rows incur text layout, painting and interaction costs.
                 if y + height > viewport.top() && y < viewport.bottom() {

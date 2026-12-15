@@ -5,6 +5,7 @@ mod chat_controls;
 mod draft_editor;
 mod groups;
 pub(crate) mod media;
+mod new_chat;
 mod search;
 pub(crate) use search::Hit;
 
@@ -16,6 +17,9 @@ use std::path::{Component, Path};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use wasabi_backend::application::{Error, LocalApplication, Ticket};
+use wasabi_backend::desktop_preferences::{
+    DesktopPreferenceChange, DesktopPreferenceOutcome, DesktopPreferenceVersion, DesktopPreferences,
+};
 use wasabi_backend::{Delivery, Message as Row};
 
 use crate::{
@@ -157,6 +161,7 @@ pub(crate) struct DurableText {
     _profile_lock: File,
     controls: chat_controls::ChatControls,
     groups: groups::Groups,
+    new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
@@ -195,6 +200,7 @@ impl DurableText {
             _profile_lock: profile_lock,
             controls: chat_controls::ChatControls::default(),
             groups: groups::Groups::default(),
+            new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
@@ -240,6 +246,7 @@ impl DurableText {
         session
             .initialize_groups(&mut model)
             .map_err(|_| OpenError("Could not load saved local groups."))?;
+        session.initialize_local_chats(&mut model);
         session
             .controls
             .initialize(&session.app, &mut model)
@@ -291,7 +298,10 @@ impl DurableText {
         self.drafts.locked(chat)
     }
     pub(crate) fn submitting(&self) -> bool {
-        self.groups.writing() || self.controls.applying() || self.drafts.pending()
+        self.groups.writing()
+            || self.controls.applying()
+            || self.drafts.pending()
+            || self.local_chat_create_pending()
     }
     pub(crate) fn can_queue(&self, chat: u64) -> bool {
         !self.broken && self.drafts.can_queue(chat)
@@ -407,7 +417,7 @@ impl DurableText {
             state.notice = Some("Saved locally. Refreshing history…");
         }
         let mut pages = Vec::new();
-        let mut repaint = self.poll_groups(model) | progress.again;
+        let mut repaint = self.poll_groups(model) | self.poll_local_chats(model) | progress.again;
         let hide_latest_reveal =
             self.context_chat(model.active).is_some() || self.history_pending(model.active);
         for (&id, state) in &mut self.chats {
@@ -461,6 +471,22 @@ impl DurableText {
 
     pub(crate) fn activity_clock(&self) -> activity_time::FrameClock<'_> {
         self.activity_zone.now()
+    }
+
+    /// Read once during profile open, before the first rendered frame.
+    pub(crate) fn initial_desktop_preferences(&self) -> Result<DesktopPreferences, OpenError> {
+        self.app
+            .desktop_preferences()
+            .and_then(Ticket::wait)
+            .map_err(|_| OpenError("Could not load the profile's desktop settings."))
+    }
+
+    pub(crate) fn save_desktop_preferences(
+        &self,
+        expected: DesktopPreferenceVersion,
+        change: DesktopPreferenceChange,
+    ) -> Result<Ticket<DesktopPreferenceOutcome>, Error> {
+        self.app.update_desktop_preferences(expected, change)
     }
 
     pub(crate) fn close(self) -> Result<(), Error> {
