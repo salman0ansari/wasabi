@@ -34,13 +34,21 @@ pub enum Filter {
     #[default]
     Inbox,
     Unread,
+    Groups,
     Archived,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationKind {
+    Direct,
+    FixtureGroup,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChatSummary {
     pub id: ConversationId,
     pub label: String,
+    pub kind: ConversationKind,
     pub preferences: Preferences,
     pub latest: Option<MessageId>,
     pub unread: i64,
@@ -50,6 +58,7 @@ impl fmt::Debug for ChatSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChatSummary")
             .field("id", &self.id)
+            .field("kind", &self.kind)
             .field("latest", &self.latest)
             .field("unread", &self.unread)
             .field("preferences", &self.preferences)
@@ -221,6 +230,7 @@ impl Store {
             Filter::Inbox => 0,
             Filter::Unread => 1,
             Filter::Archived => 2,
+            Filter::Groups => 3,
         };
         let mut stmt = self.conn.prepare(
             "WITH base AS (
@@ -228,6 +238,7 @@ impl Store {
                         COALESCE(p.pinned,0) AS pin, COALESCE(p.archived,0) AS archive,
                         COALESCE(p.muted,0) AS mute, COALESCE(p.mark_unread,0) AS mark,
                         COALESCE(p.read_through,0) AS read_through,
+                        EXISTS(SELECT 1 FROM fixture_groups g WHERE g.conversation_id=c.id) AS in_group,
                         COALESCE((SELECT m.id FROM messages m WHERE m.conversation_id=c.id
                                   ORDER BY m.id DESC LIMIT 1),0) AS latest
                  FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
@@ -240,8 +251,8 @@ impl Store {
                  WHERE ?2 IS NULL OR pin<?2 OR (pin=?2 AND
                        (latest<?3 OR (latest=?3 AND id>?4)))
              )
-             SELECT id,label,revision,pin,archive,mute,mark,read_through,latest,unread
-             FROM inbox WHERE ?1<>1 OR mark=1 OR unread>0
+             SELECT id,label,revision,pin,archive,mute,mark,read_through,latest,unread,in_group
+             FROM inbox WHERE (?1<>1 OR mark=1 OR unread>0) AND (?1<>3 OR in_group)
              ORDER BY pin DESC, latest DESC, id ASC LIMIT ?5",
         )?;
         let mut rows = stmt
@@ -258,6 +269,11 @@ impl Store {
                     Ok(ChatSummary {
                         id: r.get(0)?,
                         label: r.get(1)?,
+                        kind: if r.get(10)? {
+                            ConversationKind::FixtureGroup
+                        } else {
+                            ConversationKind::Direct
+                        },
                         preferences: Preferences {
                             revision: r.get(2)?,
                             pinned: r.get(3)?,

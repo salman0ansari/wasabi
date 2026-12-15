@@ -8,6 +8,8 @@
 pub mod attachments;
 pub mod delivery_driver;
 #[cfg(target_os = "linux")]
+pub mod image_message;
+#[cfg(target_os = "linux")]
 pub mod image_preview;
 
 use std::{
@@ -32,17 +34,22 @@ pub use message_context::MessageContext;
 pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 6;
+const SCHEMA: i64 = 7;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
 const FIXTURE_RECEIPTS: &str = include_str!("../migrations/0003-fixture-receipts.sql");
 const FIXTURE_GROUPS: &str = include_str!("../migrations/0006-group-roster.sql");
+const IMAGE_MESSAGES: &str = include_str!("../migrations/0007-image-messages.sql");
 
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
     Sql(rusqlite::Error),
+    #[cfg(target_os = "linux")]
+    Attachment(attachments::Error),
+    #[cfg(target_os = "linux")]
+    ImageCacheUnavailable,
     Invalid(&'static str),
     ForeignDatabase,
     UnsupportedVersion(i64),
@@ -50,7 +57,10 @@ pub enum Error {
     MissingReference,
     StaleLease,
     NotUncertain,
-    InboundGap { expected: i64, found: i64 },
+    InboundGap {
+        expected: i64,
+        found: i64,
+    },
     InboundLedger,
 }
 
@@ -59,6 +69,10 @@ impl fmt::Display for Error {
         match self {
             Self::Io(_) => f.write_str("Could not open the isolated local profile"),
             Self::Sql(_) => f.write_str("Local database operation failed"),
+            #[cfg(target_os = "linux")]
+            Self::Attachment(error) => error.fmt(f),
+            #[cfg(target_os = "linux")]
+            Self::ImageCacheUnavailable => f.write_str("The private image cache is unavailable"),
             Self::Invalid(label) => write!(f, "Invalid {label}"),
             Self::ForeignDatabase => {
                 f.write_str("This file does not belong to the new Wasabi backend")
@@ -88,6 +102,8 @@ impl std::error::Error for Error {
         match self {
             Self::Io(source) => Some(source),
             Self::Sql(source) => Some(source),
+            #[cfg(target_os = "linux")]
+            Self::Attachment(source) => Some(source),
             _ => None,
         }
     }
@@ -102,6 +118,13 @@ impl From<io::Error> for Error {
 impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
         Self::Sql(value)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<attachments::Error> for Error {
+    fn from(error: attachments::Error) -> Self {
+        Self::Attachment(error)
     }
 }
 
@@ -144,6 +167,9 @@ pub struct Message {
     pub reply_to: Option<MessageId>,
     pub created_ms: i64,
     pub delivery: Delivery,
+    /// A queued local image is not eligible for the text fixture driver.
+    #[cfg(target_os = "linux")]
+    pub image: Option<image_message::ImageReference>,
 }
 
 impl fmt::Debug for Message {
@@ -222,6 +248,8 @@ pub enum Reconciled {
 pub struct Store {
     conn: Connection,
     profile: [u8; 16],
+    #[cfg(target_os = "linux")]
+    attachment_profile: Option<attachments::AttachmentProfile>,
 }
 
 fn private_profile(directory: &Path) -> Result<std::path::PathBuf> {
@@ -264,6 +292,8 @@ impl Store {
     /// account IDs, uses an incumbent data directory, or reads account files.
     pub fn open(directory: &Path) -> Result<Self> {
         let path = private_profile(directory)?;
+        #[cfg(target_os = "linux")]
+        let attachment_profile = attachments::AttachmentProfile::capture(directory).ok();
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -279,7 +309,17 @@ impl Store {
         )?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        Ok(Self { conn, profile })
+        // Capture only the profile identity. A text-only open and a lookup
+        // of an absent image must never create the media directory.
+        #[cfg(target_os = "linux")]
+        let attachment_profile =
+            attachment_profile.filter(|handle| handle.still_at(directory).unwrap_or(false));
+        Ok(Self {
+            conn,
+            profile,
+            #[cfg(target_os = "linux")]
+            attachment_profile,
+        })
     }
 
     pub fn put_conversation(&mut self, conversation: ConversationId, label: &str) -> Result<()> {
@@ -317,47 +357,35 @@ impl Store {
     /// A caller retrying the same token and payload gets the original row.
     pub fn enqueue_text(&mut self, cmd: SendText<'_>) -> Result<MessageId> {
         cmd.validate()?;
+        self.enqueue_outgoing(
+            cmd,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    fn enqueue_outgoing(
+        &mut self,
+        cmd: SendText<'_>,
+        #[cfg(target_os = "linux")] image: Option<image_message::ImageReference>,
+    ) -> Result<MessageId> {
+        #[cfg(target_os = "linux")]
+        let digest = image.map(|item| item.id.to_string());
+        #[cfg(not(target_os = "linux"))]
+        let digest: Option<String> = None;
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old = tx.query_row(
-            "SELECT id, conversation_id, body, reply_message_id FROM messages WHERE request_key=?1",
-            [cmd.request_key], |r| Ok((r.get(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(2)?, r.get::<_,Option<i64>>(3)?)),
-        ).optional()?;
-        if let Some((id, conversation, text, reply_to)) = old {
-            if conversation != cmd.conversation || text != cmd.text || reply_to != cmd.reply_to {
-                return Err(Error::Conflict);
-            }
+        if let Some(id) = existing_request(&tx, cmd, digest.as_deref())? {
             tx.commit()?;
             return Ok(id);
         }
-        let valid: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM conversations WHERE id=?1)
-                 AND (?2 IS NULL OR EXISTS (
-                     SELECT 1 FROM messages WHERE conversation_id=?1 AND id=?2))",
-            params![cmd.conversation, cmd.reply_to],
-            |r| r.get(0),
-        )?;
-        if !valid {
-            return Err(Error::MissingReference);
+        let id = insert_text_outbox(&tx, cmd)?;
+        #[cfg(target_os = "linux")]
+        if let Some(image) = image {
+            image_message::bind_image(&tx, id, image)?;
         }
-        tx.execute(
-            "INSERT INTO messages(conversation_id,request_key,body,reply_message_id,created_ms)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![
-                cmd.conversation,
-                cmd.request_key,
-                cmd.text,
-                cmd.reply_to,
-                cmd.now_ms
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        search::index_text(&tx, id, cmd.conversation, cmd.text)?;
-        tx.execute(
-            "INSERT INTO outbox(message_id,phase,ready_ms) VALUES (?1,0,?2)",
-            params![id, cmd.now_ms],
-        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -380,13 +408,18 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
                     CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
-                         WHEN i.message_id IS NULL THEN o.phase ELSE NULL END
+                         WHEN i.message_id IS NULL THEN o.phase ELSE NULL END,
+                    a.digest, a.kind, a.byte_size
              FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
              LEFT JOIN inbound_events i ON m.id=i.message_id
+             LEFT JOIN message_images a ON a.message_id=m.id
              WHERE m.conversation_id=?1 AND m.id<=?2
              ORDER BY m.id DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![conversation, through, limit as i64], decode_message)?;
+        let rows = stmt.query_map(
+            params![conversation, through, limit as i64],
+            decode_message_with_image,
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -397,8 +430,9 @@ impl Store {
         Ok(expire(&self.conn, now_ms)?)
     }
 
-    /// Claim an eligible row atomically. FIFO within each conversation;
-    /// unresolved earlier rows do not stall a different conversation.
+    /// Claim an eligible text row atomically. Images stay queued locally
+    /// until a media driver exists; they block later work in that chat only.
+    /// Unresolved rows do not stall another conversation.
     pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64) -> Result<Option<Claimed>> {
         validate_time(now_ms)?;
         let deadline_ms = now_ms
@@ -412,7 +446,9 @@ impl Store {
         let row = tx.query_row(
             "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase, o.attempt
              FROM outbox o JOIN messages m ON m.id=o.message_id
-             WHERE o.phase IN (0,2) AND o.ready_ms<=?1 AND NOT EXISTS (
+             WHERE o.phase IN (0,2) AND o.ready_ms<=?1
+               AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
+               AND NOT EXISTS (
                   SELECT 1 FROM messages older JOIN outbox predecessor ON predecessor.message_id=older.id
                   WHERE older.conversation_id=m.conversation_id AND older.id<m.id
                     AND predecessor.phase IN (0,1,2,3))
@@ -512,7 +548,92 @@ fn decode_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         reply_to: row.get(3)?,
         created_ms: row.get(4)?,
         delivery: Delivery::parse(row, 5)?,
+        #[cfg(target_os = "linux")]
+        image: None,
     })
+}
+
+fn decode_message_with_image(row: &Row<'_>) -> rusqlite::Result<Message> {
+    let message = decode_message(row)?;
+    #[cfg(target_os = "linux")]
+    let message = Message {
+        image: image_message::decode_image(row, 6)?,
+        ..message
+    };
+    Ok(message)
+}
+
+/// Insert message, index and queued outbox row inside the caller's
+/// transaction. Callers resolve request identity and payload kind first;
+/// image callers must bind their verified image before committing.
+pub(crate) fn insert_text_outbox(
+    tx: &rusqlite::Transaction<'_>,
+    cmd: SendText<'_>,
+) -> Result<MessageId> {
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM conversations WHERE id=?1)
+             AND (?2 IS NULL OR EXISTS (
+                 SELECT 1 FROM messages WHERE conversation_id=?1 AND id=?2))",
+        params![cmd.conversation, cmd.reply_to],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return Err(Error::MissingReference);
+    }
+    tx.execute(
+        "INSERT INTO messages(conversation_id,request_key,body,reply_message_id,created_ms)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            cmd.conversation,
+            cmd.request_key,
+            cmd.text,
+            cmd.reply_to,
+            cmd.now_ms
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    search::index_text(tx, id, cmd.conversation, cmd.text)?;
+    tx.execute(
+        "INSERT INTO outbox(message_id,phase,ready_ms) VALUES (?1,0,?2)",
+        params![id, cmd.now_ms],
+    )?;
+    Ok(id)
+}
+
+pub(crate) fn existing_request(
+    conn: &Connection,
+    cmd: SendText<'_>,
+    image: Option<&str>,
+) -> Result<Option<MessageId>> {
+    let old = conn
+        .query_row(
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, a.digest
+         FROM messages m LEFT JOIN message_images a ON m.id=a.message_id
+         WHERE m.request_key=?1",
+            [cmd.request_key],
+            |r| {
+                Ok((
+                    r.get::<_, MessageId>(0)?,
+                    r.get::<_, ConversationId>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<MessageId>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    match old {
+        None => Ok(None),
+        Some((id, chat, body, quote, digest))
+            if chat == cmd.conversation
+                && body == cmd.text
+                && quote == cmd.reply_to
+                && digest.as_deref() == image =>
+        {
+            Ok(Some(id))
+        }
+        Some(_) => Err(Error::Conflict),
+    }
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -562,6 +683,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 5 {
         tx.execute_batch(FIXTURE_GROUPS)?;
         tx.pragma_update(None, "user_version", 6)?;
+        current = 6;
+    }
+    if current == 6 {
+        tx.execute_batch(IMAGE_MESSAGES)?;
+        tx.pragma_update(None, "user_version", 7)?;
     }
     tx.commit()?;
     Ok(())

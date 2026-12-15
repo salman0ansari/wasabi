@@ -219,3 +219,36 @@ fn schema_four_preserves_timeline_and_refuses_migration_collision() {
         }
     }
 }
+
+#[test]
+fn group_filter_uses_durable_roster_and_never_infers_from_label() {
+    use crate::groups::FixtureActorId;
+    let (root, mut store) = demo();
+    store.put_conversation(10, "Group in name only").unwrap();
+    let owner = FixtureActorId::new(1).unwrap();
+    store
+        .create_fixture_group(20, "A local group", owner)
+        .unwrap();
+    store
+        .create_fixture_group(21, "Another local group", owner)
+        .unwrap();
+    store
+        .update_conversation(21, 0, Change::Archive(true))
+        .unwrap();
+    let only = rows(&store, Filter::Groups);
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].id, 20);
+    assert_eq!(only[0].kind, ConversationKind::FixtureGroup);
+    assert_eq!(rows(&store, Filter::Archived)[0].id, 21);
+    assert_eq!(
+        rows(&store, Filter::Inbox)
+            .into_iter()
+            .find(|c| c.id == 10)
+            .unwrap()
+            .kind,
+        ConversationKind::Direct
+    );
+    drop(store);
+    let returned = Store::open(&root.path().join("demo")).unwrap();
+    assert_eq!(rows(&returned, Filter::Groups), only);
+}
