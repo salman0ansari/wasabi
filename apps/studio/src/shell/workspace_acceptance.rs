@@ -14,6 +14,7 @@ use std::{
 };
 use wasabi_backend::{Delivery, InboundReceipt, InboundText, Store, inbox_state::Filter};
 
+mod forward_batch;
 mod group_info;
 mod message_info;
 
@@ -30,6 +31,7 @@ enum Area {
     Workspace,
     Editor,
     GroupDialog,
+    ForwardDialog,
     MessageBody,
 }
 
@@ -41,7 +43,7 @@ impl Area {
             Self::Workspace => center.x >= SIDEBAR_END,
             Self::Editor => center.x >= SIDEBAR_END && center.y > 120.,
             Self::MessageBody => center.x >= SIDEBAR_END && (68.0..740.0).contains(&center.y),
-            Self::GroupDialog => {
+            Self::GroupDialog | Self::ForwardDialog => {
                 (center.x - WIDTH * 0.5).abs() < 245. && (155.0..720.0).contains(&center.y)
             }
         }
