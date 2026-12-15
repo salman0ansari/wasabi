@@ -399,7 +399,8 @@ fn day_marker(ui: &mut Ui, day: &str, p: &Palette) {
 }
 
 use crate::durable_text::{
-    local_reactions, message_info, workspace_message_pin::PinVisit, workspace_pin_set,
+    forward_batch, local_reactions, message_info, workspace_message_pin::PinVisit,
+    workspace_pin_set,
 };
 
 const PAD: f32 = 13.;
@@ -688,6 +689,7 @@ struct DurableActionMenu {
     reaction_target: Option<local_reactions::Target>,
     workspace_pin_target: Option<workspace_pin_set::Target>,
     message_info_target: Option<message_info::Target>,
+    forward_batch_target: Option<forward_batch::Target>,
     reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
     chat: u64,
     selection: u64,
@@ -703,6 +705,7 @@ struct DurableMessageMenu {
     reaction_target: Option<local_reactions::Target>,
     workspace_pin_target: Option<workspace_pin_set::Target>,
     message_info_target: Option<message_info::Target>,
+    forward_batch_target: Option<forward_batch::Target>,
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
@@ -728,6 +731,7 @@ pub(crate) enum DurableMessageIntent {
     LocalReaction(local_reactions::Target),
     WorkspacePin(workspace_pin_set::Target),
     MessageInfo(message_info::Target),
+    ForwardBatch(forward_batch::Target),
 }
 
 #[derive(Clone, Copy)]
@@ -743,6 +747,7 @@ enum Action {
     LocalReaction(local_reactions::Target),
     WorkspacePin(workspace_pin_set::Target),
     MessageInfo(message_info::Target),
+    ForwardBatch(forward_batch::Target),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -798,6 +803,7 @@ fn actions(
             reaction_target,
             workspace_pin_target,
             message_info_target,
+            forward_batch_target,
             ..
         }) = menu
     {
@@ -812,6 +818,7 @@ fn actions(
                     reaction_target,
                     workspace_pin_target,
                     message_info_target,
+                    forward_batch_target,
                 },
             );
         });
@@ -845,6 +852,7 @@ fn actions(
                 reaction_target,
                 workspace_pin_target,
                 message_info_target,
+                forward_batch_target,
                 star,
                 notice,
                 ..
@@ -858,6 +866,20 @@ fn actions(
                 }
                 if forward && menu_row(ui, "Forward text…", p) {
                     action = Some(Action::DurableForward(m.id));
+                }
+                if let Some(target) = forward_batch_target {
+                    let owner = message_menu_id(ui.ctx());
+                    let owned = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|menu| {
+                            menu.popup == popup && menu.forward_batch_target == Some(target)
+                        });
+                    if owned {
+                        let button = menu_response(ui, target.label(), p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            action = Some(Action::ForwardBatch(target));
+                        }
+                    }
                 }
                 if queued_text_actions && menu_row(ui, "Edit queued text…", p) {
                     action = Some(Action::QueuedEdit(m.id));
@@ -1032,6 +1054,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) reaction_rows: Option<local_reactions::Visible>,
     pub(crate) workspace_pin_visit: Option<PinVisit>,
     pub(crate) message_info_visit: Option<message_info::Visit>,
+    pub(crate) forward_batch_visit: Option<forward_batch::Visit>,
 }
 
 #[derive(Default)]
@@ -1074,6 +1097,7 @@ fn draw_timeline(
         mut reaction_rows,
         workspace_pin_visit,
         message_info_visit,
+        forward_batch_visit,
     } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -1253,6 +1277,9 @@ fn draw_timeline(
                                 .and_then(|visit| {
                                     session.message_info_target(visit, chat.id, m.id)
                                 }),
+                            forward_batch_target: forward_batch_visit
+                                .filter(|_| ui.is_rect_visible(bubble))
+                                .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
                             reaction_badge,
                             reply: allow_reply,
                             forward: allow_forward
@@ -1407,6 +1434,9 @@ fn draw_timeline(
         }
         Some(Action::MessageInfo(target)) => {
             intent = Some(DurableMessageIntent::MessageInfo(target))
+        }
+        Some(Action::ForwardBatch(target)) => {
+            intent = Some(DurableMessageIntent::ForwardBatch(target))
         }
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),

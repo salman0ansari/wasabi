@@ -1,7 +1,7 @@
 //! One saved local message's metadata, not transport activity or receipts.
 //! No body, quote contents, identity keys, raw fingerprints or cache access.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{ConversationId, Error, MessageId, Result, Store};
 
@@ -112,37 +112,44 @@ impl Store {
         chat: ConversationId,
         message: MessageId,
     ) -> Result<LocalMessageInfo> {
-        validate_scope(chat, message)?;
-        self.conn
-            .query_row(LOCAL_MESSAGE_INFO_SQL, params![chat, message], |row| {
-                let state = match row.get::<_, i64>(1)? {
-                    0 => LocalMessageState::IncomingSaved,
-                    1 => LocalMessageState::OutgoingQueuedBeforeFirstClaim,
-                    2 => LocalMessageState::OutgoingCanceledLocally,
-                    3 => LocalMessageState::OutgoingSaved,
-                    other => return Err(rusqlite::Error::IntegralValueOutOfRange(1, other)),
-                };
-                let content = match row.get::<_, i64>(2)? {
-                    0 => LocalMessageContent::Text,
-                    byte_size @ 1..=16_777_216 => LocalMessageContent::PngReference {
-                        byte_size: byte_size as u64,
-                    },
-                    other => return Err(rusqlite::Error::IntegralValueOutOfRange(2, other)),
-                };
-                Ok(LocalMessageInfo {
-                    conversation: chat,
-                    message,
-                    created_ms: row.get(0)?,
-                    state,
-                    content,
-                    edited_locally: row.get(3)?,
-                    forwarded_locally: row.get(4)?,
-                    has_quote: row.get(5)?,
-                })
-            })
-            .optional()?
-            .ok_or(Error::MissingReference)
+        read_info(&self.conn, chat, message)
     }
+}
+
+pub(crate) fn read_info(
+    conn: &Connection,
+    chat: ConversationId,
+    message: MessageId,
+) -> Result<LocalMessageInfo> {
+    validate_scope(chat, message)?;
+    conn.query_row(LOCAL_MESSAGE_INFO_SQL, params![chat, message], |row| {
+        let state = match row.get::<_, i64>(1)? {
+            0 => LocalMessageState::IncomingSaved,
+            1 => LocalMessageState::OutgoingQueuedBeforeFirstClaim,
+            2 => LocalMessageState::OutgoingCanceledLocally,
+            3 => LocalMessageState::OutgoingSaved,
+            other => return Err(rusqlite::Error::IntegralValueOutOfRange(1, other)),
+        };
+        let content = match row.get::<_, i64>(2)? {
+            0 => LocalMessageContent::Text,
+            byte_size @ 1..=16_777_216 => LocalMessageContent::PngReference {
+                byte_size: byte_size as u64,
+            },
+            other => return Err(rusqlite::Error::IntegralValueOutOfRange(2, other)),
+        };
+        Ok(LocalMessageInfo {
+            conversation: chat,
+            message,
+            created_ms: row.get(0)?,
+            state,
+            content,
+            edited_locally: row.get(3)?,
+            forwarded_locally: row.get(4)?,
+            has_quote: row.get(5)?,
+        })
+    })
+    .optional()?
+    .ok_or(Error::MissingReference)
 }
 
 #[cfg(test)]

@@ -342,6 +342,7 @@ impl DurableText {
             || self.new_chat_dialog_open()
             || self.message_stars_open()
             || self.forward_dialog_open()
+            || self.workspace_forward_batch_open()
             || self.queued_mutation_open()
             || self.rename_dialog_open()
             || self.local_reaction_open()

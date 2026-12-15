@@ -477,6 +477,7 @@ impl Studio {
                 durable.drop_workspace_pin_view();
                 durable.revoke_group_info(ctx);
                 durable.prune_message_info(ctx, &self.model, false);
+                durable.prune_forward_batch(ctx, &self.model, false);
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -493,6 +494,7 @@ impl Studio {
         if let Some(durable) = &mut self.durable {
             durable.prune_workspace_pin_set(ctx, &self.model, ordinary_visible);
             durable.prune_message_info(ctx, &self.model, ordinary_visible);
+            durable.prune_forward_batch(ctx, &self.model, ordinary_visible);
             if let Some(visit) = durable.tick_workspace_pin(ctx, &self.model, ordinary_visible) {
                 // Draw a distinct read-only cover. Do not run the ordinary
                 // timeline at all: even its disabled draw takes jump/prepend,
@@ -502,6 +504,7 @@ impl Studio {
                     .show(ctx, |_| {});
                 durable.revoke_group_info(ctx);
                 durable.prune_message_info(ctx, &self.model, false);
+                durable.prune_forward_batch(ctx, &self.model, false);
                 durable.paint_workspace_pin_cover(ctx, visit);
                 return;
             }
@@ -509,6 +512,10 @@ impl Studio {
                 // An actual metadata modal on an inert canvas, before
                 // ordinary timeline, reading restore, draft or raw inputs.
                 durable.show_message_info_cover(ctx, palette(self.model.dark));
+                return;
+            }
+            if durable.workspace_forward_batch_open() {
+                durable.show_forward_batch_cover(ctx, palette(self.model.dark));
                 return;
             }
         }
@@ -982,6 +989,11 @@ impl Studio {
                             && !timeline::find_open(ctx, chat)
                             && !ctx.input(|input| input.viewport().close_requested());
                         let ordinary_visible = !self.starred_sidebar;
+                        let forward_batch_visit = if !live_dialog {
+                            durable.prepare_forward_batch_menu(ctx, &self.model, ordinary_visible)
+                        } else {
+                            None
+                        };
                         let message_info_visit = if !live_dialog {
                             // Check settledness before ordinary keyboard/pointer
                             // handling can clear an opening reading restore.
@@ -1032,6 +1044,12 @@ impl Studio {
                                 reaction_rows,
                                 workspace_pin_visit,
                                 message_info_visit: message_info_visit.filter(|_| {
+                                    matches!(
+                                        plan,
+                                        crate::durable_text::reading_position::ViewPlan::None
+                                    )
+                                }),
+                                forward_batch_visit: forward_batch_visit.filter(|_| {
                                     matches!(
                                         plan,
                                         crate::durable_text::reading_position::ViewPlan::None
@@ -1105,6 +1123,16 @@ impl Studio {
                                 if !live_dialog =>
                             {
                                 durable.begin_message_info(
+                                    ctx,
+                                    &self.model,
+                                    ordinary_visible,
+                                    target,
+                                );
+                            }
+                            Some(timeline::DurableMessageIntent::ForwardBatch(target))
+                                if !live_dialog =>
+                            {
+                                durable.begin_forward_batch(
                                     ctx,
                                     &self.model,
                                     ordinary_visible,

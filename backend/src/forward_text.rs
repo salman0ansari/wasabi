@@ -13,6 +13,8 @@ use crate::{
     insert_text_outbox, validate_request_key, validate_time,
 };
 
+pub mod batch;
+
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0016-forward-text.sql");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
