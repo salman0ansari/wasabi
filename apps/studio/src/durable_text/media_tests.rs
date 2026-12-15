@@ -411,3 +411,60 @@ fn unsafe_cache_root_blocks_media_but_preserves_verified_text_profiles() {
     fs::create_dir(profile.join("unrelated")).unwrap();
     assert!(DurableText::open(&profile).is_err());
 }
+
+#[test]
+fn earlier_keeps_latest_and_prepended_png_types_in_the_scoped_window() {
+    use wasabi_backend::{SendText, image_message::SendImage};
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let (app, model) = DurableText::open(&profile).unwrap();
+    let chat = model.active;
+    app.close().unwrap();
+    let mut store = Store::open(&profile).unwrap();
+    let bytes = png();
+    let object = store
+        .stage_image(bytes.as_slice(), MAX_ATTACHMENT_BYTES)
+        .unwrap();
+    let queue_png = |store: &mut Store, key: &str, caption: &str, now_ms: i64| {
+        store
+            .enqueue_image(SendImage {
+                conversation: chat as i64,
+                request_key: key,
+                caption,
+                reply_to: None,
+                now_ms,
+                image: object.id,
+            })
+            .unwrap() as u64
+    };
+    let older = queue_png(&mut store, "earlier-png", "Earlier panorama", 1);
+    for i in 2..=120 {
+        store
+            .enqueue_text(SendText {
+                conversation: chat as i64,
+                request_key: &format!("fixture-{i}"),
+                text: "Padding the latest reading page",
+                reply_to: None,
+                now_ms: i,
+            })
+            .unwrap();
+    }
+    let newest = queue_png(&mut store, "latest-png", "Latest panorama", 121);
+    let (mut session, mut model) = DurableText::open(&profile).unwrap();
+    assert!(session.is_image(newest));
+    assert!(!session.is_image(older));
+    session.load_earlier(model.selected());
+    let until = Instant::now() + Duration::from_secs(4);
+    while session.poll_history_view(&mut model) {
+        assert!(Instant::now() < until, "earlier page did not finish");
+        thread::sleep(Duration::from_millis(4));
+    }
+    let (window, anchor) = session.context_chat(chat).unwrap();
+    assert_eq!(anchor, None);
+    assert_eq!(window.messages.first().unwrap().id, older);
+    assert_eq!(window.messages.last().unwrap().id, newest);
+    assert!(session.is_image(older));
+    assert!(session.is_image(newest));
+    assert!(!session.is_image(older + 1));
+}
