@@ -1,0 +1,495 @@
+#![forbid(unsafe_code)]
+
+//! Local chat log and lease-based delivery outbox. There are no network or
+//! account operations in this crate. Delivery results come only from the
+//! caller, and interrupted attempts require explicit reconciliation.
+
+use std::{
+    fmt,
+    fs::{self, DirBuilder, OpenOptions},
+    io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+
+const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
+const SCHEMA: i64 = 1;
+const NAME: &str = "wasabi-backend.sqlite3";
+const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Sql(rusqlite::Error),
+    Invalid(&'static str),
+    ForeignDatabase,
+    UnsupportedVersion(i64),
+    Conflict,
+    MissingReference,
+    StaleLease,
+    NotUncertain,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(_) => f.write_str("Could not open the isolated local profile"),
+            Self::Sql(_) => f.write_str("Local database operation failed"),
+            Self::Invalid(label) => write!(f, "Invalid {label}"),
+            Self::ForeignDatabase => {
+                f.write_str("This file does not belong to the new Wasabi backend")
+            }
+            Self::UnsupportedVersion(version) => {
+                write!(f, "Unsupported database schema: {version}")
+            }
+            Self::Conflict => f.write_str("The identifier already belongs to a different record"),
+            Self::MissingReference => f.write_str("Conversation or quoted message not found"),
+            Self::StaleLease => f.write_str("The delivery attempt no longer owns this message"),
+            Self::NotUncertain => f.write_str("Message is not eligible for reconciliation"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            Self::Sql(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sql(value)
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+pub type ConversationId = i64;
+pub type MessageId = i64;
+
+#[repr(i64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Queued = 0,
+    Leased = 1,
+    RetryScheduled = 2,
+    Uncertain = 3,
+    Confirmed = 4,
+    Rejected = 5,
+}
+
+impl Delivery {
+    fn parse(row: &Row<'_>, index: usize) -> rusqlite::Result<Self> {
+        match row.get(index)? {
+            0_i64 => Ok(Self::Queued),
+            1 => Ok(Self::Leased),
+            2 => Ok(Self::RetryScheduled),
+            3 => Ok(Self::Uncertain),
+            4 => Ok(Self::Confirmed),
+            5 => Ok(Self::Rejected),
+            other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Message {
+    pub id: MessageId,
+    pub conversation: ConversationId,
+    pub body: String,
+    pub reply_to: Option<MessageId>,
+    pub created_ms: i64,
+    pub delivery: Delivery,
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("id", &self.id)
+            .field("conversation", &self.conversation)
+            .field("delivery", &self.delivery)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SendText<'a> {
+    pub conversation: ConversationId,
+    pub request_key: &'a str,
+    pub text: &'a str,
+    pub reply_to: Option<MessageId>,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseToken {
+    profile: [u8; 16],
+    message: MessageId,
+    attempt: i64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Claimed {
+    pub token: LeaseToken,
+    pub message: Message,
+    pub deadline_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The caller has confirmation of acceptance.
+    Confirmed,
+    /// Retry only after an authoritative result that nothing was accepted.
+    NotSentRetryAt(i64),
+    /// A definitive, permanent rejection.
+    Rejected,
+    /// Delivery may have happened. Do not retry automatically.
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reconciled {
+    AcceptanceConfirmed,
+    NonAcceptanceConfirmed,
+}
+
+pub struct Store {
+    conn: Connection,
+    profile: [u8; 16],
+}
+
+fn private_profile(directory: &Path) -> Result<std::path::PathBuf> {
+    if !directory.is_absolute() {
+        return Err(Error::Invalid("profile path (absolute path required)"));
+    }
+    match DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.into()),
+    }
+    let dir = fs::symlink_metadata(directory)?;
+    if !dir.is_dir() || dir.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Invalid(
+            "profile directory (must be private and not a symlink)",
+        ));
+    }
+    let path = directory.join(NAME);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error.into()),
+    }
+    let file = fs::symlink_metadata(&path)?;
+    if !file.is_file() || file.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Invalid(
+            "profile database (must be a private regular file)",
+        ));
+    }
+    Ok(path)
+}
+
+impl Store {
+    /// Opens a caller-selected, private directory. Never derives a path from
+    /// account IDs, uses an incumbent data directory, or reads account files.
+    pub fn open(directory: &Path) -> Result<Self> {
+        let path = private_profile(directory)?;
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrate(&mut conn)?;
+        let profile = conn.query_row(
+            "SELECT token_scope FROM profile WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Self { conn, profile })
+    }
+
+    pub fn put_conversation(&mut self, conversation: ConversationId, label: &str) -> Result<()> {
+        if conversation <= 0 {
+            return Err(Error::Invalid("conversation"));
+        }
+        if label.trim().is_empty() || label.len() > 160 || label.contains('\0') {
+            return Err(Error::Invalid("conversation label"));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx
+            .query_row(
+                "SELECT label FROM conversations WHERE id=?1",
+                [conversation],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match old {
+            Some(old) if old != label => return Err(Error::Conflict),
+            Some(_) => (),
+            None => {
+                tx.execute(
+                    "INSERT INTO conversations(id,label) VALUES (?1,?2)",
+                    params![conversation, label],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stores the local message and its pending delivery in one commit.
+    /// A caller retrying the same token and payload gets the original row.
+    pub fn enqueue_text(&mut self, cmd: SendText<'_>) -> Result<MessageId> {
+        if cmd.conversation <= 0 || cmd.reply_to.is_some_and(|id| id <= 0) {
+            return Err(Error::Invalid("conversation or quote"));
+        }
+        if cmd.text.trim().is_empty() || cmd.text.len() > 16_384 || cmd.text.contains('\0') {
+            return Err(Error::Invalid("message text"));
+        }
+        if cmd.request_key.is_empty()
+            || cmd.request_key.len() > 96
+            || !cmd
+                .request_key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-:".contains(&c))
+        {
+            return Err(Error::Invalid("request key"));
+        }
+        validate_time(cmd.now_ms)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = tx.query_row(
+            "SELECT id, conversation_id, body, reply_message_id FROM messages WHERE request_key=?1",
+            [cmd.request_key], |r| Ok((r.get(0)?, r.get::<_,i64>(1)?, r.get::<_,String>(2)?, r.get::<_,Option<i64>>(3)?)),
+        ).optional()?;
+        if let Some((id, conversation, text, reply_to)) = old {
+            if conversation != cmd.conversation || text != cmd.text || reply_to != cmd.reply_to {
+                return Err(Error::Conflict);
+            }
+            tx.commit()?;
+            return Ok(id);
+        }
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM conversations WHERE id=?1)
+                 AND (?2 IS NULL OR EXISTS (
+                     SELECT 1 FROM messages WHERE conversation_id=?1 AND id=?2))",
+            params![cmd.conversation, cmd.reply_to],
+            |r| r.get(0),
+        )?;
+        if !valid {
+            return Err(Error::MissingReference);
+        }
+        tx.execute(
+            "INSERT INTO messages(conversation_id,request_key,body,reply_message_id,created_ms)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                cmd.conversation,
+                cmd.request_key,
+                cmd.text,
+                cmd.reply_to,
+                cmd.now_ms
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO outbox(message_id,phase,ready_ms) VALUES (?1,0,?2)",
+            params![id, cmd.now_ms],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn page(
+        &self,
+        conversation: ConversationId,
+        before: Option<MessageId>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if conversation <= 0 || before.is_some_and(|id| id <= 0) || !(1..=200).contains(&limit) {
+            return Err(Error::Invalid("timeline cursor or limit"));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase
+             FROM messages m JOIN outbox o ON m.id=o.message_id
+             WHERE m.conversation_id=?1 AND (?2 IS NULL OR m.id<?2)
+             ORDER BY m.id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![conversation, before, limit as i64], decode_message)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A timed-out lease may already have submitted the effect. Keep it
+    /// visible for verification instead of requeueing it after restart.
+    pub fn expire_leases(&mut self, now_ms: i64) -> Result<usize> {
+        validate_time(now_ms)?;
+        Ok(expire(&self.conn, now_ms)?)
+    }
+
+    /// Claim an eligible row atomically. FIFO within each conversation;
+    /// unresolved earlier rows do not stall a different conversation.
+    pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64) -> Result<Option<Claimed>> {
+        validate_time(now_ms)?;
+        let deadline_ms = now_ms
+            .checked_add(lease_ms)
+            .filter(|_| lease_ms > 0)
+            .ok_or(Error::Invalid("lease deadline"))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expire(&tx, now_ms)?;
+        let row = tx.query_row(
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase, o.attempt
+             FROM outbox o JOIN messages m ON m.id=o.message_id
+             WHERE o.phase IN (0,2) AND o.ready_ms<=?1 AND NOT EXISTS (
+                  SELECT 1 FROM messages older JOIN outbox predecessor ON predecessor.message_id=older.id
+                  WHERE older.conversation_id=m.conversation_id AND older.id<m.id
+                    AND predecessor.phase IN (0,1,2,3))
+             ORDER BY m.id LIMIT 1",
+            [now_ms], |r| Ok((decode_message(r)?, r.get::<_,i64>(6)?)),
+        ).optional()?;
+        let claim = if let Some((mut message, attempt)) = row {
+            let attempt = attempt
+                .checked_add(1)
+                .ok_or(Error::Invalid("lease attempt"))?;
+            tx.execute(
+                "UPDATE outbox SET phase=1, attempt=?2, leased_ms=?3, deadline_ms=?4 WHERE message_id=?1",
+                params![message.id, attempt, now_ms, deadline_ms],
+            )?;
+            let token = LeaseToken {
+                profile: self.profile,
+                message: message.id,
+                attempt,
+            };
+            message.delivery = Delivery::Leased;
+            Some(Claimed {
+                token,
+                message,
+                deadline_ms,
+            })
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(claim)
+    }
+
+    /// Late, repeated and already replaced lease tokens cannot settle a row.
+    pub fn finish(&mut self, token: LeaseToken, outcome: Outcome, now_ms: i64) -> Result<()> {
+        validate_time(now_ms)?;
+        if token.profile != self.profile {
+            return Err(Error::StaleLease);
+        }
+        let (phase, ready) = match outcome {
+            Outcome::Confirmed => (Delivery::Confirmed, now_ms),
+            Outcome::NotSentRetryAt(ready) if ready > now_ms => (Delivery::RetryScheduled, ready),
+            Outcome::NotSentRetryAt(_) => return Err(Error::Invalid("retry time")),
+            Outcome::Rejected => (Delivery::Rejected, now_ms),
+            Outcome::Uncertain => (Delivery::Uncertain, now_ms),
+        };
+        let changed = self.conn.execute(
+            "UPDATE outbox SET phase=?1, ready_ms=?2, leased_ms=NULL, deadline_ms=NULL
+             WHERE message_id=?3 AND phase=1 AND attempt=?4 AND leased_ms<=?5 AND deadline_ms>?5",
+            params![phase as i64, ready, token.message, token.attempt, now_ms],
+        )?;
+        if changed != 1 {
+            return Err(Error::StaleLease);
+        }
+        Ok(())
+    }
+
+    /// A separate reconciliation decision is necessary for an uncertain row.
+    pub fn reconcile(&mut self, message: MessageId, result: Reconciled, now_ms: i64) -> Result<()> {
+        validate_time(now_ms)?;
+        if message <= 0 {
+            return Err(Error::Invalid("message"));
+        }
+        let phase = match result {
+            Reconciled::AcceptanceConfirmed => Delivery::Confirmed,
+            Reconciled::NonAcceptanceConfirmed => Delivery::Queued,
+        };
+        let changed = self.conn.execute(
+            "UPDATE outbox SET phase=?1, ready_ms=?2 WHERE message_id=?3 AND phase=3",
+            params![phase as i64, now_ms, message],
+        )?;
+        if changed != 1 {
+            return Err(Error::NotUncertain);
+        }
+        Ok(())
+    }
+}
+
+fn expire(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE outbox SET phase=3, leased_ms=NULL, deadline_ms=NULL WHERE phase=1 AND deadline_ms<=?1",
+        [now_ms],
+    )
+}
+
+fn validate_time(ms: i64) -> Result<()> {
+    if ms < 0 {
+        return Err(Error::Invalid("time"));
+    }
+    Ok(())
+}
+
+fn decode_message(row: &Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: row.get(0)?,
+        conversation: row.get(1)?,
+        body: row.get(2)?,
+        reply_to: row.get(3)?,
+        created_ms: row.get(4)?,
+        delivery: Delivery::parse(row, 5)?,
+    })
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let app_id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if app_id == 0 && version == 0 {
+        let has_user_schema: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_user_schema {
+            return Err(Error::ForeignDatabase);
+        }
+        tx.execute_batch(INITIAL)?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+    } else if app_id != APPLICATION_ID {
+        return Err(Error::ForeignDatabase);
+    } else if version != SCHEMA {
+        return Err(Error::UnsupportedVersion(version));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

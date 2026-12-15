@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "wasabi-backend"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+description = "Local durable conversation and delivery state for the Wasabi rewrite"
+
+[dependencies]
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "=3.26.0"
