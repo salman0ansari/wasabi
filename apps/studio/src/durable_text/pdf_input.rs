@@ -342,10 +342,12 @@ impl FileStamp {
         {
             return Err(Refusal::NotAllowed);
         }
+        let modified_nsecs =
+            i64::try_from(metadata.st_mtime_nsec).map_err(|_| Refusal::Unavailable)?;
         Ok(Self {
             identity: DirectoryIdentity::from_stat(metadata),
             size,
-            mtime: (metadata.st_mtime, metadata.st_mtime_nsec),
+            mtime: (metadata.st_mtime, modified_nsecs),
         })
     }
 }
