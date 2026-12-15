@@ -1,7 +1,7 @@
 use super::{Command, LocalApplication, Reply, Result, Ticket};
 use crate::{
     ConversationId, Store,
-    inbox_state::{Change, Cursor, Filter, Page, Preferences, UpdateError},
+    inbox_state::{Change, ChatSummary, Cursor, Filter, Page, Preferences, UpdateError},
 };
 
 /// A competing edit returns the current revision rather than replaying a
@@ -14,6 +14,7 @@ pub enum PreferenceResult {
 
 pub(super) enum Request {
     Read(ConversationId, Reply<Preferences>),
+    Summary(ConversationId, Reply<ChatSummary>),
     Change(ConversationId, i64, Change, Reply<PreferenceResult>),
     Page(Filter, Option<Cursor>, usize, Reply<Page>),
 }
@@ -23,6 +24,9 @@ impl Request {
         match self {
             Self::Read(chat, reply) => {
                 let _ = reply.send(store.conversation_preferences(chat));
+            }
+            Self::Summary(chat, reply) => {
+                let _ = reply.send(store.conversation_summary(chat));
             }
             Self::Change(chat, expected, change, reply) => {
                 let result = match store.update_conversation(chat, expected, change) {
@@ -42,6 +46,10 @@ impl Request {
 impl LocalApplication {
     pub fn conversation_preferences(&self, chat: ConversationId) -> Result<Ticket<Preferences>> {
         self.submit(|reply| Command::Inbox(Request::Read(chat, reply)))
+    }
+
+    pub fn conversation_summary(&self, chat: ConversationId) -> Result<Ticket<ChatSummary>> {
+        self.submit(|reply| Command::Inbox(Request::Summary(chat, reply)))
     }
 
     pub fn update_conversation(

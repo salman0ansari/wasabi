@@ -36,6 +36,66 @@ fn rows(store: &Store, filter: Filter) -> Vec<ChatSummary> {
 }
 
 #[test]
+fn exact_summary_reaches_past_first_hundred_counts_only_inbound_and_stays_in_profile() {
+    let (root, mut store) = demo();
+    let seen = receive(&mut store, 1, 1);
+    receive(&mut store, 2, 1);
+    let outgoing = store
+        .enqueue_text(SendText {
+            conversation: 1,
+            request_key: "mixed-outgoing",
+            text: "does not count",
+            reply_to: None,
+            now_ms: 3,
+        })
+        .unwrap();
+    store
+        .update_conversation(1, 0, Change::ReadThrough(seen))
+        .unwrap();
+    for id in 5..=105 {
+        store
+            .put_conversation(id, &format!("Fixture {id}"))
+            .unwrap();
+        receive(&mut store, id - 2, id);
+    }
+    assert!(
+        !rows(&store, Filter::Inbox)
+            .iter()
+            .any(|snapshot| snapshot.id == 1)
+    );
+    let exact = store.conversation_summary(1).unwrap();
+    assert_eq!((exact.unread, exact.latest), (1, Some(outgoing)));
+    let archived = store
+        .update_conversation(1, exact.preferences.revision, Change::Archive(true))
+        .unwrap();
+    let exact = store.conversation_summary(1).unwrap();
+    assert_eq!(exact.preferences, archived);
+    assert_eq!((exact.unread, exact.latest), (1, Some(outgoing)));
+    assert_eq!(rows(&store, Filter::Archived), vec![exact.clone()]);
+    assert!(
+        !rows(&store, Filter::Unread)
+            .iter()
+            .any(|snapshot| snapshot.id == 1)
+    );
+    let app = crate::application::LocalApplication::start(root.path().join("demo")).unwrap();
+    assert_eq!(app.conversation_summary(1).unwrap().wait().unwrap(), exact);
+    app.close().unwrap();
+
+    let mut other = Store::open(&root.path().join("isolated")).unwrap();
+    other.put_conversation(1, "Different local chat").unwrap();
+    let isolated = other.conversation_summary(1).unwrap();
+    assert_eq!((isolated.unread, isolated.latest), (0, None));
+    assert!(matches!(
+        other.conversation_summary(105),
+        Err(Error::MissingReference)
+    ));
+    assert!(matches!(
+        other.conversation_summary(0),
+        Err(Error::Invalid("conversation"))
+    ));
+}
+
+#[test]
 fn marks_only_seen_inbound_messages_and_protects_later_arrivals() {
     let (_root, mut store) = demo();
     let earlier = receive(&mut store, 1, 1);
