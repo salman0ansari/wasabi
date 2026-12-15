@@ -207,7 +207,7 @@ fn refuse_unowned_targets_cross_profile_numeric_alias_and_replaced_origin_but_no
         .conn
         .execute(
             "UPDATE local_chat_creations SET request_key=?2 WHERE conversation_id=?1",
-            params![replacement, [99_u8; 16]],
+            rusqlite::params![replacement, [99_u8; 16]],
         )
         .unwrap();
     store

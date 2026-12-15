@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     ConversationId, Error, InboundReceipt, InboundText, MessageId, Result, Store,
