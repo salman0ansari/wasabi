@@ -78,7 +78,12 @@ impl Fixture {
     ) -> Result<OpenedPdf, Refusal> {
         visit
             .admit(&self.root, visit.stamp, candidate)?
-            .open_checked(&self.root, visit.stamp, FilesystemPolicy::PrivateFixture, step)
+            .open_checked(
+                &self.root,
+                visit.stamp,
+                FilesystemPolicy::PrivateFixture,
+                step,
+            )
     }
 }
 
@@ -147,7 +152,10 @@ fn recreated_root_or_foreign_route_rejects_before_the_first_filesystem_step() {
         (&fixture.root, same_low_actor_bits),
     ] {
         let mut visit = fixture.root.visit(selected);
-        assert!(matches!(visit.admit(root, other, &path), Err(Refusal::ScopeEnded)));
+        assert!(matches!(
+            visit.admit(root, other, &path),
+            Err(Refusal::ScopeEnded)
+        ));
         let request = visit.admit(&fixture.root, selected, &path).unwrap();
         assert!(matches!(
             request.open_checked(root, other, FilesystemPolicy::PrivateFixture, |_| {
@@ -160,9 +168,14 @@ fn recreated_root_or_foreign_route_rejects_before_the_first_filesystem_step() {
     let abandoned = visit.admit(&fixture.root, selected, &path).unwrap();
     drop(visit);
     assert!(matches!(
-        abandoned.open_checked(&fixture.root, selected, FilesystemPolicy::PrivateFixture, |_| {
-            calls.set(calls.get() + 1);
-        }),
+        abandoned.open_checked(
+            &fixture.root,
+            selected,
+            FilesystemPolicy::PrivateFixture,
+            |_| {
+                calls.set(calls.get() + 1);
+            }
+        ),
         Err(Refusal::ScopeEnded)
     ));
     assert_eq!(calls.get(), 0);
@@ -225,11 +238,10 @@ fn relocated_parent_or_replaced_workspace_never_admits_old_root_bytes() {
         Err(Refusal::ScopeEnded)
     ));
     assert!(matches!(
-        fixture.root.visit(stamp(3)).admit(
-            &fixture.root,
-            stamp(3),
-            &renamed.join("private.pdf")
-        ),
+        fixture
+            .root
+            .visit(stamp(3))
+            .admit(&fixture.root, stamp(3), &renamed.join("private.pdf")),
         Err(Refusal::NotAllowed)
     ));
 }
@@ -241,8 +253,17 @@ fn wrong_proc_root_or_noncanonical_worker_link_has_no_fallback() {
         thread_fd_directory(&fixture.root.0.directory),
         Err(Refusal::Unavailable)
     ));
-    assert_eq!(thread_fd_path(b"14/task/26", 14).as_deref(), Some("14/task/26/fd"));
-    for bad in ["15/task/26", "14/task/0", "14/task/+2", "14/task/026", "14/task/26/fd"] {
+    assert_eq!(
+        thread_fd_path(b"14/task/26", 14).as_deref(),
+        Some("14/task/26/fd")
+    );
+    for bad in [
+        "15/task/26",
+        "14/task/0",
+        "14/task/+2",
+        "14/task/026",
+        "14/task/26/fd",
+    ] {
         assert!(thread_fd_path(bad.as_bytes(), 14).is_none());
     }
     assert!(FilesystemPolicy::Native.allows(0x0102_1994)); // local volatile tmpfs
@@ -263,12 +284,19 @@ fn aliases_empty_oversize_and_nonregular_entries_stop_before_readable_open() {
     let dir = fixture.parent.join("directory.pdf");
     fs::create_dir(&dir).unwrap();
     let fifo = fixture.parent.join("pipe.pdf");
-    rustix::fs::mkfifoat(&fixture.root.0.directory, "pipe.pdf", Mode::RUSR | Mode::WUSR)
-        .unwrap();
+    rustix::fs::mkfifoat(
+        &fixture.root.0.directory,
+        "pipe.pdf",
+        Mode::RUSR | Mode::WUSR,
+    )
+    .unwrap();
     let empty = fixture.parent.join("empty.pdf");
     File::create(&empty).unwrap();
     let big = fixture.parent.join("large.pdf");
-    File::create(&big).unwrap().set_len(MAX_PDF_BYTES + 1).unwrap();
+    File::create(&big)
+        .unwrap()
+        .set_len(MAX_PDF_BYTES + 1)
+        .unwrap();
     for path in [alias, symlink_path, dir, fifo, empty, big] {
         let mut visit = fixture.root.visit(stamp(1));
         assert!(matches!(
@@ -357,7 +385,10 @@ fn native_opener_round_trips_one_owned_sibling_on_real_tmpfs() {
         .unwrap();
     let (mut file, proof) = opened.into_worker_file(selected).unwrap();
     assert!(proof.file_proof(selected).is_ok());
-    assert!(matches!(proof.file_proof(stamp(2)), Err(Refusal::ScopeEnded)));
+    assert!(matches!(
+        proof.file_proof(stamp(2)),
+        Err(Refusal::ScopeEnded)
+    ));
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_PDF_BYTES + 1)

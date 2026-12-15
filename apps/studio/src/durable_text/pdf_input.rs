@@ -115,9 +115,9 @@ fn literal_component(component: &[u8]) -> bool {
 fn canonical_absolute(path: &Path) -> bool {
     let raw = path.as_os_str().as_bytes();
     raw.len() <= MAX_PATH
-        && raw.strip_prefix(b"/").is_some_and(|rest| {
-            rest.split(|byte| *byte == b'/').all(literal_component)
-        })
+        && raw
+            .strip_prefix(b"/")
+            .is_some_and(|rest| rest.split(|byte| *byte == b'/').all(literal_component))
 }
 
 impl PdfRoot {
@@ -417,8 +417,7 @@ fn thread_fd_directory(proc_root: &OwnedFd) -> Result<OwnedFd, Refusal> {
     .map_err(|_| Refusal::Unavailable)?;
     proc_stat_kind(&link, FileType::Symlink)?;
     let mut bytes = [0_u8; 32];
-    let read =
-        readlinkat_raw(&link, "", bytes.as_mut_slice()).map_err(|_| Refusal::Unavailable)?;
+    let read = readlinkat_raw(&link, "", bytes.as_mut_slice()).map_err(|_| Refusal::Unavailable)?;
     if read == bytes.len() {
         return Err(Refusal::Unavailable);
     }
