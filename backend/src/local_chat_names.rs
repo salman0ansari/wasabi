@@ -28,6 +28,11 @@ impl fmt::Debug for LocalChatNameVersion {
 }
 
 impl LocalChatNameVersion {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn revision_for_documents(self) -> i64 {
+        self.revision
+    }
+
     /// Compare title snapshots without exposing a numeric revision or
     /// accepting an ordering across unrelated profiles/conversations.
     pub fn compare(self, other: Self) -> Option<Ordering> {

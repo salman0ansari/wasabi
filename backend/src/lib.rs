@@ -38,6 +38,8 @@ mod inbound;
 pub mod inbox_state;
 pub mod local_chat_names;
 pub mod local_chats;
+#[cfg(target_os = "linux")]
+pub mod local_documents;
 pub mod local_message_info;
 mod message_context;
 pub mod message_reactions;
@@ -56,7 +58,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 22;
+const SCHEMA: i64 = 23;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -837,6 +839,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 21 {
         tx.execute_batch(group_info::MIGRATION)?;
         tx.pragma_update(None, "user_version", 22)?;
+        current = 22;
+    }
+    if current == 22 {
+        tx.execute_batch(include_str!("../migrations/0023-local-pdfs.sql"))?;
+        tx.pragma_update(None, "user_version", 23)?;
     }
     tx.commit()?;
     Ok(())

@@ -478,6 +478,7 @@ impl Studio {
                 durable.revoke_group_info(ctx);
                 durable.prune_message_info(ctx, &self.model, false);
                 durable.prune_forward_batch(ctx, &self.model, false);
+                durable.revoke_pdf_tray(ctx);
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -495,6 +496,16 @@ impl Studio {
             durable.prune_workspace_pin_set(ctx, &self.model, ordinary_visible);
             durable.prune_message_info(ctx, &self.model, ordinary_visible);
             durable.prune_forward_batch(ctx, &self.model, ordinary_visible);
+            durable.prune_pdf_tray(ctx, &self.model, ordinary_visible);
+            if durable.pdf_tray_open() {
+                // An owned, inert cover: no conversation scroll/restore,
+                // composer, unread, command palette or secondary drop route.
+                durable.show_pdf_tray_cover(ctx, palette(self.model.dark));
+                return;
+            }
+            if durable.is_workspace() {
+                crate::durable_text::pdf_tray::discard_pdf_outside_tray(ctx);
+            }
             if let Some(visit) = durable.tick_workspace_pin(ctx, &self.model, ordinary_visible) {
                 // Draw a distinct read-only cover. Do not run the ordinary
                 // timeline at all: even its disabled draw takes jump/prepend,
@@ -872,6 +883,16 @@ impl Studio {
                         input_owned,
                         !self.starred_sidebar,
                     );
+                    if self
+                        .durable
+                        .as_ref()
+                        .is_some_and(|durable| durable.pdf_tray_open())
+                    {
+                        // The chat menu acquired the tray in this frame. Even
+                        // disabled timeline rendering can consume scroll or
+                        // restore state, so stop before the lower pane.
+                        return;
+                    }
                     let mut body = if desktop_mode {
                         desktop::reading_lane(body)
                     } else {
@@ -1209,6 +1230,15 @@ impl Studio {
                     Stroke::new(1.0_f32, p.stroke),
                 );
             });
+        // Normal post-paint controllers cannot acquire a second foreground
+        // owner after the chat menu just opened the inert PDF tray.
+        if self
+            .durable
+            .as_ref()
+            .is_some_and(|durable| durable.pdf_tray_open())
+        {
+            return;
+        }
         if let Some(durable) = &mut self.durable {
             durable.media_dialog(ctx, p);
             if !(durable.image_dialog_open()
@@ -1251,6 +1281,11 @@ impl Studio {
                 conversation_visible && !self.starred_sidebar,
             );
             durable.finish_message_info_focus(
+                ctx,
+                &self.model,
+                conversation_visible && !self.starred_sidebar,
+            );
+            durable.finish_pdf_tray_focus(
                 ctx,
                 &self.model,
                 conversation_visible && !self.starred_sidebar,

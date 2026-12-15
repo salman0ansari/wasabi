@@ -19,9 +19,16 @@ use crate::{
     image_gallery::{self, ImageCursor, ImagePage},
     image_message::{ImageReference, SendImage},
     image_preview::{self, ImagePreview, PreviewSize},
+    local_documents::{
+        DocumentChatStamp, PdfCopyOutcome, PdfCopyRoot, PdfFileProof, PdfSaveIntent,
+        PdfSaveOutcome, PreparedPdf, SavedDocumentRef, publish_pdf_copy,
+    },
 };
 
-use super::{Command, Error, LocalApplication, Reply, Result, StoreError, Ticket};
+use super::{
+    Command, Error, LocalApplication, Reply, Result, StoreError, Ticket,
+    local_documents::{Request as DocumentRequest, SavePdf},
+};
 
 pub enum ImageInput {
     /// An already-open caller-owned descriptor. Only a regular, seekable file
@@ -98,13 +105,13 @@ impl<T> Drop for ImageTicket<T> {
     }
 }
 
-struct Permit {
+pub(crate) struct Permit {
     busy: Arc<AtomicBool>,
     cancelled: AtomicBool,
 }
 
 impl Permit {
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 
@@ -137,7 +144,7 @@ pub(super) struct Access {
 impl Access {
     pub(super) fn capture(store: &Store) -> Option<Self> {
         let profile = store.attachment_profile.as_ref()?.duplicate().ok()?;
-        let directory = profile.identity().ok()?;
+        let directory = profile.identity();
         Some(Self {
             profile,
             scope: Scope {
@@ -192,6 +199,20 @@ type MediaReply<T> = SyncSender<Result<T>>;
 
 enum Job {
     Prepare(ImageInput, u64, MediaReply<PreparedImage>),
+    PreparePdf(
+        DocumentChatStamp,
+        File,
+        PdfFileProof,
+        Ticket<()>,
+        MediaReply<PreparedPdf>,
+    ),
+    VerifyPdf(Ticket<Box<[u8]>>, MediaReply<()>),
+    CopyPdf(
+        PdfCopyRoot,
+        i64,
+        Ticket<Box<[u8]>>,
+        MediaReply<PdfCopyOutcome>,
+    ),
     Read(Ticket<Option<ImageReference>>, MediaReply<Option<Vec<u8>>>),
     Preview(
         Ticket<Option<ImageReference>>,
@@ -228,6 +249,32 @@ impl Worker {
                     match job {
                         Job::Prepare(source, limit, reply) => {
                             let result = prepare(&access, source, limit, &permit);
+                            complete(permit, reply, result);
+                        }
+                        Job::PreparePdf(stamp, file, proof, eligibility, reply) => {
+                            let result = eligibility.wait().and_then(|()| {
+                                permit.check()?;
+                                PreparedPdf::from_file(
+                                    stamp,
+                                    file,
+                                    proof,
+                                    Some(Arc::clone(&permit)),
+                                )
+                                .map_err(Error::Local)
+                            });
+                            complete(permit, reply, result);
+                        }
+                        Job::VerifyPdf(reference, reply) => {
+                            let result = reference.wait().map(drop);
+                            complete(permit, reply, result);
+                        }
+                        Job::CopyPdf(root, id, verified, reply) => {
+                            let result = verified.wait().and_then(|bytes| {
+                                permit.check()?;
+                                publish_pdf_copy(&root, id, &bytes, || !permit.cancelled()).map_err(
+                                    |_| StoreError::Invalid("verified PDF copy unavailable").into(),
+                                )
+                            });
                             complete(permit, reply, result);
                         }
                         Job::Read(reference, reply) => {
@@ -427,6 +474,83 @@ impl LocalApplication {
             }
         }
         worker.submit(permit, |reply| Job::Prepare(input, limit, reply))
+    }
+
+    /// One held descriptor, already selected by the authorized Workspace UI.
+    /// The single media slot remains held until this item is saved or dropped.
+    pub fn prepare_pdf(
+        &self,
+        stamp: DocumentChatStamp,
+        file: File,
+        proof: PdfFileProof,
+    ) -> Result<ImageTicket<PreparedPdf>> {
+        let worker = self.images()?;
+        if !stamp.belongs_to(worker.scope.token, worker.scope.directory) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let permit = worker.reserve()?;
+        let eligibility =
+            self.submit(|reply| Command::LocalDocuments(DocumentRequest::Check(stamp, reply)))?;
+        worker.submit(permit, |reply| {
+            Job::PreparePdf(stamp, file, proof, eligibility, reply)
+        })
+    }
+
+    /// Consume the live staged bytes exactly once. Accepted writes drain even
+    /// if the response is dropped; consult the frozen read-only receipt.
+    pub fn save_pdf(
+        &self,
+        prepared: PreparedPdf,
+        intent: PdfSaveIntent,
+    ) -> Result<Ticket<PdfSaveOutcome>> {
+        let worker = self.images()?;
+        if !prepared
+            .permit()
+            .is_some_and(|permit| Arc::ptr_eq(&worker.busy, &permit.busy))
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        prepared.validate_intent(intent)?;
+        self.submit(|reply| {
+            Command::LocalDocuments(DocumentRequest::Save(
+                Box::new(SavePdf { prepared, intent }),
+                reply,
+            ))
+        })
+    }
+
+    /// Verify the exact saved PDF without exposing any bytes to the caller.
+    pub fn verify_pdf(&self, reference: SavedDocumentRef) -> Result<ImageTicket<()>> {
+        let worker = self.images()?;
+        let permit = worker.reserve()?;
+        let verified = self.submit(|reply| {
+            Command::LocalDocuments(DocumentRequest::ReadVerified(reference, reply))
+        })?;
+        worker.submit(permit, |reply| Job::VerifyPdf(verified, reply))
+    }
+
+    /// Copy an exact saved PDF into the held Workspace's fixed copy directory.
+    /// The SQLite actor supplies at most one verified BLOB using the shared
+    /// media slot. Neither the original path nor a destination chosen by
+    /// string is accepted. The app must not assume cancellation after receipt
+    /// of this ticket: a copy may be past its atomic publication point.
+    pub fn save_verified_pdf_copy(
+        &self,
+        reference: SavedDocumentRef,
+        root: &PdfCopyRoot,
+    ) -> Result<ImageTicket<PdfCopyOutcome>> {
+        let worker = self.images()?;
+        if !root.binds(worker.scope.directory) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let permit = worker.reserve()?;
+        let id = reference.id().get();
+        let verified = self.submit(|reply| {
+            Command::LocalDocuments(DocumentRequest::ReadVerified(reference, reply))
+        })?;
+        worker.submit(permit, |reply| {
+            Job::CopyPdf(root.clone(), id, verified, reply)
+        })
     }
 
     /// Queue only a prepared PNG in the same profile. The ordinary durable

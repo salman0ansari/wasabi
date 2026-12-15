@@ -44,12 +44,14 @@ enum MenuAction {
 pub(super) enum ChatMenu {
     Gallery,
     Rename,
+    SavedPdfs,
 }
 
 pub(super) struct MenuAvailability {
     pub(super) disabled: bool,
     pub(super) gallery: bool,
     pub(super) rename: bool,
+    pub(super) saved_pdfs: bool,
 }
 
 impl ChatControls {
@@ -367,6 +369,10 @@ impl ChatControls {
                         egui::Button::new(super::gallery::ACTION).min_size(egui::vec2(112., 28.)),
                     )
                     .clicked();
+                let saved_pdfs = availability.saved_pdfs
+                    && ui
+                        .add_enabled(can_change, egui::Button::new(super::pdf_tray::ACTION))
+                        .clicked();
                 ui.separator();
                 ui.weak("Local preference only");
                 ui.small("Doesn't change device notifications.");
@@ -382,6 +388,8 @@ impl ChatControls {
                     Some(MenuAction::Open(ChatMenu::Gallery))
                 } else if rename {
                     Some(MenuAction::Open(ChatMenu::Rename))
+                } else if saved_pdfs {
+                    Some(MenuAction::Open(ChatMenu::SavedPdfs))
                 } else {
                     unread_change
                 }

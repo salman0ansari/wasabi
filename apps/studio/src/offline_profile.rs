@@ -1,6 +1,6 @@
-//! Linux directory capability for the explicit offline workspace. This
-//! helper is not wired to a launch mode. It never opens SQLite, derives a
-//! default path, adopts a different profile, or deletes a public path.
+//! Linux directory capability for the explicit offline Workspace.
+//! It never opens SQLite, derives a default path, adopts a different
+//! profile, or deletes a public path.
 
 use std::{
     ffi::OsString,
@@ -16,6 +16,10 @@ use rustix::{
     io::Errno,
     process::geteuid,
 };
+
+use wasabi_backend::local_documents::PdfCopyRoot;
+
+use crate::durable_text::pdf_input::{DirectoryIdentity, ParentProof, PdfRoot};
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -412,6 +416,10 @@ pub(crate) struct OwnedOfflineProfile {
     directory: Identity,
     database: Identity,
     user: u32,
+    // Optional media capabilities hold duplicates of the verified descriptor
+    // identities. This does not add a new path parameter to Workspace launch.
+    pdf_input: Option<PdfRoot>,
+    pdf_copy: Option<PdfCopyRoot>,
 }
 
 impl OwnedOfflineProfile {
@@ -420,7 +428,7 @@ impl OwnedOfflineProfile {
         let (parent_path, leaf) = path_parts(path)?;
         let parent = open_parent(&parent_path, user)?;
         let final_path = parent_path.join(&leaf);
-        let profile = match fs::openat(&parent, &leaf, DIRECTORY_FLAGS, Mode::empty()) {
+        let mut profile = match fs::openat(&parent, &leaf, DIRECTORY_FLAGS, Mode::empty()) {
             Ok(dir) => {
                 let stat = fs::fstat(&dir).map_err(|_| OpenError::Io)?;
                 if !strict_leaf(&stat, user) {
@@ -436,6 +444,8 @@ impl OwnedOfflineProfile {
                     directory,
                     database,
                     user,
+                    pdf_input: None,
+                    pdf_copy: None,
                 }
             }
             Err(Errno::NOENT) => {
@@ -456,12 +466,45 @@ impl OwnedOfflineProfile {
                     directory,
                     database,
                     user,
+                    pdf_input: None,
+                    pdf_copy: None,
                 }
             }
             Err(_) => return Err(OpenError::UnsafeEntry),
         };
         profile.verified_path()?;
+        // The original owned parent is the only import root; neither the
+        // source path nor a new user-selected root can mint this capability.
+        if let Ok(source_parent) = parent.try_clone()
+            && let Ok(stat) = fs::fstat(&parent)
+        {
+            profile.pdf_input = PdfRoot::from_workspace_parent(ParentProof {
+                directory: source_parent,
+                identity: DirectoryIdentity {
+                    device: stat.st_dev,
+                    inode: stat.st_ino,
+                },
+                canonical: parent_path,
+                workspace_leaf: leaf.clone(),
+                workspace: DirectoryIdentity {
+                    device: profile.directory.device,
+                    inode: profile.directory.inode,
+                },
+            })
+            .ok();
+        }
+        if let Ok(workspace) = profile.dir.try_clone() {
+            profile.pdf_copy = PdfCopyRoot::from_workspace_fds(parent, workspace, leaf).ok();
+        }
         Ok(profile)
+    }
+
+    pub(crate) fn pdf_input_root(&self) -> Option<PdfRoot> {
+        self.pdf_input.clone()
+    }
+
+    pub(crate) fn pdf_copy_root(&self) -> Option<PdfCopyRoot> {
+        self.pdf_copy.clone()
     }
 
     /// Recheck identity before handing this ordinary absolute path to the

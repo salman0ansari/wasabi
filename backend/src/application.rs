@@ -18,6 +18,8 @@ use crate::{
 #[cfg(target_os = "linux")]
 mod images;
 #[cfg(target_os = "linux")]
+pub(crate) use images::Permit as PdfMediaPermit;
+#[cfg(target_os = "linux")]
 pub use images::{ImageInput, ImageIntent, ImageTicket, PreparedImage};
 mod desktop_preferences;
 mod drafts;
@@ -28,6 +30,8 @@ mod groups;
 mod inbox;
 mod local_chat_names;
 mod local_chats;
+#[cfg(target_os = "linux")]
+mod local_documents;
 mod message_reactions;
 mod message_stars;
 pub use drafts::DraftOutcome;
@@ -175,6 +179,8 @@ impl Search {
 enum Command {
     #[cfg(target_os = "linux")]
     Images(images::Request),
+    #[cfg(target_os = "linux")]
+    LocalDocuments(local_documents::Request),
     DesktopPreferences(desktop_preferences::Request),
     Drafts(drafts::Request),
     ForwardBatch(forward_batch::Request),
@@ -240,6 +246,8 @@ impl LocalApplication {
                     match command {
                         #[cfg(target_os = "linux")]
                         Command::Images(request) => request.run(&mut store),
+                        #[cfg(target_os = "linux")]
+                        Command::LocalDocuments(request) => request.run(&mut store),
                         Command::DesktopPreferences(request) => request.run(&mut store),
                         Command::Drafts(request) => request.run(&mut store),
                         Command::ForwardBatch(request) => request.run(&mut store),
