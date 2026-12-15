@@ -170,7 +170,9 @@ impl PreparedPdf {
         proof: PdfFileProof,
         permit: Option<Arc<PdfMediaPermit>>,
     ) -> Result<Self> {
-        let bytes = format::snapshot(file, || permit.as_ref().is_some_and(|job| job.cancelled()))?;
+        let bytes = format::snapshot(file, proof, || {
+            permit.as_ref().is_some_and(|job| job.cancelled())
+        })?;
         let digest = Sha256::digest(&bytes).into();
         Ok(Self {
             stamp,

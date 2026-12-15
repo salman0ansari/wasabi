@@ -70,11 +70,11 @@ fn genuine_v22_upgrades_without_changing_direct_roster_or_prior_outbox() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("v22");
     let mut original = old(&path);
-    let proof = CreateLocalChat {
+    let original_creation = || CreateLocalChat {
         request_key: [11; 16],
         label: "Original",
     };
-    let chat = original.create_local_chat(proof).unwrap().id;
+    let chat = original.create_local_chat(original_creation()).unwrap().id;
     let title = original.local_chat_name(chat).unwrap().unwrap();
     original
         .rename_local_chat(RenameLocalChat {
@@ -140,7 +140,10 @@ fn genuine_v22_upgrades_without_changing_direct_roster_or_prior_outbox() {
     let mut upgraded = Store::open(&path).unwrap();
     assert_eq!(version(&upgraded.conn), crate::SCHEMA);
     assert_eq!(counts(&upgraded), (0, 0));
-    assert_eq!(upgraded.create_local_chat(proof).unwrap(), state.chat);
+    assert_eq!(
+        upgraded.create_local_chat(original_creation()).unwrap(),
+        state.chat
+    );
     assert_eq!(upgraded.local_chat_name(chat).unwrap().unwrap(), state);
     assert_eq!(
         upgraded.fixture_group_info(group, slot).unwrap(),
