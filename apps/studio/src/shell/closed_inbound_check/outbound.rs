@@ -1,5 +1,6 @@
 //! Actual native composer -> closed fixture adapter -> exact cold read.
 //! The only inputs are this fixed script and the owner's disposable workspace.
+use eframe::egui::{Id, Response};
 use wasabi_backend::{
     ConversationId, Delivery, MessageId, SearchText, Store,
     application::Error as WorkerError,
@@ -11,13 +12,10 @@ use wasabi_backend::{
 };
 
 use super::{
-    CheckError, Checked, ClosedInboundFixture, ClosedWorkspaceSlot, Key, Modifiers, Path,
+    CheckError, Checked, ClosedInboundFixture, ClosedWorkspaceSlot, Event, Key, Modifiers, Path,
     PointerButton, Window, checked, require,
 };
-use crate::{
-    composer,
-    durable_text::closed_outbound::{BoundClosedOutboundIntent, ClosedOutboundNotice},
-};
+use crate::durable_text::closed_outbound::{BoundClosedOutboundIntent, ClosedOutboundNotice};
 
 const WORKSPACE: ClosedWorkspaceSlot = ClosedWorkspaceSlot::Primary;
 const A: &str = "Closed outbound workbench";
@@ -113,26 +111,53 @@ impl<'a> Suite<'a> {
         )
     }
 
-    fn editor_has_focus(window: &Window) -> bool {
-        window.studio.model.active_id().is_some_and(|chat| {
-            // The shell helper also reports last-pass ownership when egui
-            // cleared focus. Here a real focused editor must receive input.
-            window.context.memory(|memory| memory.focused().is_some())
-                && composer::owns_keyboard(&window.context, chat)
+    fn editor_response(window: &Window) -> Option<Response> {
+        let chat = window.studio.model.active_id()?;
+        // This is the exact persisted chat's native TextEdit widget, not a
+        // painted hint, quote text, a button label or last-pass focus.
+        let id = Id::new(("draft", chat));
+        window.context.read_response(id).filter(|response| {
+            response.enabled()
+                && response.sense.senses_click()
+                && response.interact_rect.is_positive()
         })
     }
 
-    fn focus_editor(&mut self, visible_text: &str) -> Checked<()> {
-        // Actual Reply already focuses the composer. Do not click its hint
-        // again just as the quoted composer is changing height.
+    fn editor_has_focus(window: &Window) -> bool {
+        Self::editor_response(window)
+            .is_some_and(|editor| window.context.memory(|memory| memory.has_focus(editor.id)))
+    }
+
+    fn focus_editor(&mut self, focus_failure: &'static str) -> Checked<()> {
+        // Actual Reply can focus the composer. If not, hit the live
+        // interactive rectangle read from egui, never the moving glyphs.
         self.window.frame(Vec::new());
         if !Self::editor_has_focus(&self.window) {
-            self.window.click(visible_text, false)?;
+            let pos = self.window.until(
+                "The active composer did not expose an enabled, hovered text field.",
+                |window| {
+                    let before = Self::editor_response(window)?;
+                    let pos = before.interact_rect.center();
+                    window.frame(vec![Event::PointerMoved(pos)]);
+                    let after = Self::editor_response(window)?;
+                    (after.id == before.id && after.interact_rect.contains(pos) && after.hovered())
+                        .then_some(pos)
+                },
+            )?;
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            // Do not inspect widget responses within a pressed pass;
+            // let egui apply the real click and then inspect neutral focus.
+            self.window.frame(vec![button(true)]);
+            self.window.frame(vec![button(false)]);
         }
-        self.window.until(
-            "The actual outgoing composer did not take keyboard focus.",
-            |window| Self::editor_has_focus(window).then_some(()),
-        )
+        self.window.until(focus_failure, |window| {
+            Self::editor_has_focus(window).then_some(())
+        })
     }
 
     fn draft(
@@ -151,7 +176,7 @@ impl<'a> Suite<'a> {
                 .then_some(())
             },
         )?;
-        self.focus_editor("Write a message")?;
+        self.focus_editor("The actual composer was not focused before typing.")?;
         self.window.type_text(text);
         let selected = self.window.studio.model.selected();
         require(
@@ -168,9 +193,9 @@ impl<'a> Suite<'a> {
                 && !durable.submitting())
             .then_some(())
         })?;
-        // If a normal frame released focus, require a real click on the
-        // unique painted draft and fresh focus before any explicit Enter.
-        self.focus_editor(text)
+        // If normal layout released focus on save, require another genuine
+        // TextEdit hit and its exact native focus before the later Enter.
+        self.focus_editor("The saved composer did not hold focus after persistence.")
     }
 
     fn queue(
