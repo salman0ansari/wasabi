@@ -16,6 +16,9 @@ use std::path::{Component, Path};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use wasabi_backend::application::{Error, LocalApplication, Ticket};
+use wasabi_backend::desktop_preferences::{
+    DesktopPreferenceChange, DesktopPreferenceOutcome, DesktopPreferenceVersion, DesktopPreferences,
+};
 use wasabi_backend::{Delivery, Message as Row};
 
 use crate::{
@@ -461,6 +464,22 @@ impl DurableText {
 
     pub(crate) fn activity_clock(&self) -> activity_time::FrameClock<'_> {
         self.activity_zone.now()
+    }
+
+    /// Read once during profile open, before the first rendered frame.
+    pub(crate) fn initial_desktop_preferences(&self) -> Result<DesktopPreferences, OpenError> {
+        self.app
+            .desktop_preferences()
+            .and_then(Ticket::wait)
+            .map_err(|_| OpenError("Could not load the profile's desktop settings."))
+    }
+
+    pub(crate) fn save_desktop_preferences(
+        &self,
+        expected: DesktopPreferenceVersion,
+        change: DesktopPreferenceChange,
+    ) -> Result<Ticket<DesktopPreferenceOutcome>, Error> {
+        self.app.update_desktop_preferences(expected, change)
     }
 
     pub(crate) fn close(self) -> Result<(), Error> {

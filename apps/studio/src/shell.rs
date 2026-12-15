@@ -114,6 +114,7 @@ pub struct Studio {
     local: Option<LocalSession>,
     durable: Option<crate::durable_text::DurableText>,
     desktop: desktop::Desktop,
+    desktop_preferences: Option<desktop::preferences::Sync>,
     focus_chat_search: bool,
     close_blocked: bool,
     discard_on_close: bool,
@@ -163,8 +164,13 @@ impl Studio {
         path: &std::path::Path,
     ) -> Result<Self, crate::durable_text::OpenError> {
         let (durable, model) = crate::durable_text::DurableText::open(path)?;
+        let mut desktop = desktop::Desktop::default();
+        let desktop_preferences =
+            desktop::preferences::Sync::new(durable.initial_desktop_preferences()?, &mut desktop);
         Ok(Self {
             durable: Some(durable),
+            desktop,
+            desktop_preferences: Some(desktop_preferences),
             model,
             ..Self::default()
         })
@@ -193,13 +199,21 @@ impl Studio {
         if poll_again {
             ctx.request_repaint_after(std::time::Duration::from_millis(24));
         }
-        let pending = durable.submitting() || durable.image_queue_pending();
+        let desktop_pending = self
+            .desktop_preferences
+            .as_ref()
+            .is_some_and(desktop::preferences::Sync::pending);
+        let desktop_unsaved = self
+            .desktop_preferences
+            .as_ref()
+            .is_some_and(desktop::preferences::Sync::unsaved);
+        let pending = durable.submitting() || durable.image_queue_pending() || desktop_pending;
         let unsaved_chat = durable.unsaved_chat(&self.model);
         let has_media_draft = durable.has_media_draft();
         let waiting_to_close = closing && (pending_before || pending);
         if !self.discard_on_close
             && closing
-            && (waiting_to_close || unsaved_chat.is_some() || has_media_draft)
+            && (waiting_to_close || unsaved_chat.is_some() || has_media_draft || desktop_unsaved)
         {
             self.close_blocked = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -238,6 +252,9 @@ impl Studio {
                     }
                 });
                 durable.draft_controls(ui, &mut self.model);
+                if let Some(options) = &mut self.desktop_preferences {
+                    options.notice(ui, &mut self.desktop);
+                }
                 if self.close_blocked && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
                 } else if self.close_blocked {
@@ -261,6 +278,20 @@ impl Studio {
                             "Close without verifying local queue"
                         } else {
                             "Close without unsaved edits"
+                        };
+                        if ui.button(label).clicked() {
+                            self.discard_on_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    } else if desktop_unsaved {
+                        let label = if self
+                            .desktop_preferences
+                            .as_ref()
+                            .is_some_and(desktop::preferences::Sync::unknown)
+                        {
+                            "Close without verifying settings"
+                        } else {
+                            "Close without saving desktop settings"
                         };
                         if ui.button(label).clicked() {
                             self.discard_on_close = true;
@@ -345,6 +376,18 @@ impl Studio {
 
     pub fn show(&mut self, ctx: &Context) {
         let desktop_mode = self.durable.is_some() && ctx.screen_rect().width() >= 900.0;
+        if !desktop_mode {
+            self.desktop.dragging = false;
+        }
+        if let (Some(durable), Some(options)) = (&self.durable, &mut self.desktop_preferences) {
+            options.poll(
+                durable,
+                &mut self.desktop,
+                ctx,
+                ctx.input(|i| i.viewport().close_requested()) && !self.discard_on_close,
+                self.discard_on_close,
+            );
+        }
         if desktop_mode {
             self.model.dark = self.desktop.sync_theme(ctx);
         }
