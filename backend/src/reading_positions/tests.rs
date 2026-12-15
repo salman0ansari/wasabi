@@ -312,6 +312,7 @@ fn v11_upgrade_preserves_profile_desktop_options_and_existing_activity() {
         desktop_preferences::{
             DesktopPreferenceChange, DesktopPreferenceOutcome, DesktopTheme, SidebarWidth,
         },
+        forward_text::fixtures as pre_forward,
         group_polls::{FixturePollMode, NewFixturePoll},
         groups::FixtureActorId,
         inbox_state::Preferences,
@@ -322,7 +323,16 @@ fn v11_upgrade_preserves_profile_desktop_options_and_existing_activity() {
     old.put_conversation(1, "Direct fixture").unwrap();
     let chat = 1;
     let profile = old.profile;
-    let posted = message(&mut old, chat, "pre-upgrade");
+    let posted = pre_forward::seed_outgoing(
+        &mut old,
+        SendText {
+            conversation: chat,
+            request_key: "pre-upgrade",
+            text: "Synthetic sample",
+            reply_to: None,
+            now_ms: 24,
+        },
+    );
     let quoted = old
         .save_draft(
             old.draft(chat).unwrap().version,

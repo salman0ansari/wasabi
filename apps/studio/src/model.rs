@@ -15,6 +15,9 @@ pub struct Message {
     // Exact SQLite value, not part of the JSON preview's snapshot.
     #[serde(skip)]
     pub(crate) created_ms: Option<i64>,
+    // SQLite provenance is never persisted to or loaded from a JSON snapshot.
+    #[serde(skip)]
+    pub(crate) forwarded_locally: bool,
     pub starred: bool,
     pub edited: bool,
     pub reaction: Option<String>,
@@ -185,6 +188,7 @@ impl Model {
             day: "Today".into(),
             time: "Now".into(),
             created_ms: None,
+            forwarded_locally: false,
             starred: false,
             edited: false,
             reaction: None,
@@ -226,6 +230,7 @@ impl Default for Model {
                         day: day.into(),
                         time: time.into(),
                         created_ms: None,
+                        forwarded_locally: false,
                         reaction: None,
                         starred: false,
                         edited: false,

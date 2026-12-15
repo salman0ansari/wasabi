@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    InboundReceipt, InboundText, SearchText, SendText, groups::FixtureActorId,
-    local_chats::CreateLocalChat,
+    InboundReceipt, InboundText, SearchText, SendText, forward_text::fixtures as pre_forward,
+    groups::FixtureActorId, local_chats::CreateLocalChat,
 };
 use rusqlite::StatementStatus;
 use std::{path::Path, sync::Barrier, thread};
@@ -520,7 +520,16 @@ fn genuine_v13_upgrade_is_additive_for_prior_profile_projection() {
         )
         .unwrap();
     let prior_poll = old.fixture_poll(poll, actor, 13).unwrap();
-    let outbound = outbound(&mut old, local.id, "upgrade");
+    let outbound = pre_forward::seed_outgoing(
+        &mut old,
+        SendText {
+            conversation: local.id,
+            request_key: "upgrade",
+            text: "Synthetic search canary",
+            reply_to: None,
+            now_ms: 2,
+        },
+    );
     let inbound = received(&mut old, local.id, outbound);
     let draft = old
         .save_draft(
@@ -535,8 +544,8 @@ fn genuine_v13_upgrade_is_additive_for_prior_profile_projection() {
         before: None,
         limit: 10,
     };
-    let before_search = old.search_messages(search).unwrap();
-    let before_timeline = old.page(local.id, None, 10).unwrap();
+    let before_search = pre_forward::search(&old, search);
+    let before_timeline = pre_forward::page(&old, local.id, 10);
     let profile = old.profile;
     assert_eq!(version(&old.conn), 13);
     assert_eq!(before_timeline.len(), 2);
@@ -591,7 +600,16 @@ fn late_migration_collision_rolls_back_both_new_table_and_first_index() {
     let path = temp.path().join("profile");
     let mut old = native_v13(&path);
     old.put_conversation(1, "Existing conversation").unwrap();
-    let message = outbound(&mut old, 1, "preserve-collision");
+    let message = pre_forward::seed_outgoing(
+        &mut old,
+        SendText {
+            conversation: 1,
+            request_key: "preserve-collision",
+            text: "Synthetic search canary",
+            reply_to: None,
+            now_ms: 2,
+        },
+    );
     old.conn
         .execute(
             "CREATE INDEX message_star_active_conversation ON messages(created_ms)",

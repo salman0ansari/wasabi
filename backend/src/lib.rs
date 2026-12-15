@@ -28,6 +28,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 mod conversation_identity;
 pub mod desktop_preferences;
+pub mod forward_text;
 pub mod group_polls;
 pub mod groups;
 mod inbound;
@@ -46,7 +47,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 15;
+const SCHEMA: i64 = 16;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -181,6 +182,9 @@ pub struct Message {
     pub reply_to: Option<MessageId>,
     pub created_ms: i64,
     pub delivery: Delivery,
+    /// This local row was produced by explicit text forwarding. It carries
+    /// no origin identity, original quote, or remote delivery information.
+    pub forwarded_locally: bool,
     /// A queued local image is not eligible for the text fixture driver.
     #[cfg(target_os = "linux")]
     pub image: Option<image_message::ImageReference>,
@@ -213,15 +217,7 @@ impl SendText<'_> {
         if self.text.trim().is_empty() || self.text.len() > 16_384 || self.text.contains('\0') {
             return Err(Error::Invalid("message text"));
         }
-        if self.request_key.is_empty()
-            || self.request_key.len() > 96
-            || !self
-                .request_key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-:".contains(&c))
-        {
-            return Err(Error::Invalid("request key"));
-        }
+        validate_request_key(self.request_key)?;
         validate_time(self.now_ms)?;
         Ok(())
     }
@@ -423,7 +419,8 @@ impl Store {
             "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
                     CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                          WHEN i.message_id IS NULL THEN o.phase ELSE NULL END,
-                    a.digest, a.kind, a.byte_size
+                    a.digest, a.kind, a.byte_size,
+                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
              FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
              LEFT JOIN inbound_events i ON m.id=i.message_id
              LEFT JOIN message_images a ON a.message_id=m.id
@@ -458,7 +455,8 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         expire(&tx, now_ms)?;
         let row = tx.query_row(
-            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase, o.attempt
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase, o.attempt,
+                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
              FROM outbox o JOIN messages m ON m.id=o.message_id
              WHERE o.phase IN (0,2) AND o.ready_ms<=?1
                AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
@@ -467,7 +465,7 @@ impl Store {
                   WHERE older.conversation_id=m.conversation_id AND older.id<m.id
                     AND predecessor.phase IN (0,1,2,3))
              ORDER BY m.id LIMIT 1",
-            [now_ms], |r| Ok((decode_message(r)?, r.get::<_,i64>(6)?)),
+            [now_ms], |r| Ok((decode_message(r, 7)?, r.get::<_,i64>(6)?)),
         ).optional()?;
         let claim = if let Some((mut message, attempt)) = row {
             let attempt = attempt
@@ -547,6 +545,18 @@ fn expire(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     )
 }
 
+fn validate_request_key(request_key: &str) -> Result<()> {
+    if request_key.is_empty()
+        || request_key.len() > 96
+        || !request_key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-:".contains(&c))
+    {
+        return Err(Error::Invalid("request key"));
+    }
+    Ok(())
+}
+
 fn validate_time(ms: i64) -> Result<()> {
     if ms < 0 {
         return Err(Error::Invalid("time"));
@@ -554,7 +564,7 @@ fn validate_time(ms: i64) -> Result<()> {
     Ok(())
 }
 
-fn decode_message(row: &Row<'_>) -> rusqlite::Result<Message> {
+fn decode_message(row: &Row<'_>, forwarded_at: usize) -> rusqlite::Result<Message> {
     Ok(Message {
         id: row.get(0)?,
         conversation: row.get(1)?,
@@ -562,13 +572,14 @@ fn decode_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         reply_to: row.get(3)?,
         created_ms: row.get(4)?,
         delivery: Delivery::parse(row, 5)?,
+        forwarded_locally: row.get(forwarded_at)?,
         #[cfg(target_os = "linux")]
         image: None,
     })
 }
 
 fn decode_message_with_image(row: &Row<'_>) -> rusqlite::Result<Message> {
-    let message = decode_message(row)?;
+    let message = decode_message(row, 9)?;
     #[cfg(target_os = "linux")]
     let message = Message {
         image: image_message::decode_image(row, 6)?,
@@ -622,7 +633,8 @@ pub(crate) fn existing_request(
     let old = conn
         .query_row(
             "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, a.digest,
-                EXISTS (SELECT 1 FROM draft_enqueues e WHERE e.message_id=m.id)
+                (EXISTS (SELECT 1 FROM draft_enqueues e WHERE e.message_id=m.id)
+                 OR EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id))
          FROM messages m LEFT JOIN message_images a ON m.id=a.message_id
          WHERE m.request_key=?1",
             [cmd.request_key],
@@ -744,6 +756,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 14 {
         tx.execute_batch(inbox_state::FAVOURITES_MIGRATION)?;
         tx.pragma_update(None, "user_version", 15)?;
+        current = 15;
+    }
+    if current == 15 {
+        tx.execute_batch(forward_text::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 16)?;
     }
     tx.commit()?;
     Ok(())

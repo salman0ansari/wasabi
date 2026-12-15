@@ -5,6 +5,7 @@ mod archive;
 mod chat_controls;
 mod draft_editor;
 mod favourites;
+mod forward_text;
 mod gallery;
 mod groups;
 pub(crate) mod media;
@@ -169,6 +170,7 @@ pub(crate) struct DurableText {
     controls: chat_controls::ChatControls,
     archive: archive::Archive,
     favourites: favourites::Favourites,
+    forward_text: forward_text::ForwardDialog,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -212,6 +214,7 @@ impl DurableText {
             controls: chat_controls::ChatControls::default(),
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
+            forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -546,6 +549,7 @@ fn project_row(row: Row) -> Message {
         day: format!("{} · UTC", civil_date(seconds / 86_400)),
         time: format!("{hours:02}:{minutes:02}"),
         created_ms: Some(row.created_ms),
+        forwarded_locally: row.forwarded_locally,
         starred: false,
         edited: false,
         reaction: None,
