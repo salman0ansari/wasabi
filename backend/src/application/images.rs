@@ -20,8 +20,8 @@ use crate::{
     image_message::{ImageReference, SendImage},
     image_preview::{self, ImagePreview, PreviewSize},
     local_documents::{
-        DocumentChatStamp, PdfFileProof, PdfSaveIntent, PdfSaveOutcome, PreparedPdf,
-        SavedDocumentRef,
+        DocumentChatStamp, PdfCopyOutcome, PdfCopyRoot, PdfFileProof, PdfSaveIntent,
+        PdfSaveOutcome, PreparedPdf, SavedDocumentRef, publish_pdf_copy,
     },
 };
 
@@ -207,6 +207,12 @@ enum Job {
         MediaReply<PreparedPdf>,
     ),
     VerifyPdf(Ticket<Box<[u8]>>, MediaReply<()>),
+    CopyPdf(
+        PdfCopyRoot,
+        i64,
+        Ticket<Box<[u8]>>,
+        MediaReply<PdfCopyOutcome>,
+    ),
     Read(Ticket<Option<ImageReference>>, MediaReply<Option<Vec<u8>>>),
     Preview(
         Ticket<Option<ImageReference>>,
@@ -260,6 +266,15 @@ impl Worker {
                         }
                         Job::VerifyPdf(reference, reply) => {
                             let result = reference.wait().map(drop);
+                            complete(permit, reply, result);
+                        }
+                        Job::CopyPdf(root, id, verified, reply) => {
+                            let result = verified.wait().and_then(|bytes| {
+                                permit.check()?;
+                                publish_pdf_copy(&root, id, &bytes, || !permit.cancelled()).map_err(
+                                    |_| StoreError::Invalid("verified PDF copy unavailable").into(),
+                                )
+                            });
                             complete(permit, reply, result);
                         }
                         Job::Read(reference, reply) => {
@@ -512,6 +527,30 @@ impl LocalApplication {
             Command::LocalDocuments(DocumentRequest::ReadVerified(reference, reply))
         })?;
         worker.submit(permit, |reply| Job::VerifyPdf(verified, reply))
+    }
+
+    /// Copy an exact saved PDF into the held Workspace's fixed copy directory.
+    /// The SQLite actor supplies at most one verified BLOB using the shared
+    /// media slot. Neither the original path nor a destination chosen by
+    /// string is accepted. The app must not assume cancellation after receipt
+    /// of this ticket: a copy may be past its atomic publication point.
+    pub fn save_verified_pdf_copy(
+        &self,
+        reference: SavedDocumentRef,
+        root: &PdfCopyRoot,
+    ) -> Result<ImageTicket<PdfCopyOutcome>> {
+        let worker = self.images()?;
+        if !root.binds(worker.scope.directory) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let permit = worker.reserve()?;
+        let id = reference.id().get();
+        let verified = self.submit(|reply| {
+            Command::LocalDocuments(DocumentRequest::ReadVerified(reference, reply))
+        })?;
+        worker.submit(permit, |reply| {
+            Job::CopyPdf(root.clone(), id, verified, reply)
+        })
     }
 
     /// Queue only a prepared PNG in the same profile. The ordinary durable
