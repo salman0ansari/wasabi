@@ -1,0 +1,562 @@
+use super::*;
+use crate::groups::{FixtureGroupChange as GroupOp, FixtureGroupRevision, FixtureGroupUpdate};
+
+const CHAT: ConversationId = 2;
+const OPEN: i64 = 5;
+const END: i64 = 50;
+fn actor(slot: u32) -> FixtureActorId {
+    FixtureActorId::new(slot).unwrap()
+}
+fn option(n: u8) -> FixtureOptionId {
+    FixtureOptionId::new(n).unwrap()
+}
+fn open(dir: &tempfile::TempDir) -> Store {
+    Store::open(&dir.path().join("profile")).unwrap()
+}
+fn cmd(mode: FixturePollMode) -> NewFixturePoll<'static> {
+    NewFixturePoll {
+        conversation: CHAT,
+        question: " Pick an exhibit ",
+        options: &[" Photo ", "Drawing", "Sculpture"],
+        mode,
+        now_ms: OPEN,
+        cutoff_ms: END,
+    }
+}
+fn change(store: &mut Store, rev: FixtureGroupRevision, op: GroupOp) -> FixtureGroupRevision {
+    let FixtureGroupUpdate::Applied(next) = store.change_fixture_group(actor(1), rev, op).unwrap()
+    else {
+        panic!("expected a changed roster");
+    };
+    next
+}
+fn roster(store: &mut Store) {
+    let rev = store
+        .create_fixture_group(CHAT, "Fixture group", actor(1))
+        .unwrap();
+    let rev = change(store, rev, GroupOp::Add(actor(2)));
+    change(store, rev, GroupOp::Add(actor(3)));
+}
+fn prepared(dir: &tempfile::TempDir, mode: FixturePollMode) -> (Store, FixturePollScope) {
+    let mut store = open(dir);
+    roster(&mut store);
+    let poll = store.create_fixture_poll(actor(1), cmd(mode)).unwrap();
+    (store, poll)
+}
+fn vote(
+    store: &mut Store,
+    actor: FixtureActorId,
+    rev: FixtureBallotRevision,
+    choices: &[FixtureOptionId],
+    now: i64,
+) -> FixtureBallotRevision {
+    let FixtureVoteOutcome::Replaced(next) = store
+        .cast_fixture_poll_vote(actor, rev, choices, now)
+        .unwrap()
+    else {
+        panic!("expected changed ballot");
+    };
+    next
+}
+fn tally(view: &FixturePollView) -> (usize, usize, Vec<usize>) {
+    (
+        view.enrolled,
+        view.voters,
+        view.options.iter().map(|row| row.votes).collect(),
+    )
+}
+
+#[test]
+fn role_wrong_group_bad_labels_duplicates_and_deadline_bounds_do_not_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    roster(&mut store);
+    store
+        .create_fixture_group(9, "Other group", actor(1))
+        .unwrap();
+    let valid = cmd(FixturePollMode::Single);
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.create_fixture_poll(actor(2), valid),
+        Err(E::Forbidden)
+    );
+    assert_eq!(
+        store.create_fixture_poll(actor(9), valid),
+        Err(E::NotAccessible)
+    );
+    for question in [" ", "\0", &"é".repeat(121)] {
+        assert_eq!(
+            store.create_fixture_poll(actor(1), NewFixturePoll { question, ..valid }),
+            Err(E::InvalidQuestion)
+        );
+    }
+    for options in [
+        &["One"][..],
+        &[" Yes ", "yes"][..],
+        &["x"; 9][..],
+        &["x", "\u{7}"][..],
+    ] {
+        assert_eq!(
+            store.create_fixture_poll(actor(1), NewFixturePoll { options, ..valid }),
+            Err(E::InvalidOptions)
+        );
+    }
+    for cutoff_ms in [OPEN, OPEN - 1, OPEN + MAX_OPEN_MS + 1] {
+        assert_eq!(
+            store.create_fixture_poll(actor(1), NewFixturePoll { cutoff_ms, ..valid }),
+            Err(E::InvalidTime)
+        );
+    }
+    assert_eq!(store.conn.total_changes(), before);
+    let rev = store.fixture_group(CHAT, actor(1)).unwrap().revision;
+    change(
+        &mut store,
+        rev,
+        GroupOp::SetRole {
+            member: actor(2),
+            role: FixtureRole::Admin,
+        },
+    );
+    let poll = store.create_fixture_poll(actor(2), valid).unwrap();
+    assert_eq!(
+        store.fixture_poll(poll, actor(9), OPEN),
+        Err(E::NotAccessible)
+    );
+    assert_eq!(
+        store.fixture_poll(
+            FixturePollScope {
+                conversation: 9,
+                ..poll
+            },
+            actor(1),
+            OPEN
+        ),
+        Err(E::NotAccessible)
+    );
+    let result = store.fixture_poll(poll, actor(3), OPEN).unwrap();
+    assert_eq!(result.question, "Pick an exhibit");
+    assert_eq!(result.options[0].label, "Photo");
+    assert!(!format!("{result:?} {:?}", result.options).contains("Photo"));
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(1), result.revision, &[option(1)], OPEN),
+        Err(E::StaleBallot)
+    );
+}
+
+#[test]
+fn single_selection_bounds_and_exact_replay_do_not_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, poll) = prepared(&dir, FixturePollMode::Single);
+    let old = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    let before = store.conn.total_changes();
+    for choices in [
+        &[][..],
+        &[option(8)][..],
+        &[option(1), option(1)][..],
+        &[option(1), option(2)][..],
+    ] {
+        assert_eq!(
+            store.cast_fixture_poll_vote(actor(2), old, choices, OPEN),
+            Err(E::InvalidSelection)
+        );
+    }
+    assert_eq!(store.conn.total_changes(), before);
+    let r1 = vote(&mut store, actor(2), old, &[option(1)], OPEN);
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), old, &[option(1)], OPEN + 1),
+        Ok(FixtureVoteOutcome::Unchanged(r1))
+    );
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), old, &[option(2)], OPEN + 1),
+        Err(E::StaleBallot)
+    );
+    assert_eq!(store.conn.total_changes(), before);
+    assert_eq!(
+        tally(&store.fixture_poll(poll, actor(1), OPEN).unwrap()),
+        (3, 1, vec![1, 0, 0])
+    );
+}
+
+#[test]
+fn multiple_replay_replacement_and_reopen_count_voters_not_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, poll) = prepared(&dir, FixturePollMode::Multiple);
+    let old = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    let r1 = vote(&mut store, actor(2), old, &[option(3), option(1)], OPEN);
+    let b = store.fixture_poll(poll, actor(3), OPEN).unwrap().revision;
+    vote(&mut store, actor(3), b, &[option(1), option(2)], OPEN);
+    assert_eq!(
+        tally(&store.fixture_poll(poll, actor(2), OPEN).unwrap()),
+        (3, 2, vec![2, 1, 1])
+    );
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), old, &[option(1), option(3)], OPEN),
+        Ok(FixtureVoteOutcome::Unchanged(r1))
+    );
+    assert_eq!(store.conn.total_changes(), before);
+    let r2 = vote(&mut store, actor(2), r1, &[option(2)], OPEN + 1);
+    drop(store);
+    let view = open(&dir).fixture_poll(poll, actor(2), OPEN + 1).unwrap();
+    assert_eq!(tally(&view), (3, 2, vec![1, 2, 0]));
+    assert_eq!(view.own_selection, [option(2)]);
+    assert_eq!(view.revision, r2);
+}
+
+#[test]
+fn removing_a_member_cascades_and_rejoin_does_not_inherit_ballot_or_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, poll) = prepared(&dir, FixturePollMode::Single);
+    let old = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    let r1 = vote(&mut store, actor(2), old, &[option(1)], OPEN);
+    let roster = store.fixture_group(CHAT, actor(1)).unwrap().revision;
+    let next = change(&mut store, roster, GroupOp::Remove(actor(2)));
+    assert_eq!(
+        store.fixture_poll(poll, actor(2), OPEN),
+        Err(E::NotAccessible)
+    );
+    assert_eq!(
+        tally(&store.fixture_poll(poll, actor(1), OPEN).unwrap()),
+        (2, 0, vec![0, 0, 0])
+    );
+    change(&mut store, next, GroupOp::Add(actor(2)));
+    let fresh = store.fixture_poll(poll, actor(2), OPEN).unwrap();
+    assert!(fresh.own_selection.is_empty());
+    assert_eq!(tally(&fresh), (3, 0, vec![0, 0, 0]));
+    for token in [old, r1] {
+        assert_eq!(
+            store.cast_fixture_poll_vote(actor(2), token, &[option(1)], OPEN),
+            Err(E::StaleBallot)
+        );
+    }
+    vote(&mut store, actor(2), fresh.revision, &[option(1)], OPEN);
+}
+
+#[test]
+fn cutoff_is_read_only_until_a_writer_seals_it_and_restart_refuses_backdating() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, poll) = prepared(&dir, FixturePollMode::Single);
+    let token = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.fixture_poll(poll, actor(2), OPEN - 1),
+        Err(E::InvalidTime)
+    );
+    assert_eq!(
+        store.fixture_poll(poll, actor(2), END).unwrap().state,
+        FixturePollState::Expired
+    );
+    assert_eq!(store.conn.total_changes(), before);
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), token, &[option(1)], END),
+        Ok(FixtureVoteOutcome::CutoffSealed)
+    );
+    assert_eq!(store.conn.total_changes(), before + 1);
+    drop(store);
+    let mut store = open(&dir);
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), token, &[option(1)], END - 1),
+        Err(E::InvalidTime)
+    );
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), token, &[option(1)], END),
+        Err(E::Expired)
+    );
+    assert_eq!(
+        store.close_fixture_poll(poll, actor(1), END),
+        Ok(FixturePollClose::Expired)
+    );
+    assert_eq!(store.fixture_poll(poll, actor(2), END).unwrap().voters, 0);
+    assert_eq!(store.conn.total_changes(), before);
+}
+
+#[test]
+fn manual_close_checks_current_role_and_remains_readable_but_not_votable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, poll) = prepared(&dir, FixturePollMode::Single);
+    let token = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    vote(&mut store, actor(2), token, &[option(1)], OPEN + 1);
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.close_fixture_poll(poll, actor(2), END),
+        Err(E::Forbidden)
+    );
+    assert_eq!(
+        store.close_fixture_poll(poll, actor(1), OPEN),
+        Err(E::InvalidTime)
+    );
+    assert_eq!(store.conn.total_changes(), before);
+    let rev = store.fixture_group(CHAT, actor(1)).unwrap().revision;
+    change(
+        &mut store,
+        rev,
+        GroupOp::SetRole {
+            member: actor(3),
+            role: FixtureRole::Admin,
+        },
+    );
+    assert_eq!(
+        store.close_fixture_poll(poll, actor(3), OPEN + 2),
+        Ok(FixturePollClose::Closed)
+    );
+    let before = store.conn.total_changes();
+    assert_eq!(
+        store.close_fixture_poll(poll, actor(1), OPEN + 2),
+        Ok(FixturePollClose::AlreadyClosed)
+    );
+    assert_eq!(
+        store.cast_fixture_poll_vote(actor(2), token, &[option(1)], OPEN + 2),
+        Err(E::Closed)
+    );
+    assert_eq!(
+        store
+            .fixture_poll(poll, actor(2), END)
+            .unwrap()
+            .own_selection,
+        [option(1)]
+    );
+    assert_eq!(store.conn.total_changes(), before);
+}
+
+#[test]
+fn creation_and_replacement_failure_rollback_the_whole_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    roster(&mut store);
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER ignore_fixture_option BEFORE INSERT ON fixture_poll_options
+         WHEN new.ordinal=2 BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        store.create_fixture_poll(actor(1), cmd(FixturePollMode::Multiple)),
+        Err(E::Storage)
+    );
+    let polls: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM fixture_group_polls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(polls, 0);
+    store
+        .conn
+        .execute_batch("DROP TRIGGER ignore_fixture_option")
+        .unwrap();
+    let poll = store
+        .create_fixture_poll(actor(1), cmd(FixturePollMode::Multiple))
+        .unwrap();
+    let old = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    let rev = vote(&mut store, actor(2), old, &[option(1)], OPEN);
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_fixture_choice BEFORE INSERT ON fixture_poll_choices
+         WHEN new.ordinal=3 BEGIN SELECT RAISE(ABORT, 'private fixture detail'); END;",
+        )
+        .unwrap();
+    let error = store
+        .cast_fixture_poll_vote(actor(2), rev, &[option(2), option(3)], OPEN + 1)
+        .unwrap_err();
+    assert_eq!(error, E::Storage);
+    assert!(!format!("{error:?}: {error}").contains("private fixture detail"));
+    let view = store.fixture_poll(poll, actor(2), OPEN).unwrap();
+    assert_eq!(view.revision, rev);
+    assert_eq!(view.own_selection, [option(1)]);
+}
+
+#[test]
+fn competing_same_late_revision_applies_exactly_one_changed_ballot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, poll) = prepared(&dir, FixturePollMode::Single);
+    let old = store.fixture_poll(poll, actor(2), OPEN).unwrap().revision;
+    let rev = vote(&mut store, actor(2), old, &[option(1)], OPEN);
+    let (mut left, mut right) = (open(&dir), open(&dir));
+    let gate = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            gate.wait();
+            left.cast_fixture_poll_vote(actor(2), rev, &[option(2)], OPEN + 1)
+        });
+        let b = scope.spawn(|| {
+            gate.wait();
+            right.cast_fixture_poll_vote(actor(2), rev, &[option(3)], OPEN + 1)
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Ok(FixtureVoteOutcome::Replaced(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(E::StaleBallot)))
+            .count(),
+        1
+    );
+    let view = store.fixture_poll(poll, actor(2), OPEN + 1).unwrap();
+    assert_eq!((view.revision.number(), view.voters), (2, 1));
+    assert_eq!(
+        view.own_selection,
+        [option(if results[0].is_ok() { 2 } else { 3 })]
+    );
+}
+
+#[test]
+fn a_matching_numeric_poll_id_in_another_profile_never_accepts_the_token() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (a, left) = prepared(&a, FixturePollMode::Single);
+    let (mut b, right) = prepared(&b, FixturePollMode::Single);
+    assert_eq!(left, right);
+    let token = a.fixture_poll(left, actor(2), OPEN).unwrap().revision;
+    let before = b.conn.total_changes();
+    assert_eq!(
+        b.cast_fixture_poll_vote(actor(2), token, &[option(1)], OPEN),
+        Err(E::StaleBallot)
+    );
+    assert_eq!(b.conn.total_changes(), before);
+}
+
+fn seed_v7(root: &tempfile::TempDir, obstructed: bool) -> std::path::PathBuf {
+    let file = crate::private_profile(&root.path().join("profile")).unwrap();
+    let conn = Connection::open(&file).unwrap();
+    conn.execute_batch(crate::INITIAL).unwrap();
+    conn.execute_batch(
+        "INSERT INTO conversations(id,label) VALUES (2,'Historical fixture');
+         INSERT INTO messages(id,conversation_id,request_key,body,created_ms)
+          VALUES (33,2,'prior-media-caption','Retained image caption fixture',5);
+         INSERT INTO outbox(message_id,phase,ready_ms) VALUES (33,4,5);",
+    )
+    .unwrap();
+    for step in [
+        crate::INBOUND,
+        crate::FIXTURE_RECEIPTS,
+        include_str!("../../migrations/0004-search.sql"),
+        include_str!("../../migrations/0005-inbox-state.sql"),
+        crate::FIXTURE_GROUPS,
+        include_str!("../../migrations/0007-image-messages.sql"),
+    ] {
+        conn.execute_batch(step).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO fixture_groups(conversation_id,revision) VALUES (2,12);
+         INSERT INTO fixture_group_members(conversation_id,actor,role) VALUES (2,1,2),(2,2,0);
+         INSERT INTO fixture_receipt_rosters(message_id,conversation_id) VALUES (33,2);
+         INSERT INTO fixture_receipt_members(message_id,recipient,progress) VALUES (33,2,2);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_images(message_id,digest,kind,byte_size) VALUES (33,?1,'image/png',128)",
+        ["3".repeat(64)],
+    ).unwrap();
+    if obstructed {
+        conn.execute_batch("CREATE TABLE fixture_poll_options(existing integer)")
+            .unwrap();
+    }
+    conn.pragma_update(None, "application_id", crate::APPLICATION_ID)
+        .unwrap();
+    conn.pragma_update(None, "user_version", 7).unwrap();
+    file
+}
+
+#[test]
+fn real_v7_upgrade_preserves_roster_fts_image_metadata_and_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_v7(&dir, false);
+    let mut store = open(&dir);
+    let version: i64 = store
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, crate::SCHEMA);
+    assert_eq!(
+        store
+            .fixture_group(CHAT, actor(1))
+            .unwrap()
+            .revision
+            .number(),
+        12
+    );
+    let count: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM fixture_group_polls", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    let found = store
+        .search_messages(crate::SearchText {
+            query: "Retained image",
+            conversation: Some(CHAT),
+            before: None,
+            limit: 3,
+        })
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(found.rows[0].id, 33);
+    #[cfg(target_os = "linux")]
+    {
+        let image = store.image_reference(CHAT, 33).unwrap().unwrap();
+        assert_eq!(image.id.to_string(), "3".repeat(64));
+        assert_eq!(image.kind, crate::attachments::Kind::Png);
+        assert_eq!(image.byte_size, 128);
+        assert_eq!(found.rows[0].image, Some(image));
+    }
+    let receipts = store
+        .fixture_receipts(crate::receipts::FixtureReceiptScope {
+            conversation: CHAT,
+            message: 33,
+        })
+        .unwrap();
+    assert_eq!(receipts.counts().unwrap().read, 1);
+    let poll = store
+        .create_fixture_poll(actor(1), cmd(FixturePollMode::Single))
+        .unwrap();
+    let view = store.fixture_poll(poll, actor(2), OPEN).unwrap();
+    assert_eq!(view.enrolled, 2);
+    vote(&mut store, actor(2), view.revision, &[option(2)], OPEN);
+    drop(store);
+    assert_eq!(
+        open(&dir)
+            .fixture_poll(poll, actor(2), OPEN)
+            .unwrap()
+            .own_selection,
+        [option(2)]
+    );
+}
+
+#[test]
+fn v8_collision_rolls_whole_migration_back_to_v7() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = seed_v7(&dir, true);
+    assert!(matches!(
+        Store::open(&dir.path().join("profile")),
+        Err(crate::Error::Sql(_))
+    ));
+    let conn = Connection::open(file).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    let leaked: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='fixture_group_polls')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!leaked);
+    let size: i64 = conn
+        .query_row(
+            "SELECT byte_size FROM message_images WHERE message_id=33",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(size, 128);
+}

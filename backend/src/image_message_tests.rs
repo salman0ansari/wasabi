@@ -466,7 +466,7 @@ fn schema_six_text_survives_upgrade_as_text_and_binding_constraints_hold() {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        crate::SCHEMA
     );
     let item = staged(&store, 9);
     let id = store.enqueue_image(image(item.id, "new-v7")).unwrap();
