@@ -1326,7 +1326,7 @@ mod tests {
                 .show(ctx, |ui| {
                     let (top, body) = ui.max_rect().split_top_bottom_at_y(68.);
                     let mut bar = ui.new_child(UiBuilder::new().max_rect(top));
-                    header(&mut bar, model, None, false);
+                    header(&mut bar, model, None, false, true);
                     let mut pane = ui.new_child(UiBuilder::new().max_rect(body));
                     pane.set_clip_rect(body);
                     let id = pane.make_persistent_id(Id::new(("conversation", model.active)));
