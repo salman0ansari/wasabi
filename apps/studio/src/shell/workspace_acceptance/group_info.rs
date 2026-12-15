@@ -1,7 +1,9 @@
 //! Real offline Workspace frames; only synthetic, throwaway local profiles.
-use super::{Area, DRAFT, Event, Key, Modifiers, Store, ThemeChoice, Window, minimal_png, receive};
+use super::{
+    Area, DRAFT, Event, Key, Modifiers, Store, Studio, ThemeChoice, Window, minimal_png, receive,
+};
 use crate::{shell::selection_generation, timeline};
-use eframe::egui::DroppedFile;
+use eframe::egui::{DroppedFile, Id, text_edit::TextEditState};
 use std::path::Path;
 use wasabi_backend::{
     group_info::{GroupDescription, GroupInfoPatch, GroupTitle, SetGroupInfoOutcome},
@@ -66,11 +68,24 @@ fn open_info(window: &mut Window) {
     window.wait_label("Back to roster", INFO);
 }
 
-fn begin_edit(window: &mut Window) {
+fn begin_edit(window: &mut Window) -> Id {
     window.click("Edit group info", INFO);
     window.wait_label("Group title", INFO);
     window.wait_label("Description", INFO);
     window.wait_label("Save group info", INFO);
+    focused_text_editor(window)
+}
+
+fn focused_text_editor(window: &Window) -> Id {
+    let focused = window
+        .ctx
+        .memory(|memory| memory.focused())
+        .expect("the Group info editor should own keyboard focus");
+    assert!(TextEditState::load(&window.ctx, focused).is_some());
+    if let Some(chat) = window.selected_id() {
+        assert_ne!(focused, Id::new(("draft", chat)));
+    }
+    focused
 }
 
 fn type_over(window: &mut Window, value: &str) {
@@ -173,10 +188,16 @@ fn group_info_requires_explicit_save_and_reopens_without_touching_draft_or_ballo
     open_roster(&mut window, GROUP);
     open_info(&mut window);
     window.wait_label(OLD_NOTE, INFO);
-    begin_edit(&mut window);
+    let title_editor = begin_edit(&mut window);
     type_over(&mut window, RENAMED);
+    assert_eq!(focused_text_editor(&window), title_editor);
+    // Clicking a coincident preview or underlay could not yield the checked
+    // second TextEdit focus or replace its actual on-screen value.
     window.click(OLD_NOTE, INFO);
+    let description_editor = focused_text_editor(&window);
+    assert_ne!(description_editor, title_editor);
     type_over(&mut window, SAVED_NOTE);
+    assert_eq!(focused_text_editor(&window), description_editor);
     held_enter(&mut window);
     window.key(Key::F, Modifiers::COMMAND);
     window.key(Key::Tab, Modifiers::CTRL);
@@ -249,6 +270,8 @@ fn group_info_requires_explicit_save_and_reopens_without_touching_draft_or_ballo
     restarted.wait_label(SAVED_NOTE, INFO);
     begin_edit(&mut restarted);
     restarted.click("Clear description", INFO);
+    restarted.wait_label("Keep saved description", INFO);
+    actor_barrier(&restarted, group);
     assert_eq!(
         db.fixture_group_info(group, local_slot)
             .unwrap()
@@ -358,4 +381,23 @@ fn typed_info_and_newer_title_win_over_the_already_displayed_old_roster() {
     assert_eq!(window.selected_id(), None);
     let rows = db.list_conversations(Filter::Groups, None, 4).unwrap().rows;
     assert_eq!((rows[0].id, rows[0].label.as_str()), (group, NEWEST));
+}
+
+#[test]
+fn ordinary_sqlite_preview_still_opens_real_roster_without_workspace_group_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seeded-sqlite-preview");
+    drop(Studio::open_durable(&path).unwrap());
+    let mut db = Store::open(&path).unwrap();
+    let group = db
+        .create_allocated_fixture_group(GROUP, actor(1))
+        .unwrap()
+        .conversation();
+    let mut window = Window::with_app(Studio::open_durable(&path).unwrap(), ThemeChoice::Dark);
+    window.wait_label("SQLite preview · Delivery off", Area::Any);
+    open_roster(&mut window, GROUP);
+    window.wait_label("Local polls", INFO);
+    assert!(window.text("Group info", INFO).is_none());
+    assert!(window.text("Edit group info", INFO).is_none());
+    assert_eq!(db.fixture_group(group, actor(1)).unwrap().label, GROUP);
 }
