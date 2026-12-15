@@ -478,7 +478,7 @@ fn v1_migration_is_additive_preserves_profile_and_outbox_then_accepts_inbound() 
         .conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, crate::SCHEMA);
     let page = store.page(1, None, 20).unwrap();
     assert_eq!(
         page.iter().map(|m| (m.id, m.delivery)).collect::<Vec<_>>(),

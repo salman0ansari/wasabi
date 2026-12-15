@@ -20,13 +20,15 @@ use std::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 mod inbound;
+pub mod receipts;
 pub use inbound::{InboundReceipt, InboundText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
+const FIXTURE_RECEIPTS: &str = include_str!("../migrations/0003-fixture-receipts.sql");
 
 #[derive(Debug)]
 pub enum Error {
@@ -507,7 +509,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app_id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let current = if app_id == 0 && version == 0 {
+    let mut current = if app_id == 0 && version == 0 {
         let has_user_schema: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
             [],
@@ -518,6 +520,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
         tx.execute_batch(INITIAL)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", 1)?;
         1
     } else if app_id != APPLICATION_ID {
         return Err(Error::ForeignDatabase);
@@ -528,7 +531,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     };
     if current == 1 {
         tx.execute_batch(INBOUND)?;
-        tx.pragma_update(None, "user_version", SCHEMA)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        current = 2;
+    }
+    if current == 2 {
+        tx.execute_batch(FIXTURE_RECEIPTS)?;
+        tx.pragma_update(None, "user_version", 3)?;
     }
     tx.commit()?;
     Ok(())
