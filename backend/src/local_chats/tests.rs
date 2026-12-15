@@ -319,7 +319,7 @@ fn v12_upgrade_preserves_reading_tokens_preferences_groups_poll_fts_and_quoted_d
             DesktopPreferenceChange, DesktopPreferenceOutcome, DesktopTheme, SidebarWidth,
         },
         group_polls::{FixturePollMode, NewFixturePoll},
-        inbox_state::Change,
+        inbox_state::Preferences,
         reading_positions::{ReadingOffset, ReadingOutcome, ReadingPosition},
     };
     let root = tempfile::tempdir().unwrap();
@@ -402,7 +402,19 @@ fn v12_upgrade_preserves_reading_tokens_preferences_groups_poll_fts_and_quoted_d
     else {
         panic!("expected predecessor preferences");
     };
-    let pin = old.update_conversation(1, 0, Change::Pin(true)).unwrap();
+    // This deliberately pre-v15 fixture does not have the favourite column.
+    old.conn
+        .execute(
+            "INSERT INTO conversation_preferences(conversation_id,revision,pinned)
+             VALUES(?1,1,1)",
+            [1],
+        )
+        .unwrap();
+    let pin = Preferences {
+        revision: 1,
+        pinned: true,
+        ..Preferences::default()
+    };
     let draft = old
         .save_draft(
             old.draft(1).unwrap().version,

@@ -46,7 +46,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 14;
+const SCHEMA: i64 = 15;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -739,6 +739,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 13 {
         tx.execute_batch(message_stars::MIGRATION)?;
         tx.pragma_update(None, "user_version", 14)?;
+        current = 14;
+    }
+    if current == 14 {
+        tx.execute_batch(inbox_state::FAVOURITES_MIGRATION)?;
+        tx.pragma_update(None, "user_version", 15)?;
     }
     tx.commit()?;
     Ok(())

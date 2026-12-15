@@ -312,3 +312,5 @@ fn group_filter_uses_durable_roster_and_never_infers_from_label() {
     let returned = Store::open(&root.path().join("demo")).unwrap();
     assert_eq!(rows(&returned, Filter::Groups), only);
 }
+
+mod favourites;

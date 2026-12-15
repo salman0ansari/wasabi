@@ -3,7 +3,7 @@ use crate::{
     Delivery, SearchText, SendText,
     group_polls::{FixturePollMode, NewFixturePoll},
     groups::FixtureActorId,
-    inbox_state::Change,
+    inbox_state::Preferences,
 };
 use std::{path::Path, sync::Barrier, thread};
 
@@ -244,7 +244,20 @@ fn v10_upgrade_preserves_scope_drafts_search_outbox_pins_and_poll_index() {
             Some(message),
         )
         .unwrap();
-    let pinned = store.update_conversation(1, 0, Change::Pin(true)).unwrap();
+    // This deliberately pre-v15 fixture does not have the favourite column.
+    store
+        .conn
+        .execute(
+            "INSERT INTO conversation_preferences(conversation_id,revision,pinned)
+             VALUES(?1,1,1)",
+            [1],
+        )
+        .unwrap();
+    let pinned = Preferences {
+        revision: 1,
+        pinned: true,
+        ..Preferences::default()
+    };
     let actor = FixtureActorId::new(1).unwrap();
     store.create_fixture_group(2, "Some group", actor).unwrap();
     let poll = store
