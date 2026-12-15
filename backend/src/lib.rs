@@ -21,10 +21,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 
 mod inbound;
 pub mod receipts;
+mod search;
 pub use inbound::{InboundReceipt, InboundText};
+pub use search::{SearchPage, SearchText};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
 const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
@@ -344,6 +346,7 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        search::index_text(&tx, id, cmd.conversation, cmd.text)?;
         tx.execute(
             "INSERT INTO outbox(message_id,phase,ready_ms) VALUES (?1,0,?2)",
             params![id, cmd.now_ms],
@@ -537,6 +540,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 2 {
         tx.execute_batch(FIXTURE_RECEIPTS)?;
         tx.pragma_update(None, "user_version", 3)?;
+        current = 3;
+    }
+    if current == 3 {
+        tx.execute_batch(search::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 4)?;
     }
     tx.commit()?;
     Ok(())

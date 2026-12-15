@@ -140,6 +140,7 @@ impl Store {
             ],
         )?;
         let message = tx.last_insert_rowid();
+        crate::search::index_text(&tx, message, cmd.conversation, cmd.text)?;
         tx.execute(
             "INSERT INTO inbound_streams (stream_key,last_sequence) VALUES (?1,0)
              ON CONFLICT(stream_key) DO NOTHING",
