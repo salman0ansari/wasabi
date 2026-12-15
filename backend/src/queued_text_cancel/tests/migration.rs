@@ -125,7 +125,7 @@ fn genuine_v17_reopens_edit_index_draft_provenance_outbox_lease_and_profile() {
     drop(v17);
 
     let mut reopened = Store::open(&path).unwrap();
-    assert_eq!(version(&reopened.conn), 18);
+    assert_eq!(version(&reopened.conn), crate::SCHEMA);
     assert_eq!(reopened.profile, scope);
     let null_markers = reopened
         .conn
@@ -185,7 +185,7 @@ fn genuine_v17_reopens_edit_index_draft_provenance_outbox_lease_and_profile() {
     drop(reopened);
 
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(version(&reopened.conn), 18);
+    assert_eq!(version(&reopened.conn), crate::SCHEMA);
     assert_eq!(
         reopened.read_queued_text_cancel(candidate.version).unwrap(),
         CancelQueuedTextReadback::CanceledLocally
