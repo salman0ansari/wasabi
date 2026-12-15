@@ -266,6 +266,12 @@ fn explicit_pdf_save_and_cold_no_clobber_copy_preserve_the_conversation() {
     // Exact saved bytes are available without the original pathname even
     // after reopening both the Workspace and its independent Store view.
     fs::remove_file(&input).unwrap();
+    let cold_store = Store::open(&profile.path).unwrap();
+    let cold_scope = cold_store.pdf_chat(profile.chat).unwrap();
+    assert_eq!(
+        cold_store.pdf_page(cold_scope.stamp, None, 8).unwrap().rows,
+        [saved]
+    );
     let mut cold = Window::open(&profile.path, ThemeChoice::Dark);
     profile.select(&mut cold);
     open_tray(&mut cold);
