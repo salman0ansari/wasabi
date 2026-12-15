@@ -2,8 +2,9 @@
 //! supplies the real session/pane owner and overlay gate; no shell hook is
 //! part of this module. It cannot select a chat or write a profile.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
+use crate::{model::Model, shell};
 use eframe::egui::{self, Ui};
 use wasabi_backend::{
     ConversationId, MessageContext, MessageId,
@@ -12,7 +13,7 @@ use wasabi_backend::{
     message_stars::{StarCursor, StarPage, StarRevision, StarScope, StarState},
 };
 
-use super::snippet;
+use super::{DurableText, snippet};
 
 const PAGE: usize = 12;
 const OPEN_RADIUS: usize = 12;
@@ -425,7 +426,7 @@ impl StarredRail {
     /// mutation, or guessed label before the exact typed summary arrives.
     pub fn show(&self, ui: &mut Ui, interactive: bool) -> Option<Intent> {
         let pane = self.pane?;
-        ui.heading("Starred");
+        ui.add_space(8.0);
         ui.weak("Across local chats, including archived");
         if let Some(notice) = self.notice {
             ui.label(notice);
@@ -518,6 +519,71 @@ impl StarredRail {
                 }
             });
         intent
+    }
+}
+
+impl DurableText {
+    pub(crate) fn enter_starred_rail(&mut self) {
+        let pane = Pane {
+            session: self.reading_scope_nonce(),
+            pane: self.starred_rail.page.wrapping_add(1),
+        };
+        self.starred_rail.enter(&self.app, pane);
+    }
+
+    pub(crate) fn leave_starred_rail(&mut self) {
+        self.starred_rail.leave();
+    }
+
+    pub(crate) fn show_starred_rail(&mut self, ui: &mut Ui, model: &mut Model, interactive: bool) {
+        let Some(pane) = self.starred_rail.pane else {
+            return;
+        };
+        let owner = Owner {
+            pane: Pane {
+                session: self.reading_scope_nonce(),
+                ..pane
+            },
+            selection: shell::selection_generation(ui.ctx()),
+            active_chat: model.active_id(),
+        };
+        if let Some(intent) = self.starred_rail.show(ui, interactive) {
+            self.starred_rail
+                .accept(&self.app, owner, interactive, intent);
+        }
+        let Tick { repaint, opened } = self.starred_rail.poll(&self.app, owner, interactive);
+        if repaint {
+            ui.ctx().request_repaint_after(Duration::from_millis(24));
+        }
+        let Some(opened) = opened else {
+            return;
+        };
+        // Only this explicit, fully settled row click may change the pane.
+        if !interactive
+            || opened.owner != owner
+            || shell::selection_generation(ui.ctx()) != owner.selection
+            || model.active_id() != owner.active_chat
+        {
+            return;
+        }
+        let id = opened.chat.id as u64;
+        if !self.controls.apply_chat_summary(model, &opened.chat) {
+            self.starred_rail.notice = Some("Chat changed. Refresh the list and try again.");
+            return;
+        }
+        let was_known = model.chats.iter().any(|chat| chat.id == id);
+        self.attach_saved_summary(model, id, opened.chat);
+        let Some(chat) = model.chats.iter().find(|chat| chat.id == id) else {
+            return;
+        };
+        let anchor = opened.context.anchor as u64;
+        if self.install_starred_window(chat, anchor, opened.context) {
+            if !was_known {
+                self.chats.entry(id).or_default().refresh = true;
+            }
+            shell::open_saved_chat(ui, model, id);
+            model.jump_to = Some(anchor);
+        }
     }
 }
 

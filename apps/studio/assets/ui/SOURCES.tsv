@@ -3,3 +3,5 @@ fonts/Inter-Regular.ttf	rsms/inter v4.1 https://github.com/rsms/inter/releases/t
 fonts/Inter-SemiBold.ttf	rsms/inter v4.1 https://github.com/rsms/inter/releases/tag/v4.1	extras/ttf/Inter-SemiBold.ttf in upstream release archive	OFL-1.1; accompanying fonts/LICENSE.txt
 icons/*.svg	lucide-icons/lucide 0.468.0 (f12b0de177fbc2a6795e99be065887e72b237123)	https://github.com/lucide-icons/lucide/tree/f12b0de177fbc2a6795e99be065887e72b237123/icons	ISC/Feather notices; accompanying icons/LICENSE.txt
 icons/*.rgba	derived from corresponding pinned SVG	white stroke, transparent background, 48x48 RGBA (8 bits per component), no runtime downloads	same as corresponding SVG
+icons/star.svg	lucide-icons/lucide 0.468.0 (f12b0de177fbc2a6795e99be065887e72b237123)	upstream icons/star.svg; SHA-256 c59da86b889569387db28e69ad00a89f96af22863ad9eea9aa12c4876a14338c	ISC/Feather notices; accompanying icons/LICENSE.txt
+icons/star.rgba	derived from pinned star.svg	currentColor to white; Inkscape 1.4 export 48x48 transparent, ImageMagick 7.1.1-43 raw RGBA8; SHA-256 65a7d49ea32bb38b34ee2f6378bee087f7aafa4102a26d9d01fe7f037e0b2eea	same as star.svg
