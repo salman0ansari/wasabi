@@ -861,7 +861,7 @@ impl super::DurableText {
             || self.group_dialog_open()
             || self.new_chat_dialog_open()
             || self.message_stars_open()
-            || self.queued_edit_dialog_open()
+            || self.queued_mutation_open()
             || crate::timeline::dialog_open(ctx)
             || crate::command_palette::is_open(ctx);
         let ordinary_inbox = visible
@@ -906,6 +906,7 @@ impl super::DurableText {
             .or_else(|| model.chats.iter().find(|chat| chat.id == model.active));
         if !chat.is_some_and(|chat| chat.messages.iter().any(|row| row.id == id))
             || self.is_image(id)
+            || self.is_canceled_locally(id)
         {
             return;
         }

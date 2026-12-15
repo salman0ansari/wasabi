@@ -626,6 +626,7 @@ impl super::DurableText {
                 other: self.group_dialog_open()
                     || self.new_chat_dialog_open()
                     || self.message_stars_open()
+                    || self.queued_cancel_dialog_open()
                     || crate::timeline::dialog_open(ctx)
                     || crate::command_palette::is_open(ctx),
             },
@@ -648,6 +649,7 @@ impl super::DurableText {
         row.mine
             && !row.forwarded_locally
             && !self.is_image(row.id)
+            && !self.is_canceled_locally(row.id)
             && self.phases.get(&row.id) == Some(&wasabi_backend::Delivery::Queued)
     }
 
@@ -702,7 +704,7 @@ impl super::DurableText {
         {
             // Only latest ordinary history was eligible. Refresh its real
             // page, not an anchored/earlier viewport, and don't reveal/jump.
-            self.refresh_queued_edit_history(chat);
+            self.refresh_queued_text_history(chat);
             ctx.request_repaint();
         }
         self.queued_text_editor
@@ -715,14 +717,8 @@ impl super::DurableText {
             .take()
             .filter(|a| Some(*a) == scope)
             && let Ok(chat) = u64::try_from(accepted.chat)
-            && let Some(state) = self.chats.get_mut(&chat)
         {
-            state.queued_edit_dirty = true;
-            // Discard only the pre-edit reply, not any Store job or reveal.
-            // Keep current painted rows until a real scoped reread arrives.
-            state.read = None;
-            self.search
-                .invalidate_after_text_write(std::time::Instant::now());
+            self.mark_queued_text_cache_dirty(chat);
         }
         // Losing the popup or its result can't leave a stale latest page
         // forever; retry only a READ on the next authorized visit to this chat.
@@ -732,18 +728,11 @@ impl super::DurableText {
             && self
                 .chats
                 .get(&chat)
-                .is_some_and(|state| state.queued_edit_dirty)
+                .is_some_and(|state| state.queued_text_dirty)
         {
-            self.refresh_queued_edit_history(chat);
+            self.refresh_queued_text_history(chat);
             ctx.request_repaint();
         }
-    }
-
-    fn refresh_queued_edit_history(&mut self, chat: u64) {
-        if let Some(state) = self.chats.get_mut(&chat) {
-            state.queued_edit_dirty = false;
-        }
-        self.refresh(chat);
     }
 }
 

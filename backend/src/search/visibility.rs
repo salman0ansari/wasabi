@@ -86,7 +86,12 @@ const VISIBLE_SQL: &str = project_message_sql!(
     "",
     "CASE WHEN c.id IS NULL THEN NULL
           WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
-          WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
+          WHEN i.message_id IS NULL AND typeof(o.phase)='integer' AND o.phase=0
+               AND typeof(o.attempt)='integer' AND o.attempt=0
+               AND o.leased_ms IS NULL AND o.deadline_ms IS NULL
+               AND typeof(o.canceled_local_ms)='integer' AND o.canceled_local_ms>=0 THEN 7
+          WHEN i.message_id IS NULL AND typeof(o.phase)='integer'
+               AND o.phase BETWEEN 0 AND 5 AND o.canceled_local_ms IS NULL THEN o.phase
           ELSE NULL END, a.digest, a.kind, a.byte_size,
      EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",
     "FROM message_fts

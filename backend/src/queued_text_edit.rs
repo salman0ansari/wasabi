@@ -114,6 +114,7 @@ fn read_editable(
              LEFT JOIN message_text_edits e ON e.message_id=m.id AND e.conversation_id=m.conversation_id
              WHERE m.conversation_id=?1 AND m.id=?2
                AND o.phase=0 AND o.attempt=0 AND o.leased_ms IS NULL AND o.deadline_ms IS NULL
+               AND o.canceled_local_ms IS NULL
                AND NOT EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)
                AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
                AND NOT EXISTS (SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)",

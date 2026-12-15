@@ -146,6 +146,8 @@ fn read_source(
              WHERE m.conversation_id=?1 AND m.id=?2
                AND length(CAST(COALESCE(e.body,m.body) AS BLOB)) BETWEEN 1 AND ?3
                AND NOT EXISTS (SELECT 1 FROM message_images a WHERE a.message_id=m.id)
+               AND NOT EXISTS (SELECT 1 FROM outbox canceled WHERE canceled.message_id=m.id
+                               AND canceled.canceled_local_ms IS NOT NULL)
                AND ((EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id))
                     <> (EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=m.id)))",
             params![chat, message, MAX_MESSAGE_TEXT_BYTES as i64],
