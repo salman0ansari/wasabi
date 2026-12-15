@@ -1,0 +1,774 @@
+//! The active conversation. Identity, search and scroll position belong to
+//! this pane; message mutations go through the local model.
+use crate::model::{Chat, Message, Model};
+use crate::shell::{Palette, avatar, palette};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Response,
+    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+/// The search cursor stores the actual message id, not a row offset. Appending
+/// a new match shouldn't move someone who's reading an older result.
+#[derive(Clone, Default)]
+struct Find {
+    query: String,
+    hit: Option<u64>,
+}
+
+fn find_id(chat: u64) -> Id {
+    Id::new(("find-in-chat", chat))
+}
+
+fn matches(chat: &Chat, query: &str) -> Vec<u64> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    chat.messages
+        .iter()
+        .rev()
+        .filter(|m| m.text.to_lowercase().contains(&needle))
+        .map(|m| m.id)
+        .collect()
+}
+
+fn control(ui: &Ui, center: Pos2, label: &str, p: &Palette) -> Response {
+    let area = Rect::from_center_size(center, vec2(32., 32.));
+    let response = ui.interact(area, ui.make_persistent_id(label), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        ui.painter().circle_filled(center, 16., p.hover);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+fn caption(ui: &Ui, pos: Pos2, width: f32, text: &str, size: f32, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple(
+        text.replace(['\r', '\n'], " "),
+        FontId::proportional(size),
+        color,
+        width.max(1.),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let line = ui.painter().layout_job(job);
+    ui.painter().galley(pos, line, color);
+}
+
+fn menu_row(ui: &mut Ui, label: &str, p: &Palette) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let active = response.hovered() || response.has_focus();
+    if active {
+        ui.painter().rect_filled(rect, 8, p.tint);
+    }
+    caption(
+        ui,
+        rect.min + vec2(10., 8.),
+        rect.width() - 20.,
+        label,
+        14.,
+        if active { p.accent } else { p.ink },
+    );
+    response.clicked()
+}
+
+pub fn header(ui: &mut Ui, model: &mut Model) {
+    let p = palette(model.dark);
+    let area = ui.available_rect_before_wrap();
+    let Some(chat) = model.chats.iter().find(|c| c.id == model.active) else {
+        return;
+    };
+    let id = find_id(chat.id);
+    let open = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+    let state = ui.data_mut(|d| d.remove_temp::<Find>(id));
+    if open || state.is_some() {
+        let mut find = state.unwrap_or_default();
+        if !find_bar(ui, model, &p, area, &mut find, open) {
+            ui.data_mut(|d| d.insert_temp(id, find));
+        }
+        return;
+    }
+
+    let pad = if area.width() < 440. { 12. } else { 24. };
+    let y = area.center().y;
+    let face = pos2(area.left() + pad + 20., y);
+    let more = pos2(area.right() - pad - 16., y);
+    let lens = more - vec2(38., 0.);
+    avatar(ui.painter(), face, 20., chat, model.dark);
+    let x = face.x + 32.;
+    let max = lens.x - x - 20.;
+    caption(ui, pos2(x, y - 19.), max, &chat.name, 16., p.ink);
+    caption(ui, pos2(x, y + 3.), max, &chat.about, 13., p.muted);
+    let search = control(ui, lens, "Find in this chat (Ctrl+F)", &p);
+    let pen = Stroke::new(1.7_f32, p.ink);
+    ui.painter().circle_stroke(lens - vec2(2., 2.), 6., pen);
+    ui.painter()
+        .line_segment([lens + vec2(2.5, 2.5), lens + vec2(7., 7.)], pen);
+    if search.clicked() {
+        ui.data_mut(|d| d.insert_temp(id, Find::default()));
+        ui.memory_mut(|m| m.request_focus(id.with("query")));
+        ui.ctx().request_repaint();
+    }
+    let options = control(ui, more, "Chat options", &p);
+    for dx in [-6., 0., 6.] {
+        ui.painter().circle_filled(more + vec2(dx, 0.), 1.8, p.ink);
+    }
+    let popup = options.id.with(chat.id);
+    if options.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    egui::popup_below_widget(
+        ui,
+        popup,
+        &options,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_width(216.);
+            let chat = model.selected_mut();
+            if menu_row(
+                ui,
+                if chat.pinned {
+                    "Unpin chat"
+                } else {
+                    "Pin chat"
+                },
+                &p,
+            ) {
+                chat.pinned = !chat.pinned;
+            }
+            if menu_row(
+                ui,
+                if chat.muted {
+                    "Unmute chat"
+                } else {
+                    "Mute chat"
+                },
+                &p,
+            ) {
+                chat.muted = !chat.muted;
+            }
+            ui.separator();
+            ui.weak("Starred in this chat");
+            if !chat.messages.iter().any(|m| m.starred) {
+                ui.small("No starred messages");
+            }
+            let jump = egui::ScrollArea::vertical()
+                .max_height(180.)
+                .show(ui, |ui| {
+                    let mut target = None;
+                    for message in chat.messages.iter().rev().filter(|m| m.starred) {
+                        if menu_row(ui, &message.text, &p) {
+                            target = Some(message.id);
+                        }
+                    }
+                    target
+                })
+                .inner;
+            if jump.is_some() {
+                model.jump_to = jump;
+            }
+        },
+    );
+}
+
+fn find_bar(
+    ui: &mut Ui,
+    model: &mut Model,
+    p: &Palette,
+    area: Rect,
+    state: &mut Find,
+    focus: bool,
+) -> bool {
+    let center = area.center().y;
+    let close = pos2(area.right() - 24., center);
+    let next = close - vec2(33., 0.);
+    let prev = next - vec2(33., 0.);
+    let input = Rect::from_min_max(
+        pos2(area.left() + 12., center - 19.),
+        pos2(prev.x - 80., center + 19.),
+    );
+    let id = find_id(model.active).with("query");
+    let focused = focus || ui.memory(|mem| mem.has_focus(id));
+    let border = if focused { p.accent } else { p.stroke };
+    ui.painter()
+        .rect(input, 11, p.hover, (1., border), StrokeKind::Inside);
+    let response = ui.put(
+        input,
+        egui::TextEdit::singleline(&mut state.query)
+            .id(id)
+            .frame(false)
+            .text_color(p.ink)
+            .hint_text(egui::RichText::new("Find in chat").color(p.muted))
+            .desired_width(input.width())
+            .margin(egui::Margin::symmetric(11, 10)),
+    );
+    if focus {
+        response.request_focus();
+    }
+    let pen = Stroke::new(1.7_f32, p.ink);
+    let hits = matches(model.selected(), &state.query);
+    let mut step = 0;
+    for (position, dir, label) in [(prev, 1, "Older match"), (next, -1, "Newer match")] {
+        let color = if hits.len() > 1 { p.ink } else { p.stroke };
+        let dy = dir as f32 * 3.;
+        if hits.len() > 1 && control(ui, position, label, p).clicked() {
+            step = dir;
+        }
+        ui.painter().add(egui::Shape::line(
+            vec![
+                position + vec2(-5., dy),
+                position - vec2(0., dy),
+                position + vec2(5., dy),
+            ],
+            (1.7, color),
+        ));
+    }
+    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        step = ui.input(|i| if i.modifiers.shift { -1 } else { 1 });
+        response.request_focus();
+    }
+    let old = hits.iter().position(|id| Some(*id) == state.hit);
+    let index = if hits.is_empty() || response.changed() {
+        0
+    } else {
+        (old.unwrap_or(0) as isize + step).rem_euclid(hits.len() as isize) as usize
+    };
+    state.hit = hits.get(index).copied();
+    if (response.changed() || step != 0) && state.hit.is_some() {
+        model.jump_to = state.hit;
+    }
+    let count = if hits.is_empty() {
+        "0 / 0".into()
+    } else {
+        format!("{} / {}", index + 1, hits.len())
+    };
+    ui.painter().text(
+        prev - vec2(46., 0.),
+        Align2::CENTER_CENTER,
+        count,
+        FontId::proportional(12.),
+        p.muted,
+    );
+    let exit = control(ui, close, "Close search (Esc)", p);
+    for dy in [-5., 5.] {
+        ui.painter()
+            .line_segment([close - vec2(5., dy), close + vec2(5., dy)], pen);
+    }
+    if exit.clicked()
+        || (!ui.memory(|mem| mem.any_popup_open())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+    {
+        response.surrender_focus();
+        ui.ctx().request_repaint();
+        return true;
+    }
+    false
+}
+
+fn grouped(a: &Message, b: &Message) -> bool {
+    fn minutes(time: &str) -> Option<u16> {
+        let (h, m) = time.split_once(':')?;
+        let (h, m) = (h.parse::<u16>().ok()?, m.parse::<u16>().ok()?);
+        if h < 24 && m < 60 {
+            Some(h * 60 + m)
+        } else {
+            None
+        }
+    }
+
+    a.mine == b.mine
+        && a.author == b.author
+        && a.day == b.day
+        && (a.time == b.time
+            || matches!((minutes(&a.time), minutes(&b.time)),
+            (Some(first), Some(second)) if (first..=first + 5).contains(&second)))
+}
+
+fn day_marker(ui: &mut Ui, day: &str, p: &Palette) {
+    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.), Sense::hover());
+    if !ui.is_rect_visible(slot) {
+        return;
+    }
+    let text = ui
+        .painter()
+        .layout_no_wrap(day.into(), FontId::proportional(12.), p.muted);
+    let pill = Rect::from_center_size(slot.center(), text.size() + vec2(24., 10.));
+    ui.painter()
+        .rect(pill, 13, p.surface, (1., p.stroke), StrokeKind::Inside);
+    ui.painter()
+        .galley(pill.center() - text.size() * 0.5, text, p.muted);
+}
+
+const PAD: f32 = 13.;
+const QUOTE: f32 = 47.;
+const NAME: f32 = 19.;
+
+struct Row<'a> {
+    message: &'a Message,
+    quote: Option<&'a Message>,
+    show_name: bool,
+    corners: CornerRadius,
+    body: std::sync::Arc<egui::Galley>,
+    meta: std::sync::Arc<egui::Galley>,
+    size: egui::Vec2,
+}
+
+impl<'a> Row<'a> {
+    fn measure(ui: &Ui, chat: &'a Chat, index: usize, max_width: f32, p: &Palette) -> Self {
+        let m = &chat.messages[index];
+        let linked = index > 0 && grouped(&chat.messages[index - 1], m);
+        let next = chat
+            .messages
+            .get(index + 1)
+            .is_some_and(|next| grouped(m, next));
+        let show_name = !m.mine && chat.group && !linked;
+        let mut corners = CornerRadius::same(15);
+        let top = if linked { 4 } else { 15 };
+        let bottom = if next { 4 } else { 15 };
+        if m.mine {
+            corners.ne = top;
+            corners.se = bottom;
+        } else {
+            corners.nw = top;
+            corners.sw = bottom;
+        }
+        let quote = m
+            .reply_to
+            .and_then(|id| chat.messages.iter().find(|row| row.id == id));
+        let body = ui
+            .painter()
+            .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
+        let stamp = if m.starred {
+            format!("★  {}", m.time)
+        } else {
+            m.time.clone()
+        };
+        let meta = ui
+            .painter()
+            .layout_no_wrap(stamp, FontId::proportional(11.5), p.muted);
+        // Reserve the timestamp only on the final line. A full last line
+        // moves the timestamp below the body without narrowing every row.
+        let last = body.rows.last().map_or(0., |r| r.rect.width());
+        let inline = last + 14. + meta.size().x;
+        let mut width = body.size().x;
+        let mut height = body.size().y + 18.;
+        if inline <= max_width {
+            width = width.max(inline);
+        } else {
+            height += meta.size().y + 2.;
+        }
+        if show_name {
+            height += NAME;
+            width = width.max(90.);
+        }
+        if quote.is_some() {
+            height += QUOTE;
+            width = width.max(248.);
+        }
+        let size = vec2(width.min(max_width) + PAD * 2., height);
+        Self {
+            message: m,
+            quote,
+            show_name,
+            corners,
+            body,
+            meta,
+            size,
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui, p: &Palette, bubble: Rect, highlighted: bool) -> Option<Action> {
+        let m = self.message;
+        let paint = ui.painter();
+        let fill = if m.mine { p.tint } else { p.surface };
+        paint.rect_filled(bubble.translate(vec2(0., 1.)), self.corners, p.stroke);
+        paint.rect_filled(bubble, self.corners, fill);
+        if highlighted {
+            paint.rect_stroke(bubble, self.corners, (1.8, p.accent), StrokeKind::Outside);
+        }
+        let mut pos = bubble.min + vec2(PAD, 8.);
+        let width = bubble.width() - 2. * PAD;
+        if self.show_name {
+            caption(ui, pos, width, &m.author, 13., p.accent);
+            pos.y += NAME;
+        }
+        let quoted = self.quote.map(|q| {
+            let rect = Rect::from_min_size(pos, vec2(width, QUOTE - 6.));
+            paint.rect_filled(rect, 7, p.accent.gamma_multiply(0.08));
+            paint.rect_filled(
+                Rect::from_min_size(pos, vec2(3., rect.height())),
+                2,
+                p.accent,
+            );
+            caption(
+                ui,
+                pos + vec2(10., 4.),
+                width - 18.,
+                &q.author,
+                12.,
+                p.accent,
+            );
+            caption(ui, pos + vec2(10., 20.), width - 18., &q.text, 13., p.ink);
+            pos.y += QUOTE;
+            (rect, q.id)
+        });
+        paint.galley(pos, self.body.clone(), p.ink);
+        paint.galley(
+            bubble.max - vec2(PAD, 7.) - self.meta.size(),
+            self.meta.clone(),
+            p.muted,
+        );
+
+        let mut action = actions(ui, p, bubble, m);
+        if let Some((rect, id)) = quoted {
+            let response = ui
+                .interact(rect, ui.make_persistent_id(("quote", m.id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Jump to message");
+            if response.clicked() {
+                action = Some(Action::Jump(id));
+            }
+        }
+        if let Some(reaction) = &m.reaction {
+            let x = if m.mine {
+                bubble.right() - 24.
+            } else {
+                bubble.left() + 24.
+            };
+            let badge = Rect::from_center_size(pos2(x, bubble.bottom() + 4.), vec2(31., 23.));
+            let response = ui
+                .interact(
+                    badge,
+                    ui.make_persistent_id(("badge", m.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Remove reaction");
+            ui.painter()
+                .rect(badge, 12, p.surface, (1., p.stroke), StrokeKind::Inside);
+            ui.painter().text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                reaction.trim_end_matches('\u{fe0f}'),
+                FontId::proportional(15.),
+                reaction_color(reaction, p),
+            );
+            if response.clicked() {
+                action = Some(Action::React(m.id, ""));
+            }
+        }
+        action
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Jump(u64),
+    Reply(u64),
+    React(u64, &'static str),
+    Star(u64),
+}
+
+fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
+    match emoji {
+        "❤️" => Color32::from_rgb(218, 76, 95),
+        "😂" => Color32::from_rgb(220, 151, 38),
+        "🔥" => Color32::from_rgb(230, 107, 53),
+        _ => p.accent,
+    }
+}
+
+fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message) -> Option<Action> {
+    let x = if m.mine {
+        bubble.left() - 17.
+    } else {
+        bubble.right() + 17.
+    };
+    let center = pos2(x, bubble.top().max(ui.clip_rect().top()) + 18.);
+    let button = Rect::from_center_size(center, vec2(32., 32.));
+    let id = ui.make_persistent_id(("message-actions", m.id));
+    let popup = id.with("menu");
+    let mut response = ui
+        .interact(bubble.union(button), id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Message actions")
+    });
+    if response.clicked() || response.secondary_clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup));
+    }
+    if response.hovered() || response.has_focus() || ui.memory(|memory| memory.is_popup_open(popup))
+    {
+        for dx in [-5., 0., 5.] {
+            ui.painter()
+                .circle_filled(center + vec2(dx, 0.), 1.6, p.muted);
+        }
+    }
+    response.rect = button;
+    let placement = if center.y > ui.clip_rect().center().y {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    egui::popup_above_or_below_widget(
+        ui,
+        popup,
+        &response,
+        placement,
+        egui::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_width(195.);
+            let mut action = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                for (emoji, label) in [
+                    ("❤️", "Love"),
+                    ("👍", "Like"),
+                    ("😂", "Laugh"),
+                    ("🙏", "Thanks"),
+                    ("🔥", "Fire"),
+                ] {
+                    let (rect, response) = ui.allocate_exact_size(vec2(35., 35.), Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                    });
+                    if response.hovered()
+                        || response.has_focus()
+                        || m.reaction.as_deref() == Some(emoji)
+                    {
+                        ui.painter().circle_filled(rect.center(), 17., p.tint);
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        emoji.trim_end_matches('\u{fe0f}'),
+                        FontId::proportional(19.),
+                        reaction_color(emoji, p),
+                    );
+                    if response.on_hover_text(label).clicked() {
+                        action = Some(Action::React(m.id, emoji));
+                    }
+                }
+            });
+            ui.separator();
+            if menu_row(ui, "Reply", p) {
+                action = Some(Action::Reply(m.id));
+            }
+            if menu_row(ui, "Copy text", p) {
+                ui.ctx().copy_text(m.text.clone());
+            }
+            if menu_row(ui, if m.starred { "Unstar" } else { "Star" }, p) {
+                action = Some(Action::Star(m.id));
+            }
+            action
+        },
+    )
+    .flatten()
+}
+
+pub fn show(ui: &mut Ui, model: &mut Model) {
+    let area = ui.available_rect_before_wrap();
+    let p = palette(model.dark);
+    let target = model.jump_to.take();
+    let chat = model.chats.iter().find(|c| c.id == model.active);
+    let Some(chat) = chat.filter(|chat| !chat.messages.is_empty()) else {
+        let label = if chat.is_some() {
+            "No messages yet"
+        } else {
+            "Choose a conversation"
+        };
+        ui.painter().text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(16.),
+            p.muted,
+        );
+        return;
+    };
+    let flash = Id::new(("flash-message", chat.id));
+    let now = ui.input(|input| input.time);
+    if let Some(id) = target {
+        ui.data_mut(|d| d.insert_temp(flash, (id, now + 1.4)));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1450));
+    }
+    let highlighted = ui.data(|d| {
+        d.get_temp::<(u64, f64)>(flash)
+            .filter(|(_, until)| *until > now)
+            .map(|(id, _)| id)
+            .or_else(|| d.get_temp::<Find>(find_id(chat.id))?.hit)
+    });
+
+    let mut action = None;
+    // Disable stickiness during an explicit jump: otherwise a previous
+    // bottom anchor would override the search/quote target in this frame.
+    let output = egui::ScrollArea::vertical()
+        .id_salt(("conversation", chat.id))
+        .auto_shrink([false, false])
+        .stick_to_bottom(target.is_none())
+        .animated(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let width = ui.available_width();
+            let inset = (width * 0.045).clamp(14., 38.);
+            let max_body = ((width - 2. * inset) * 0.77 - 2. * PAD).clamp(96., 540.);
+            ui.add_space(5.);
+            for (index, m) in chat.messages.iter().enumerate() {
+                let previous = index.checked_sub(1).map(|i| &chat.messages[i]);
+                if previous.is_none_or(|prev| prev.day != m.day) {
+                    day_marker(ui, &m.day, &p);
+                } else {
+                    ui.add_space(if previous.is_some_and(|prev| grouped(prev, m)) {
+                        4.
+                    } else {
+                        14.
+                    });
+                }
+                let row = Row::measure(ui, chat, index, max_body, &p);
+                let (slot, _) = ui.allocate_exact_size(vec2(width, row.size.y), Sense::hover());
+                let x = if m.mine {
+                    slot.right() - row.size.x - inset
+                } else {
+                    slot.left() + inset
+                };
+                let bubble = Rect::from_min_size(pos2(x, slot.top()), row.size);
+                if target == Some(m.id) && index + 1 != chat.messages.len() {
+                    ui.scroll_to_rect(bubble, Some(Align::Center));
+                }
+                if ui.is_rect_visible(bubble.expand(18.)) {
+                    action = row
+                        .draw(ui, &p, bubble, highlighted == Some(m.id))
+                        .or(action);
+                }
+                if m.reaction.is_some() {
+                    ui.add_space(16.);
+                }
+            }
+            ui.add_space(18.);
+            if chat.messages.last().is_some_and(|m| target == Some(m.id)) {
+                ui.scroll_to_cursor(Some(Align::Max));
+            }
+        });
+    if output.content_size.y - output.state.offset.y - output.inner_rect.height() > 72. {
+        let center = output.inner_rect.right_bottom() - vec2(35., 32.);
+        ui.painter().circle_filled(center, 17., p.surface);
+        ui.painter().circle_stroke(center, 17., (1., p.stroke));
+        let down = control(ui, center, "Jump to latest message", &p);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                center + vec2(-6., -3.),
+                center + vec2(0., 3.),
+                center + vec2(6., -3.),
+            ],
+            (1.8, p.ink),
+        ));
+        if down.clicked() {
+            action = chat.messages.last().map(|m| Action::Jump(m.id));
+        }
+    }
+    match action {
+        Some(Action::Reply(id)) => {
+            model.reply(id);
+            crate::composer::focus(ui, model.active);
+        }
+        Some(Action::Jump(id)) => model.jump_to = Some(id),
+        Some(Action::React(id, emoji)) => model.react(id, emoji),
+        Some(Action::Star(id)) => model.star(id),
+        None => return,
+    }
+    ui.ctx().request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, RawInput, UiBuilder};
+
+    #[test]
+    fn message_runs_stop_at_a_new_day_author_or_long_pause() {
+        let mut a = Model::default().selected().messages[0].clone();
+        a.time = "09:58".into();
+        let mut b = a.clone();
+        b.time = "10:03".into();
+        assert!(grouped(&a, &b));
+        b.time = "10:04".into();
+        assert!(!grouped(&a, &b));
+        b.time = a.time.clone();
+        b.day = "Other day".into();
+        assert!(!grouped(&a, &b));
+        b.day = a.day.clone();
+        b.author.push('2');
+        assert!(!grouped(&a, &b));
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            modifiers,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+        }
+    }
+
+    // Drive the same header and message widgets as the shell, including the
+    // narrow layout. Returning the actual offset catches sticky-bottom jumps.
+    fn frame(ctx: &Context, model: &mut Model, events: Vec<Event>) -> f32 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 360.))),
+            events,
+            ..Default::default()
+        };
+        let mut offset = 0.;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (top, body) = ui.max_rect().split_top_bottom_at_y(68.);
+                    let mut bar = ui.new_child(UiBuilder::new().max_rect(top));
+                    header(&mut bar, model);
+                    let mut pane = ui.new_child(UiBuilder::new().max_rect(body));
+                    pane.set_clip_rect(body);
+                    let id = pane.make_persistent_id(Id::new(("conversation", model.active)));
+                    show(&mut pane, model);
+                    if let Some(state) = egui::scroll_area::State::load(ctx, id) {
+                        offset = state.offset.y;
+                    }
+                });
+        });
+        offset
+    }
+
+    #[test]
+    fn find_jump_overrides_bottom_anchor_and_new_message_returns_to_latest() {
+        let ctx = Context::default();
+        let mut model = Model::default();
+        for n in 0..32 {
+            model.selected_mut().draft = if n == 0 || n == 31 {
+                "café".into()
+            } else {
+                format!("Line {n}")
+            };
+            assert!(model.send());
+        }
+        let at_end = frame(&ctx, &mut model, vec![]);
+        assert!(at_end > 900.);
+        frame(&ctx, &mut model, vec![key(Key::F, Modifiers::COMMAND)]);
+        frame(&ctx, &mut model, vec![Event::Text("CAFÉ".into())]);
+        let earlier = frame(&ctx, &mut model, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(earlier < at_end - 600.);
+        assert!(model.jump_to.is_none());
+        frame(&ctx, &mut model, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(
+            ctx.data(|d| d.get_temp::<Find>(find_id(model.active)))
+                .is_none()
+        );
+        model.selected_mut().draft = "One more".into();
+        assert!(model.send());
+        assert!(frame(&ctx, &mut model, vec![]) > at_end);
+    }
+}
