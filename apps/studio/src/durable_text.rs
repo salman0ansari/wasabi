@@ -16,6 +16,8 @@ mod media_viewer;
 pub(crate) mod message_info;
 pub(crate) mod message_stars;
 mod new_chat;
+pub(crate) mod pdf_input;
+pub(crate) mod pdf_tray;
 mod queued_cancel_panel;
 mod queued_text_editor;
 pub(crate) mod reading_position;
@@ -231,6 +233,7 @@ pub(crate) struct DurableText {
     phases: HashMap<u64, Delivery>,
     image_rows: HashSet<u64>,
     media: media::Media,
+    pdf_tray: pdf_tray::PdfTray,
     message_stars: message_stars::MessageStars,
     message_info: message_info::Inspector,
     starred_rail: message_stars::rail::StarredRail,
@@ -324,6 +327,7 @@ impl DurableText {
             phases: HashMap::new(),
             image_rows: HashSet::new(),
             media: media::Media::default(),
+            pdf_tray: pdf_tray::PdfTray::default(),
             message_stars: message_stars::MessageStars::default(),
             message_info: message_info::Inspector::default(),
             starred_rail: message_stars::rail::StarredRail::default(),
@@ -449,7 +453,8 @@ impl DurableText {
     }
 
     pub(crate) fn scoped_editor_open(&self) -> bool {
-        self.workspace_forward_batch_open()
+        self.pdf_tray_open()
+            || self.workspace_forward_batch_open()
             || self.message_info_open()
             || self.queued_mutation_open()
             || self.rename_dialog_open()
@@ -572,6 +577,7 @@ impl DurableText {
             disabled: self.broken,
             gallery: self.can_open_media_dialog(ui.ctx()),
             rename: self.may_rename_chat(ui.ctx(), model, ordinary_visible),
+            saved_pdfs: self.may_open_pdf_tray(ui.ctx(), model, ordinary_visible),
         };
         match self
             .controls
@@ -582,6 +588,9 @@ impl DurableText {
             }
             Some(chat_controls::ChatMenu::Rename) => {
                 self.begin_local_chat_rename(ui.ctx(), model, ordinary_visible)
+            }
+            Some(chat_controls::ChatMenu::SavedPdfs) => {
+                self.begin_pdf_tray(ui.ctx(), model, ordinary_visible);
             }
             None => {}
         }
