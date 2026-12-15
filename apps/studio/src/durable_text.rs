@@ -12,6 +12,7 @@ mod local_chat_rename;
 pub(crate) mod local_reactions;
 pub(crate) mod media;
 mod media_viewer;
+pub(crate) mod message_info;
 pub(crate) mod message_stars;
 mod new_chat;
 mod queued_cancel_panel;
@@ -229,6 +230,7 @@ pub(crate) struct DurableText {
     image_rows: HashSet<u64>,
     media: media::Media,
     message_stars: message_stars::MessageStars,
+    message_info: message_info::Inspector,
     starred_rail: message_stars::rail::StarredRail,
     media_available: bool,
     media_request_scope: u128,
@@ -320,6 +322,7 @@ impl DurableText {
             image_rows: HashSet::new(),
             media: media::Media::default(),
             message_stars: message_stars::MessageStars::default(),
+            message_info: message_info::Inspector::default(),
             starred_rail: message_stars::rail::StarredRail::default(),
             media_available,
             media_request_scope: u128::from_be_bytes(random),
@@ -443,7 +446,8 @@ impl DurableText {
     }
 
     pub(crate) fn scoped_editor_open(&self) -> bool {
-        self.queued_mutation_open()
+        self.message_info_open()
+            || self.queued_mutation_open()
             || self.rename_dialog_open()
             || self.local_reaction_open()
             || self.workspace_pin_set_open()

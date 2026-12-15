@@ -398,7 +398,9 @@ fn day_marker(ui: &mut Ui, day: &str, p: &Palette) {
         .galley(pill.center() - text.size() * 0.5, text, p.muted);
 }
 
-use crate::durable_text::{local_reactions, workspace_message_pin::PinVisit, workspace_pin_set};
+use crate::durable_text::{
+    local_reactions, message_info, workspace_message_pin::PinVisit, workspace_pin_set,
+};
 
 const PAD: f32 = 13.;
 const QUOTE: f32 = 47.;
@@ -526,7 +528,7 @@ impl<'a> Row<'a> {
         p: &Palette,
         bubble: Rect,
         highlighted: bool,
-        menu: ActionMenu,
+        menu: ActionMenu<'_>,
     ) -> Option<Action> {
         let m = self.message;
         let paint = ui.painter();
@@ -622,10 +624,10 @@ impl<'a> Row<'a> {
                 action = Some(Action::Jump(id));
             }
         }
-        if let ActionMenu::Durable {
+        if let ActionMenu::Durable(&DurableActionMenu {
             reaction_badge: Some(reaction),
             ..
-        } = menu
+        }) = menu
         {
             // Use the non-message side gutter; never replace a delivery
             // chip, existing badge interaction or the reading row height.
@@ -672,20 +674,25 @@ impl<'a> Row<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum ActionMenu {
+enum ActionMenu<'a> {
     Sample,
-    Durable {
-        reply: bool,
-        forward: bool,
-        queued_text_actions: bool,
-        reaction_target: Option<local_reactions::Target>,
-        workspace_pin_target: Option<workspace_pin_set::Target>,
-        reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
-        chat: u64,
-        selection: u64,
-        star: StarMenu,
-        notice: Option<&'static str>,
-    },
+    Durable(&'a DurableActionMenu),
+}
+
+// Borrow typed popup scopes from the visible row's stack record. Only the
+// exact copied popup target outlives this draw, without a per-row allocation.
+struct DurableActionMenu {
+    reply: bool,
+    forward: bool,
+    queued_text_actions: bool,
+    reaction_target: Option<local_reactions::Target>,
+    workspace_pin_target: Option<workspace_pin_set::Target>,
+    message_info_target: Option<message_info::Target>,
+    reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
+    chat: u64,
+    selection: u64,
+    star: StarMenu,
+    notice: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -695,6 +702,7 @@ struct DurableMessageMenu {
     popup: Id,
     reaction_target: Option<local_reactions::Target>,
     workspace_pin_target: Option<workspace_pin_set::Target>,
+    message_info_target: Option<message_info::Target>,
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
@@ -719,6 +727,7 @@ pub(crate) enum DurableMessageIntent {
     QueuedCancel(u64),
     LocalReaction(local_reactions::Target),
     WorkspacePin(workspace_pin_set::Target),
+    MessageInfo(message_info::Target),
 }
 
 #[derive(Clone, Copy)]
@@ -733,6 +742,7 @@ enum Action {
     QueuedCancel(u64),
     LocalReaction(local_reactions::Target),
     WorkspacePin(workspace_pin_set::Target),
+    MessageInfo(message_info::Target),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -747,7 +757,13 @@ fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
     }
 }
 
-fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) -> Option<Action> {
+fn actions(
+    ui: &Ui,
+    p: &Palette,
+    bubble: Rect,
+    m: &Message,
+    menu: ActionMenu<'_>,
+) -> Option<Action> {
     let x = if m.mine {
         bubble.left() - 17.
     } else {
@@ -776,13 +792,14 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         false
     };
     if opened
-        && let ActionMenu::Durable {
+        && let ActionMenu::Durable(&DurableActionMenu {
             chat,
             selection,
             reaction_target,
             workspace_pin_target,
+            message_info_target,
             ..
-        } = menu
+        }) = menu
     {
         let scope = message_menu_id(ui.ctx());
         ui.data_mut(|data| {
@@ -794,6 +811,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                     popup,
                     reaction_target,
                     workspace_pin_target,
+                    message_info_target,
                 },
             );
         });
@@ -820,16 +838,17 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         |ui| {
             ui.set_width(195.);
             let mut action = None;
-            if let ActionMenu::Durable {
+            if let ActionMenu::Durable(&DurableActionMenu {
                 reply,
                 forward,
                 queued_text_actions,
                 reaction_target,
                 workspace_pin_target,
+                message_info_target,
                 star,
                 notice,
                 ..
-            } = menu
+            }) = menu
             {
                 if reply && menu_row(ui, "Reply", p) {
                     action = Some(Action::Reply(m.id));
@@ -871,6 +890,20 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                         let button = menu_response(ui, workspace_pin_set::ACTION, p);
                         if !opened && local_reactions::menu_activated(ui, button) {
                             action = Some(Action::WorkspacePin(target));
+                        }
+                    }
+                }
+                if let Some(target) = message_info_target {
+                    let owner = message_menu_id(ui.ctx());
+                    let owned = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|menu| {
+                            menu.popup == popup && menu.message_info_target == Some(target)
+                        });
+                    if owned {
+                        let button = menu_response(ui, message_info::ACTION, p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            action = Some(Action::MessageInfo(target));
                         }
                     }
                 }
@@ -956,7 +989,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
         },
     )
     .flatten()
-    .or((opened && matches!(menu, ActionMenu::Durable { .. }))
+    .or((opened && matches!(menu, ActionMenu::Durable(_)))
         .then_some(Action::DurableStar(StarIntent::Probe(m.id))))
 }
 
@@ -998,6 +1031,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) reactions_allowed: bool,
     pub(crate) reaction_rows: Option<local_reactions::Visible>,
     pub(crate) workspace_pin_visit: Option<PinVisit>,
+    pub(crate) message_info_visit: Option<message_info::Visit>,
 }
 
 #[derive(Default)]
@@ -1039,6 +1073,7 @@ fn draw_timeline(
         reactions_allowed,
         mut reaction_rows,
         workspace_pin_visit,
+        message_info_visit,
     } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -1204,15 +1239,20 @@ fn draw_timeline(
                     ui.scroll_to_rect(bubble, Some(Align::Center));
                 }
                 if ui.is_rect_visible(bubble.expand(18.)) {
-                    let menu = durable.map_or(ActionMenu::Sample, |session| {
+                    let durable_menu = durable.map(|session| {
                         let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
                         let (reaction_target, reaction_badge) = reaction_rows
                             .as_mut()
                             .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
-                        ActionMenu::Durable {
+                        DurableActionMenu {
                             reaction_target: reaction_target.filter(|_| reactions_allowed),
                             workspace_pin_target: workspace_pin_visit
                                 .and_then(|visit| session.workspace_pin_target(visit, chat.id, m)),
+                            message_info_target: message_info_visit
+                                .filter(|_| ui.is_rect_visible(bubble))
+                                .and_then(|visit| {
+                                    session.message_info_target(visit, chat.id, m.id)
+                                }),
                             reaction_badge,
                             reply: allow_reply,
                             forward: allow_forward
@@ -1227,6 +1267,9 @@ fn draw_timeline(
                             notice,
                         }
                     });
+                    let menu = durable_menu
+                        .as_ref()
+                        .map_or(ActionMenu::Sample, ActionMenu::Durable);
                     action = row
                         .draw(ui, &p, bubble, highlighted == Some(m.id), menu)
                         .or(action);
@@ -1361,6 +1404,9 @@ fn draw_timeline(
         Some(Action::LocalReaction(id)) => intent = Some(DurableMessageIntent::LocalReaction(id)),
         Some(Action::WorkspacePin(target)) => {
             intent = Some(DurableMessageIntent::WorkspacePin(target))
+        }
+        Some(Action::MessageInfo(target)) => {
+            intent = Some(DurableMessageIntent::MessageInfo(target))
         }
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),

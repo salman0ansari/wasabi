@@ -293,3 +293,90 @@ fn invalid_search_and_context_are_rejected_before_queueing_and_a_full_queue_neve
     assert_eq!(context.wait().unwrap().anchor, first);
     app.close().unwrap();
 }
+
+#[test]
+fn local_message_info_is_bounded_worker_local_and_does_not_replay_across_profile_aliases() {
+    use crate::local_message_info::LocalMessageState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let first_path = temp.path().join("message-info-first");
+    let second_path = temp.path().join("message-info-second");
+    let first = LocalApplication::start(first_path.clone()).unwrap();
+    let second = LocalApplication::start(second_path).unwrap();
+    first
+        .track_conversation(1, "First fixture")
+        .unwrap()
+        .wait()
+        .unwrap();
+    second
+        .track_conversation(1, "Independent fixture")
+        .unwrap()
+        .wait()
+        .unwrap();
+    let id = first
+        .stage_text(one("same-key", "First fixture body"))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        second.local_message_info(1, id).unwrap().wait(),
+        Err(Error::Local(StoreError::MissingReference))
+    ));
+    let alias = second
+        .stage_text(SendText {
+            now_ms: 9,
+            ..one("same-key", "Independent fixture body")
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(id, alias);
+    let own = second.local_message_info(1, alias).unwrap().wait().unwrap();
+    assert_eq!(own.created_ms, 9);
+
+    let (resume, hold) = channel();
+    let (reached, reached_rx) = sync_channel(1);
+    first
+        .commands
+        .as_ref()
+        .unwrap()
+        .send(Command::Hold(hold, reached))
+        .unwrap();
+    reached_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let pending = first.local_message_info(1, id).unwrap();
+    assert!(pending.poll().is_none());
+    for _ in 1..CAPACITY {
+        drop(first.local_message_info(1, id).unwrap());
+    }
+    assert!(matches!(
+        first.local_message_info(0, id),
+        Err(Error::Local(StoreError::Invalid(
+            "local message info scope"
+        )))
+    ));
+    assert!(matches!(
+        first.local_message_info(1, id),
+        Err(Error::QueueFull)
+    ));
+    resume.send(()).unwrap();
+    let observed = pending.wait().unwrap();
+    assert_eq!(observed.created_ms, 3);
+    assert_eq!(
+        observed.state,
+        LocalMessageState::OutgoingQueuedBeforeFirstClaim
+    );
+    assert_ne!(observed, own);
+    first.close().unwrap();
+    second.close().unwrap();
+
+    let cold = LocalApplication::start(first_path).unwrap();
+    assert_eq!(
+        cold.local_message_info(1, id).unwrap().wait().unwrap(),
+        observed
+    );
+    assert!(matches!(
+        cold.local_message_info(2, id).unwrap().wait(),
+        Err(Error::Local(StoreError::MissingReference))
+    ));
+    cold.close().unwrap();
+}

@@ -535,6 +535,7 @@ impl DurableText {
             || self.queued_mutation_open()
             || self.local_reaction_open()
             || self.workspace_pin_set_open()
+            || self.message_info_open()
             || self.group_dialog_open()
             || self.new_chat_dialog_open()
             || self.message_stars_open()

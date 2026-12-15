@@ -12,6 +12,7 @@ use std::{
 use crate::{
     ConversationId, Error as StoreError, Message, MessageContext, MessageId, SearchPage,
     SearchText, SendText, Store,
+    local_message_info::{self, LocalMessageInfo},
 };
 
 #[cfg(target_os = "linux")]
@@ -198,6 +199,7 @@ enum Command {
     Search(Search, Reply<SearchPage>),
     VisibleSearch(visible_search::Request),
     WorkspaceMessagePins(workspace_message_pins::Request),
+    LocalMessageInfo(ConversationId, MessageId, Reply<LocalMessageInfo>),
     Context(ConversationId, MessageId, usize, Reply<MessageContext>),
     #[cfg(test)]
     Hold(Receiver<()>, SyncSender<()>),
@@ -264,6 +266,9 @@ impl LocalApplication {
                         }
                         Command::VisibleSearch(request) => request.run(&store),
                         Command::WorkspaceMessagePins(request) => request.run(&mut store),
+                        Command::LocalMessageInfo(chat, message, reply) => {
+                            let _ = reply.send(store.local_message_info(chat, message));
+                        }
                         Command::Context(chat, anchor, radius, reply) => {
                             let _ = reply.send(store.context_around(chat, anchor, radius));
                         }
@@ -362,6 +367,16 @@ impl LocalApplication {
     ) -> Result<Ticket<MessageContext>> {
         crate::message_context::validate(chat, message, radius)?;
         self.submit(|reply| Command::Context(chat, message, radius, reply))
+    }
+
+    /// Read one fixed-size local metadata record from this worker's profile.
+    pub fn local_message_info(
+        &self,
+        chat: ConversationId,
+        message: MessageId,
+    ) -> Result<Ticket<LocalMessageInfo>> {
+        local_message_info::validate_scope(chat, message)?;
+        self.submit(|reply| Command::LocalMessageInfo(chat, message, reply))
     }
 
     fn submit<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<Ticket<T>> {
