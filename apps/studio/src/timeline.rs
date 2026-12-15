@@ -2,8 +2,11 @@
 //! this pane; message mutations go through the local model.
 mod message_dialog;
 
-use crate::model::{Chat, Message, Model};
 use crate::shell::{Palette, avatar, palette};
+use crate::{
+    durable_text::reading_position::{ViewChange, ViewPlan, visible_checkpoint},
+    model::{Chat, Message, Model},
+};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Response,
     Sense, Stroke, StrokeKind, Ui, pos2, vec2,
@@ -79,6 +82,22 @@ fn menu_row(ui: &mut Ui, label: &str, p: &Palette) -> bool {
 
 pub fn dialog_open(ctx: &egui::Context) -> bool {
     message_dialog::is_open(ctx)
+}
+
+pub(crate) fn find_open(ctx: &egui::Context, chat: u64) -> bool {
+    ctx.data(|data| data.get_temp::<Find>(find_id(chat)).is_some())
+}
+
+/// Cancel an asynchronous restore before a pointer/wheel interaction with
+/// this pane. Recording below is stricter: the ScrollArea must consume it.
+pub(crate) fn reading_interaction(ctx: &egui::Context, rect: Rect) -> bool {
+    ctx.input(|input| {
+        input
+            .pointer
+            .hover_pos()
+            .is_some_and(|point| rect.contains(point))
+            && (input.smooth_scroll_delta.y.abs() > 0.0 || input.pointer.any_down())
+    })
 }
 
 pub(crate) fn focus_search(ctx: &egui::Context, chat: u64) {
@@ -721,6 +740,35 @@ pub(crate) fn preserve_earlier_scroll(ctx: &egui::Context, chat: u64) {
 }
 
 pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text::DurableText>) {
+    draw_timeline(ui, model, durable, ViewPlan::None, false);
+}
+
+pub(crate) fn show_reading(
+    ui: &mut Ui,
+    model: &mut Model,
+    durable: &crate::durable_text::DurableText,
+    plan: ViewPlan,
+    observe: bool,
+) -> ViewChange {
+    draw_timeline(ui, model, Some(durable), plan, observe)
+}
+
+#[derive(Clone, Copy)]
+struct ReadingMotion {
+    owner: u128,
+    selection: u64,
+    area: Id,
+    wheel: bool,
+    drag: bool,
+}
+
+fn draw_timeline(
+    ui: &mut Ui,
+    model: &mut Model,
+    durable: Option<&crate::durable_text::DurableText>,
+    plan: ViewPlan,
+    observe: bool,
+) -> ViewChange {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
     let target = model.jump_to.take();
@@ -744,7 +792,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
         if durable.is_none() {
             message_dialog::show(ui, model, &p);
         }
-        return;
+        return ViewChange::default();
     };
     let flash = Id::new(("flash-message", chat.id));
     let now = ui.input(|input| input.time);
@@ -767,6 +815,27 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
         })
     });
     let mut visible = None;
+    let saved_anchor = match plan {
+        ViewPlan::Anchor { message, top } => Some(ViewportMessage { id: message, top }),
+        _ => None,
+    };
+    let restore = saved_anchor.or(restore);
+    let jump_latest = matches!(plan, ViewPlan::Latest);
+    let observe = observe
+        && target.is_none()
+        && restore.is_none()
+        && !jump_latest
+        && historical.is_none_or(|(_, anchor)| anchor.is_none());
+    let wheel_before = ui.input(|input| input.smooth_scroll_delta.y);
+    let mut measured = Vec::new();
+    let mut original_offset = 0.0;
+    let mut observed_height = 0.0;
+    let latest_tail = model
+        .chats
+        .iter()
+        .find(|candidate| candidate.id == chat.id)
+        .and_then(|active| active.messages.last().map(|row| row.id));
+    let mut follow_latest = false;
     // Disable stickiness during an explicit jump: otherwise a previous
     // bottom anchor would override the search/quote target in this frame.
     let scroll = egui::ScrollArea::vertical();
@@ -780,9 +849,13 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     });
     let output = scroll
         .auto_shrink([false, false])
-        .stick_to_bottom(target.is_none() && historical.is_none())
+        .stick_to_bottom(
+            target.is_none() && historical.is_none() && restore.is_none() && !jump_latest,
+        )
         .animated(false)
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
+            original_offset = viewport.min.y;
+            observed_height = ui.clip_rect().height();
             ui.spacing_mut().item_spacing.y = 0.;
             let width = ui.available_width();
             let inset = (width * 0.045).clamp(14., 38.);
@@ -811,6 +884,13 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                 let bubble = Rect::from_min_size(pos2(x, slot.top()), row.size);
                 if durable.is_some() {
                     let clip = ui.clip_rect();
+                    if observe {
+                        measured.push((
+                            m.id,
+                            bubble.top() - clip.top(),
+                            bubble.bottom() - clip.top(),
+                        ));
+                    }
                     if visible.is_none() && bubble.intersects(clip) {
                         visible = Some(ViewportMessage {
                             id: m.id,
@@ -841,8 +921,11 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
                 }
             }
             ui.add_space(18.);
-            if chat.messages.last().is_some_and(|m| target == Some(m.id)) {
+            if jump_latest || chat.messages.last().is_some_and(|m| target == Some(m.id)) {
                 ui.scroll_to_cursor(Some(Align::Max));
+                if jump_latest {
+                    ui.ctx().request_discard("Restore latest reading position");
+                }
             }
         });
     if durable.is_some() && restore.is_none() {
@@ -872,8 +955,75 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
         ));
         if down.clicked() {
             action = chat.messages.last().map(|m| Action::Jump(m.id));
+            follow_latest = observe && action.is_some();
         }
     }
+    let delta = output.state.offset.y - original_offset;
+    let drag = |id| {
+        ui.ctx().read_response(id).is_some_and(|response| {
+            response.dragged()
+                || response.drag_started()
+                || response.drag_stopped()
+                || response.clicked()
+        })
+    };
+    let user_moved = durable.is_some_and(|session| {
+        let owner = session.reading_scope_nonce();
+        let selection = crate::shell::selection_generation(ui.ctx());
+        let read_key = Id::new("active-reading-motion");
+        let prior = ui
+            .data(|data| data.get_temp::<ReadingMotion>(read_key))
+            .filter(|prior| {
+                prior.owner == owner && prior.selection == selection && prior.area == output.id
+            });
+        let (raw_wheel, consumed_wheel) = ui.input(|input| {
+            (
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::MouseWheel { delta, .. } if delta.y.abs() > 0.0
+                    )
+                }),
+                wheel_before.abs() > 0.0 && input.smooth_scroll_delta.y != wheel_before,
+            )
+        });
+        let wheel =
+            observe && consumed_wheel && (raw_wheel || prior.is_some_and(|motion| motion.wheel));
+        let dragged = observe
+            && (drag(output.id.with("area"))
+                || drag(output.id.with(1usize))
+                || (prior.is_some_and(|motion| motion.drag)
+                    && output.state.velocity().y.abs() > 0.0));
+        ui.data_mut(|data| {
+            data.insert_temp(
+                read_key,
+                ReadingMotion {
+                    owner,
+                    selection,
+                    area: output.id,
+                    wheel,
+                    drag: dragged,
+                },
+            );
+        });
+        delta.abs() > 0.01 && (wheel || dragged)
+    });
+    let position = if follow_latest {
+        Some(wasabi_backend::reading_positions::ReadingPosition::Latest)
+    } else if user_moved {
+        let after = measured.into_iter().find_map(|(id, top, bottom)| {
+            let top = top - delta;
+            (top < observed_height && bottom - delta > 0.0).then_some((id, top))
+        });
+        visible_checkpoint(
+            after,
+            chat.messages.last().map(|row| row.id),
+            latest_tail,
+            output.content_size.y - output.state.offset.y - output.inner_rect.height(),
+        )
+    } else {
+        None
+    };
     match action {
         Some(Action::Reply(id)) => {
             if durable.is_some() {
@@ -901,6 +1051,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
     if durable.is_none() {
         message_dialog::show(ui, model, &p);
     }
+    ViewChange { position }
 }
 
 #[cfg(test)]
