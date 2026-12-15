@@ -5,7 +5,7 @@
 
 use rusqlite::{Transaction, params};
 
-use crate::{ConversationId, Error, Message, MessageId, Result, Store, decode_message};
+use crate::{ConversationId, Error, Message, MessageId, Result, Store, decode_message_with_image};
 
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0004-search.sql");
 const MAX_QUERY_BYTES: usize = 512;
@@ -100,18 +100,19 @@ impl Store {
             "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
                     CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                          WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
-                         ELSE NULL END
+                         ELSE NULL END, a.digest, a.kind, a.byte_size
              FROM message_fts
              LEFT JOIN messages m ON m.id=message_fts.rowid
              LEFT JOIN outbox o ON m.id=o.message_id
              LEFT JOIN inbound_events i ON m.id=i.message_id
+             LEFT JOIN message_images a ON a.message_id=m.id
              WHERE message_fts MATCH ?1 AND message_fts.rowid<=?2
                  AND (?3 IS NULL OR m.conversation_id=?3 OR m.id IS NULL)
              ORDER BY message_fts.rowid DESC LIMIT ?4",
         )?;
         let results = stmt.query_map(
             params![terms, through, cmd.conversation, (cmd.limit + 1) as i64],
-            decode_message,
+            decode_message_with_image,
         )?;
         let mut rows = results.collect::<rusqlite::Result<Vec<_>>>()?;
         let next_before = if rows.len() > cmd.limit {

@@ -165,29 +165,53 @@ pub struct AttachmentCache {
     dir: OwnedFd,
 }
 
+/// Retains the selected profile's directory identity without opening or
+/// creating an attachment cache. Owned only by the app/store, never callers.
+pub(crate) struct AttachmentProfile(OwnedFd);
+
+impl AttachmentProfile {
+    pub(crate) fn capture(profile: &Path) -> Result<Self> {
+        Ok(Self(open_profile(profile)?))
+    }
+
+    pub(crate) fn still_at(&self, path: &Path) -> Result<bool> {
+        let before = fstat(&self.0)?;
+        let after = fstat(open_profile(path)?)?;
+        Ok(before.st_dev == after.st_dev && before.st_ino == after.st_ino)
+    }
+
+    pub(crate) fn open_cache(&self, create: bool) -> Result<AttachmentCache> {
+        if create {
+            match mkdirat(&self.0, CACHE, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let dir =
+            openat(&self.0, CACHE, DIRECTORY_FLAGS, Mode::empty()).map_err(
+                |error| match error {
+                    Errno::LOOP | Errno::NOTDIR => Error::UnsafeEntry,
+                    Errno::NOENT => Error::NotFound,
+                    _ => error.into(),
+                },
+            )?;
+        if !is_private_dir(&dir)? {
+            return Err(Error::UnsafeEntry);
+        }
+        if create {
+            fsync(&self.0)?;
+        }
+        Ok(AttachmentCache { dir })
+    }
+}
+
 impl AttachmentCache {
     /// Opens this profile's private cache. The existing profile must be
     /// absolute, owner-only, and owned by the process. No symlink components
     /// or parent traversal are allowed. Subsequent I/O is relative to the
     /// opened directory, not to a path that can be redirected afterward.
     pub fn open(profile: &Path) -> Result<Self> {
-        let profile = open_profile(profile)?;
-        match mkdirat(&profile, CACHE, Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => (),
-            Err(error) => return Err(error.into()),
-        }
-        let dir = openat(&profile, CACHE, DIRECTORY_FLAGS, Mode::empty()).map_err(|error| {
-            if matches!(error, Errno::LOOP | Errno::NOTDIR) {
-                Error::UnsafeEntry
-            } else {
-                error.into()
-            }
-        })?;
-        if !is_private_dir(&dir)? {
-            return Err(Error::UnsafeEntry);
-        }
-        fsync(&profile)?;
-        Ok(Self { dir })
+        AttachmentProfile::capture(profile)?.open_cache(true)
     }
 
     /// Reads at most limit + 1 bytes, hashes the bounded stream, checks the
