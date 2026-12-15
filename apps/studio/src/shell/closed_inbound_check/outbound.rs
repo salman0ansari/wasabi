@@ -102,12 +102,40 @@ impl<'a> Suite<'a> {
                 (!window.durable().ok()?.locked(active)).then_some(())
             },
         )?;
+        let active = self
+            .window
+            .studio
+            .model
+            .active_id()
+            .ok_or(CheckError("There was no active chat for the actual Reply."))?;
+        let selection = crate::shell::selection_generation(&self.window.context);
         self.window
             .pointer(target.slot.text(), false, PointerButton::Secondary)?;
         self.window.click("Reply", false)?;
         require(
             self.window.studio.model.selected().reply_to.and_then(to_id) == Some(target.id),
             "The diagnostic reply did not target the exact saved row.",
+        )?;
+        let menu_open = |window: &Window| {
+            crate::timeline::durable_message_menu_open(&window.context, active, selection)
+        };
+        if menu_open(&self.window) {
+            // A Reply can set the quote while its row popup remains live.
+            // Ordinary outside dismissal preserves the quote; Escape could
+            // instead be interpreted by the composer as Cancel reply.
+            self.window
+                .click("Offline workspace · Delivery off", true)?;
+        }
+        self.window.until(
+            "The actual Reply menu did not dismiss with the same chat and quote.",
+            |window| {
+                let chat = window.studio.model.active_chat()?;
+                (chat.id == active
+                    && crate::shell::selection_generation(&window.context) == selection
+                    && chat.reply_to.and_then(to_id) == Some(target.id)
+                    && !menu_open(window))
+                .then_some(())
+            },
         )
     }
 
