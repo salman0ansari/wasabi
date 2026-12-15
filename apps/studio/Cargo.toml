@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "wasabi-studio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Independent, local-only Wasabi desktop design preview"
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
+
+[profile.dev]
+debug = 0
+incremental = false
