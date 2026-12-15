@@ -1,8 +1,9 @@
-//! Native, local-only Studio. Closing the window discards the session.
+//! Native Studio with its own local profile, no transport or linked account.
 #![forbid(unsafe_code)]
 
 mod composer;
 mod inbox;
+mod local_store;
 mod model;
 mod shell;
 mod timeline;
@@ -21,6 +22,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "wasabi-studio",
         options,
-        Box::new(|_| Ok(Box::new(shell::Studio::default()))),
+        Box::new(|_| Ok(Box::new(shell::Studio::open_local()))),
     )
 }
