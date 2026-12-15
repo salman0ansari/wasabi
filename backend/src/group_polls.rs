@@ -15,6 +15,11 @@ const MAX_QUESTION_BYTES: usize = 240;
 const MAX_LABEL_BYTES: usize = 96;
 const MAX_OPEN_MS: i64 = 31 * 86_400_000;
 pub const MAX_FIXTURE_POLL_PAGE: usize = 48;
+// Refuse accidental full-table scanning if an invalid profile claims schema
+// 10 without its scoped seek index.
+const POLL_PAGE_SQL: &str = "SELECT id,question,mode,cutoff_ms,observed_ms,closed_ms IS NOT NULL
+ FROM fixture_group_polls INDEXED BY fixture_group_polls_conversation_desc
+ WHERE conversation_id=?1 AND id<=?2 ORDER BY id DESC LIMIT ?3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixturePollScope {
@@ -368,11 +373,7 @@ impl Store {
         let mut rows: Vec<FixturePollSummary> = Vec::with_capacity(limit);
         let mut has_more = false;
         {
-            let mut stmt = tx.prepare(
-                "SELECT id,question,mode,cutoff_ms,observed_ms,closed_ms IS NOT NULL
-                 FROM fixture_group_polls WHERE conversation_id=?1 AND id<=?2
-                 ORDER BY id DESC LIMIT ?3",
-            )?;
+            let mut stmt = tx.prepare(POLL_PAGE_SQL)?;
             let mut query = stmt.query(params![conversation, upper, limit as i64 + 1])?;
             while let Some(row) = query.next()? {
                 if rows.len() == limit {

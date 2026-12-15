@@ -884,3 +884,211 @@ fn maximum_page_is_bounded_and_invalid_saved_row_is_not_reported_as_end() {
         .unwrap();
     assert_eq!(still_full.next, Some(next));
 }
+
+fn seed_poll_index_v9(root: &tempfile::TempDir, collision: bool) -> std::path::PathBuf {
+    let db = seed_v7(root, false);
+    let conn = Connection::open(&db).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    for sql in [
+        crate::FIXTURE_GROUP_POLLS,
+        include_str!("../../migrations/0009-drafts.sql"),
+    ] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO fixture_group_polls(id,conversation_id,question,mode,created_ms,cutoff_ms,observed_ms)
+            VALUES(17,2,'Existing roster decision',1,5,50,6);
+         INSERT INTO fixture_poll_options(poll_id,ordinal,label)
+            VALUES(17,1,'Weekday'),(17,2,'Weekend');
+         INSERT INTO fixture_poll_ballots(poll_id,conversation_id,voter,revision) VALUES(17,2,2,4);
+         INSERT INTO fixture_poll_choices(poll_id,voter,ordinal) VALUES(17,2,1),(17,2,2);
+         INSERT INTO conversation_drafts(conversation_id,revision,body,reply_message_id)
+            VALUES(2,8,'Unsent fixture draft',33);",
+    ).unwrap();
+    conn.pragma_update(None, "user_version", 9).unwrap();
+    if collision {
+        conn.execute_batch(
+            "CREATE TABLE fixture_group_polls_conversation_desc (sentinel INTEGER);
+             INSERT INTO fixture_group_polls_conversation_desc VALUES(39);",
+        )
+        .unwrap();
+    }
+    db
+}
+
+#[test]
+fn v10_poll_seek_preserves_v9_poll_ballot_roster_draft_receipt_fts_and_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = seed_poll_index_v9(&dir, false);
+    let original = Connection::open(&file).unwrap();
+    let profile: [u8; 16] = original
+        .query_row(
+            "SELECT token_scope FROM profile WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // This opens the actual 0009 fixture through the real migration path.
+    let app = open(&dir);
+    let top = app
+        .fixture_poll_page(CHAT, actor(2), OPEN + 1, None, 1)
+        .unwrap();
+    assert_eq!(top.viewer_role, FixtureRole::Member);
+    assert_eq!(top.rows[0].question, "Existing roster decision");
+    assert_eq!(top.rows[0].mode, FixturePollMode::Multiple);
+    assert!(top.next.is_none());
+    let view = app
+        .fixture_poll(top.rows[0].scope, actor(2), OPEN + 1)
+        .unwrap();
+    assert_eq!(tally(&view), (2, 1, vec![1, 1]));
+    assert_eq!(view.own_selection, [option(1), option(2)]);
+    assert_eq!(view.revision.number(), 4);
+    assert_eq!(app.profile, profile);
+    assert_eq!(
+        app.fixture_group(CHAT, actor(1)).unwrap().revision.number(),
+        12
+    );
+    let draft = app.draft(CHAT).unwrap();
+    assert_eq!(
+        (
+            draft.text.as_str(),
+            draft.version.revision(),
+            draft.reply_to
+        ),
+        ("Unsent fixture draft", 8, Some(33))
+    );
+    let receipts = app
+        .fixture_receipts(crate::receipts::FixtureReceiptScope {
+            conversation: CHAT,
+            message: 33,
+        })
+        .unwrap();
+    assert_eq!(receipts.counts().unwrap().read, 1);
+    let found = app
+        .search_messages(crate::SearchText {
+            query: "Retained image",
+            conversation: Some(CHAT),
+            before: None,
+            limit: 3,
+        })
+        .unwrap();
+    assert_eq!(found.rows.len(), 1);
+    assert_eq!(found.rows[0].id, 33);
+    #[cfg(target_os = "linux")]
+    {
+        let image = found.rows[0].image.as_ref().unwrap();
+        assert_eq!(image.id.to_string(), "3".repeat(64));
+        assert_eq!(image.byte_size, 128);
+    }
+    assert_eq!(
+        original
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        crate::SCHEMA
+    );
+    let corrupt_foreign_keys: i64 = original
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(corrupt_foreign_keys, 0);
+    drop(app);
+    assert_eq!(
+        open(&dir)
+            .fixture_poll(top.rows[0].scope, actor(2), OPEN + 1)
+            .unwrap(),
+        view
+    );
+}
+
+#[test]
+fn v10_poll_index_collision_keeps_v9_schema_and_fixture_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_poll_index_v9(&dir, true);
+    assert!(matches!(
+        Store::open(&dir.path().join("profile")),
+        Err(crate::Error::Sql(_))
+    ));
+    let db = Connection::open(path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        9
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT sentinel FROM fixture_group_polls_conversation_desc",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        39
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT revision FROM conversation_drafts WHERE conversation_id=2",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        8
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM fixture_poll_choices WHERE poll_id=17",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn v10_plan_uses_a_conversation_range_seek_with_10000_interleaved_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_poll_index_v9(&dir, false);
+    let db = Connection::open(path).unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute_batch(
+        "INSERT INTO conversations(id,label) VALUES(7,'Other fixture group');
+         INSERT INTO fixture_groups(conversation_id,revision) VALUES(7,1);
+         INSERT INTO fixture_group_members(conversation_id,actor,role) VALUES(7,1,2);
+         WITH RECURSIVE numbers(id) AS (
+             VALUES(100) UNION ALL SELECT id+1 FROM numbers WHERE id<10099
+         )
+         INSERT INTO fixture_group_polls(id,conversation_id,question,mode,created_ms,cutoff_ms,observed_ms)
+          SELECT id, CASE WHEN id IN (260,7474,9988) THEN 2 ELSE 7 END,
+                 'Synthetic listing only',0,5,50,5
+          FROM numbers;",
+    ).unwrap();
+    drop(db);
+    let store = open(&dir);
+    let sql = format!("EXPLAIN QUERY PLAN {POLL_PAGE_SQL}");
+    let mut query = store.conn.prepare(&sql).unwrap();
+    let plan = query
+        .query_map(params![CHAT, 9988, 3], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(plan.len(), 1);
+    assert!(plan[0].starts_with(
+        "SEARCH fixture_group_polls USING INDEX fixture_group_polls_conversation_desc"
+    ));
+    assert!(plan[0].contains("conversation_id=? AND id<?"), "{plan:?}");
+    let page = store
+        .fixture_poll_page(CHAT, actor(1), OPEN + 1, None, 2)
+        .unwrap();
+    assert_eq!(
+        page.rows.iter().map(|r| r.scope.poll).collect::<Vec<_>>(),
+        [9988, 7474]
+    );
+    let older = store
+        .fixture_poll_page(CHAT, actor(1), OPEN + 1, page.next, 2)
+        .unwrap();
+    assert_eq!(
+        older.rows.iter().map(|r| r.scope.poll).collect::<Vec<_>>(),
+        [260, 17]
+    );
+    assert!(older.next.is_none());
+}
