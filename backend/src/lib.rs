@@ -4,6 +4,8 @@
 //! account operations in this crate. Delivery results come only from the
 //! caller, and interrupted attempts require explicit reconciliation.
 
+#[cfg(target_os = "linux")]
+pub mod attachments;
 pub mod delivery_driver;
 
 use std::{
