@@ -1,0 +1,6 @@
+Canonical SVG: packaging/studio/wasabi-studio.svg
+Canonical SVG SHA-256: 79b1c4835b2cdfc7ef22bc2340d4a3c7dca16b971c75c3604cad8926ec05efb7
+Original Wasabi artwork; covered by the repository license.
+Runtime encoding: 64×64, four unsigned RGBA bytes per pixel, top-down, unpremultiplied.
+Generated with FFmpeg 7.1.6 / librsvg:
+  ffmpeg -nostdin -hide_banner -loglevel error -threads 1 -filter_threads 1 -width 64 -height 64 -i packaging/studio/wasabi-studio.svg -vf format=gbrap,unpremultiply=inplace=1:planes=7 -frames:v 1 -pix_fmt rgba -threads 1 -f rawvideo - >apps/studio/assets/brand/wasabi-mark.rgba
