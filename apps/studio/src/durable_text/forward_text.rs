@@ -123,6 +123,7 @@ struct Session {
     after: Option<Cursor>,
     next: Option<Cursor>,
     highlight: Option<usize>,
+    refocus_chooser: bool,
     footer: Vec<Id>,
     target: Option<(Target, Option<ForwardDestination>)>,
     frozen: Option<Frozen>,
@@ -141,6 +142,7 @@ impl Session {
         self.rows.clear();
         self.next = None;
         self.highlight = None;
+        self.refocus_chooser = false;
         self.target = None;
         self.after = after;
         self.notice = None;
@@ -412,6 +414,7 @@ impl ForwardDialog {
             after: None,
             next: None,
             highlight: None,
+            refocus_chooser: false,
             footer: Vec::new(),
             target: None,
             frozen: None,
@@ -546,21 +549,21 @@ impl ForwardDialog {
             return;
         }
 
-        // Keyboard Enter selects only in the chooser. Review requires a
-        // separate focused or pointer-clicked Confirm, after another frame.
+        // egui treats a focused widget's Enter/Space press as a click,
+        // including repeats. Strip only these repeats before *any* Forward
+        // widget is rendered: Inbox, pending, Review and receipt controls must
+        // all require a fresh activation. Preserve releases and pointer input.
+        ctx.input_mut(|input| input.events.retain(|event| !is_activation_repeat(event)));
         let (mut intent, keyboard_row) = chooser_keyboard(session, ctx);
+        let restore_chooser_focus = keyboard_row.is_none()
+            && std::mem::take(&mut session.refocus_chooser)
+            && ctx.memory(|memory| memory.focused().is_none());
         let mut footer = Vec::with_capacity(4);
         let review = matches!(session.phase, Phase::Review | Phase::ConfirmExactRetry);
-        let repeated_confirm = review && confirm_repeats(ctx);
-        let confirm_ready = review && session.review_armed && !repeated_confirm;
-        // Do not transfer a held chooser key or a pointer press into the
-        // different review widget. Enable confirmation only on a later frame
-        // after observing a neutral review frame. Suppress the old key for
-        // Cancel as well; holding Enter to choose must not dismiss Review.
+        let confirm_ready = review && session.review_armed;
+        // A target selection must not transfer a held key or pointer press
+        // into Confirm. Observe a neutral frame before enabling the button.
         let arm_after_paint = review && !session.review_armed && confirmation_released(ctx);
-        if repeated_confirm {
-            ctx.input_mut(|input| input.events.retain(|event| !is_confirmation_repeat(event)));
-        }
         let modal = egui::Modal::new(Id::new("sqlite-forward-text")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 60.).clamp(270., 392.));
             ui.heading("Forward text");
@@ -613,11 +616,13 @@ impl ForwardDialog {
                                         accessible.as_str(),
                                     )
                                 });
-                                if keyboard_row == Some(row.id) {
+                                if restore_chooser_focus && selected {
                                     response.request_focus();
-                                    if !ui.clip_rect().contains_rect(response.rect) {
-                                        response.scroll_to_me(None);
-                                    }
+                                }
+                                if keyboard_row == Some(row.id)
+                                    && !ui.clip_rect().contains_rect(response.rect)
+                                {
+                                    response.scroll_to_me(None);
                                 }
                                 if response
                                     .on_hover_text(format!("Local chat {}", row.id))
@@ -723,7 +728,15 @@ impl ForwardDialog {
             session.review_armed = true;
             ctx.request_repaint();
         }
-        if modal.should_close() {
+        // The invisible backdrop is not a keyboard button. Keep pointer
+        // dismiss and the same top-modal Escape ownership as egui::Modal.
+        if modal
+            .backdrop_response
+            .clicked_by(egui::PointerButton::Primary)
+            || (modal.is_top_modal
+                && !modal.any_popup_open
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)))
+        {
             intent = Some(Intent::Close);
         }
         if let Some(intent) = intent {
@@ -753,7 +766,7 @@ fn confirmation_released(ctx: &Context) -> bool {
     })
 }
 
-fn is_confirmation_repeat(event: &Event) -> bool {
+fn is_activation_repeat(event: &Event) -> bool {
     matches!(
         event,
         Event::Key {
@@ -765,15 +778,18 @@ fn is_confirmation_repeat(event: &Event) -> bool {
     )
 }
 
-fn confirm_repeats(ctx: &Context) -> bool {
-    ctx.input(|input| input.events.iter().any(is_confirmation_repeat))
-}
-
 fn chooser_keyboard(
     session: &mut Session,
     ctx: &Context,
 ) -> (Option<Intent>, Option<ConversationId>) {
     if session.phase != Phase::Inbox || session.pending.is_some() || session.rows.is_empty() {
+        return (None, None);
+    }
+    // Native Tab and pointer gestures keep ownership of actual controls.
+    if ctx.input(|input| {
+        input.key_pressed(Key::Tab) || input.pointer.any_pressed() || input.pointer.any_released()
+    }) {
+        session.refocus_chooser = false;
         return (None, None);
     }
     let length = session.rows.len();
@@ -789,6 +805,16 @@ fn chooser_keyboard(
     });
     if moved.is_some() {
         session.highlight = moved;
+        session.refocus_chooser = true;
+        // egui already read the raw arrow event for directional focus in
+        // begin_pass. If we focus a row now, end_pass would move a second
+        // time, possibly into Cancel. Leave no directional anchor in this
+        // pass; assign real focus to the highlighted row on the next pass.
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
         ctx.request_repaint();
     }
     let keyboard_row = moved
@@ -818,9 +844,6 @@ fn chooser_keyboard(
     };
     (choice, keyboard_row)
 }
-
-#[cfg(test)]
-mod tests;
 
 impl super::DurableText {
     pub(crate) fn forward_dialog_open(&self) -> bool {
@@ -934,3 +957,6 @@ impl super::DurableText {
             .show(&self.app, ctx, visit, super::now_millis());
     }
 }
+
+#[cfg(test)]
+mod tests;

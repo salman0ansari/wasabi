@@ -466,6 +466,25 @@ fn egui_keyboard_choice_and_held_enter_need_a_separate_pointer_confirmation() {
         &ctx,
         vec![key(Key::Enter, true, false)],
     );
+    assert_eq!(
+        panel.session.as_ref().map(|session| session.phase),
+        Some(Phase::Destination),
+        "ArrowDown must move the chooser highlight, not focus Cancel"
+    );
+    // Paint with the Destination ticket deliberately unpolled so the worker
+    // cannot race this exact pending-phase repeat regression.
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+            events: vec![key(Key::Enter, true, true)],
+            ..Default::default()
+        },
+        |ctx| panel.show(&app, ctx, Some(visit), Some(10)),
+    );
+    assert_eq!(
+        panel.session.as_ref().map(|session| session.phase),
+        Some(Phase::Destination)
+    );
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         frame(
@@ -475,13 +494,27 @@ fn egui_keyboard_choice_and_held_enter_need_a_separate_pointer_confirmation() {
             &ctx,
             vec![key(Key::Enter, true, true)],
         );
+        assert!(panel.is_open(), "held Enter dismissed the Forward dialog");
         if panel.session.as_ref().unwrap().phase == Phase::Review {
             break;
         }
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(!panel.session.as_ref().unwrap().review_armed);
+    // The Review's default Cancel has acquired focus. Autorepeat must
+    // neither close it nor submit as focus and layout settle.
+    for _ in 0..3 {
+        frame(
+            &mut panel,
+            &app,
+            visit,
+            &ctx,
+            vec![key(Key::Enter, true, true)],
+        );
+        let session = panel.session.as_ref().expect("held Enter closed Review");
+        assert_eq!(session.phase, Phase::Review);
+        assert!(!session.review_armed);
+    }
     assert!(app.page(2, None, 5).unwrap().wait().unwrap().is_empty());
     frame(
         &mut panel,
@@ -631,13 +664,93 @@ fn keyboard_motion_reveals_the_last_target_and_focused_cancel_owns_enter() {
     assert_eq!(panel.session.as_ref().unwrap().highlight, Some(PAGE - 1));
     assert!(seen, "keyboard target stayed clipped");
 
-    // Use the actual footer button's widget ID, not a fabricated chooser
-    // intent. Enter must go to the focused native Cancel control.
+    // Walk to the actual native footer by Tab. Arrow-driven row selection
+    // must not shadow Enter on that independently focused Cancel control.
     let cancel = *panel.session.as_ref().unwrap().footer.last().unwrap();
-    ctx.memory_mut(|memory| memory.request_focus(cancel));
+    assert!(!ctx.memory(|memory| memory.has_focus(cancel)));
+    for _ in 0..5 {
+        frame(&mut panel, &app, &ctx, visit, vec![key(Key::Tab, true)]);
+        frame(&mut panel, &app, &ctx, visit, vec![key(Key::Tab, false)]);
+        if ctx.memory(|memory| memory.has_focus(cancel)) {
+            break;
+        }
+    }
+    assert!(ctx.memory(|memory| memory.has_focus(cancel)));
     frame(&mut panel, &app, &ctx, visit, vec![key(Key::Enter, true)]);
     frame(&mut panel, &app, &ctx, visit, vec![key(Key::Enter, false)]);
     assert!(!panel.is_open());
     assert!(app.page(2, None, 3).unwrap().wait().unwrap().is_empty());
+    app.close().unwrap();
+}
+
+#[test]
+fn held_space_leaves_focused_inbox_cancel_inert_but_pointer_and_escape_dismiss() {
+    use egui::{PointerButton, Pos2, RawInput, Rect, vec2};
+
+    fn input(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let (app, source, visit) = app(&temp.path().join("repeat"));
+    for dismiss_by_escape in [false, true] {
+        let ctx = Context::default();
+        let mut panel = ForwardDialog::new(42);
+        // Space was already down before the dialog. egui reclassifies future
+        // held Key press events as repeats regardless of their raw bit.
+        let _ = ctx.run(input(vec![key(Key::Space, true)]), |_| {});
+        assert!(panel.begin(&app, visit, source as u64));
+        until(&app, &mut panel, Some(visit), Phase::Inbox);
+        let mut show = |events| {
+            let _ = ctx.run(input(events), |ctx| {
+                panel.show(&app, ctx, Some(visit), Some(23));
+            });
+            (
+                panel.is_open(),
+                panel
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.footer.last().copied()),
+            )
+        };
+        let cancel = show(Vec::new()).1.unwrap();
+        ctx.memory_mut(|memory| memory.request_focus(cancel));
+        assert_eq!(show(vec![key(Key::Space, true)]), (true, Some(cancel)));
+
+        if dismiss_by_escape {
+            assert!(!show(vec![key(Key::Space, true), key(Key::Escape, true)]).0);
+        } else {
+            let pos = Pos2::new(4., 4.);
+            for pressed in [true, false] {
+                let visible = show(vec![
+                    key(Key::Space, true),
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ])
+                .0;
+                assert_eq!(visible, pressed);
+            }
+        }
+        assert!(app.page(2, None, 5).unwrap().wait().unwrap().is_empty());
+    }
     app.close().unwrap();
 }
