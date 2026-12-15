@@ -18,7 +18,6 @@ wasabi is being built around a few straightforward principles:
 
 ## Product documentation
 
-- [Screenshot gallery](docs/screenshots/README.md) — verified captures kept out of this compact landing page.
 - [What works today](docs/WHAT-WORKS.md) — an honest, release-specific capability inventory.
 - [Public beta guide](docs/BETA.md) — installation, supported systems, media interoperability, and known limitations.
 - [Roadmap](ROADMAP.md) — the complete path from the current preview to core GA and later parity modules.
