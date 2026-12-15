@@ -12,6 +12,7 @@ pub(crate) mod media;
 mod media_viewer;
 pub(crate) mod message_stars;
 mod new_chat;
+mod queued_cancel_panel;
 mod queued_text_editor;
 pub(crate) mod reading_position;
 mod search;
@@ -165,7 +166,7 @@ struct ChatSync {
     read_failed: bool,
     // An accepted edit may settle after leaving its popup/route. Refresh
     // only upon an authorized latest view of this same profile/chat.
-    queued_edit_dirty: bool,
+    queued_text_dirty: bool,
 }
 
 enum ProfileGuard {
@@ -210,6 +211,7 @@ pub(crate) struct DurableText {
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
     queued_text_editor: queued_text_editor::QueuedTextEditor,
+    queued_cancel: queued_cancel_panel::QueuedCancelPanel,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -295,6 +297,7 @@ impl DurableText {
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
             queued_text_editor: queued_text_editor::QueuedTextEditor::default(),
+            queued_cancel: queued_cancel_panel::QueuedCancelPanel::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -392,21 +395,54 @@ impl DurableText {
         self.image_rows.contains(&id) || self.context_is_image(id)
     }
 
+    fn displayed_delivery(&self, id: u64) -> Option<Delivery> {
+        // A terminal marker from either owned page is not masked by an
+        // older cached context for the same local row ID.
+        let context = self.context_phase(id);
+        let latest = self.phases.get(&id).copied();
+        if context == Some(Delivery::CanceledLocally) || latest == Some(Delivery::CanceledLocally) {
+            Some(Delivery::CanceledLocally)
+        } else {
+            context.or(latest)
+        }
+    }
+
+    pub(crate) fn is_canceled_locally(&self, id: u64) -> bool {
+        self.displayed_delivery(id) == Some(Delivery::CanceledLocally)
+    }
+
     pub(crate) fn status(&self, id: u64) -> Option<&'static str> {
-        Some(
-            match self
-                .context_phase(id)
-                .or_else(|| self.phases.get(&id).copied())?
-            {
-                Delivery::Received => "Recorded locally",
-                Delivery::Queued => "Queued locally",
-                Delivery::Leased => "Claimed in store",
-                Delivery::RetryScheduled => "Retry recorded",
-                Delivery::Uncertain => "Needs review",
-                Delivery::Confirmed => "Marked confirmed in store",
-                Delivery::Rejected => "Marked rejected in store",
-            },
-        )
+        Some(match self.displayed_delivery(id)? {
+            Delivery::Received => "Recorded locally",
+            Delivery::Queued => "Queued locally",
+            Delivery::Leased => "Claimed in store",
+            Delivery::RetryScheduled => "Retry recorded",
+            Delivery::Uncertain => "Needs review",
+            Delivery::Confirmed => "Marked confirmed in store",
+            Delivery::Rejected => "Marked rejected in store",
+            Delivery::CanceledLocally => "Canceled locally",
+        })
+    }
+
+    pub(crate) fn queued_mutation_open(&self) -> bool {
+        self.queued_edit_dialog_open() || self.queued_cancel_dialog_open()
+    }
+
+    fn mark_queued_text_cache_dirty(&mut self, chat: u64) {
+        if let Some(state) = self.chats.get_mut(&chat) {
+            state.queued_text_dirty = true;
+            // Discard only the older read response, never accepted Store work
+            // or an unrelated composer reveal. Next read follows on the FIFO.
+            state.read = None;
+            self.search.invalidate_after_text_write(Instant::now());
+        }
+    }
+
+    fn refresh_queued_text_history(&mut self, chat: u64) {
+        if let Some(state) = self.chats.get_mut(&chat) {
+            state.queued_text_dirty = false;
+        }
+        self.refresh(chat);
     }
 
     pub(crate) fn locked(&self, chat: u64) -> bool {

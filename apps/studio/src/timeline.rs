@@ -653,7 +653,7 @@ enum ActionMenu {
     Durable {
         reply: bool,
         forward: bool,
-        queued_edit: bool,
+        queued_text_actions: bool,
         chat: u64,
         selection: u64,
         star: StarMenu,
@@ -687,6 +687,7 @@ pub(crate) enum DurableMessageIntent {
     Star(StarIntent),
     Forward(u64),
     QueuedEdit(u64),
+    QueuedCancel(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -698,6 +699,7 @@ enum Action {
     DurableStar(StarIntent),
     DurableForward(u64),
     QueuedEdit(u64),
+    QueuedCancel(u64),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -782,7 +784,7 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
             if let ActionMenu::Durable {
                 reply,
                 forward,
-                queued_edit,
+                queued_text_actions,
                 star,
                 notice,
                 ..
@@ -797,8 +799,11 @@ fn actions(ui: &Ui, p: &Palette, bubble: Rect, m: &Message, menu: ActionMenu) ->
                 if forward && menu_row(ui, "Forward text…", p) {
                     action = Some(Action::DurableForward(m.id));
                 }
-                if queued_edit && menu_row(ui, "Edit queued text…", p) {
+                if queued_text_actions && menu_row(ui, "Edit queued text…", p) {
                     action = Some(Action::QueuedEdit(m.id));
+                }
+                if queued_text_actions && menu_row(ui, "Cancel local delivery…", p) {
+                    action = Some(Action::QueuedCancel(m.id));
                 }
                 ui.separator();
                 match if opened { StarMenu::Checking } else { star } {
@@ -917,7 +922,7 @@ pub(crate) fn show_reading(
     durable: &crate::durable_text::DurableText,
     plan: ViewPlan,
     observe: bool,
-    allow_queued_edit: bool,
+    allow_queued_text_actions: bool,
 ) -> (ViewChange, Option<DurableMessageIntent>) {
     let mut intent = None;
     let reading = draw_timeline(
@@ -926,7 +931,7 @@ pub(crate) fn show_reading(
         Some(durable),
         plan,
         observe,
-        allow_queued_edit,
+        allow_queued_text_actions,
         &mut intent,
     );
     (reading, intent)
@@ -947,13 +952,13 @@ fn draw_timeline(
     durable: Option<&crate::durable_text::DurableText>,
     plan: ViewPlan,
     observe: bool,
-    allow_queued_edit: bool,
+    allow_queued_text_actions: bool,
     intent: &mut Option<DurableMessageIntent>,
 ) -> ViewChange {
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
-    let edit_open = durable.is_some_and(|session| session.queued_edit_dialog_open());
-    let target = if edit_open
+    let queue_dialog = durable.is_some_and(|session| session.queued_mutation_open());
+    let target = if queue_dialog
         || durable
             .is_some_and(|session| session.message_stars_open() || session.forward_dialog_open())
     {
@@ -999,7 +1004,7 @@ fn draw_timeline(
     });
 
     let mut action = None;
-    let restore = durable.filter(|_| !edit_open).and_then(|_| {
+    let restore = durable.filter(|_| !queue_dialog).and_then(|_| {
         ui.data_mut(|data| {
             data.remove_temp::<ViewportMessage>(Id::new(("timeline-prepend", chat.id)))
         })
@@ -1115,8 +1120,12 @@ fn draw_timeline(
                         let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
                         ActionMenu::Durable {
                             reply: allow_reply,
-                            forward: allow_forward && !row.image && !m.text.trim().is_empty(),
-                            queued_edit: allow_queued_edit && session.is_queued_text_candidate(m),
+                            forward: allow_forward
+                                && !row.image
+                                && !m.text.trim().is_empty()
+                                && !session.is_canceled_locally(m.id),
+                            queued_text_actions: allow_queued_text_actions
+                                && session.is_queued_text_candidate(m),
                             chat: chat.id,
                             selection,
                             star,
@@ -1252,6 +1261,7 @@ fn draw_timeline(
         Some(Action::DurableStar(action)) => *intent = Some(DurableMessageIntent::Star(action)),
         Some(Action::DurableForward(id)) => *intent = Some(DurableMessageIntent::Forward(id)),
         Some(Action::QueuedEdit(id)) => *intent = Some(DurableMessageIntent::QueuedEdit(id)),
+        Some(Action::QueuedCancel(id)) => *intent = Some(DurableMessageIntent::QueuedCancel(id)),
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {
