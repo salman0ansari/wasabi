@@ -37,7 +37,10 @@ pub mod receipts;
 mod search;
 pub use inbound::{InboundReceipt, InboundText};
 pub use message_context::MessageContext;
-pub use search::{SearchPage, SearchText};
+pub use search::{
+    SearchPage, SearchText, SearchVisibility, VisibleSearchCursor, VisibleSearchPage,
+    VisibleSearchText,
+};
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
 const SCHEMA: i64 = 13;

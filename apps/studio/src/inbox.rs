@@ -7,6 +7,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind,
     WidgetInfo, WidgetType, pos2, vec2,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 const INSET: f32 = 20.0;
 const ROW_HEIGHT: f32 = 72.0;
@@ -25,10 +26,12 @@ struct Target {
     message: Option<u64>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Inbox {
     filter: Filter,
     cursor: Option<Target>,
+    archived: bool,
+    other_query: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,17 +72,26 @@ fn passes_filter(chat: &Chat, filter: Filter) -> bool {
 }
 
 fn visible(chats: &[Chat], filter: Filter, needle: &str) -> Vec<Row> {
-    project_rows(chats, filter, needle, None)
+    project_rows(chats, filter, needle, None, None)
 }
 
-fn project_rows(chats: &[Chat], filter: Filter, needle: &str, durable: Option<&[Hit]>) -> Vec<Row> {
+fn project_rows(
+    chats: &[Chat],
+    filter: Filter,
+    needle: &str,
+    durable: Option<&[Hit]>,
+    visible: Option<&BTreeSet<u64>>,
+) -> Vec<Row> {
     let mut direct = Vec::new();
     let mut groups = Vec::new();
     let mut messages = Vec::new();
     // Keep the model's recency order inside each pin partition. No history scan at rest.
     for pinned in [true, false] {
         for (c, chat) in chats.iter().enumerate() {
-            if chat.pinned != pinned || !passes_filter(chat, filter) {
+            if chat.pinned != pinned
+                || !passes_filter(chat, filter)
+                || visible.is_some_and(|visible| !visible.contains(&chat.id))
+            {
                 continue;
             }
             if needle.is_empty() {
@@ -103,15 +115,20 @@ fn project_rows(chats: &[Chat], filter: Filter, needle: &str, durable: Option<&[
         return direct;
     }
     if let Some(hits) = durable {
-        messages.extend(hits.iter().enumerate().map(|(index, hit)| {
-            Row::Durable(
-                index,
-                Target {
-                    chat: hit.chat,
-                    message: Some(hit.message.id),
-                },
-            )
-        }));
+        messages.extend(
+            hits.iter()
+                .enumerate()
+                .filter(|(_, hit)| visible.is_none_or(|visible| visible.contains(&hit.chat)))
+                .map(|(index, hit)| {
+                    Row::Durable(
+                        index,
+                        Target {
+                            chat: hit.chat,
+                            message: Some(hit.message.id),
+                        },
+                    )
+                }),
+        );
     }
     let mut rows = Vec::new();
     for (label, results) in [
@@ -207,11 +224,16 @@ fn excerpt(text: &str, needle: &str) -> String {
 }
 
 pub fn show(ui: &mut egui::Ui, model: &mut Model) {
-    render(ui, model, None);
+    render(ui, model, None, true);
 }
 
-pub(crate) fn show_durable(ui: &mut egui::Ui, model: &mut Model, durable: &mut DurableText) {
-    render(ui, model, Some(durable));
+pub(crate) fn show_durable(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    durable: &mut DurableText,
+    interactive: bool,
+) {
+    render(ui, model, Some(durable), interactive);
 }
 
 pub(crate) fn focus_search(ctx: &egui::Context) {
@@ -224,7 +246,12 @@ pub(crate) fn reveal_local_chat(ctx: &egui::Context, chat: u64) {
     ctx.request_repaint();
 }
 
-fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut DurableText>) {
+fn render(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    mut durable: Option<&mut DurableText>,
+    interactive: bool,
+) {
     let state_id = ui.make_persistent_id("inbox");
     let mut state = ui
         .data_mut(|d| d.get_temp::<Inbox>(state_id))
@@ -233,6 +260,13 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
     let reveal = ui.data_mut(|data| data.remove_temp::<u64>(egui::Id::new("reveal-local-chat")));
     if reveal.is_some() {
         state.filter = Filter::All;
+        if state.archived
+            && let Some(store) = &mut durable
+        {
+            state.archived = false;
+            state.other_query = std::mem::take(&mut model.query);
+            store.select_archive_tray(false);
+        }
         model.query.clear();
     }
     let focus_requested = ui
@@ -248,7 +282,8 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
     }
     let focused = ui.memory(|m| m.has_focus(search));
     // egui may surrender edit focus before the widget sees Escape.
-    let escape = (focused || ui.memory(|m| m.had_focus_last_frame(search)))
+    let escape = interactive
+        && (focused || ui.memory(|m| m.had_focus_last_frame(search)))
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
     let up = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
@@ -263,35 +298,88 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
     ui.add_space(12.0);
     let edited = search_bar(ui, search, model, durable.is_some());
     ui.add_space(8.0);
-    let switched = filters(ui, &mut state.filter, model);
+    let mut archive_toggle = false;
+    if let Some(store) = &mut durable {
+        if state.archived || store.may_discover_archive() {
+            ui.indent("archive-tray", |ui| {
+                let label = if state.archived {
+                    "Back to chats"
+                } else {
+                    "Archived"
+                };
+                archive_toggle = ui
+                    .add_enabled(interactive, egui::Button::new(label))
+                    .clicked();
+                if state.archived
+                    && interactive
+                    && ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft))
+                {
+                    archive_toggle = true;
+                }
+            });
+        }
+        if archive_toggle {
+            state.archived = !state.archived;
+            std::mem::swap(&mut model.query, &mut state.other_query);
+            store.select_archive_tray(state.archived);
+            ui.memory_mut(|memory| memory.surrender_focus(search));
+            ui.ctx().request_repaint();
+        }
+    }
+    let switched = if state.archived {
+        ui.indent("archive-scope-label", |ui| {
+            ui.label("Archived locally");
+        });
+        false
+    } else {
+        filters(ui, &mut state.filter, model)
+    };
+    let filter = if state.archived {
+        Filter::All
+    } else {
+        state.filter
+    };
     ui.add_space(8.0);
-    let reset = edited || escape || switched || reveal.is_some();
+    let reset = edited || escape || switched || archive_toggle || reveal.is_some();
     if reset {
         state.cursor = None;
     }
 
     let needle = model.query.trim().to_lowercase();
+    let mut visible_ids = None;
     if let Some(store) = &mut durable {
-        store.local_chat_page_controls(ui);
+        if state.archived {
+            store.archive_page_controls(ui);
+        } else {
+            store.local_chat_page_controls(ui);
+        }
         if reset || focused_shortcut {
             store.cancel_pending_open();
         }
-        let scope = if needle.is_empty() {
+        let scope: BTreeSet<_> = model
+            .chats
+            .iter()
+            .filter(|chat| {
+                passes_filter(chat, filter) && store.archive_contains(chat.id, state.archived)
+            })
+            .map(|chat| chat.id)
+            .collect();
+        let search_ids = if needle.is_empty() {
             Vec::new()
         } else {
-            model
-                .chats
-                .iter()
-                .filter(|chat| passes_filter(chat, state.filter))
-                .map(|chat| chat.id)
-                .collect()
+            scope.iter().copied().collect()
         };
-        store.update_search(
-            &model.query,
-            state.filter == Filter::All,
-            scope,
-            std::time::Instant::now(),
-        );
+        if state.archived || filter == Filter::All {
+            store.update_partition_search(
+                &model.query,
+                state.archived,
+                search_ids,
+                std::time::Instant::now(),
+            );
+        } else {
+            store.update_search(&model.query, false, search_ids, std::time::Instant::now());
+        }
+        visible_ids = Some(scope);
         if !needle.is_empty() {
             search_controls(ui, store);
         }
@@ -310,22 +398,41 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
         }
     });
     let hits = durable.as_ref().map(|store| store.search_rows());
-    let rows = if hits.is_some() {
-        project_rows(&model.chats, state.filter, &needle, hits)
+    let mut rows = if hits.is_some() {
+        project_rows(&model.chats, filter, &needle, hits, visible_ids.as_ref())
     } else {
-        visible(&model.chats, state.filter, &needle)
+        visible(&model.chats, filter, &needle)
     };
+    if state.archived
+        && needle.is_empty()
+        && let Some(store) = durable.as_ref()
+    {
+        let rank: BTreeMap<_, _> = store
+            .archive_order()
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index))
+            .collect();
+        rows.sort_by_key(|row| {
+            row.target(&model.chats)
+                .and_then(|target| rank.get(&target.chat).copied())
+                .unwrap_or(usize::MAX)
+        });
+    }
     let mut open = None;
-    if next || back {
+    // An event collected against the previous scope must not act on a
+    // different row just because the scope changed this frame.
+    let navigate = interactive && !archive_toggle && reveal.is_none();
+    if navigate && (next || back) {
         let active = Target {
             chat: model.active,
             message: None,
         };
         open = step(&rows, &model.chats, Some(active), back, true);
         state.cursor = open;
-    } else if up || down {
+    } else if navigate && (up || down) {
         state.cursor = step(&rows, &model.chats, state.cursor, up, false);
-    } else if enter {
+    } else if navigate && enter {
         open = match state.cursor {
             Some(cursor) => rows
                 .iter()
@@ -338,9 +445,25 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
     if rows.is_empty() {
         let has_search_status = !needle.is_empty()
             && durable.as_ref().is_some_and(|store| {
-                store.search_waiting() || store.search_error().is_some() || store.search_more()
+                store.search_waiting()
+                    || store.search_error().is_some()
+                    || store.search_more()
+                    || store.search_has_unloaded_chats()
             });
-        let label = match state.filter {
+        let archive_waiting = state.archived
+            && durable
+                .as_ref()
+                .is_some_and(|store| store.archive_unfinished());
+        let label = match filter {
+            _ if state.archived && needle.is_empty() => "No archived chats",
+            _ if state.archived
+                && durable
+                    .as_ref()
+                    .is_some_and(|store| store.more_archived_chats()) =>
+            {
+                "No matches in loaded archived chats"
+            }
+            _ if state.archived => "No matching archived chats or messages",
             _ if !needle.is_empty()
                 && durable
                     .as_deref()
@@ -353,7 +476,7 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
             Filter::Unread => "No unread chats",
             Filter::Groups => "No group chats",
         };
-        if !has_search_status {
+        if !has_search_status && !archive_waiting {
             ui.painter().text(
                 ui.available_rect_before_wrap().center(),
                 Align2::CENTER_CENTER,
@@ -364,7 +487,7 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
         }
     } else {
         let mut area = egui::ScrollArea::vertical()
-            .id_salt("inbox-list")
+            .id_salt(("inbox-list", state.archived))
             .auto_shrink([false, false]);
         if reset {
             area = area.vertical_scroll_offset(0.0);
@@ -414,7 +537,7 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
                             &needle,
                             paint_durable.as_ref(),
                         );
-                        if response.clicked() {
+                        if interactive && response.clicked() {
                             open = Some(target);
                         }
                     }
@@ -430,7 +553,22 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
             if model.active != target.chat || target.message.is_none() {
                 store.clear_history_view();
             }
+            let unread = state
+                .archived
+                .then(|| {
+                    model
+                        .chats
+                        .iter()
+                        .find(|chat| chat.id == target.chat)
+                        .map(|chat| chat.unread)
+                })
+                .flatten();
             shell::open_chat(ui, model, target.chat);
+            if let Some(unread) = unread
+                && model.active == target.chat
+            {
+                model.selected_mut().unread = unread;
+            }
             if let Some(message) = target.message {
                 store.open_search_hit(target.chat, message);
             }
@@ -445,7 +583,8 @@ fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut Durable
 fn search_controls(ui: &mut egui::Ui, store: &mut DurableText) {
     let pending = store.search_waiting();
     let retry = store.search_error().is_some();
-    if !(pending || retry || store.search_more() || store.search_capped()) {
+    let unloaded = store.search_has_unloaded_chats();
+    if !(pending || retry || unloaded || store.search_more() || store.search_capped()) {
         return;
     }
     ui.indent("durable-search-controls", |ui| {
@@ -455,6 +594,9 @@ fn search_controls(ui: &mut egui::Ui, store: &mut DurableText) {
             ui.weak("Searching saved messages…");
         } else if store.search_capped() {
             ui.weak("Showing 200 message matches. Refine your search for more.");
+        }
+        if unloaded {
+            ui.weak("Some matches are in chats not loaded yet.");
         }
         let clicked = if retry && store.search_can_retry() {
             ui.button("Retry search").clicked()

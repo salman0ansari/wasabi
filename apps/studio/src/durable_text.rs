@@ -1,6 +1,7 @@
 //! SQLite text preview. The worker owns disk I/O; the shell only projects
 //! typed database pages, never inserts a second, optimistic copy of a row.
 
+mod archive;
 mod chat_controls;
 mod draft_editor;
 mod groups;
@@ -160,6 +161,7 @@ pub(crate) struct DurableText {
     app: LocalApplication,
     _profile_lock: File,
     controls: chat_controls::ChatControls,
+    archive: archive::Archive,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -199,6 +201,7 @@ impl DurableText {
             app,
             _profile_lock: profile_lock,
             controls: chat_controls::ChatControls::default(),
+            archive: archive::Archive::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -247,6 +250,7 @@ impl DurableText {
             .initialize_groups(&mut model)
             .map_err(|_| OpenError("Could not load saved local groups."))?;
         session.initialize_local_chats(&mut model);
+        session.initialize_archive(&mut model);
         session
             .controls
             .initialize(&session.app, &mut model)
@@ -321,6 +325,10 @@ impl DurableText {
             .get(&chat)
             .and_then(|state| state.notice)
             .or_else(|| self.controls.notice(chat))
+            .or_else(|| {
+                self.archived_locally(chat)
+                    .then_some("Archived locally · Delivery off")
+            })
     }
 
     pub(crate) fn draft_controls(&mut self, ui: &mut eframe::egui::Ui, model: &mut Model) {
@@ -466,7 +474,9 @@ impl DurableText {
                 self.replace_rows(chat, rows);
             }
         }
-        (reset, self.controls.poll(&self.app, model) || repaint)
+        let preferences = self.controls.poll(&self.app, model);
+        let archive = self.poll_archive(model);
+        (reset, repaint || preferences || archive)
     }
 
     pub(crate) fn activity_clock(&self) -> activity_time::FrameClock<'_> {

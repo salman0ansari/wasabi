@@ -26,6 +26,7 @@ mod local_chats;
 pub use drafts::DraftOutcome;
 mod polls;
 mod reading_positions;
+mod visible_search;
 pub use groups::{FixtureGroupApplicationError, FixtureGroupTicket};
 pub use inbox::PreferenceResult;
 pub use polls::{FixturePollApplicationError, FixturePollTicket};
@@ -179,6 +180,7 @@ enum Command {
         Reply<Vec<Message>>,
     ),
     Search(Search, Reply<SearchPage>),
+    VisibleSearch(visible_search::Request),
     Context(ConversationId, MessageId, usize, Reply<MessageContext>),
     #[cfg(test)]
     Hold(Receiver<()>, SyncSender<()>),
@@ -236,6 +238,7 @@ impl LocalApplication {
                         Command::Search(request, reply) => {
                             let _ = reply.send(store.search_messages(request.borrowed()));
                         }
+                        Command::VisibleSearch(request) => request.run(&store),
                         Command::Context(chat, anchor, radius, reply) => {
                             let _ = reply.send(store.context_around(chat, anchor, radius));
                         }

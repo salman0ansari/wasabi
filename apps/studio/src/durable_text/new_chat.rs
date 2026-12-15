@@ -389,6 +389,10 @@ impl DurableText {
             .take(2)
             .flat_map(char::to_uppercase)
             .collect();
+        if model.chats.iter().any(|existing| existing.id == id) {
+            self.new_chats.labels.insert(id, chat.label);
+            return;
+        }
         model.chats.push(Chat {
             id,
             name: chat.label.clone(),
@@ -404,7 +408,7 @@ impl DurableText {
         });
         self.new_chats.labels.insert(id, chat.label);
         self.chats.entry(id).or_default();
-        self.controls.track_inserted_group(id, Default::default());
+        self.controls.track_discovered_direct(id);
         self.controls.mark_inbox_dirty();
     }
 

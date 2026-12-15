@@ -797,6 +797,21 @@ impl DurableText {
         self.controls.mark_inbox_dirty();
     }
 
+    pub(super) fn attach_archived_group(
+        &mut self,
+        model: &mut Model,
+        id: u64,
+        label: String,
+        preferences: Preferences,
+        has_history: bool,
+        unread: i64,
+    ) {
+        self.attach_group(model, id, label, Some(preferences), unread);
+        if has_history {
+            self.groups.have_history.insert(id);
+        }
+    }
+
     pub(super) fn poll_groups(&mut self, model: &mut Model) -> bool {
         let (roster, page, pending) = self.groups.poll(&self.app);
         if let Some(page) = page {
