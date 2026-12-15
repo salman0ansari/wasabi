@@ -23,6 +23,7 @@ mod drafts;
 mod forward_text;
 mod groups;
 mod inbox;
+mod local_chat_names;
 mod local_chats;
 mod message_stars;
 pub use drafts::DraftOutcome;
@@ -174,6 +175,7 @@ enum Command {
     ForwardText(forward_text::Request),
     Groups(groups::Request),
     Inbox(inbox::Request),
+    LocalChatNames(local_chat_names::Request),
     LocalChats(local_chats::Request),
     MessageStars(message_stars::Request),
     Polls(polls::Request),
@@ -233,6 +235,7 @@ impl LocalApplication {
                         Command::ForwardText(request) => request.run(&mut store),
                         Command::Groups(request) => request.run(&mut store),
                         Command::Inbox(request) => request.run(&mut store),
+                        Command::LocalChatNames(request) => request.run(&mut store),
                         Command::LocalChats(request) => request.run(&mut store),
                         Command::MessageStars(request) => request.run(&mut store),
                         Command::Polls(request) => request.run(&mut store),

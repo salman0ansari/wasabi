@@ -35,6 +35,7 @@ pub mod group_polls;
 pub mod groups;
 mod inbound;
 pub mod inbox_state;
+pub mod local_chat_names;
 pub mod local_chats;
 mod message_context;
 pub mod message_stars;
@@ -51,7 +52,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 18;
+const SCHEMA: i64 = 19;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -811,6 +812,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 17 {
         tx.execute_batch(queued_text_cancel::MIGRATION)?;
         tx.pragma_update(None, "user_version", 18)?;
+        current = 18;
+    }
+    if current == 18 {
+        local_chat_names::validate_v18_creation_names(&tx)?;
+        tx.execute_batch(local_chat_names::MIGRATION)?;
+        tx.pragma_update(None, "user_version", 19)?;
     }
     tx.commit()?;
     Ok(())
