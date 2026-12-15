@@ -610,3 +610,70 @@ fn blocked_v6_migration_rolls_back_schema_and_preserves_v5() {
         .unwrap();
     assert_eq!(message, "Retained message fixture");
 }
+
+#[test]
+fn allocated_fixture_ids_are_distinct_atomic_and_above_bootstrap_chats() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("allocation");
+    let mut store = Store::open(&path).unwrap();
+    store.put_conversation(1, "Existing sample").unwrap();
+    let mut a = Store::open(&path).unwrap();
+    let mut b = Store::open(&path).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    let mut ids = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            gate.wait();
+            a.create_allocated_fixture_group("Fixture A", id(1))
+                .unwrap()
+                .conversation()
+        });
+        let b = scope.spawn(|| {
+            gate.wait();
+            b.create_allocated_fixture_group("Fixture B", id(1))
+                .unwrap()
+                .conversation()
+        });
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        [
+            FIRST_ALLOCATED_CONVERSATION,
+            FIRST_ALLOCATED_CONVERSATION + 1
+        ]
+    );
+    for chat in ids {
+        assert_eq!(
+            roster(&store.fixture_group(chat, id(1)).unwrap()),
+            [(1, FixtureRole::Owner)]
+        );
+    }
+    assert_eq!(
+        store.fixture_group(1, id(1)),
+        Err(FixtureGroupError::NotAccessible)
+    );
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER block_allocated_owner BEFORE INSERT ON fixture_group_members
+         BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        store.create_allocated_fixture_group("Fixture rollback", id(1)),
+        Err(FixtureGroupError::Storage)
+    );
+    let retained: i64 = store
+        .conn
+        .query_row("SELECT MAX(id) FROM conversations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(retained, ids[1]);
+    store
+        .put_conversation(i64::MAX, "Exhausted fixture")
+        .unwrap();
+    assert_eq!(
+        store.create_allocated_fixture_group("No available id", id(1)),
+        Err(FixtureGroupError::IdentityExhausted)
+    );
+}
