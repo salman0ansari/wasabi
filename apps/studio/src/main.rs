@@ -9,6 +9,8 @@ mod durable_text;
 mod fenced_client;
 mod inbox;
 #[cfg(all(test, target_os = "linux"))]
+mod link_consent;
+#[cfg(all(test, target_os = "linux"))]
 mod link_workspace;
 mod local_store;
 mod model;
