@@ -196,7 +196,7 @@ fn schema(conn: &rusqlite::Connection) -> i64 {
 
 #[test]
 fn v14_upgrade_does_not_infer_favourites_from_prior_preferences_or_stars() {
-    use crate::{SearchText, message_stars::StarOutcome};
+    use crate::{SearchText, forward_text::fixtures as pre_forward, message_stars::StarOutcome};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("v14");
     let mut old = native_v14(&path);
@@ -205,15 +205,16 @@ fn v14_upgrade_does_not_infer_favourites_from_prior_preferences_or_stars() {
     old.put_conversation(3, "No preference row").unwrap();
     let first = receive(&mut old, 1, 1);
     let later = receive(&mut old, 2, 1);
-    let outgoing = old
-        .enqueue_text(SendText {
+    let outgoing = pre_forward::seed_outgoing(
+        &mut old,
+        SendText {
             conversation: 1,
             request_key: "before-favourites",
             text: "Previous queued local text",
             reply_to: Some(later),
             now_ms: 9,
-        })
-        .unwrap();
+        },
+    );
     old.conn
         .execute(
             "INSERT INTO conversation_preferences(
@@ -258,8 +259,8 @@ fn v14_upgrade_does_not_infer_favourites_from_prior_preferences_or_stars() {
         before: None,
         limit: 8,
     };
-    let timeline = old.page(1, None, 8).unwrap();
-    let indexed = old.search_messages(search).unwrap();
+    let timeline = pre_forward::page(&old, 1, 8);
+    let indexed = pre_forward::search(&old, search);
     let profile = old.profile;
     assert_eq!(schema(&old.conn), 14);
     drop(old);

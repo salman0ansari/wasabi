@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     Delivery, SearchText, SendText,
+    forward_text::fixtures as pre_forward,
     group_polls::{FixturePollMode, NewFixturePoll},
     groups::FixtureActorId,
     inbox_state::Preferences,
@@ -236,7 +237,7 @@ fn v10_upgrade_preserves_scope_drafts_search_outbox_pins_and_poll_index() {
         reply_to: None,
         now_ms: 10,
     };
-    let message = store.enqueue_text(request).unwrap();
+    let message = pre_forward::seed_outgoing(&mut store, request);
     let draft = store
         .save_draft(
             store.draft(1).unwrap().version,
@@ -280,7 +281,7 @@ fn v10_upgrade_preserves_scope_drafts_search_outbox_pins_and_poll_index() {
         before: None,
         limit: 8,
     };
-    assert_eq!(store.search_messages(search).unwrap().rows[0].id, message);
+    assert_eq!(pre_forward::search(&store, search).rows[0].id, message);
     assert_eq!(previous.rows.len(), 1);
     assert_eq!(previous.rows[0].scope, poll);
     assert!(store.desktop_preferences().is_err()); // v11 table has not yet been created

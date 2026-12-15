@@ -86,7 +86,8 @@ const VISIBLE_SQL: &str =
            CASE WHEN c.id IS NULL THEN NULL
                 WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                 WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
-                ELSE NULL END, a.digest, a.kind, a.byte_size
+                ELSE NULL END, a.digest, a.kind, a.byte_size,
+                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
     FROM message_fts
     LEFT JOIN messages m ON m.id=message_fts.rowid
     LEFT JOIN conversations c ON c.id=m.conversation_id

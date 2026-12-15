@@ -318,6 +318,7 @@ fn v12_upgrade_preserves_reading_tokens_preferences_groups_poll_fts_and_quoted_d
         desktop_preferences::{
             DesktopPreferenceChange, DesktopPreferenceOutcome, DesktopTheme, SidebarWidth,
         },
+        forward_text::fixtures as pre_forward,
         group_polls::{FixturePollMode, NewFixturePoll},
         inbox_state::Preferences,
         reading_positions::{ReadingOffset, ReadingOutcome, ReadingPosition},
@@ -354,7 +355,7 @@ fn v12_upgrade_preserves_reading_tokens_preferences_groups_poll_fts_and_quoted_d
         reply_to: None,
         now_ms: 12,
     };
-    let message = old.enqueue_text(pending).unwrap();
+    let message = pre_forward::seed_outgoing(&mut old, pending);
     let InboundReceipt::Applied(incoming) = old
         .ingest_text(InboundText {
             stream_key: "local-upgrade",
@@ -375,7 +376,7 @@ fn v12_upgrade_preserves_reading_tokens_preferences_groups_poll_fts_and_quoted_d
         before: None,
         limit: 10,
     };
-    let before = old.search_messages(search).unwrap();
+    let before = pre_forward::search(&old, search);
     assert_eq!(
         before.rows.iter().map(|m| m.id).collect::<Vec<_>>(),
         [incoming, message]
@@ -490,15 +491,16 @@ fn v13_conflict_keeps_v12_marker_and_existing_storage_byte_identical() {
     let path = root.path().join("profile");
     let mut old = native_v12(&path);
     old.put_conversation(1, "Existing v12 direct").unwrap();
-    let sent = old
-        .enqueue_text(SendText {
+    let sent = crate::forward_text::fixtures::seed_outgoing(
+        &mut old,
+        SendText {
             conversation: 1,
             request_key: "v12-canary",
             text: "Only isolated fixtures",
             reply_to: None,
             now_ms: 2,
-        })
-        .unwrap();
+        },
+    );
     let ReadingOutcome::Applied(saved) = old
         .save_reading_position(
             old.reading_position(1).unwrap().version,

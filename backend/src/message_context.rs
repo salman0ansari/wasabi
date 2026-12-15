@@ -51,7 +51,8 @@ impl Store {
              SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
                     CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                          WHEN i.message_id IS NULL AND o.phase BETWEEN 0 AND 5 THEN o.phase
-                         ELSE NULL END, a.digest, a.kind, a.byte_size
+                         ELSE NULL END, a.digest, a.kind, a.byte_size,
+                    EXISTS(SELECT 1 FROM forward_text_enqueues f WHERE f.message_id=m.id)
              FROM context_ids c JOIN messages m ON m.id=c.id
              LEFT JOIN outbox o ON m.id=o.message_id
              LEFT JOIN inbound_events i ON m.id=i.message_id
