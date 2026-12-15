@@ -96,11 +96,12 @@ fn genuine_v21_backfills_only_groups_and_keeps_prior_local_state() {
         .unwrap();
     let saved_ballot = old.fixture_poll(scope, member, 14).unwrap();
 
-    let original = CreateLocalChat {
-        request_key: [72; 16],
+    const ORIGINAL_KEY: [u8; 16] = [72; 16];
+    let original = || CreateLocalChat {
+        request_key: ORIGINAL_KEY,
         label: "Explicit original",
     };
-    let direct = old.create_local_chat(original).unwrap().id;
+    let direct = old.create_local_chat(original()).unwrap().id;
     let direct_name = old.local_chat_name(direct).unwrap().unwrap();
     let LocalChatRenameOutcome::Renamed(name) = old
         .rename_local_chat(RenameLocalChat {
@@ -252,11 +253,11 @@ fn genuine_v21_backfills_only_groups_and_keeps_prior_local_state() {
         saved_ballot
     );
     assert_eq!(reopened.local_chat_name(direct).unwrap().unwrap(), name);
-    assert_eq!(reopened.create_local_chat(original).unwrap(), name.chat);
+    assert_eq!(reopened.create_local_chat(original()).unwrap(), name.chat);
     assert!(matches!(
         reopened.create_local_chat(CreateLocalChat {
+            request_key: ORIGINAL_KEY,
             label: "Explicit renamed",
-            ..original
         }),
         Err(Error::Conflict)
     ));
