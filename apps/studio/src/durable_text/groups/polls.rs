@@ -665,7 +665,7 @@ impl Polls {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(&row.label);
                     ui.label(
-                        RichText::new(format!("{} votes", row.votes))
+                        RichText::new(vote_label(row.votes))
                             .size(12.5)
                             .color(p.muted),
                     );
@@ -683,7 +683,7 @@ impl Polls {
             });
             for row in &detail.options {
                 ui.horizontal_wrapped(|ui| {
-                    let count = RichText::new(format!("{} votes", row.votes))
+                    let count = RichText::new(vote_label(row.votes))
                         .size(12.5)
                         .color(p.muted);
                     let mut selected = self.selection.contains(&row.id);
@@ -791,6 +791,13 @@ impl Polls {
 
 fn valid(text: &str, max_bytes: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max_bytes
+}
+
+fn vote_label(votes: usize) -> String {
+    match votes {
+        1 => "1 vote".into(),
+        _ => format!("{votes} votes"),
+    }
 }
 
 fn state_label(state: FixturePollState) -> &'static str {
