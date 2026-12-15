@@ -333,7 +333,7 @@ impl Studio {
                     timeline::header(
                         &mut child(ui, "identity", top),
                         &mut self.model,
-                        self.durable.is_some(),
+                        self.durable.as_mut(),
                     );
                     let height = composer::height(&self.model).clamp(0.0, body.height());
                     let (messages, input) = body.split_top_bottom_at_y(body.bottom() - height);

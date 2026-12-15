@@ -1,6 +1,8 @@
 //! SQLite text preview. The worker owns disk I/O; the shell only projects
 //! typed database pages, never inserts a second, optimistic copy of a row.
 
+mod chat_controls;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -151,6 +153,7 @@ struct ChatSync {
 pub(crate) struct DurableText {
     app: LocalApplication,
     _profile_lock: File,
+    controls: chat_controls::ChatControls,
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
     request_scope: u128,
@@ -181,6 +184,7 @@ impl DurableText {
         let mut session = Self {
             app,
             _profile_lock: profile_lock,
+            controls: chat_controls::ChatControls::default(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
             request_scope: u128::from_be_bytes(random),
@@ -207,6 +211,10 @@ impl DurableText {
             session.replace_rows(chat, rows);
             session.chats.insert(chat.id, ChatSync::default());
         }
+        session
+            .controls
+            .initialize(&session.app, &mut model)
+            .map_err(|_| OpenError("Could not load the preview's saved chat preferences."))?;
         Ok((session, model))
     }
 
@@ -258,7 +266,7 @@ impl DurableText {
             .is_some_and(|state| state.sending.is_some())
     }
     pub(crate) fn submitting(&self) -> bool {
-        self.chats.values().any(|state| state.sending.is_some())
+        self.controls.applying() || self.chats.values().any(|state| state.sending.is_some())
     }
     pub(crate) fn disabled(&self) -> bool {
         self.broken
@@ -269,7 +277,19 @@ impl DurableText {
                 "The database worker stopped. Reopen and verify what was saved before retrying.",
             );
         }
-        self.chats.get(&chat)?.notice
+        self.chats
+            .get(&chat)
+            .and_then(|state| state.notice)
+            .or_else(|| self.controls.notice(chat))
+    }
+
+    pub(crate) fn chat_preferences_menu(
+        &mut self,
+        ui: &mut eframe::egui::Ui,
+        chat: u64,
+        anchor: &eframe::egui::Response,
+    ) {
+        self.controls.menu(&self.app, ui, chat, anchor, self.broken);
     }
     pub(crate) fn uncertain_key(&self, chat: u64) -> Option<&str> {
         self.uncertain.get(&chat).map(String::as_str)
@@ -359,6 +379,7 @@ impl DurableText {
                 let submission = state.sending.take().expect("polled submission");
                 match result {
                     Ok(row_id) => {
+                        self.controls.mark_inbox_dirty();
                         if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
                             chat.draft.clear();
                         }
@@ -427,7 +448,7 @@ impl DurableText {
                 self.replace_rows(chat, rows);
             }
         }
-        (focus, repaint)
+        (focus, self.controls.poll(&self.app, model) || repaint)
     }
 
     pub(crate) fn close(self) -> Result<(), Error> {

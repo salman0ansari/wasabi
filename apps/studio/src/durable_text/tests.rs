@@ -199,10 +199,20 @@ fn studio_events_queue_only_after_ack_keep_chat_identity_and_reopen_the_database
     lock.execute_batch("ROLLBACK").unwrap();
     wait(|| {
         frame(&mut app, &ctx, vec![], false);
-        app.model.chats[0].messages.len() == 1
+        app.model
+            .chats
+            .iter()
+            .any(|chat| chat.id == one && chat.messages.len() == 1)
     });
-    assert_eq!(app.model.chats[0].id, one);
-    assert!(app.model.chats[0].draft.is_empty());
+    assert!(
+        app.model
+            .chats
+            .iter()
+            .find(|chat| chat.id == one)
+            .unwrap()
+            .draft
+            .is_empty()
+    );
     assert_eq!(app.model.selected().draft, draft);
     assert!(app.model.selected().messages.is_empty());
 
@@ -264,8 +274,15 @@ fn studio_events_queue_only_after_ack_keep_chat_identity_and_reopen_the_database
     }
     drop(inspector);
     let restored = Studio::open_durable(root.path()).unwrap();
-    assert_eq!(restored.model.chats[0].messages[0].text, "first queue");
-    assert_eq!(restored.model.chats[1].messages[0].text, draft);
+    for (id, body) in [(one, "first queue"), (two, draft)] {
+        let chat = restored
+            .model
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .unwrap();
+        assert_eq!(chat.messages[0].text, body);
+    }
 }
 
 #[test]

@@ -81,7 +81,11 @@ pub fn dialog_open(ctx: &egui::Context) -> bool {
     message_dialog::is_open(ctx)
 }
 
-pub fn header(ui: &mut Ui, model: &mut Model, durable: bool) {
+pub fn header(
+    ui: &mut Ui,
+    model: &mut Model,
+    durable: Option<&mut crate::durable_text::DurableText>,
+) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
     let Some(chat) = model.chats.iter().find(|c| c.id == model.active) else {
@@ -103,7 +107,7 @@ pub fn header(ui: &mut Ui, model: &mut Model, durable: bool) {
     let y = area.center().y;
     let face = pos2(area.left() + pad + 20., y);
     let more = pos2(area.right() - pad - 16., y);
-    let lens = if durable { more } else { more - vec2(38., 0.) };
+    let lens = more - vec2(38., 0.);
     avatar(ui.painter(), face, 20., chat, model.dark);
     let x = face.x + 32.;
     let max = lens.x - x - 20.;
@@ -119,12 +123,22 @@ pub fn header(ui: &mut Ui, model: &mut Model, durable: bool) {
         ui.memory_mut(|m| m.request_focus(id.with("query")));
         ui.ctx().request_repaint();
     }
-    if durable {
-        return;
-    }
-    let options = control(ui, more, "Chat options", &p);
+    let options = control(
+        ui,
+        more,
+        if durable.is_some() {
+            "Chat preferences"
+        } else {
+            "Chat options"
+        },
+        &p,
+    );
     for dx in [-6., 0., 6.] {
         ui.painter().circle_filled(more + vec2(dx, 0.), 1.8, p.ink);
+    }
+    if let Some(durable) = durable {
+        durable.chat_preferences_menu(ui, chat.id, &options);
+        return;
     }
     let popup = options.id.with(chat.id);
     if options.clicked() {
@@ -786,7 +800,7 @@ mod tests {
                 .show(ctx, |ui| {
                     let (top, body) = ui.max_rect().split_top_bottom_at_y(68.);
                     let mut bar = ui.new_child(UiBuilder::new().max_rect(top));
-                    header(&mut bar, model, false);
+                    header(&mut bar, model, None);
                     let mut pane = ui.new_child(UiBuilder::new().max_rect(body));
                     pane.set_clip_rect(body);
                     let id = pane.make_persistent_id(Id::new(("conversation", model.active)));
