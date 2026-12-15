@@ -94,6 +94,16 @@ impl<'a> Suite<'a> {
     }
 
     fn reply(&mut self, target: Row) -> Checked<()> {
+        // A queue acknowledgement clears the editor before its exact empty
+        // saved baseline has loaded. Do not act on a newly drawn row while
+        // that draft read can still replace the editor or its quote.
+        self.window.until(
+            "The composer did not reload after queueing, before Reply.",
+            |window| {
+                let active = window.studio.model.active_id()?;
+                (!window.durable().ok()?.locked(active)).then_some(())
+            },
+        )?;
         self.window
             .pointer(target.slot.text(), false, PointerButton::Secondary)?;
         self.window.click("Reply", false)?;
@@ -103,22 +113,64 @@ impl<'a> Suite<'a> {
         )
     }
 
-    fn draft(&mut self, text: &str, quote: Option<MessageId>) -> Checked<()> {
-        self.window.click("Write a message", false)?;
-        self.window.type_text(text);
-        self.window
-            .until("The outgoing diagnostic draft did not save.", |window| {
-                let model = &window.studio.model;
-                let id = model.active_id()?;
-                let selected = model.selected();
-                let durable = window.durable().ok()?;
-                (selected.draft == text
-                    && selected.reply_to.and_then(to_id) == quote
-                    && durable.unsaved_chat(model).is_none()
-                    && !durable.submitting()
-                    && composer::owns_keyboard(&window.context, id))
+    fn editor_has_focus(window: &Window) -> bool {
+        window.studio.model.active_id().is_some_and(|chat| {
+            // The shell helper also reports last-pass ownership when egui
+            // cleared focus. Here a real focused editor must receive input.
+            window.context.memory(|memory| memory.focused().is_some())
+                && composer::owns_keyboard(&window.context, chat)
+        })
+    }
+
+    fn focus_editor(&mut self, visible_text: &str) -> Checked<()> {
+        // Actual Reply already focuses the composer. Do not click its hint
+        // again just as the quoted composer is changing height.
+        self.window.frame(Vec::new());
+        if !Self::editor_has_focus(&self.window) {
+            self.window.click(visible_text, false)?;
+        }
+        self.window.until(
+            "The actual outgoing composer did not take keyboard focus.",
+            |window| Self::editor_has_focus(window).then_some(()),
+        )
+    }
+
+    fn draft(
+        &mut self,
+        text: &str,
+        quote: Option<MessageId>,
+        save_failure: &'static str,
+    ) -> Checked<()> {
+        self.window.until(
+            "The empty composer did not settle with the expected quote.",
+            |window| {
+                let chat = window.studio.model.active_chat()?;
+                (chat.draft.is_empty()
+                    && chat.reply_to.and_then(to_id) == quote
+                    && !window.durable().ok()?.locked(chat.id))
                 .then_some(())
-            })
+            },
+        )?;
+        self.focus_editor("Write a message")?;
+        self.window.type_text(text);
+        let selected = self.window.studio.model.selected();
+        require(
+            selected.draft == text && selected.reply_to.and_then(to_id) == quote,
+            "The focused composer did not keep the entered text and exact quote.",
+        )?;
+        self.window.until(save_failure, |window| {
+            let model = &window.studio.model;
+            let selected = model.active_chat()?;
+            let durable = window.durable().ok()?;
+            (selected.draft == text
+                && selected.reply_to.and_then(to_id) == quote
+                && durable.unsaved_chat(model).is_none()
+                && !durable.submitting())
+            .then_some(())
+        })?;
+        // If a normal frame released focus, require a real click on the
+        // unique painted draft and fresh focus before any explicit Enter.
+        self.focus_editor(text)
     }
 
     fn queue(
@@ -127,7 +179,12 @@ impl<'a> Suite<'a> {
         slot: ClosedOutboundSlot,
         quote: Option<MessageId>,
     ) -> Checked<Row> {
-        self.draft(slot.text(), quote)?;
+        let save_failure = match slot {
+            ClosedOutboundSlot::Head => "The outgoing head draft did not save.",
+            ClosedOutboundSlot::Follower => "The outgoing quoted follower draft did not save.",
+            ClosedOutboundSlot::Independent => "The outgoing independent draft did not save.",
+        };
+        self.draft(slot.text(), quote, save_failure)?;
         // No override of the real draft receipt, request key, wall time or
         // draft-to-outbox operation: Enter is handled by the real composer.
         self.window.key(Key::Enter, Modifiers::NONE);
@@ -342,7 +399,11 @@ fn prove(fixture: &ClosedInboundFixture) -> Checked<()> {
     suite.reply(head)?;
     let follower = suite.queue(a, Follower, Some(head.id))?;
     suite.reply(follower)?;
-    suite.draft(UNSENT, Some(follower.id))?;
+    suite.draft(
+        UNSENT,
+        Some(follower.id),
+        "The retained unsent quoted draft did not save.",
+    )?;
 
     let b = suite.create(B)?;
     require(
