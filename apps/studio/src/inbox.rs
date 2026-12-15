@@ -213,13 +213,25 @@ pub(crate) fn show_durable(ui: &mut egui::Ui, model: &mut Model, durable: &mut D
     render(ui, model, Some(durable));
 }
 
+pub(crate) fn focus_search(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("focus-inbox-search"), true));
+    ctx.request_repaint();
+}
+
 fn render(ui: &mut egui::Ui, model: &mut Model, mut durable: Option<&mut DurableText>) {
     let state_id = ui.make_persistent_id("inbox");
     let mut state = ui
         .data_mut(|d| d.get_temp::<Inbox>(state_id))
         .unwrap_or_default();
     let search = state_id.with("query");
-    let focused_shortcut = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
+    let focus_requested = ui
+        .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("focus-inbox-search")))
+        .unwrap_or_default();
+    let focused_shortcut =
+        focus_requested || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
+    if focus_requested {
+        crate::command_palette::focus_after_layout(ui.ctx(), search);
+    }
     if focused_shortcut {
         ui.memory_mut(|m| m.request_focus(search));
     }

@@ -81,6 +81,17 @@ pub fn dialog_open(ctx: &egui::Context) -> bool {
     message_dialog::is_open(ctx)
 }
 
+pub(crate) fn focus_search(ctx: &egui::Context, chat: u64) {
+    let id = find_id(chat);
+    ctx.data_mut(|data| {
+        if data.get_temp::<Find>(id).is_none() {
+            data.insert_temp(id, Find::default());
+        }
+    });
+    crate::command_palette::focus_after_layout(ctx, id.with("query"));
+    ctx.request_repaint();
+}
+
 pub fn header(
     ui: &mut Ui,
     model: &mut Model,
