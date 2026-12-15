@@ -120,12 +120,21 @@ pub struct Studio {
     discard_on_close: bool,
 }
 
+pub(crate) fn selection_generation(ctx: &Context) -> u64 {
+    ctx.data(|data| data.get_temp(Id::new("explicit-chat-selection")))
+        .unwrap_or_default()
+}
+
 /// An explicit open is distinct from a selection change: in compact mode
 /// selecting the already active chat must still navigate to the conversation.
 pub fn open_chat(ui: &Ui, model: &mut Model, id: u64) {
     model.select(id);
     if model.active == id {
-        ui.data_mut(|data| data.insert_temp(Id::new("open-chat"), id));
+        let generation = selection_generation(ui.ctx()).wrapping_add(1);
+        ui.data_mut(|data| {
+            data.insert_temp(Id::new("explicit-chat-selection"), generation);
+            data.insert_temp(Id::new("open-chat"), id);
+        });
         ui.ctx().request_repaint();
     }
 }
@@ -245,6 +254,7 @@ impl Studio {
                     if ctx.screen_rect().width() < 900.0
                         && !durable.image_dialog_open()
                         && !durable.group_dialog_open()
+                        && !durable.new_chat_dialog_open()
                         && !timeline::dialog_open(ctx)
                         && ui.button("Local groups").clicked()
                     {
@@ -407,6 +417,13 @@ impl Studio {
                     return;
                 }
                 let split = screen.width() >= SPLIT_AT;
+                if let Some(durable) = &mut self.durable {
+                    durable.remember_new_chat_focus(ctx);
+                }
+                let new_dialog = self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|session| session.new_chat_dialog_open());
                 let group_dialog = self
                     .durable
                     .as_ref()
@@ -417,6 +434,7 @@ impl Studio {
                     && !palette_was_open
                     && !edit_dialog
                     && !group_dialog
+                    && !new_dialog
                     && let Some(durable) = &mut self.durable
                 {
                     durable.media_drop(ctx, self.model.active);
@@ -427,7 +445,12 @@ impl Studio {
                     .is_some_and(|session| session.image_dialog_open());
                 // Existing dialogs own keyboard and Escape when acquiring or
                 // maintaining a pending edit, PNG, or group interaction.
-                let foreign_dialog = edit_dialog || media_dialog || group_dialog;
+                let foreign_dialog = edit_dialog || media_dialog || group_dialog || new_dialog;
+                if new_dialog && let Some(durable) = &mut self.durable {
+                    let available =
+                        !(media_dialog || group_dialog || edit_dialog || palette_was_open);
+                    durable.new_chat_dialog(ui, &mut self.model, available);
+                }
                 let command = command_palette::show(
                     ctx,
                     &self.model,
@@ -461,7 +484,7 @@ impl Studio {
                     // chats out from under an uncommitted message edit.
                     ui.input_mut(|input| {
                         input.consume_key(Modifiers::COMMAND, Key::K);
-                        if media_dialog || group_dialog {
+                        if media_dialog || group_dialog || new_dialog {
                             input.consume_key(Modifiers::COMMAND, Key::F);
                             input.consume_key(Modifiers::CTRL, Key::Period);
                         }
@@ -511,6 +534,19 @@ impl Studio {
                         if let Some(durable) = &mut self.durable {
                             let center = top.right_center() - vec2(61.0, 0.0);
                             let target = Rect::from_center_size(center, vec2(96.0, 28.0));
+                            let new_chat = Rect::from_center_size(
+                                top.right_center() - vec2(153.0, 0.0),
+                                vec2(72.0, 28.0),
+                            );
+                            if header
+                                .add_enabled_ui(!dialog_open, |ui| {
+                                    ui.put(new_chat, desktop::history_button("New chat", p))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                durable.open_new_chat_dialog(ctx);
+                            }
                             if header
                                 .add_enabled_ui(!dialog_open, |ui| {
                                     ui.put(target, desktop::history_button("Local groups", p))
@@ -635,6 +671,7 @@ impl Studio {
                     if let Some(durable) = &mut self.durable {
                         let locked = media_dialog
                             || group_dialog
+                            || new_dialog
                             || palette_owns_input
                             || durable.locked(self.model.active);
                         let offline = !durable.can_queue(self.model.active);
@@ -676,6 +713,12 @@ impl Studio {
             });
         if let Some(durable) = &mut self.durable {
             durable.media_dialog(ctx, p);
+            if !(durable.image_dialog_open()
+                || durable.group_dialog_open()
+                || timeline::dialog_open(ctx))
+            {
+                durable.finish_new_chat_focus(ctx);
+            }
             if ctx.input(|input| !input.events.is_empty()) {
                 ctx.request_repaint();
             }

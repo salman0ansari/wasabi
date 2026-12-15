@@ -5,6 +5,7 @@ mod chat_controls;
 mod draft_editor;
 mod groups;
 pub(crate) mod media;
+mod new_chat;
 mod search;
 pub(crate) use search::Hit;
 
@@ -160,6 +161,7 @@ pub(crate) struct DurableText {
     _profile_lock: File,
     controls: chat_controls::ChatControls,
     groups: groups::Groups,
+    new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
@@ -198,6 +200,7 @@ impl DurableText {
             _profile_lock: profile_lock,
             controls: chat_controls::ChatControls::default(),
             groups: groups::Groups::default(),
+            new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
             chats: BTreeMap::new(),
             phases: HashMap::new(),
@@ -243,6 +246,7 @@ impl DurableText {
         session
             .initialize_groups(&mut model)
             .map_err(|_| OpenError("Could not load saved local groups."))?;
+        session.initialize_local_chats(&mut model);
         session
             .controls
             .initialize(&session.app, &mut model)
@@ -294,7 +298,10 @@ impl DurableText {
         self.drafts.locked(chat)
     }
     pub(crate) fn submitting(&self) -> bool {
-        self.groups.writing() || self.controls.applying() || self.drafts.pending()
+        self.groups.writing()
+            || self.controls.applying()
+            || self.drafts.pending()
+            || self.local_chat_create_pending()
     }
     pub(crate) fn can_queue(&self, chat: u64) -> bool {
         !self.broken && self.drafts.can_queue(chat)
@@ -410,7 +417,7 @@ impl DurableText {
             state.notice = Some("Saved locally. Refreshing history…");
         }
         let mut pages = Vec::new();
-        let mut repaint = self.poll_groups(model) | progress.again;
+        let mut repaint = self.poll_groups(model) | self.poll_local_chats(model) | progress.again;
         let hide_latest_reveal =
             self.context_chat(model.active).is_some() || self.history_pending(model.active);
         for (&id, state) in &mut self.chats {
