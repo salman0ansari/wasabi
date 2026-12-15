@@ -237,3 +237,251 @@ fn dark_roster_conflict_refreshes_and_another_profile_does_not_see_the_group() {
     empty.wait_for("No saved fixture groups yet.");
     assert!(empty.app.model.chats.iter().all(|chat| !chat.group));
 }
+
+const POLL_CLOCK: i64 = 100_000;
+
+fn poll_clock(window: &mut Window, now: i64) {
+    window.ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new((MODAL, "poll-test-clock")), now);
+    });
+    window.frame(Vec::new());
+}
+
+fn create_poll(window: &mut Window, question: &str, multi: bool) {
+    window.click("New poll");
+    for (hint, text) in [
+        ("Ask the group", question),
+        ("Option 1", "Photo walk"),
+        ("Option 2", "Sketch meetup"),
+    ] {
+        window.click(hint);
+        window.text(text);
+    }
+    if multi {
+        window.click("Choose several");
+    }
+    window.click("Create poll");
+    window.wait_for("Poll saved locally.");
+    window.wait_for(question);
+    window.wait_for("Voting open · 0 of 2 current slots voted");
+}
+
+#[test]
+fn studio_light_local_poll_lists_creates_votes_closes_and_reopens_without_message_rows() {
+    use wasabi_backend::group_polls::{FixtureOptionId, FixturePollState};
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("light-poll");
+    let mut window = Window::open(&profile, false, 1280.0);
+    poll_clock(&mut window, POLL_CLOCK);
+    let group = window.begin("Saturday crew");
+    window.add_slot("2");
+    window.wait_for("Slot 2");
+    let mut check = Store::open(&profile).unwrap();
+    let draft = check.draft(group as i64).unwrap();
+    let saved_draft = check
+        .save_draft(draft.version, "unsent fixture note", None)
+        .unwrap();
+    window.click("Local polls");
+    window.wait_for("No polls have been saved for this group.");
+    create_poll(&mut window, "What should we do?", false);
+    let poll = check
+        .fixture_poll_page(group as i64, viewer(), POLL_CLOCK, None, 4)
+        .unwrap()
+        .rows[0]
+        .scope;
+
+    window.click("Photo walk");
+    window.click("Save vote");
+    window.wait_for("Vote saved locally.");
+    window.wait_for("Voting open · 1 of 2 current slots voted");
+    window.click("Sketch meetup");
+    window.click("Save vote");
+    let until = Instant::now() + Duration::from_secs(5);
+    let updated = loop {
+        let saved = check.fixture_poll(poll, viewer(), POLL_CLOCK).unwrap();
+        if saved.revision.number() == 2 {
+            break saved;
+        }
+        assert!(
+            Instant::now() < until,
+            "replacement did not reach the local ledger"
+        );
+        window.frame(Vec::new());
+        thread::sleep(Duration::from_millis(2));
+    };
+    window.wait_for("Voting open · 1 of 2 current slots voted");
+    assert_eq!(updated.own_selection, [FixtureOptionId::new(2).unwrap()]);
+    assert_eq!(
+        updated.options.iter().map(|o| o.votes).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(updated.revision.number(), 2);
+
+    window.click("Close poll");
+    window.wait_for("Close voting for every local slot?");
+    window.click("Keep voting open");
+    assert_eq!(
+        check
+            .fixture_poll(poll, viewer(), POLL_CLOCK)
+            .unwrap()
+            .state,
+        FixturePollState::Open
+    );
+    window.click("Close poll");
+    window.click("Confirm close poll");
+    window.wait_for("Poll closed locally.");
+    window.wait_for("Closed · 1 of 2 current slots voted");
+    window.wait_for("Your choice");
+    assert!(window.position("Save vote").is_none());
+    window.click("Back to polls");
+    window.click("What should we do?");
+    window.wait_for("Closed · 1 of 2 current slots voted");
+    assert_eq!(check.draft(group as i64).unwrap(), saved_draft);
+    assert!(check.page(group as i64, None, 10).unwrap().is_empty());
+    drop(check);
+    drop(window);
+
+    let mut reopened = Window::open(&profile, false, 1280.0);
+    poll_clock(&mut reopened, POLL_CLOCK);
+    reopened.click("Local groups");
+    reopened.click("Saturday crew");
+    reopened.wait_for("Slot 2");
+    reopened.click("Local polls");
+    reopened.click("What should we do?");
+    reopened.wait_for("Closed · 1 of 2 current slots voted");
+
+    let mut unrelated = Window::open(&root.path().join("empty-poll-profile"), false, 1280.0);
+    unrelated.click("Local groups");
+    unrelated.wait_for("No saved fixture groups yet.");
+    assert!(unrelated.position("What should we do?").is_none());
+}
+
+#[test]
+fn studio_dark_multi_vote_refreshes_stale_roster_and_updates_at_local_cutoff() {
+    use wasabi_backend::group_polls::{FixtureOptionId, FixturePollState};
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("dark-poll");
+    let mut window = Window::open(&profile, true, 1280.0);
+    poll_clock(&mut window, POLL_CLOCK);
+    let group = window.begin("Evening art friends");
+    window.add_slot("2");
+    window.wait_for("Slot 2");
+    window.click("Local polls");
+    window.wait_for("No polls have been saved for this group.");
+    create_poll(&mut window, "Pick an evening activity", true);
+
+    let mut check = Store::open(&profile).unwrap();
+    let scope = check
+        .fixture_poll_page(group as i64, viewer(), POLL_CLOCK, None, 4)
+        .unwrap()
+        .rows[0]
+        .scope;
+    let revision = check
+        .fixture_group(group as i64, viewer())
+        .unwrap()
+        .revision;
+    check
+        .change_fixture_group(
+            viewer(),
+            revision,
+            Change::Add(FixtureActorId::new(3).unwrap()),
+        )
+        .unwrap();
+    window.click("Photo walk");
+    window.click("Sketch meetup");
+    window.click("Save vote");
+    window.wait_for("The roster or vote changed. Review the saved choices before voting again.");
+    window.wait_for("Voting open · 0 of 3 current slots voted");
+    assert_eq!(
+        check
+            .fixture_poll(scope, viewer(), POLL_CLOCK)
+            .unwrap()
+            .voters,
+        0
+    );
+    window.click("Photo walk");
+    window.click("Sketch meetup");
+    window.click("Save vote");
+    window.wait_for("Voting open · 1 of 3 current slots voted");
+
+    let detail = check.fixture_poll(scope, viewer(), POLL_CLOCK).unwrap();
+    assert_eq!(
+        detail.own_selection,
+        [
+            FixtureOptionId::new(1).unwrap(),
+            FixtureOptionId::new(2).unwrap()
+        ]
+    );
+    let cutoff = detail.cutoff_ms;
+    poll_clock(&mut window, cutoff);
+    window.wait_for("Voting ended · 1 of 3 current slots voted");
+    assert!(window.position("Save vote").is_none());
+    // Displaying the deadline state is a read, not a seal or a silent close.
+    assert_eq!(
+        check
+            .fixture_poll(scope, viewer(), cutoff - 1)
+            .unwrap()
+            .state,
+        FixturePollState::Open
+    );
+}
+
+#[test]
+fn studio_poll_refresh_clears_results_after_roster_access_is_removed() {
+    use wasabi_backend::group_polls::{FixturePollMode, NewFixturePoll};
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("revoked-poll");
+    let mut window = Window::open(&profile, true, 1280.0);
+    poll_clock(&mut window, POLL_CLOCK);
+    let group = window.begin("Access test group") as i64;
+    window.add_slot("2");
+    window.wait_for("Slot 2");
+    let mut other = Store::open(&profile).unwrap();
+    let other_owner = FixtureActorId::new(2).unwrap();
+    let revision = other.fixture_group(group, viewer()).unwrap().revision;
+    other
+        .change_fixture_group(
+            viewer(),
+            revision,
+            Change::SetRole {
+                member: other_owner,
+                role: FixtureRole::Owner,
+            },
+        )
+        .unwrap();
+    let poll = other
+        .create_fixture_poll(
+            viewer(),
+            NewFixturePoll {
+                conversation: group,
+                question: "Scope demonstration",
+                options: &["First", "Second"],
+                mode: FixturePollMode::Single,
+                now_ms: POLL_CLOCK,
+                cutoff_ms: POLL_CLOCK + 100,
+            },
+        )
+        .unwrap();
+    window.click("Local polls");
+    window.click("Scope demonstration");
+    window.wait_for("First");
+    let revision = other.fixture_group(group, other_owner).unwrap().revision;
+    other
+        .change_fixture_group(other_owner, revision, Change::Remove(viewer()))
+        .unwrap();
+    window.click("Refresh results");
+    window.wait_for("This fixture slot no longer has access to these polls.");
+    assert!(window.position("Scope demonstration").is_none());
+    assert!(window.position("First").is_none());
+    assert!(window.position("Save vote").is_none());
+    assert_eq!(
+        other
+            .fixture_poll(poll, other_owner, POLL_CLOCK)
+            .unwrap()
+            .voters,
+        0
+    );
+}
