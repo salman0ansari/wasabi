@@ -15,10 +15,14 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
+mod inbound;
+pub use inbound::{InboundReceipt, InboundText};
+
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
+const INBOUND: &str = include_str!("../migrations/0002-inbound.sql");
 
 #[derive(Debug)]
 pub enum Error {
@@ -31,6 +35,8 @@ pub enum Error {
     MissingReference,
     StaleLease,
     NotUncertain,
+    InboundGap { expected: i64, found: i64 },
+    InboundLedger,
 }
 
 impl fmt::Display for Error {
@@ -49,6 +55,15 @@ impl fmt::Display for Error {
             Self::MissingReference => f.write_str("Conversation or quoted message not found"),
             Self::StaleLease => f.write_str("The delivery attempt no longer owns this message"),
             Self::NotUncertain => f.write_str("Message is not eligible for reconciliation"),
+            Self::InboundGap { expected, found } => {
+                write!(
+                    f,
+                    "Inbound sequence gap: expected {expected}, found {found}"
+                )
+            }
+            Self::InboundLedger => {
+                f.write_str("Inbound sequence does not match its durable ledger")
+            }
         }
     }
 }
@@ -88,6 +103,7 @@ pub enum Delivery {
     Uncertain = 3,
     Confirmed = 4,
     Rejected = 5,
+    Received = 6,
 }
 
 impl Delivery {
@@ -99,6 +115,7 @@ impl Delivery {
             3 => Ok(Self::Uncertain),
             4 => Ok(Self::Confirmed),
             5 => Ok(Self::Rejected),
+            6 => Ok(Self::Received),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
         }
     }
@@ -322,6 +339,9 @@ impl Store {
         Ok(id)
     }
 
+    /// Latest committed rows first, independent of clocks. `before` is an
+    /// exclusive local message ID, so newly inserted rows cannot shift an
+    /// older page already anchored by the caller.
     pub fn page(
         &self,
         conversation: ConversationId,
@@ -331,13 +351,19 @@ impl Store {
         if conversation <= 0 || before.is_some_and(|id| id <= 0) || !(1..=200).contains(&limit) {
             return Err(Error::Invalid("timeline cursor or limit"));
         }
+        // The inclusive bound keeps every query indexable, including the
+        // newest page. Input validation guarantees no underflow.
+        let through = before.map_or(i64::MAX, |id| id - 1);
         let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms, o.phase
-             FROM messages m JOIN outbox o ON m.id=o.message_id
-             WHERE m.conversation_id=?1 AND (?2 IS NULL OR m.id<?2)
+            "SELECT m.id, m.conversation_id, m.body, m.reply_message_id, m.created_ms,
+                    CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+                         WHEN i.message_id IS NULL THEN o.phase ELSE NULL END
+             FROM messages m LEFT JOIN outbox o ON m.id=o.message_id
+             LEFT JOIN inbound_events i ON m.id=i.message_id
+             WHERE m.conversation_id=?1 AND m.id<=?2
              ORDER BY m.id DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![conversation, before, limit as i64], decode_message)?;
+        let rows = stmt.query_map(params![conversation, through, limit as i64], decode_message)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -470,7 +496,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app_id: i64 = tx.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if app_id == 0 && version == 0 {
+    let current = if app_id == 0 && version == 0 {
         let has_user_schema: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
             [],
@@ -481,11 +507,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         }
         tx.execute_batch(INITIAL)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", SCHEMA)?;
+        1
     } else if app_id != APPLICATION_ID {
         return Err(Error::ForeignDatabase);
-    } else if version != SCHEMA {
+    } else if !(1..=SCHEMA).contains(&version) {
         return Err(Error::UnsupportedVersion(version));
+    } else {
+        version
+    };
+    if current == 1 {
+        tx.execute_batch(INBOUND)?;
+        tx.pragma_update(None, "user_version", SCHEMA)?;
     }
     tx.commit()?;
     Ok(())
