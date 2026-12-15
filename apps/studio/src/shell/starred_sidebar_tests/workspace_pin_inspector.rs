@@ -81,7 +81,7 @@ fn open_test_profile(path: &std::path::Path, many: bool) -> (Window, Store, i64,
 fn real_workspace_inspector_returns_to_unchanged_older_reading_position() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pin-reading");
-    let (window, db, chat, old, quote) = open_test_profile(&path, true);
+    let (window, mut db, chat, old, quote) = open_test_profile(&path, true);
     drop(window);
     let draft = db
         .save_draft(db.draft(chat).unwrap().version, DRAFT, Some(quote))
