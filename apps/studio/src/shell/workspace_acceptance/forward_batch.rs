@@ -5,13 +5,12 @@ use eframe::egui::{PointerButton, Pos2, Rect, Shape};
 use rusqlite::Connection;
 use std::path::Path;
 use wasabi_backend::{
-    Delivery, Message, SendText,
+    Delivery, Message, SearchText, SendText,
     drafts::Draft,
     inbox_state::Preferences,
     local_chat_names::{LocalChatRenameOutcome, RenameLocalChat},
     local_chats::CreateLocalChat,
     reading_positions::{ReadingOffset, ReadingPosition, SavedReadingPosition},
-    search::SearchText,
 };
 
 const SOURCE: &str = "Local forwarding fixture";
@@ -136,9 +135,10 @@ impl Fixture {
                 chat.id == u64::try_from(self.source).unwrap()
                     && chat.draft == DRAFT
                     && chat.reply_to == Some(u64::try_from(self.quote).unwrap())
-                    && chat.messages.iter().any(|row| {
-                        row.id == u64::try_from(self.row).unwrap() && row.text == BODY
-                    })
+                    && chat
+                        .messages
+                        .iter()
+                        .any(|row| row.id == u64::try_from(self.row).unwrap() && row.text == BODY)
             }) && frame.text(BODY, Area::MessageBody).is_some()
         });
     }
@@ -246,11 +246,7 @@ fn start(window: &mut Window, profile: &Fixture) {
     window.wait_label(HEADING, MODAL);
     window.wait_label("Choose 2–5 other Inbox chats", MODAL);
     window.wait_label("Selected 0 of 5", MODAL);
-    assert!(
-        window
-            .text(&row_id(profile.source), MODAL)
-            .is_none()
-    );
+    assert!(window.text(&row_id(profile.source), MODAL).is_none());
 }
 
 fn pick_two(window: &mut Window, profile: &Fixture) {
@@ -275,16 +271,19 @@ fn verify_review(window: &mut Window, profile: &Fixture) {
     window.wait_label("To", MODAL);
     let first = window.wait_label(&profile.row_id(0), MODAL);
     let second = window.wait_label(&profile.row_id(2), MODAL);
-    assert!((first.y - second.y).abs() > 8.0, "IDs belong to distinct rows");
+    assert!(
+        (first.y - second.y).abs() > 8.0,
+        "IDs belong to distinct rows"
+    );
     for id_at in [first, second] {
-        assert!(title_in_same_review_row(window, id_at, profile.title_prefix()));
+        assert!(title_in_same_review_row(
+            window,
+            id_at,
+            profile.title_prefix()
+        ));
     }
     assert!(window.text(&profile.row_id(1), MODAL).is_none());
-    assert!(
-        window
-            .text(&row_id(profile.source), MODAL)
-            .is_none()
-    );
+    assert!(window.text(&row_id(profile.source), MODAL).is_none());
     window.wait_label(CONFIRM, MODAL);
 }
 
