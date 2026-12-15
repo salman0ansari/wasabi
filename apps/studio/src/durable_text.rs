@@ -7,6 +7,7 @@ mod draft_editor;
 mod groups;
 pub(crate) mod media;
 mod new_chat;
+pub(crate) mod reading_position;
 mod search;
 pub(crate) use search::Hit;
 
@@ -173,6 +174,7 @@ pub(crate) struct DurableText {
     media_request_scope: u128,
     media_uncertain: BTreeMap<u64, String>,
     drafts: draft_editor::DraftEditor,
+    reading: reading_position::ReadingPositions,
     broken: bool,
     search: search::Search,
     navigation: search::Navigation,
@@ -213,6 +215,7 @@ impl DurableText {
             media_request_scope: u128::from_be_bytes(random),
             media_uncertain: BTreeMap::new(),
             drafts: draft_editor::DraftEditor::new(u128::from_be_bytes(random)),
+            reading: reading_position::ReadingPositions::default(),
             broken: false,
             search: search::Search::default(),
             navigation: search::Navigation::default(),

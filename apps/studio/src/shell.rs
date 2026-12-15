@@ -190,7 +190,8 @@ impl Studio {
             return;
         };
         let closing = ctx.input(|i| i.viewport().close_requested());
-        let pending_before = durable.submitting() || durable.image_queue_pending();
+        let pending_before =
+            durable.submitting() || durable.image_queue_pending() || durable.reading_waiting();
         durable.update_media(ctx);
         let (reset, poll_again) = durable.poll(&mut self.model, closing && !self.discard_on_close);
         for chat in reset {
@@ -216,7 +217,11 @@ impl Studio {
             .desktop_preferences
             .as_ref()
             .is_some_and(desktop::preferences::Sync::unsaved);
-        let pending = durable.submitting() || durable.image_queue_pending() || desktop_pending;
+        let reading_pending = durable.tick_reading_writes(ctx, closing && !self.discard_on_close);
+        let pending = durable.submitting()
+            || durable.image_queue_pending()
+            || desktop_pending
+            || reading_pending;
         let unsaved_chat = durable.unsaved_chat(&self.model);
         let has_media_draft = durable.has_media_draft();
         let waiting_to_close = closing && (pending_before || pending);
@@ -262,6 +267,11 @@ impl Studio {
                     }
                 });
                 durable.draft_controls(ui, &mut self.model);
+                let reading_notice = durable.reading_notice(chat);
+                if let Some(notice) = reading_notice {
+                    ui.label(egui::RichText::new(notice).size(12.5).color(p.muted));
+                }
+
                 if let Some(options) = &mut self.desktop_preferences {
                     options.notice(ui, &mut self.desktop);
                 }
@@ -308,7 +318,11 @@ impl Studio {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     } else {
-                        ui.label("Local changes are saved. You can close now.");
+                        ui.label(if reading_notice.is_some() {
+                            "You can close now."
+                        } else {
+                            "Local changes are saved. You can close now."
+                        });
                         self.close_blocked = false;
                     }
                 }
@@ -667,11 +681,32 @@ impl Studio {
                     }
                     let height = composer::height(&self.model).clamp(0.0, body.height());
                     let (messages, input) = body.split_top_bottom_at_y(body.bottom() - height);
-                    timeline::show(
-                        &mut child(ui, "messages", messages),
-                        &mut self.model,
-                        self.durable.as_ref(),
-                    );
+                    let mut viewport = child(ui, "messages", messages);
+                    if let Some(durable) = &mut self.durable {
+                        let chat = self.model.active;
+                        let eligible = !dialog_open
+                            && self.model.query.trim().is_empty()
+                            && !timeline::find_open(ctx, chat)
+                            && !ctx.input(|input| input.viewport().close_requested());
+                        let plan = durable.prepare_reading_view(
+                            ctx,
+                            &self.model,
+                            eligible,
+                            timeline::reading_interaction(ctx, messages)
+                                || self.model.jump_to.is_some(),
+                        );
+                        let capture = eligible && !durable.history_pending(chat);
+                        let sample = timeline::show_reading(
+                            &mut viewport,
+                            &mut self.model,
+                            durable,
+                            plan,
+                            capture,
+                        );
+                        durable.record_reading(chat, sample);
+                    } else {
+                        timeline::show(&mut viewport, &mut self.model, None);
+                    }
                     let mut composer = child(ui, "composer", input);
                     if let Some(durable) = &mut self.durable {
                         let locked = media_dialog
@@ -687,6 +722,8 @@ impl Studio {
                     } else {
                         composer::show(&mut composer, &mut self.model);
                     }
+                } else if let Some(durable) = &mut self.durable {
+                    durable.pause_reading_visit();
                 }
                 if toggle_theme {
                     self.model.dark = !self.model.dark;

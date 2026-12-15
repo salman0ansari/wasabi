@@ -427,6 +427,65 @@ impl DurableText {
             }
         };
     }
+    /// Same app-owned latest cache, a separate neutral earlier window.
+    /// Never turn a resumed anchor into an exact search hit or its highlight.
+    pub(super) fn install_saved_reading_window(
+        &mut self,
+        current: &Chat,
+        anchor: u64,
+        context: MessageContext,
+    ) -> bool {
+        if context.anchor as u64 != anchor
+            || context.rows.len() > 201
+            || !context.rows.iter().any(|row| row.id as u64 == anchor)
+            || context
+                .rows
+                .iter()
+                .any(|row| row.id <= 0 || row.conversation as u64 != current.id)
+            || !context.rows.windows(2).all(|pair| pair[0].id < pair[1].id)
+        {
+            return false;
+        }
+        let mut phases = HashMap::new();
+        let mut images = std::collections::HashSet::new();
+        let messages = context
+            .rows
+            .into_iter()
+            .map(|row| {
+                phases.insert(row.id as u64, row.delivery);
+                if row.image.is_some() {
+                    images.insert(row.id as u64);
+                }
+                super::project_row(row)
+            })
+            .collect();
+        let mut chat = current.clone();
+        chat.messages = messages;
+        chat.draft.clear();
+        chat.reply_to = None;
+        self.navigation.error = None;
+        self.navigation.earlier = earlier::EarlierState::default();
+        self.navigation.view = Some(ContextView {
+            chat,
+            anchor: None,
+            phases,
+            images,
+        });
+        true
+    }
+
+    pub(super) fn clear_saved_reading_window(&mut self, chat: u64) {
+        if self
+            .navigation
+            .view
+            .as_ref()
+            .is_some_and(|view| view.chat.id == chat && view.anchor.is_none())
+        {
+            self.navigation.view = None;
+            self.navigation.earlier = earlier::EarlierState::default();
+        }
+    }
+
     pub(crate) fn context_chat(&self, chat: u64) -> Option<(&Chat, Option<u64>)> {
         let view = self
             .navigation
@@ -546,6 +605,7 @@ impl DurableText {
                         self.navigation.view = None;
                         self.navigation.earlier = earlier::EarlierState::default();
                         model.jump_to = model.selected().messages.last().map(|row| row.id);
+                        self.returned_to_latest(chat);
                     }
                     Err(_) => {
                         self.navigation.error =
