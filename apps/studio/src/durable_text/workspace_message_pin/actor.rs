@@ -204,7 +204,8 @@ impl DurableText {
     }
 
     fn pin_competing_dialog(&self, ctx: &Context) -> bool {
-        self.message_info_open()
+        self.workspace_forward_batch_open()
+            || self.message_info_open()
             || self.image_dialog_open()
             || self.group_dialog_open()
             || self.new_chat_dialog_open()

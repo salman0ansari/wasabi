@@ -623,7 +623,8 @@ impl super::DurableText {
             Occlusion {
                 media: self.image_dialog_open(),
                 forward: self.forward_dialog_open(),
-                other: self.message_info_open()
+                other: self.workspace_forward_batch_open()
+                    || self.message_info_open()
                     || self.workspace_pin_set_open()
                     || self.local_reaction_open()
                     || self.rename_dialog_open()

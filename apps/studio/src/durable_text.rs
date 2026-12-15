@@ -5,6 +5,7 @@ mod archive;
 mod chat_controls;
 mod draft_editor;
 mod favourites;
+pub(crate) mod forward_batch;
 mod forward_text;
 mod gallery;
 mod groups;
@@ -215,6 +216,7 @@ pub(crate) struct DurableText {
     archive: archive::Archive,
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
+    forward_batch: forward_batch::BatchForward,
     queued_text_editor: queued_text_editor::QueuedTextEditor,
     queued_cancel: queued_cancel_panel::QueuedCancelPanel,
     local_chat_rename: local_chat_rename::RenamePanel,
@@ -307,6 +309,7 @@ impl DurableText {
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
+            forward_batch: forward_batch::BatchForward::default(),
             queued_text_editor: queued_text_editor::QueuedTextEditor::default(),
             queued_cancel: queued_cancel_panel::QueuedCancelPanel::default(),
             local_chat_rename: local_chat_rename::RenamePanel::default(),
@@ -446,7 +449,8 @@ impl DurableText {
     }
 
     pub(crate) fn scoped_editor_open(&self) -> bool {
-        self.message_info_open()
+        self.workspace_forward_batch_open()
+            || self.message_info_open()
             || self.queued_mutation_open()
             || self.rename_dialog_open()
             || self.local_reaction_open()
