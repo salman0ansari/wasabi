@@ -9,6 +9,8 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use crate::{ConversationId, Error, MessageId, Store};
 
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0005-inbox-state.sql");
+pub(crate) const FAVOURITES_MIGRATION: &str =
+    include_str!("../migrations/0015-conversation-favourites.sql");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
@@ -18,11 +20,14 @@ pub struct Preferences {
     pub muted: bool,
     pub marked_unread: bool,
     pub read_through: MessageId,
+    /// Local list membership, independent of pin, archive and message stars.
+    pub favourite: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Pin(bool),
+    Favourite(bool),
     Archive(bool),
     Mute(bool),
     MarkUnread(bool),
@@ -36,6 +41,7 @@ pub enum Filter {
     Unread,
     Groups,
     Archived,
+    Favourites,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,12 +72,25 @@ impl fmt::Debug for ChatSummary {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An opaque seek anchor for the same private profile and inbox filter.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
+    profile: [u8; 16],
     filter: Filter,
     pinned: bool,
     latest: MessageId,
     id: ConversationId,
+}
+
+impl fmt::Debug for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cursor")
+            .field("filter", &self.filter)
+            .field("pinned", &self.pinned)
+            .field("latest", &self.latest)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,7 +132,7 @@ fn read_prefs(conn: &rusqlite::Connection, chat: ConversationId) -> crate::Resul
     conn.query_row(
         "SELECT COALESCE(p.revision,0), COALESCE(p.pinned,0),
                 COALESCE(p.archived,0), COALESCE(p.muted,0),
-                COALESCE(p.mark_unread,0), COALESCE(p.read_through,0)
+                COALESCE(p.mark_unread,0), COALESCE(p.read_through,0), COALESCE(p.favourite,0)
          FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
          WHERE c.id=?1",
         [chat],
@@ -125,6 +144,7 @@ fn read_prefs(conn: &rusqlite::Connection, chat: ConversationId) -> crate::Resul
                 muted: r.get(3)?,
                 marked_unread: r.get(4)?,
                 read_through: r.get(5)?,
+                favourite: r.get(6)?,
             })
         },
     )
@@ -149,6 +169,7 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
             muted: row.get(5)?,
             marked_unread: row.get(6)?,
             read_through: row.get(7)?,
+            favourite: row.get(11)?,
         },
         latest: (latest > 0).then_some(latest),
         unread: row.get(9)?,
@@ -178,7 +199,8 @@ impl Store {
                                   ORDER BY m.id DESC LIMIT 1),0),
                         (SELECT COUNT(*) FROM messages m JOIN inbound_events i ON m.id=i.message_id
                          WHERE m.conversation_id=c.id AND m.id>COALESCE(p.read_through,0)),
-                        EXISTS(SELECT 1 FROM fixture_groups g WHERE g.conversation_id=c.id)
+                        EXISTS(SELECT 1 FROM fixture_groups g WHERE g.conversation_id=c.id),
+                        COALESCE(p.favourite,0)
                  FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
                  WHERE c.id=?1",
                 [chat],
@@ -207,6 +229,7 @@ impl Store {
         let mut new = old;
         match change {
             Change::Pin(pinned) => new.pinned = pinned,
+            Change::Favourite(favourite) => new.favourite = favourite,
             Change::Archive(archived) => new.archived = archived,
             Change::Mute(muted) => new.muted = muted,
             Change::MarkUnread(mark) => new.marked_unread = mark,
@@ -235,15 +258,16 @@ impl Store {
                 .ok_or(Error::Invalid("conversation revision"))?;
             tx.execute(
                 "INSERT INTO conversation_preferences(
-                   conversation_id,revision,pinned,archived,muted,mark_unread,read_through
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                   conversation_id,revision,pinned,archived,muted,mark_unread,read_through,favourite
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(conversation_id) DO UPDATE SET
                     revision=excluded.revision,
                     pinned=excluded.pinned,
                     archived=excluded.archived,
                     muted=excluded.muted,
                     mark_unread=excluded.mark_unread,
-                    read_through=excluded.read_through",
+                    read_through=excluded.read_through,
+                    favourite=excluded.favourite",
                 params![
                     chat,
                     new.revision,
@@ -251,7 +275,8 @@ impl Store {
                     new.archived,
                     new.muted,
                     new.marked_unread,
-                    new.read_through
+                    new.read_through,
+                    new.favourite
                 ],
             )?;
         }
@@ -260,7 +285,8 @@ impl Store {
     }
 
     /// Stable keyset within a stationary inbox, latest row first with pinned
-    /// first. A caller refreshes from the first page after a composition
+    /// first. Favourites exclude archived chats before pagination.
+    /// Refresh from the first page after a membership, composition
     /// or sort-key change. Never treat an unread badge as a read receipt.
     pub fn list_conversations(
         &self,
@@ -271,7 +297,9 @@ impl Store {
         if !(1..=200).contains(&limit) {
             return Err(Error::Invalid("inbox limit"));
         }
-        if after.is_some_and(|position| position.filter != filter) {
+        if after
+            .is_some_and(|position| position.filter != filter || position.profile != self.profile)
+        {
             return Err(Error::Invalid("inbox cursor scope"));
         }
         let category = match filter {
@@ -279,6 +307,7 @@ impl Store {
             Filter::Unread => 1,
             Filter::Archived => 2,
             Filter::Groups => 3,
+            Filter::Favourites => 4,
         };
         let mut stmt = self.conn.prepare(
             "WITH base AS (
@@ -286,11 +315,13 @@ impl Store {
                         COALESCE(p.pinned,0) AS pin, COALESCE(p.archived,0) AS archive,
                         COALESCE(p.muted,0) AS mute, COALESCE(p.mark_unread,0) AS mark,
                         COALESCE(p.read_through,0) AS read_through,
+                        COALESCE(p.favourite,0) AS favourite,
                         EXISTS(SELECT 1 FROM fixture_groups g WHERE g.conversation_id=c.id) AS in_group,
                         COALESCE((SELECT m.id FROM messages m WHERE m.conversation_id=c.id
                                   ORDER BY m.id DESC LIMIT 1),0) AS latest
                  FROM conversations c LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
                  WHERE COALESCE(p.archived,0)=(?1=2)
+                   AND (?1<>4 OR COALESCE(p.favourite,0)=1)
              ), inbox AS (
                  SELECT b.*, (SELECT COUNT(*) FROM messages m
                               JOIN inbound_events i ON m.id=i.message_id
@@ -299,7 +330,7 @@ impl Store {
                  WHERE ?2 IS NULL OR pin<?2 OR (pin=?2 AND
                        (latest<?3 OR (latest=?3 AND id>?4)))
              )
-             SELECT id,label,revision,pin,archive,mute,mark,read_through,latest,unread,in_group
+             SELECT id,label,revision,pin,archive,mute,mark,read_through,latest,unread,in_group,favourite
              FROM inbox WHERE (?1<>1 OR mark=1 OR unread>0) AND (?1<>3 OR in_group)
              ORDER BY pin DESC, latest DESC, id ASC LIMIT ?5",
         )?;
@@ -318,6 +349,7 @@ impl Store {
         let next = if rows.len() > limit {
             rows.truncate(limit);
             rows.last().map(|c| Cursor {
+                profile: self.profile,
                 filter,
                 pinned: c.preferences.pinned,
                 latest: c.latest.unwrap_or(0),

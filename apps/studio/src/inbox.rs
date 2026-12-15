@@ -31,6 +31,7 @@ struct Inbox {
     filter: Filter,
     cursor: Option<Target>,
     archived: bool,
+    favourites: bool,
     other_query: String,
 }
 
@@ -259,8 +260,15 @@ fn render(
         .unwrap_or_default();
     let search = state_id.with("query");
     let reveal = ui.data_mut(|data| data.remove_temp::<u64>(egui::Id::new("reveal-local-chat")));
+    let mut favourites_toggle = false;
     if reveal.is_some() {
         state.filter = Filter::All;
+        if state.favourites
+            && let Some(store) = &mut durable
+        {
+            state.favourites = false;
+            store.select_favourites_tray(false);
+        }
         if state.archived
             && let Some(store) = &mut durable
         {
@@ -273,8 +281,17 @@ fn render(
     let focus_requested = ui
         .data_mut(|data| data.remove_temp::<bool>(egui::Id::new("focus-inbox-search")))
         .unwrap_or_default();
-    let focused_shortcut =
-        focus_requested || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K));
+    let focused_shortcut = interactive
+        && (focus_requested || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)));
+    if focused_shortcut
+        && state.favourites
+        && let Some(store) = &mut durable
+    {
+        state.favourites = false;
+        favourites_toggle = true;
+        state.filter = Filter::All;
+        store.select_favourites_tray(false);
+    }
     if focus_requested {
         crate::command_palette::focus_after_layout(ui.ctx(), search);
     }
@@ -297,27 +314,45 @@ fn render(
     }
 
     ui.add_space(12.0);
-    let edited = search_bar(ui, search, model, durable.is_some());
+    let edited = !state.favourites && search_bar(ui, search, model, durable.is_some());
     ui.add_space(8.0);
     let mut archive_toggle = false;
     if let Some(store) = &mut durable {
-        if state.archived || store.may_discover_archive() {
-            ui.indent("archive-tray", |ui| {
-                let label = if state.archived {
-                    "Back to chats"
-                } else {
-                    "Archived"
-                };
-                archive_toggle = ui
-                    .add_enabled(interactive, egui::Button::new(label))
-                    .clicked();
-                if state.archived
+        let mut open_search = false;
+        let mut toggle_favourites = false;
+        ui.indent("inbox-trays", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let back = (state.archived || state.favourites)
                     && interactive
-                    && ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft))
-                {
-                    archive_toggle = true;
+                    && ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft));
+                let button = |ui: &mut egui::Ui, text| {
+                    ui.add_enabled(interactive, egui::Button::new(text))
+                        .clicked()
+                };
+                if state.favourites {
+                    toggle_favourites = button(ui, "Back to chats") || back;
+                    open_search = button(ui, "Search all chats");
+                } else if state.archived {
+                    archive_toggle = button(ui, "Back to chats") || back;
+                } else {
+                    toggle_favourites = !favourites_toggle && button(ui, "Favourites");
+                    if store.may_discover_archive() {
+                        archive_toggle = button(ui, "Archived");
+                    }
                 }
             });
+        });
+        if toggle_favourites || open_search {
+            state.favourites = !state.favourites;
+            store.select_favourites_tray(state.favourites);
+            favourites_toggle = true;
+            model.query.clear();
+            ui.memory_mut(|memory| memory.surrender_focus(search));
+            if open_search {
+                state.filter = Filter::All;
+                focus_search(ui.ctx());
+            }
+            ui.ctx().request_repaint();
         }
         if archive_toggle {
             state.archived = !state.archived;
@@ -327,7 +362,10 @@ fn render(
             ui.ctx().request_repaint();
         }
     }
-    let switched = if state.archived {
+    let switched = if state.favourites {
+        ui.indent("favourites-label", |ui| ui.label("Favourites"));
+        false
+    } else if state.archived {
         ui.indent("archive-scope-label", |ui| {
             ui.label("Archived locally");
         });
@@ -335,13 +373,14 @@ fn render(
     } else {
         filters(ui, &mut state.filter, model, durable.as_deref())
     };
-    let filter = if state.archived {
+    let filter = if state.archived || state.favourites {
         Filter::All
     } else {
         state.filter
     };
     ui.add_space(8.0);
-    let reset = edited || escape || switched || archive_toggle || reveal.is_some();
+    let reset =
+        edited || escape || switched || archive_toggle || favourites_toggle || reveal.is_some();
     if reset {
         state.cursor = None;
     }
@@ -350,7 +389,9 @@ fn render(
     let mut visible_ids = None;
     let mut unread_unknown = false;
     if let Some(store) = &mut durable {
-        if state.archived {
+        if state.favourites {
+            store.favourites_page_controls(ui, interactive);
+        } else if state.archived {
             store.archive_page_controls(ui);
         } else {
             store.local_chat_page_controls(ui);
@@ -374,17 +415,21 @@ fn render(
         if reset || focused_shortcut {
             store.cancel_pending_open();
         }
-        let scope: BTreeSet<_> = model
-            .chats
-            .iter()
-            .filter(|chat| {
-                store.archive_contains(chat.id, state.archived)
-                    && (filter != Filter::Groups || chat.group)
-                    && (filter != Filter::Unread
-                        || store.unread_badge(chat.id).is_some_and(Badge::visible))
-            })
-            .map(|chat| chat.id)
-            .collect();
+        let scope: BTreeSet<_> = if state.favourites {
+            store.favourites_order().iter().copied().collect()
+        } else {
+            model
+                .chats
+                .iter()
+                .filter(|chat| {
+                    store.archive_contains(chat.id, state.archived)
+                        && (filter != Filter::Groups || chat.group)
+                        && (filter != Filter::Unread
+                            || store.unread_badge(chat.id).is_some_and(Badge::visible))
+                })
+                .map(|chat| chat.id)
+                .collect()
+        };
         let search_ids = if needle.is_empty() {
             Vec::new()
         } else {
@@ -424,12 +469,16 @@ fn render(
     } else {
         visible(&model.chats, filter, &needle)
     };
-    if state.archived
+    if (state.archived || state.favourites)
         && needle.is_empty()
         && let Some(store) = durable.as_ref()
     {
-        let rank: BTreeMap<_, _> = store
-            .archive_order()
+        let order = if state.favourites {
+            store.favourites_order()
+        } else {
+            store.archive_order()
+        };
+        let rank: BTreeMap<_, _> = order
             .iter()
             .enumerate()
             .map(|(index, id)| (*id, index))
@@ -443,7 +492,7 @@ fn render(
     let mut open = None;
     // An event collected against the previous scope must not act on a
     // different row just because the scope changed this frame.
-    let navigate = interactive && !archive_toggle && reveal.is_none();
+    let navigate = interactive && !archive_toggle && !favourites_toggle && reveal.is_none();
     if navigate && (next || back) {
         let active = Target {
             chat: model.active,
@@ -475,7 +524,12 @@ fn render(
             && durable
                 .as_ref()
                 .is_some_and(|store| store.archive_unfinished());
+        let favourites_waiting = state.favourites
+            && durable
+                .as_ref()
+                .is_some_and(|store| store.favourites_unfinished());
         let label = match filter {
+            _ if state.favourites => "No Favourites yet",
             _ if state.archived && needle.is_empty() => "No archived chats",
             _ if state.archived
                 && durable
@@ -497,7 +551,7 @@ fn render(
             Filter::Unread => "No unread chats",
             Filter::Groups => "No group chats",
         };
-        if !has_search_status && !archive_waiting && !unread_unknown {
+        if !has_search_status && !archive_waiting && !favourites_waiting && !unread_unknown {
             ui.painter().text(
                 ui.available_rect_before_wrap().center(),
                 Align2::CENTER_CENTER,
@@ -508,7 +562,7 @@ fn render(
         }
     } else {
         let mut area = egui::ScrollArea::vertical()
-            .id_salt(("inbox-list", state.archived))
+            .id_salt(("inbox-list", state.archived, state.favourites))
             .auto_shrink([false, false]);
         if reset {
             area = area.vertical_scroll_offset(0.0);

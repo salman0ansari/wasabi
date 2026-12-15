@@ -618,8 +618,7 @@ impl Studio {
                     if let Some(durable) = &mut self.durable {
                         if !input_owned && std::mem::take(&mut self.focus_chat_search) {
                             durable.cancel_pending_open();
-                            let search = pane.make_persistent_id("inbox").with("query");
-                            pane.memory_mut(|m| m.request_focus(search));
+                            inbox::focus_search(ctx);
                         }
                         inbox::show_durable(&mut pane, &mut self.model, durable, !input_owned);
                     } else {

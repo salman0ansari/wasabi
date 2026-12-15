@@ -314,7 +314,7 @@ fn v11_upgrade_preserves_profile_desktop_options_and_existing_activity() {
         },
         group_polls::{FixturePollMode, NewFixturePoll},
         groups::FixtureActorId,
-        inbox_state::Change,
+        inbox_state::Preferences,
     };
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("profile");
@@ -330,7 +330,19 @@ fn v11_upgrade_preserves_profile_desktop_options_and_existing_activity() {
             Some(posted),
         )
         .unwrap();
-    let pinned = old.update_conversation(chat, 0, Change::Pin(true)).unwrap();
+    // This deliberately pre-v15 fixture does not have the favourite column.
+    old.conn
+        .execute(
+            "INSERT INTO conversation_preferences(conversation_id,revision,pinned)
+             VALUES(?1,1,1)",
+            [chat],
+        )
+        .unwrap();
+    let pinned = Preferences {
+        revision: 1,
+        pinned: true,
+        ..Preferences::default()
+    };
     let actor = FixtureActorId::new(1).unwrap();
     old.create_fixture_group(2, "Group fixture", actor).unwrap();
     old.create_fixture_poll(
