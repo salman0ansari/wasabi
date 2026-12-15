@@ -8,6 +8,7 @@ mod favourites;
 mod forward_text;
 mod gallery;
 mod groups;
+mod local_chat_rename;
 pub(crate) mod media;
 mod media_viewer;
 pub(crate) mod message_stars;
@@ -212,6 +213,7 @@ pub(crate) struct DurableText {
     forward_text: forward_text::ForwardDialog,
     queued_text_editor: queued_text_editor::QueuedTextEditor,
     queued_cancel: queued_cancel_panel::QueuedCancelPanel,
+    local_chat_rename: local_chat_rename::RenamePanel,
     groups: groups::Groups,
     new_chats: new_chat::NewChats,
     activity_zone: activity_time::SystemZone,
@@ -298,6 +300,7 @@ impl DurableText {
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
             queued_text_editor: queued_text_editor::QueuedTextEditor::default(),
             queued_cancel: queued_cancel_panel::QueuedCancelPanel::default(),
+            local_chat_rename: local_chat_rename::RenamePanel::default(),
             groups: groups::Groups::default(),
             new_chats: new_chat::NewChats::default(),
             activity_zone: activity_time::SystemZone::discover(),
@@ -428,6 +431,10 @@ impl DurableText {
         self.queued_edit_dialog_open() || self.queued_cancel_dialog_open()
     }
 
+    pub(crate) fn scoped_editor_open(&self) -> bool {
+        self.queued_mutation_open() || self.rename_dialog_open()
+    }
+
     fn mark_queued_text_cache_dirty(&mut self, chat: u64) {
         if let Some(state) = self.chats.get_mut(&chat) {
             state.queued_text_dirty = true;
@@ -531,15 +538,29 @@ impl DurableText {
     pub(crate) fn chat_preferences_menu(
         &mut self,
         ui: &mut eframe::egui::Ui,
-        chat: &Chat,
+        model: &Model,
         anchor: &eframe::egui::Response,
+        ordinary_visible: bool,
     ) {
-        let allow_gallery = self.can_open_media_dialog(ui.ctx());
-        if self
+        let Some(chat) = model.active_chat() else {
+            return;
+        };
+        let availability = chat_controls::MenuAvailability {
+            disabled: self.broken,
+            gallery: self.can_open_media_dialog(ui.ctx()),
+            rename: self.may_rename_chat(ui.ctx(), model, ordinary_visible),
+        };
+        match self
             .controls
-            .menu(&self.app, ui, chat.id, anchor, self.broken, allow_gallery)
+            .menu(&self.app, ui, chat.id, anchor, availability)
         {
-            self.open_gallery(ui.ctx(), chat.id, &chat.name);
+            Some(chat_controls::ChatMenu::Gallery) => {
+                self.open_gallery(ui.ctx(), chat.id, &chat.name)
+            }
+            Some(chat_controls::ChatMenu::Rename) => {
+                self.begin_local_chat_rename(ui.ctx(), model, ordinary_visible)
+            }
+            None => {}
         }
     }
     pub(crate) fn uncertain_key(&self, chat: u64) -> Option<&str> {

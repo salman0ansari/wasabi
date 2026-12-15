@@ -38,7 +38,18 @@ pub(super) struct ChatControls {
 
 enum MenuAction {
     Preference(Change),
+    Open(ChatMenu),
+}
+
+pub(super) enum ChatMenu {
     Gallery,
+    Rename,
+}
+
+pub(super) struct MenuAvailability {
+    pub(super) disabled: bool,
+    pub(super) gallery: bool,
+    pub(super) rename: bool,
 }
 
 impl ChatControls {
@@ -255,12 +266,9 @@ impl ChatControls {
         ui: &mut Ui,
         chat: u64,
         anchor: &Response,
-        disabled: bool,
-        allow_gallery: bool,
-    ) -> bool {
-        let Some(state) = self.states.get_mut(&chat) else {
-            return false;
-        };
+        availability: MenuAvailability,
+    ) -> Option<ChatMenu> {
+        let state = self.states.get_mut(&chat)?;
         let popup = anchor.id.with(chat);
         if !ui.is_enabled() {
             // A previously opened popup is not a second input surface
@@ -270,7 +278,7 @@ impl ChatControls {
                     memory.close_popup();
                 }
             });
-            return false;
+            return None;
         }
         if anchor.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
@@ -289,7 +297,7 @@ impl ChatControls {
             |ui| {
                 ui.set_min_width(186.0);
                 let prefs = state.observed;
-                let can_write = !disabled
+                let can_write = !availability.disabled
                     && state.verified
                     && state.write.is_none()
                     && state.read.is_none()
@@ -345,10 +353,17 @@ impl ChatControls {
                     });
                     None
                 };
+                let rename = availability.rename
+                    && ui
+                        .add_enabled(
+                            can_change,
+                            egui::Button::new(super::local_chat_rename::ACTION),
+                        )
+                        .clicked();
                 ui.separator();
                 let gallery = ui
                     .add_enabled(
-                        allow_gallery,
+                        availability.gallery,
                         egui::Button::new(super::gallery::ACTION).min_size(egui::vec2(112., 28.)),
                     )
                     .clicked();
@@ -364,7 +379,9 @@ impl ChatControls {
                 } else if favourite_clicked {
                     Some(MenuAction::Preference(Change::Favourite(!prefs.favourite)))
                 } else if gallery {
-                    Some(MenuAction::Gallery)
+                    Some(MenuAction::Open(ChatMenu::Gallery))
+                } else if rename {
+                    Some(MenuAction::Open(ChatMenu::Rename))
                 } else {
                     unread_change
                 }
@@ -375,13 +392,13 @@ impl ChatControls {
             Some(MenuAction::Preference(change)) => {
                 self.submit(app, chat, change);
                 ui.ctx().request_repaint();
-                false
+                None
             }
-            Some(MenuAction::Gallery) => {
+            Some(MenuAction::Open(menu)) => {
                 ui.memory_mut(|memory| memory.close_popup());
-                true
+                Some(menu)
             }
-            None => false,
+            None => None,
         }
     }
 

@@ -8,6 +8,7 @@ use eframe::egui::{
 use wasabi_backend::{
     Error as StoreError,
     application::{Error, LocalApplication, Ticket},
+    local_chat_names::LocalChatName,
     local_chats::{CreateLocalChat, LocalChat, LocalChatCursor, LocalChats},
 };
 
@@ -69,6 +70,7 @@ struct Form {
 pub(super) struct NewChats {
     form: Form,
     labels: BTreeMap<u64, String>,
+    name_versions: super::local_chat_rename::TitleVersions,
     history_started: BTreeSet<u64>,
     page: Option<Ticket<LocalChats>>,
     cursor: Option<LocalChatCursor>,
@@ -77,6 +79,15 @@ pub(super) struct NewChats {
     background_notice: Option<&'static str>,
     restore_focus: Option<Id>,
     previous_focus: Option<Id>,
+}
+
+fn initials(label: &str) -> String {
+    label
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 fn modal_id() -> Id {
@@ -386,13 +397,7 @@ impl DurableText {
         if self.new_chats.labels.contains_key(&id) {
             return;
         }
-        let initials: String = chat
-            .label
-            .split_whitespace()
-            .filter_map(|word| word.chars().next())
-            .take(2)
-            .flat_map(char::to_uppercase)
-            .collect();
+        let initials = initials(&chat.label);
         if model.chats.iter().any(|existing| existing.id == id) {
             self.new_chats.labels.insert(id, chat.label);
             return;
@@ -430,8 +435,30 @@ impl DurableText {
                 } else {
                     label.clone()
                 };
+                chat.initials = initials(label);
             }
         }
+    }
+
+    pub(super) fn local_chat_is_loaded(&self, id: u64) -> bool {
+        self.new_chats.labels.contains_key(&id)
+    }
+
+    pub(super) fn apply_local_chat_name(&mut self, model: &mut Model, name: LocalChatName) -> bool {
+        let Ok(id) = u64::try_from(name.chat.id) else {
+            return false;
+        };
+        let Some(label) = self.new_chats.labels.get_mut(&id) else {
+            return false;
+        };
+        if !self.new_chats.name_versions.observe(name.chat.id, &name) || *label == name.chat.label {
+            return false;
+        }
+        *label = name.chat.label;
+        // Relabel both sides of a duplicate-name collision. Never reorder or
+        // replace a Chat (its draft, quote, selection and history stay put).
+        self.label_local_chats(model);
+        true
     }
 
     pub(super) fn poll_local_chats(&mut self, model: &mut Model) -> bool {

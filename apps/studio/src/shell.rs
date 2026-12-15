@@ -298,7 +298,7 @@ impl Studio {
                         && !durable.new_chat_dialog_open()
                         && !durable.message_stars_open()
                         && !durable.forward_dialog_open()
-                        && !durable.queued_mutation_open()
+                        && !durable.scoped_editor_open()
                         && !timeline::dialog_open(ctx)
                     {
                         if durable.is_workspace() && ui.button("New chat").clicked() {
@@ -308,7 +308,7 @@ impl Studio {
                         }
                     }
                 });
-                if !durable.queued_mutation_open() {
+                if !durable.scoped_editor_open() {
                     durable.draft_controls(ui, &mut self.model);
                 }
                 let reading_notice = chat.and_then(|id| durable.reading_notice(id));
@@ -471,6 +471,7 @@ impl Studio {
             if let Some(durable) = &mut self.durable {
                 durable.prune_queued_text_edit(ctx, &self.model, false);
                 durable.prune_queued_text_cancel(ctx, &self.model, false);
+                durable.prune_local_chat_rename(ctx, &self.model, false);
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -505,6 +506,7 @@ impl Studio {
                 && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT);
             durable.prune_queued_text_edit(ctx, &self.model, ordinary_visible);
             durable.prune_queued_text_cancel(ctx, &self.model, ordinary_visible);
+            durable.prune_local_chat_rename(ctx, &self.model, ordinary_visible);
         }
         self.local_notice(ctx, p);
         self.update_durable(ctx, p);
@@ -561,10 +563,10 @@ impl Studio {
                     .durable
                     .as_ref()
                     .is_some_and(|session| session.forward_dialog_open());
-                let queued_mutation_dialog = self
+                let scoped_editor_dialog = self
                     .durable
                     .as_ref()
-                    .is_some_and(|store| store.queued_mutation_open());
+                    .is_some_and(|store| store.scoped_editor_open());
                 let palette_was_open = command_palette::is_open(ctx);
                 if (split || self.conversation)
                     && !palette_was_open
@@ -573,7 +575,7 @@ impl Studio {
                     && !new_dialog
                     && !star_dialog
                     && !forward_dialog
-                    && !queued_mutation_dialog
+                    && !scoped_editor_dialog
                     && !message_menu
                     && let Some(chat) = selected
                     && let Some(durable) = &mut self.durable
@@ -592,14 +594,14 @@ impl Studio {
                     || new_dialog
                     || star_dialog
                     || forward_dialog
-                    || queued_mutation_dialog;
+                    || scoped_editor_dialog;
                 if new_dialog && let Some(durable) = &mut self.durable {
                     let available = !(media_dialog
                         || group_dialog
                         || edit_dialog
                         || star_dialog
                         || forward_dialog
-                        || queued_mutation_dialog
+                        || scoped_editor_dialog
                         || palette_was_open);
                     durable.new_chat_dialog(ui, &mut self.model, available);
                 }
@@ -652,7 +654,7 @@ impl Studio {
                             || new_dialog
                             || star_dialog
                             || forward_dialog
-                            || queued_mutation_dialog
+                            || scoped_editor_dialog
                             || message_menu
                         {
                             input.consume_key(Modifiers::COMMAND, Key::F);
@@ -789,7 +791,7 @@ impl Studio {
                 }
                 if !star_dialog
                     && !forward_dialog
-                    && !queued_mutation_dialog
+                    && !scoped_editor_dialog
                     && !message_menu
                     && let Some(durable) = &mut self.durable
                 {
@@ -833,6 +835,7 @@ impl Studio {
                         &mut self.model,
                         self.durable.as_mut(),
                         input_owned,
+                        !self.starred_sidebar,
                     );
                     let mut body = if desktop_mode {
                         desktop::reading_lane(body)
@@ -862,7 +865,7 @@ impl Studio {
                                     && ui
                                         .add_enabled(
                                             !durable.history_pending(active)
-                                                && !queued_mutation_dialog,
+                                                && !durable.scoped_editor_open(),
                                             button("Return to latest"),
                                         )
                                         .clicked()
@@ -874,7 +877,7 @@ impl Studio {
                                     && ui
                                         .add_enabled(
                                             !durable.history_pending(active)
-                                                && !queued_mutation_dialog,
+                                                && !durable.scoped_editor_open(),
                                             button("Load earlier messages"),
                                         )
                                         .clicked()
@@ -913,7 +916,7 @@ impl Studio {
                             || durable.new_chat_dialog_open()
                             || durable.message_stars_open()
                             || durable.forward_dialog_open()
-                            || durable.queued_mutation_open();
+                            || durable.scoped_editor_open();
                         if live_dialog {
                             viewport.disable();
                         }
@@ -999,7 +1002,7 @@ impl Studio {
                             || durable.image_dialog_open()
                             || durable.message_stars_open()
                             || durable.forward_dialog_open()
-                            || durable.queued_mutation_open()
+                            || durable.scoped_editor_open()
                             || timeline::durable_message_menu_open(
                                 ctx,
                                 self.model.active,
@@ -1033,7 +1036,7 @@ impl Studio {
                     if !self
                         .durable
                         .as_ref()
-                        .is_some_and(|store| store.queued_mutation_open())
+                        .is_some_and(|store| store.scoped_editor_open())
                     {
                         composer::focus(ui, id);
                     }
@@ -1061,7 +1064,7 @@ impl Studio {
                 || durable.group_dialog_open()
                 || durable.new_chat_dialog_open()
                 || durable.forward_dialog_open()
-                || durable.queued_mutation_open()
+                || durable.scoped_editor_open()
                 || timeline::dialog_open(ctx)
                 || command_palette::is_open(ctx))
                 && let Some(chat) = self.model.active_id()
@@ -1081,11 +1084,16 @@ impl Studio {
                 &self.model,
                 conversation_visible && !self.starred_sidebar,
             );
+            durable.finish_local_chat_rename(
+                ctx,
+                &mut self.model,
+                conversation_visible && !self.starred_sidebar,
+            );
             if !(durable.image_dialog_open()
                 || durable.group_dialog_open()
                 || durable.message_stars_open()
                 || durable.forward_dialog_open()
-                || durable.queued_mutation_open()
+                || durable.scoped_editor_open()
                 || timeline::dialog_open(ctx))
             {
                 durable.finish_new_chat_focus(ctx);
@@ -1097,7 +1105,7 @@ impl Studio {
         if !self
             .durable
             .as_ref()
-            .is_some_and(|store| store.queued_mutation_open())
+            .is_some_and(|store| store.scoped_editor_open())
         {
             command_palette::finish_focus(ctx);
         }

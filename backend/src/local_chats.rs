@@ -8,6 +8,7 @@ use rusqlite::{TransactionBehavior, params};
 use crate::{
     ConversationId, Error, Result, Store,
     conversation_identity::{FIRST_ALLOCATED_CONVERSATION, next_allocated_conversation},
+    local_chat_names::{record_origin, stored_name},
 };
 
 pub(crate) const MIGRATION: &str = include_str!("../migrations/0013-local-chat-creations.sql");
@@ -31,7 +32,7 @@ impl<'a> CreateLocalChat<'a> {
     }
 }
 
-fn canonical_label(label: &str) -> Option<&str> {
+pub(crate) fn canonical_label(label: &str) -> Option<&str> {
     if label.len() > LABEL_BYTES
         || label
             .chars()
@@ -107,17 +108,31 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior = {
             let mut stmt = tx.prepare(
-                "SELECT l.conversation_id, c.label, g.conversation_id IS NOT NULL
+                "SELECT l.conversation_id,
+                        CASE WHEN length(CAST(c.label AS BLOB)) BETWEEN 1 AND 160 THEN c.label END,
+                        g.conversation_id IS NOT NULL,
+                        CASE WHEN length(CAST(n.creation_label AS BLOB)) BETWEEN 1 AND 160
+                             THEN n.creation_label END,
+                        CASE WHEN typeof(n.name_revision)='integer' AND n.name_revision>=0
+                             THEN n.name_revision END
                  FROM local_chat_creations l
                  LEFT JOIN conversations c ON c.id = l.conversation_id
                  LEFT JOIN fixture_groups g ON g.conversation_id = c.id
+                 LEFT JOIN local_chat_names n ON n.conversation_id = l.conversation_id
                  WHERE l.request_key = ?1",
             )?;
             let mut rows = stmt.query([request.request_key])?;
-            rows.next()?.map(decode_chat).transpose()?
+            rows.next()?
+                .map(|row| {
+                    let chat = decode_chat(row)?;
+                    let (original, _) = stored_name(&chat.label, row.get(3)?, row.get(4)?)
+                        .ok_or(Error::Invalid("stored local chat creation name"))?;
+                    Ok::<_, Error>((chat, original))
+                })
+                .transpose()?
         };
-        if let Some(prior) = prior {
-            if prior.label != label {
+        if let Some((prior, original)) = prior {
+            if original != label {
                 return Err(Error::Conflict);
             }
             tx.commit()?;
@@ -134,6 +149,7 @@ impl Store {
             "INSERT INTO local_chat_creations(request_key,conversation_id) VALUES(?1,?2)",
             params![request.request_key, id],
         )?;
+        record_origin(&tx, id, label)?;
         tx.commit()?;
         Ok(LocalChat {
             id,

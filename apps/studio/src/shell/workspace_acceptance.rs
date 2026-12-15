@@ -25,14 +25,16 @@ enum Area {
     Any,
     Sidebar,
     Workspace,
+    Editor,
 }
 
 impl Area {
-    fn includes(self, x: f32) -> bool {
+    fn includes(self, center: Pos2) -> bool {
         match self {
             Self::Any => true,
-            Self::Sidebar => x < SIDEBAR_END,
-            Self::Workspace => x >= SIDEBAR_END,
+            Self::Sidebar => center.x < SIDEBAR_END,
+            Self::Workspace => center.x >= SIDEBAR_END,
+            Self::Editor => center.x >= SIDEBAR_END && center.y > 120.,
         }
     }
 }
@@ -108,7 +110,7 @@ impl Window {
             match shape {
                 Shape::Text(text) if predicate(text.galley.text()) => {
                     let rect = clip.intersect(Rect::from_min_size(text.pos, text.galley.size()));
-                    (rect.is_positive() && area.includes(rect.center().x)).then(|| rect.center())
+                    (rect.is_positive() && area.includes(rect.center())).then(|| rect.center())
                 }
                 Shape::Vec(children) => children
                     .iter()
@@ -518,4 +520,220 @@ fn original_json_and_seeded_sqlite_previews_stay_separate_from_the_new_workspace
         Ok(crate::Run::FencedCheck)
     ));
     assert!(args(&["--fenced-client-preview", "/tmp/no-reuse"]).is_err());
+}
+
+#[test]
+fn exact_workspace_chat_menu_renames_a_duplicate_without_losing_draft_quote_or_reading() {
+    use wasabi_backend::{
+        SendText,
+        local_chat_names::{LocalChatRenameOutcome, RenameLocalChat},
+        local_chats::CreateLocalChat,
+        reading_positions::{ReadingOffset, ReadingPosition},
+    };
+
+    const SHARED: &str = "Cedar room";
+    const PEER_SAVED: &str = "Competing title";
+    const NEW: &str = "Neon grove";
+    const SECOND_DRAFT: &str = "Other chat draft";
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rename-workspace");
+    let mut empty = Window::open(&path, ThemeChoice::Light);
+    empty.wait_label("No chats yet", Area::Workspace);
+    empty.check_empty();
+    empty.clean_close();
+
+    let mut db = Store::open(&path).unwrap();
+    let original_intent = || CreateLocalChat {
+        request_key: [34; 16],
+        label: SHARED,
+    };
+    let original = db.create_local_chat(original_intent()).unwrap();
+    let second = db
+        .create_local_chat(CreateLocalChat {
+            request_key: [35; 16],
+            label: SHARED,
+        })
+        .unwrap();
+    let original_id = original.id as u64;
+    let second_id = second.id as u64;
+    let quote = receive(&mut db, original_id);
+    let queued = db
+        .enqueue_text(SendText {
+            conversation: original.id,
+            request_key: "rename-workspace-queued-text",
+            text: "A queued row stays put",
+            reply_to: Some(quote),
+            now_ms: 3,
+        })
+        .unwrap();
+    let saved = db
+        .save_draft(db.draft(original.id).unwrap().version, DRAFT, Some(quote))
+        .unwrap();
+    let other_draft = db
+        .save_draft(db.draft(second.id).unwrap().version, SECOND_DRAFT, None)
+        .unwrap();
+    let before_reading = db.reading_position(original.id).unwrap();
+    db.save_reading_position(
+        before_reading.version,
+        ReadingPosition::Anchor {
+            message: queued,
+            offset: ReadingOffset::new(-5).unwrap(),
+        },
+    )
+    .unwrap();
+    db.save_reading_position(
+        db.reading_position(original.id).unwrap().version,
+        ReadingPosition::Latest,
+    )
+    .unwrap();
+    let reading = db.reading_position(original.id).unwrap();
+    let preferences = db.conversation_preferences(original.id).unwrap();
+    let other_preferences = db.conversation_preferences(second.id).unwrap();
+    let history = db.page(original.id, None, 8).unwrap();
+    let old_title = db.local_chat_name(original.id).unwrap().unwrap();
+    let duplicate = format!("{SHARED} · #{original_id}");
+    let duplicate_peer = format!("{SHARED} · #{second_id}");
+
+    let mut window = Window::open(&path, ThemeChoice::Light);
+    window.wait_label(&duplicate_peer, Area::Sidebar);
+    window.click(&duplicate, Area::Sidebar);
+    window.wait_label(&duplicate, Area::Workspace);
+    window.wait_label("A queued row stays put", Area::Workspace);
+    window.wait(|w| {
+        w.selected()
+            .is_some_and(|chat| chat.draft == DRAFT && chat.reply_to == Some(quote as u64))
+    });
+    let order: Vec<_> = window.app.model.chats.iter().map(|chat| chat.id).collect();
+    let selection = super::selection_generation(&window.ctx);
+    window.preferences("Rename local chat…");
+    window.wait_label("Save local name", Area::Any);
+    window.click(SHARED, Area::Any); // Only the undecorated editable field.
+    window.key(Key::A, Modifiers::COMMAND);
+    window.type_text("Stale proposed title");
+    window.wait_label("Stale proposed title", Area::Any);
+    window.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(
+        db.local_chat_name(original.id).unwrap(),
+        Some(old_title.clone())
+    );
+    assert_eq!(db.page(original.id, None, 8).unwrap(), history);
+
+    // A valid synthetic PNG drop must not seize the foreground modal.
+    let png_path = root.path().join("blocked-by-rename.png");
+    minimal_png(&png_path);
+    window.frame(
+        vec![],
+        vec![DroppedFile {
+            path: Some(png_path),
+            ..Default::default()
+        }],
+        false,
+    );
+    assert!(
+        window
+            .app
+            .durable
+            .as_ref()
+            .is_some_and(|store| { store.rename_dialog_open() && !store.image_dialog_open() })
+    );
+
+    // Another Store changes the current revision while the real modal holds
+    // an older one; explicit Save must ask for an authoritative reread.
+    assert!(matches!(
+        db.rename_local_chat(RenameLocalChat {
+            expected: old_title.version,
+            label: PEER_SAVED,
+        })
+        .unwrap(),
+        LocalChatRenameOutcome::Renamed(_)
+    ));
+    window.click("Save local name", Area::Any);
+    window.wait_label(
+        "The name changed. Read the saved name before making another edit.",
+        Area::Any,
+    );
+    assert_eq!(
+        db.conversation_summary(original.id).unwrap().label,
+        PEER_SAVED
+    );
+    window.click("Read current name", Area::Any);
+    window.wait_label("Save local name", Area::Any);
+    window.key(Key::Escape, Modifiers::NONE);
+    window.wait_label(PEER_SAVED, Area::Workspace);
+
+    // The same title appears in the sidebar and header. Target only
+    // the workspace area below the header, where the editor is painted.
+    window.preferences("Rename local chat…");
+    window.wait_label("Save local name", Area::Any);
+    window.click(PEER_SAVED, Area::Editor);
+    window.key(Key::A, Modifiers::COMMAND);
+    window.type_text(NEW);
+    window.wait_label(NEW, Area::Any);
+    window.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(
+        db.conversation_summary(original.id).unwrap().label,
+        PEER_SAVED
+    );
+    window.click("Save local name", Area::Any);
+    window.wait_label("Local rename saved.", Area::Any);
+    window.click("Done", Area::Any);
+
+    window.wait_label(NEW, Area::Sidebar);
+    window.wait_label(NEW, Area::Workspace);
+    window.wait_label(SHARED, Area::Sidebar);
+    assert!(window.text(&duplicate, Area::Sidebar).is_none());
+    assert!(window.text(&duplicate_peer, Area::Sidebar).is_none());
+    assert_eq!(window.selected_id(), Some(original_id));
+    assert_eq!(super::selection_generation(&window.ctx), selection);
+    assert_eq!(
+        window
+            .app
+            .model
+            .chats
+            .iter()
+            .map(|chat| chat.id)
+            .collect::<Vec<_>>(),
+        order
+    );
+    let active = window.selected().unwrap();
+    assert_eq!(active.initials, "NG");
+    assert_eq!(active.draft, DRAFT);
+    assert_eq!(active.reply_to, Some(quote as u64));
+    window.clean_close();
+
+    let mut cleared = Window::open(&path, ThemeChoice::Dark);
+    cleared.click(NEW, Area::Sidebar);
+    cleared.wait_label(NEW, Area::Workspace);
+    cleared.wait_label(SHARED, Area::Sidebar);
+    cleared.wait(|w| {
+        w.selected()
+            .is_some_and(|chat| chat.draft == DRAFT && chat.reply_to == Some(quote as u64))
+    });
+    assert_eq!(cleared.selected_id(), Some(original_id));
+    assert_eq!(cleared.selected().unwrap().initials, "NG");
+    cleared.clean_close();
+
+    let replay = db.create_local_chat(original_intent()).unwrap();
+    assert_eq!(replay.id, original.id);
+    assert_eq!(replay.label, NEW);
+    assert_eq!(db.local_chat_page(None, 9).unwrap().rows.len(), 2);
+    assert_eq!(
+        db.conversation_preferences(original.id).unwrap(),
+        preferences
+    );
+    assert_eq!(
+        db.conversation_preferences(second.id).unwrap(),
+        other_preferences
+    );
+    assert!(
+        db.list_conversations(Filter::Archived, None, 9)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(db.draft(original.id).unwrap(), saved);
+    assert_eq!(db.draft(second.id).unwrap(), other_draft);
+    assert_eq!(db.page(original.id, None, 8).unwrap(), history);
+    assert_eq!(db.reading_position(original.id).unwrap(), reading);
 }

@@ -429,3 +429,65 @@ fn a_real_delayed_create_ack_does_not_steal_a_newer_explicit_chat_selection() {
             .any(|chat| chat.id == rows[0].id as u64)
     );
 }
+
+#[test]
+fn accepted_typed_name_beats_late_raw_discovery_without_overwriting_the_chat() {
+    use wasabi_backend::local_chat_names::{LocalChatRenameOutcome, RenameLocalChat};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("projection");
+    let (empty, model) = DurableText::open_workspace(&path).unwrap();
+    assert!(model.chats.is_empty());
+    empty.close().unwrap();
+
+    let mut db = Store::open(&path).unwrap();
+    let before = db
+        .create_local_chat(CreateLocalChat {
+            request_key: [83; 16],
+            label: "One title",
+        })
+        .unwrap();
+    let other = db
+        .create_local_chat(CreateLocalChat {
+            request_key: [84; 16],
+            label: "One title",
+        })
+        .unwrap();
+    let stale_summary = db.conversation_summary(before.id).unwrap();
+    let older = db.local_chat_name(before.id).unwrap().unwrap();
+    let (mut durable, mut model) = DurableText::open_workspace(&path).unwrap();
+    let id = before.id as u64;
+    model.select(id);
+    model.selected_mut().draft = "Untouched private draft".into();
+    let LocalChatRenameOutcome::Renamed(new) = db
+        .rename_local_chat(RenameLocalChat {
+            expected: older.version,
+            label: "Updated title",
+        })
+        .unwrap()
+    else {
+        panic!("fixture rename");
+    };
+    assert!(durable.apply_local_chat_name(&mut model, new));
+    // Proof for each actual raw arrival path: older typed result, page/create
+    // discovery, and archive/favourite/Starred ChatSummary hydration.
+    assert!(!durable.apply_local_chat_name(&mut model, older));
+    durable.attach_local_chat(&mut model, before);
+    durable.attach_saved_summary(&mut model, id, stale_summary);
+    durable.label_local_chats(&mut model);
+
+    assert_eq!(model.active_id(), Some(id));
+    assert_eq!(model.selected().name, "Updated title");
+    assert_eq!(model.selected().initials, "UT");
+    assert_eq!(model.selected().draft, "Untouched private draft");
+    assert_eq!(
+        model
+            .chats
+            .iter()
+            .find(|chat| chat.id == other.id as u64)
+            .unwrap()
+            .name,
+        "One title"
+    );
+    durable.close().unwrap();
+}

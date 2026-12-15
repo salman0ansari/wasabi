@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     InboundReceipt, InboundText, SearchText, SendText, forward_text::fixtures as pre_forward,
-    groups::FixtureActorId, local_chats::CreateLocalChat,
+    groups::FixtureActorId, local_chats::LocalChat,
 };
 use rusqlite::StatementStatus;
 use std::{path::Path, sync::Barrier, thread};
@@ -494,12 +494,33 @@ fn genuine_v13_upgrade_is_additive_for_prior_profile_projection() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("profile");
     let mut old = native_v13(&path);
-    let local = old
-        .create_local_chat(CreateLocalChat {
-            request_key: [9; 16],
-            label: "Existing local chat",
-        })
+    // This is a real v13 schema: seed its exact old key→conversation
+    // receipt, not the current create method which also writes name metadata.
+    let local = {
+        let tx = old
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let id = crate::conversation_identity::next_allocated_conversation(&tx)
+            .unwrap()
+            .unwrap();
+        let label = "Existing local chat";
+        tx.execute(
+            "INSERT INTO conversations(id,label) VALUES(?1,?2)",
+            rusqlite::params![id, label],
+        )
         .unwrap();
+        tx.execute(
+            "INSERT INTO local_chat_creations(request_key,conversation_id) VALUES(?1,?2)",
+            rusqlite::params![[9_u8; 16], id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        LocalChat {
+            id,
+            label: label.to_owned(),
+        }
+    };
     let actor = FixtureActorId::new(11).unwrap();
     let group = old
         .create_allocated_fixture_group("Existing group", actor)
