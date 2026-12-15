@@ -12,7 +12,7 @@ use wasabi_backend::{
     local_chats::CreateLocalChat,
     local_message_info::{LocalMessageContent, LocalMessageState},
     queued_text_cancel::{CancelQueuedText, CancelQueuedTextOutcome},
-    reading_positions::ReadingPosition,
+    reading_positions::{ReadingOffset, ReadingPosition},
 };
 
 const ACTION: &str = "Local message info…";
@@ -102,18 +102,23 @@ fn raw_pointer(window: &mut Window, pos: Pos2, button: PointerButton) {
 }
 
 fn open_row_menu(window: &mut Window, body: &str, row: i64) {
-    let row = u64::try_from(row).unwrap();
+    let row_id = u64::try_from(row).unwrap();
     window.wait(|frame| {
         frame.selected().is_some_and(|chat| {
             chat.messages
                 .iter()
-                .any(|message| message.id == row && message.text == body)
+                .any(|message| message.id == row_id && message.text == body)
         })
             && frame.text(body, Area::MessageBody).is_some()
     });
-    // Settle native egui hit-testing and sample the actual timeline instance
-    // again after the pointer move, rather than clicking a stale galley or
-    // the same body in the composer quote/sidebar.
+    // The ordinary native menu binds an exact eligibility stamp on opening.
+    // Complete the already-queued opening read on the same worker, then give
+    // the real layout a frame to adopt it before any synthetic pointer work.
+    let active = i64::try_from(window.selected_id().unwrap()).unwrap();
+    exact_actor_barrier(window, active, row);
+    window.frame(vec![], vec![], false);
+    // Resample the real timeline instance after moving the pointer, rather
+    // than clicking a stale galley or the same body in a quote/sidebar.
     let body_at = window.wait_label(body, Area::MessageBody);
     window.frame(vec![Event::PointerMoved(body_at)], vec![], false);
     let settled = window.wait_label(body, Area::MessageBody);
@@ -169,12 +174,19 @@ fn workspace_info_is_exact_canceled_metadata_not_message_body_or_a_receipt() {
         .unwrap();
     let history = db.page(chat, None, 10).unwrap();
     let preferences = db.conversation_preferences(chat).unwrap();
-    db.save_reading_position(
-        db.reading_position(chat).unwrap().version,
-        ReadingPosition::Latest,
-    )
-    .unwrap();
+    let anchor = ReadingPosition::Anchor {
+        message: quote,
+        offset: ReadingOffset::new(-6).unwrap(),
+    };
+    db.save_reading_position(db.reading_position(chat).unwrap().version, anchor)
+        .unwrap();
+    let anchored = db.reading_position(chat).unwrap();
+    assert_eq!(anchored.position, anchor);
+    db.save_reading_position(anchored.version, ReadingPosition::Latest)
+        .unwrap();
     let reading = db.reading_position(chat).unwrap();
+    assert_eq!(reading.position, ReadingPosition::Latest);
+    assert!(reading.version.revision() > anchored.version.revision());
     let printed = db.local_message_info(chat, row).unwrap();
     assert_eq!((printed.conversation, printed.message), (chat, row));
     assert_eq!(printed.created_ms, EPOCH_MS + 253_000);
@@ -202,8 +214,17 @@ fn workspace_info_is_exact_canceled_metadata_not_message_body_or_a_receipt() {
     window.wait_label("Message time (UTC)", Area::Workspace);
     window.wait_label("2023-11-14T22:17:33Z", Area::Workspace);
     assert!(window.text(INCOMING, Area::Workspace).is_none());
-    for never in [ROW, QUOTE, "Edit queued text…", "Open PNG", "Queue PNG locally"] {
-        assert!(window.text(never, Area::Workspace).is_none(), "{never}");
+    for never in [
+        ROW,
+        QUOTE,
+        "Edit queued text…",
+        "View PNG preview",
+        "Queue PNG locally",
+        "Delivered",
+        "Read",
+        "Recipients",
+    ] {
+        assert!(window.text(never, Area::Any).is_none(), "{never}");
     }
 
     window.key(Key::F, Modifiers::COMMAND);
