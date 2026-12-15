@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{ConversationId, Store};
 
 pub const MAX_FIXTURE_MEMBERS: usize = 256;
+const FIRST_ALLOCATED_CONVERSATION: i64 = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FixtureActorId(NonZeroU32);
@@ -110,6 +111,7 @@ pub enum FixtureGroupError {
     LastOwner,
     GroupFull,
     RevisionExhausted,
+    IdentityExhausted,
     Storage,
 }
 
@@ -126,6 +128,7 @@ impl fmt::Display for FixtureGroupError {
             Self::LastOwner => "The fixture group must retain an owner",
             Self::GroupFull => "The fixture group has reached its member limit",
             Self::RevisionExhausted => "The fixture group revision cannot advance",
+            Self::IdentityExhausted => "The local conversation identifier space is full",
             Self::Storage => "The local group roster could not be accessed",
         })
     }
@@ -155,9 +158,7 @@ impl Store {
         if conversation <= 0 {
             return Err(E::InvalidConversation);
         }
-        if label.trim().is_empty() || label.len() > 160 || label.contains('\0') {
-            return Err(E::InvalidLabel);
-        }
+        validate_label(label)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -169,18 +170,35 @@ impl Store {
         if existing {
             return Err(E::ConversationExists);
         }
-        let conversation_added = tx.execute(
-            "INSERT INTO conversations(id, label) VALUES (?1, ?2)",
-            params![conversation, label],
-        )?;
-        let group_added = tx.execute(
-            "INSERT INTO fixture_groups(conversation_id, revision) VALUES (?1, 1)",
-            [conversation],
-        )?;
-        let owner_added = add_member(&tx, conversation, owner, FixtureRole::Owner)?;
-        if (conversation_added, group_added, owner_added) != (1, 1, 1) {
-            return Err(E::Storage);
-        }
+        insert_group(&tx, conversation, label, owner)?;
+        tx.commit()?;
+        Ok(FixtureGroupRevision {
+            profile: self.profile,
+            conversation,
+            revision: 1,
+        })
+    }
+
+    /// Allocate beyond existing conversation IDs and the reserved bootstrap
+    /// fixture range. Allocation and group creation share the same write lock.
+    pub fn create_allocated_fixture_group(
+        &mut self,
+        label: &str,
+        owner: FixtureActorId,
+    ) -> Result<FixtureGroupRevision> {
+        validate_label(label)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let high: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id),0) FROM conversations", [], |row| {
+                row.get(0)
+            })?;
+        let conversation = high
+            .max(FIRST_ALLOCATED_CONVERSATION - 1)
+            .checked_add(1)
+            .ok_or(FixtureGroupError::IdentityExhausted)?;
+        insert_group(&tx, conversation, label, owner)?;
         tx.commit()?;
         Ok(FixtureGroupRevision {
             profile: self.profile,
@@ -339,6 +357,34 @@ impl Store {
             ..expected
         }))
     }
+}
+
+fn validate_label(label: &str) -> Result<()> {
+    if label.trim().is_empty() || label.len() > 160 || label.contains('\0') {
+        return Err(FixtureGroupError::InvalidLabel);
+    }
+    Ok(())
+}
+
+fn insert_group(
+    tx: &Connection,
+    conversation: ConversationId,
+    label: &str,
+    owner: FixtureActorId,
+) -> Result<()> {
+    let conversation_added = tx.execute(
+        "INSERT INTO conversations(id, label) VALUES (?1, ?2)",
+        params![conversation, label],
+    )?;
+    let group_added = tx.execute(
+        "INSERT INTO fixture_groups(conversation_id, revision) VALUES (?1, 1)",
+        [conversation],
+    )?;
+    let owner_added = add_member(tx, conversation, owner, FixtureRole::Owner)?;
+    if (conversation_added, group_added, owner_added) != (1, 1, 1) {
+        return Err(FixtureGroupError::Storage);
+    }
+    Ok(())
 }
 
 fn add_member(

@@ -79,6 +79,11 @@ pub(super) enum Request {
         FixtureActorId,
         Reply<FixtureResult<FixtureGroupRevision>>,
     ),
+    Allocate(
+        String,
+        FixtureActorId,
+        Reply<FixtureResult<FixtureGroupRevision>>,
+    ),
     View(
         ConversationId,
         FixtureActorId,
@@ -97,6 +102,9 @@ impl Request {
         match self {
             Self::Create(chat, label, owner, reply) => {
                 let _ = reply.send(Ok(store.create_fixture_group(chat, &label, owner)));
+            }
+            Self::Allocate(label, owner, reply) => {
+                let _ = reply.send(Ok(store.create_allocated_fixture_group(&label, owner)));
             }
             Self::View(chat, viewer, reply) => {
                 let _ = reply.send(Ok(store.fixture_group(chat, viewer)));
@@ -122,6 +130,19 @@ impl LocalApplication {
         }
         self.submit_group(|reply| Request::Create(conversation, label.into(), owner, reply))
     }
+    pub fn create_allocated_fixture_group(
+        &self,
+        label: &str,
+        owner: FixtureActorId,
+    ) -> Result<FixtureGroupTicket<FixtureGroupRevision>> {
+        if label.len() > MAX_LABEL_COPY_BYTES {
+            return Err(FixtureGroupApplicationError::Fixture(
+                FixtureGroupError::InvalidLabel,
+            ));
+        }
+        self.submit_group(|reply| Request::Allocate(label.into(), owner, reply))
+    }
+
     /// An explicit authorized re-read to refresh after StaleRevision; no
     /// stale change is replayed, and an old token grants no read permission.
     pub fn fixture_group(
