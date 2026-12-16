@@ -40,7 +40,10 @@ mod unlink;
 mod wire;
 
 use qrcode::{Color, QrCode};
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use std::{
     io::{self, BufReader, BufWriter, IsTerminal},
     process::ExitCode,
@@ -52,15 +55,16 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use whatsapp_rust::{
-    ConnectAdmission,
+    ConnectAdmission, Jid,
     bot::Bot,
     features::PresencePolicy,
+    pair_code::{PairCodeOptions, PairCodeRejection},
     prelude::{Client, Event, EventHandler, EventInterest, EventKind},
     store::{SqliteDatabase, SqliteDatabaseConfig},
 };
 
 use protocol_store::WorkerStore;
-use wire::{Control, Frame, LinkIntent, Start};
+use wire::{Control, Frame, LinkIntent, LinkMode, OwnPhone, PhoneCode, PhonePairEnd, Start};
 
 const DATABASE_URI: &str = "file:protocol.sqlite3?mode=rw";
 const LINK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -76,10 +80,10 @@ const LINKED: u8 = 7;
 struct DialGate(AtomicU8, AtomicBool);
 
 impl DialGate {
-    fn new(intent: LinkIntent) -> Self {
-        let next = match intent {
-            LinkIntent::Pair => PAIR_READY,
-            LinkIntent::Reconnect => RESUME_READY,
+    fn new(mode: LinkMode) -> Self {
+        let next = match mode {
+            LinkMode::Qr | LinkMode::Phone => PAIR_READY,
+            LinkMode::Reconnect => RESUME_READY,
         };
         Self(AtomicU8::new(next), AtomicBool::new(false))
     }
@@ -121,6 +125,8 @@ enum Update {
         deadline: Instant,
         pixels: Vec<u8>,
     },
+    PhoneCode(PhoneCode),
+    PhonePairEnded(PhonePairEnd),
     Linked,
     ReconnectRefused,
     Failed,
@@ -133,6 +139,8 @@ impl Update {
             Self::Authenticating => Some(Frame::Authenticating),
             Self::Linked => None, // Emitted only after the saved identity check.
             Self::ReconnectRefused => Some(Frame::ReconnectRefused),
+            Self::PhoneCode(code) => code.remaining().map(|_| Frame::PhoneCode(code.clone())),
+            Self::PhonePairEnded(end) => Some(Frame::PhonePairEnded(*end)),
             Self::Qr {
                 side,
                 deadline,
@@ -152,10 +160,58 @@ impl Update {
     }
 }
 
+struct PhonePair {
+    verifier: hmac::Key,
+    expected: hmac::Tag,
+    until_ns: u64,
+}
+
+impl PhonePair {
+    fn new(number: &OwnPhone) -> io::Result<Self> {
+        let until_ns = wire::boot_ns()
+            .and_then(|now| now.checked_add(u64::try_from(LINK_TIMEOUT.as_nanos()).ok()?))
+            .ok_or_else(|| io::Error::other("phone link clock unavailable"))?;
+        let mut key = [0; 32];
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| io::Error::other("phone link verifier unavailable"))?;
+        let verifier = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let expected = hmac::sign(&verifier, number.digits().as_bytes());
+        Ok(Self {
+            verifier,
+            expected,
+            until_ns,
+        })
+    }
+
+    fn matches(&self, jid: &Jid) -> bool {
+        text::direct(jid).is_some_and(|pn| {
+            pn.is_pn()
+                && hmac::verify(
+                    &self.verifier,
+                    pn.user.as_str().as_bytes(),
+                    self.expected.as_ref(),
+                )
+                .is_ok()
+        })
+    }
+}
+
 struct Lifecycle {
     gate: Arc<DialGate>,
     client: Weak<Client>,
     updates: watch::Sender<Update>,
+    phone: Option<Arc<PhonePair>>,
+}
+
+impl Lifecycle {
+    fn finish_phone(&self, client: &Client, end: PhonePairEnd) {
+        if self.gate.advance(PAIR_ACTIVE, 0) {
+            self.gate.1.store(false, SeqCst);
+            client.set_auto_reconnect(false);
+            self.updates.send_replace(Update::PhonePairEnded(end));
+        }
+    }
 }
 
 impl EventHandler for Lifecycle {
@@ -163,6 +219,9 @@ impl EventHandler for Lifecycle {
         EventInterest::of(&[
             EventKind::PairSuccess,
             EventKind::PairError,
+            EventKind::PairingCode,
+            EventKind::PairingCodeError,
+            EventKind::PairingCodeRefresh,
             EventKind::Connected,
             EventKind::LoggedOut,
         ])
@@ -173,8 +232,52 @@ impl EventHandler for Lifecycle {
             return;
         };
         match &*event {
-            Event::PairSuccess(_) if self.gate.advance(PAIR_ACTIVE, APPROVED) => {
-                self.updates.send_replace(Update::Authenticating);
+            Event::PairSuccess(success) if self.gate.0.load(SeqCst) == PAIR_ACTIVE => {
+                if self
+                    .phone
+                    .as_ref()
+                    .is_some_and(|phone| !phone.matches(&success.id))
+                {
+                    self.finish_phone(&client, PhonePairEnd::AccountMismatch);
+                } else if self.gate.advance(PAIR_ACTIVE, APPROVED) {
+                    self.updates.send_replace(Update::Authenticating);
+                }
+            }
+            Event::PairingCode(event) => {
+                let Some(phone) = &self.phone else {
+                    return;
+                };
+                let Some(code) = PhoneCode::issued(&event.code, event.timeout, phone.until_ns)
+                else {
+                    self.finish_phone(&client, PhonePairEnd::Unavailable);
+                    return;
+                };
+                self.updates.send_if_modified(|slot| {
+                    if self.gate.0.load(SeqCst) == PAIR_ACTIVE && matches!(slot, Update::Starting) {
+                        *slot = Update::PhoneCode(code);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            Event::PairingCodeError(error) if self.phone.is_some() => {
+                // Forward only the typed cooldown, never the SDK's error text.
+                let end = if let Some(backoff) = error.backoff {
+                    let seconds = backoff
+                        .as_secs()
+                        .saturating_add(if backoff.subsec_nanos() == 0 { 0 } else { 1 });
+                    PhonePairEnd::BackOff(seconds.max(1))
+                } else if error.rejection.is_some_and(PairCodeRejection::is_throttled) {
+                    PhonePairEnd::BackOff(LINK_TIMEOUT.as_secs())
+                } else {
+                    PhonePairEnd::Unavailable
+                };
+                self.finish_phone(&client, end);
+            }
+            Event::PairingCodeRefresh(_) if self.phone.is_some() => {
+                // The server or SDK retired this code. Never regenerate from an event.
+                self.finish_phone(&client, PhonePairEnd::Expired);
             }
             Event::Connected(_) if client.is_logged_in() && client.is_socket_connected() => {
                 if self.gate.advance(REAUTH, LINKED)
@@ -186,7 +289,11 @@ impl EventHandler for Lifecycle {
                 }
             }
             Event::PairError(_) | Event::LoggedOut(_) => {
-                let second = self.gate.0.swap(0, SeqCst) == RESUME;
+                let stage = self.gate.0.swap(0, SeqCst);
+                if stage == 0 && self.phone.is_some() {
+                    return; // Do not replace the exact phone outcome with a shutdown event.
+                }
+                let second = stage == RESUME;
                 self.gate.1.store(false, SeqCst);
                 client.set_auto_reconnect(false);
                 self.updates.send_replace(if second {
@@ -231,12 +338,14 @@ struct SelectedStore {
 async fn saved_link(
     store: &SelectedStore,
     client: &Client,
+    phone: Option<&PhonePair>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let devices = store.database.list_devices().await?;
     let own = client.pn().and_then(|jid| text::direct(&jid));
     Ok(
         matches!(devices.as_slice(), [saved] if saved.id == store.id && saved.linked
-        && own.is_some() && saved.pn.as_ref().and_then(text::direct) == own),
+        && own.is_some() && saved.pn.as_ref().and_then(text::direct) == own
+        && phone.is_none_or(|expected| own.as_ref().is_some_and(|pn| expected.matches(pn)))),
     )
 }
 
@@ -246,7 +355,19 @@ async fn run(
     mut closed: oneshot::Receiver<()>,
     mut controls: mpsc::Receiver<Control>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let gate = Arc::new(DialGate::new(intent));
+    let mode = intent.mode();
+    let number = match intent {
+        LinkIntent::PairPhone(number) => Some(number),
+        _ => None,
+    };
+    // The remaining connection keeps an ephemeral match proof, not another
+    // copy of the reviewed number after handing it to the SDK.
+    let phone = number
+        .as_ref()
+        .map(PhonePair::new)
+        .transpose()?
+        .map(Arc::new);
+    let gate = Arc::new(DialGate::new(mode));
     let (updates, mut events) = watch::channel(Update::Starting);
     let key = held.text_key(|bytes| {
         SystemRandom::new()
@@ -267,21 +388,23 @@ async fn run(
         };
         let database = SqliteDatabase::open(DATABASE_URI, config).await?;
         let devices = database.list_devices().await?;
-        let backend = match (intent, devices.as_slice()) {
-            (LinkIntent::Pair, []) => database.create_device().await?,
-            (LinkIntent::Pair, [row]) if !row.linked && row.pn.is_none() && row.lid.is_none() => {
+        let backend = match (mode, devices.as_slice()) {
+            (LinkMode::Qr | LinkMode::Phone, []) => database.create_device().await?,
+            (LinkMode::Qr | LinkMode::Phone, [row])
+                if !row.linked && row.pn.is_none() && row.lid.is_none() =>
+            {
                 database.store(row.id)
             }
-            (LinkIntent::Reconnect, [row])
+            (LinkMode::Reconnect, [row])
                 if row.linked && row.pn.as_ref().and_then(text::direct).is_some() =>
             {
                 database.store(row.id)
             }
-            (LinkIntent::Reconnect, []) => return Ok(Err(Frame::NoSavedLink)),
-            (LinkIntent::Reconnect, [row]) if !row.linked && row.pn.is_none() => {
+            (LinkMode::Reconnect, []) => return Ok(Err(Frame::NoSavedLink)),
+            (LinkMode::Reconnect, [row]) if !row.linked && row.pn.is_none() => {
                 return Ok(Err(Frame::NoSavedLink));
             }
-            (LinkIntent::Pair, [_]) => return Ok(Err(Frame::SavedLinkExists)),
+            (LinkMode::Qr | LinkMode::Phone, [_]) => return Ok(Err(Frame::SavedLinkExists)),
             _ => return Err(io::Error::other("ambiguous protocol store").into()),
         };
         let store = SelectedStore {
@@ -290,7 +413,7 @@ async fn run(
         };
         let gate_for_qr = gate.clone();
         let qr_updates = updates.clone();
-        let bot = Bot::builder()
+        let builder = Bot::builder()
             .with_backend(backend)
             .with_connect_admission_arc(gate.clone())
             .with_event_delivery(whatsapp_rust::bot::EventDelivery::Ordered { capacity: 4 })
@@ -302,7 +425,7 @@ async fn run(
                 let updates = qr_updates.clone();
                 async move {
                     match gate.0.load(SeqCst) {
-                        PAIR_ACTIVE => {
+                        PAIR_ACTIVE if mode == LinkMode::Qr => {
                             if let Some(update) = qr(&payload, timeout) {
                                 // PairSuccess may have won while constructing the bitmap.
                                 updates.send_if_modified(|slot| {
@@ -324,9 +447,19 @@ async fn run(
                         _ => {}
                     }
                 }
+            });
+        // Only this confirmed start configures the documented one-code SDK
+        // flow. No override of its generated code, platform, or rate policy.
+        let builder = if let Some(number) = number {
+            builder.with_pair_code(PairCodeOptions {
+                phone_number: number.into_digits(),
+                show_push_notification: false,
+                ..Default::default()
             })
-            .build()
-            .await?;
+        } else {
+            builder
+        };
+        let bot = builder.build().await?;
         Ok::<_, Box<dyn std::error::Error>>(Ok((bot, store)))
     };
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
@@ -346,11 +479,12 @@ async fn run(
     let leave_store = held.share_group_action().ok().map(Arc::new);
     // Pairing alone can authorize the standard transition to an authenticated
     // socket. Resume has one attempt; the admission gate denies any extra dial.
-    client.set_auto_reconnect(intent == LinkIntent::Pair);
+    client.set_auto_reconnect(mode != LinkMode::Reconnect);
     let _lifecycle = client.subscribe_handler(Arc::new(Lifecycle {
         gate: gate.clone(),
         client: Arc::downgrade(&client),
         updates,
+        phone: phone.clone(),
     }));
 
     let (changes, mut contacts) = mpsc::channel(contacts::CAPACITY);
@@ -416,7 +550,8 @@ async fn run(
     let mut activity_tick = tokio::time::interval(Duration::from_millis(100));
     activity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // No path, credential, local app database or endpoint is accepted on the pipe.
+    // No path, account credentials, local chat database or endpoint is accepted
+    // on this pipe. The phone mode carries only its explicitly reviewed number.
     if !matches!(
         closed.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -572,10 +707,12 @@ async fn run(
             _ = &mut worker => {
                 let terminal = if linked {
                     None
-                } else if matches!(&*events.borrow(), Update::ReconnectRefused) {
-                    Some(Frame::ReconnectRefused)
                 } else {
-                    Some(Frame::Failed)
+                    Some(match &*events.borrow() {
+                        Update::ReconnectRefused => Frame::ReconnectRefused,
+                        Update::PhonePairEnded(end) => Frame::PhonePairEnded(*end),
+                        _ => Frame::Failed,
+                    })
                 };
                 break (true, terminal);
             },
@@ -1440,7 +1577,7 @@ async fn run(
                         biased;
                         _ = &mut closed => break (false, None),
                         _ = &mut deadline => break (false, Some(Frame::TimedOut)),
-                        result = saved_link(&store, &client) => matches!(result, Ok(true)),
+                        result = saved_link(&store, &client, phone.as_deref()) => matches!(result, Ok(true)),
                     };
                     if !recorded || held.verify_cwd().is_err()
                         || routes.account_scope(&client) != Some(account)
@@ -1486,7 +1623,7 @@ async fn run(
                     let verify = async {
                         client.persistence_manager().flush().await?;
                         held.verify_cwd()?;
-                        saved_link(&store, &client).await
+                        saved_link(&store, &client, phone.as_deref()).await
                     };
                     let persisted = tokio::select! {
                         biased;
@@ -1513,7 +1650,7 @@ async fn run(
                     account_scope = Some(account);
                     linked = true;
                 } else if let Some(frame) = update.frame() {
-                    if matches!(frame, Frame::ReconnectRefused | Frame::Failed) {
+                    if matches!(frame, Frame::ReconnectRefused | Frame::Failed | Frame::PhonePairEnded(_)) {
                         break (false, Some(frame));
                     }
                     if frame.write(&mut output).is_err() {
@@ -1589,6 +1726,15 @@ async fn run(
     }
     if let Some((_, _, fetch)) = fetching {
         fetch.abort();
+    }
+    if phone.is_some() && !linked && !client.is_logged_in() {
+        // Drop an outstanding local approval opportunity before stopping, not
+        // the account. A completed SDK pairing isn't a local unlink operation.
+        client.set_auto_reconnect(false);
+        if gate.advance(PAIR_ACTIVE, 0) {
+            gate.1.store(false, SeqCst);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(250), client.cancel_pair_code()).await;
     }
     if finished {
         drop(worker);

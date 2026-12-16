@@ -12,6 +12,7 @@ mod group_receipts;
 mod notifications;
 mod observed_inbox;
 mod own_action;
+mod pair_phone;
 mod phone_lookup;
 mod poll_publish;
 mod poll_vote;
@@ -54,7 +55,8 @@ use crate::{durable_text::DurableText, model::Model};
 
 use protocol_store::{ConfirmedUnlink, Grant, LinkStoreState, WorkspaceRoot};
 use wire::{
-    Attempt, Control, Frame, LinkIntent, Scope, SendOutcome, SendText, Start, Text, UnlinkOutcome,
+    Attempt, Control, Frame, LinkIntent, LinkMode, PhoneCode, PhonePairEnd, Scope, SendOutcome,
+    SendText, Start, Text, UnlinkOutcome,
 };
 
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -68,6 +70,8 @@ enum Status {
         expires: Instant,
         pixels: Arc<[u8]>,
     },
+    PhoneCode(PhoneCode),
+    PhoneCodeExpired,
     Authenticating,
     Capturing(Scope),
     Linked(Scope),
@@ -84,6 +88,7 @@ enum ConnectionEnd {
     NoSavedLink,
     SavedLinkExists,
     ReconnectRefused,
+    PhonePairEnded(PhonePairEnd),
     Ended,
     Stopped,
     StoragePaused,
@@ -100,6 +105,18 @@ impl ConnectionEnd {
             }
             Self::ReconnectRefused => {
                 "The saved link could not be resumed. Check Linked Devices on your phone before trying again."
+            }
+            Self::PhonePairEnded(PhonePairEnd::Unavailable) => {
+                "A pairing code couldn’t be confirmed. No replacement was requested."
+            }
+            Self::PhonePairEnded(PhonePairEnd::Expired) => {
+                "The pairing code expired or was withdrawn. No replacement was requested."
+            }
+            Self::PhonePairEnded(PhonePairEnd::BackOff(_)) => {
+                "WhatsApp refused the code request and may be limiting requests. Wait before requesting another."
+            }
+            Self::PhonePairEnded(PhonePairEnd::AccountMismatch) => {
+                "The account did not match the reviewed number. Check Linked Devices on your phone before reconnecting."
             }
             Self::Ended => "The local connection ended. It won’t reconnect by itself.",
             Self::Stopped => "The connection was stopped locally.",
@@ -241,7 +258,7 @@ struct ReceiptBatch {
 
 struct Session {
     epoch: u64,
-    intent: LinkIntent,
+    intent: LinkMode,
     control: Option<SyncSender<Control>>,
     live: Arc<AtomicBool>,
     batches: Receiver<ReceivedBatch>,
@@ -322,6 +339,7 @@ fn unavailable() -> io::Error {
 impl Session {
     fn spawn(ctx: &Context, intent: LinkIntent, grant: Grant, image: &File) -> io::Result<Self> {
         let Grant { directory, binding } = grant;
+        let mode = intent.mode();
         let ctx = ctx.clone();
         let mut worker = Reap(
             Command::new(companion::exec_path(image))
@@ -402,17 +420,40 @@ impl Session {
                 let mut authorizing = false;
                 let mut account = None;
                 let mut ready = false;
+                let mut phone_code_seen = false;
                 while let Ok(frame) = Frame::read(&mut input) {
                     let status = match frame {
                         Frame::Qr {
                             side,
                             valid_ms,
                             pixels,
-                        } if !authorizing && account.is_none() => Status::Qr {
-                            side,
-                            expires: Instant::now() + Duration::from_millis(u64::from(valid_ms)),
-                            pixels: pixels.into(),
-                        },
+                        } if mode == LinkMode::Qr && !authorizing && account.is_none() => {
+                            Status::Qr {
+                                side,
+                                expires: Instant::now()
+                                    + Duration::from_millis(u64::from(valid_ms)),
+                                pixels: pixels.into(),
+                            }
+                        }
+                        Frame::PhoneCode(code)
+                            if mode == LinkMode::Phone
+                                && !authorizing
+                                && account.is_none()
+                                && !phone_code_seen
+                                && monitoring.load(Ordering::Acquire) =>
+                        {
+                            phone_code_seen = true;
+                            if code.remaining().is_some() {
+                                Status::PhoneCode(code)
+                            } else {
+                                Status::PhoneCodeExpired
+                            }
+                        }
+                        Frame::PhonePairEnded(end)
+                            if mode == LinkMode::Phone && account.is_none() =>
+                        {
+                            Status::Finished(ConnectionEnd::PhonePairEnded(end))
+                        }
                         Frame::Authenticating if account.is_none() => {
                             authorizing = true;
                             Status::Authenticating
@@ -925,7 +966,14 @@ impl Session {
                         _ => break,
                     };
                     let terminal = matches!(status, Status::Finished(_) | Status::UnlinkDone(_));
-                    *next.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                    {
+                        let mut view = next.lock().unwrap_or_else(|e| e.into_inner());
+                        if !matches!(status, Status::PhoneCode(_))
+                            || monitoring.load(Ordering::Acquire)
+                        {
+                            *view = status;
+                        }
+                    }
                     ctx.request_repaint();
                     if terminal {
                         monitoring.store(false, Ordering::Release);
@@ -964,7 +1012,7 @@ impl Session {
             })?;
         Ok(Self {
             epoch: SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed),
-            intent,
+            intent: mode,
             control: Some(write),
             live,
             batches,
@@ -1076,6 +1124,12 @@ impl Session {
     fn stop(&mut self) {
         // Close the private pipe and drop commands not yet taken by its writer.
         self.live.store(false, Ordering::Release);
+        if self.intent == LinkMode::Phone {
+            let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*view, Status::PhoneCode(_)) {
+                *view = Status::Stopping;
+            }
+        }
         self.activity
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1614,7 +1668,13 @@ impl Session {
     }
 
     fn status(&self) -> Status {
-        let observed = self.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let observed = {
+            let mut status = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*status, Status::PhoneCode(code) if code.remaining().is_none()) {
+                *status = Status::PhoneCodeExpired;
+            }
+            status.clone()
+        };
         if let Status::UnlinkDone(_) = observed {
             return observed;
         }
@@ -1691,6 +1751,8 @@ pub(crate) struct Link {
     armed: bool,
     launch_failed: Option<LaunchFailure>,
     last_end: Option<ConnectionEnd>,
+    phone_pair: pair_phone::Review,
+    phone_backoff: Option<(Instant, Duration)>,
     unlink_review: Option<UnlinkReview>,
     unlink_result: Option<UnlinkOutcome>,
     link_store: Option<LinkStoreState>,
@@ -1725,6 +1787,8 @@ impl Link {
             Some(
                 Status::Starting
                 | Status::Qr { .. }
+                | Status::PhoneCode(_)
+                | Status::PhoneCodeExpired
                 | Status::Authenticating
                 | Status::Capturing(_),
             ) => ("Opening", "WhatsApp connection: opening", false),
@@ -1775,6 +1839,7 @@ impl Link {
         if self.root.is_some() {
             self.open = true;
             self.armed = false;
+            self.phone_pair.close();
             self.unlink_review = None;
             self.fresh_review = None;
             self.fresh_failed = false;
@@ -1802,7 +1867,12 @@ impl Link {
             return false;
         }
         match run.status() {
-            Status::Finished(end) => self.last_end = Some(end),
+            Status::Finished(end) => {
+                if let ConnectionEnd::PhonePairEnded(PhonePairEnd::BackOff(seconds)) = end {
+                    self.phone_backoff = Some((Instant::now(), Duration::from_secs(seconds)));
+                }
+                self.last_end = Some(end);
+            }
             Status::UnlinkDone(outcome) => self.unlink_result = Some(outcome),
             _ => return false,
         }
@@ -1822,6 +1892,7 @@ impl Link {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.armed = false;
+        self.phone_pair.close();
         self.unlink_review = None;
         self.fresh_review = None;
         self.importing = None;
@@ -2062,6 +2133,8 @@ impl Link {
             Some(
                 Status::Starting
                 | Status::Qr { .. }
+                | Status::PhoneCode(_)
+                | Status::PhoneCodeExpired
                 | Status::Authenticating
                 | Status::Capturing(_)
                 | Status::Stopping
@@ -2989,7 +3062,7 @@ impl Link {
             }
             ui.label("The old private protocol store will be preserved under a separate local name and won’t be reused. This does not delete any saved chats, messages or drafts.");
             ui.label("The fresh link has its own protocol identity. Previous linked chats stay local and aren’t automatically attached to it.");
-            ui.weak("This does not contact WhatsApp. You can start QR linking separately afterward.");
+            ui.weak("This does not contact WhatsApp. Choose a linking method separately afterward.");
             let cancel=ui.button("Keep the existing store in place").clicked();
             let button=ui.add_enabled(self.armed&&owned,egui::Button::new("Preserve old store and continue"));
             (cancel,star_action::fresh_activation(ctx,&button))
@@ -3078,6 +3151,55 @@ impl Link {
         }
     }
 
+    fn phone_wait(&self) -> Option<Duration> {
+        let (start, wait) = self.phone_backoff?;
+        wait.checked_sub(start.elapsed())
+            .filter(|left| !left.is_zero())
+    }
+
+    fn can_start(&self) -> bool {
+        self.session.is_none()
+            && self.root.is_some()
+            && self.link_store == Some(LinkStoreState::Ready)
+            && !self.fresh_failed
+    }
+
+    fn start(&mut self, ctx: &Context, intent: LinkIntent) {
+        let mode = intent.mode();
+        let admitted = self.can_start()
+            && self.armed
+            && !ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+            && (mode != LinkMode::Phone || self.phone_wait().is_none());
+        self.armed = false;
+        if !admitted {
+            ctx.request_repaint();
+            return;
+        }
+        self.launch_failed = None;
+        self.last_end = None;
+        if let Some(root) = &self.root {
+            let session = companion::open()
+                .map_err(|_| LaunchFailure::Companion)
+                .and_then(|image| {
+                    root.acquire(mode)
+                        .and_then(|grant| Session::spawn(ctx, intent, grant, &image))
+                        .map_err(|_| LaunchFailure::StoreOrStart)
+                });
+            match session {
+                Ok(session) => {
+                    self.has_store = true;
+                    self.fresh_prepared = false;
+                    self.session = Some(session);
+                }
+                Err(failure) => {
+                    self.refresh_link_store();
+                    self.launch_failed = Some(failure);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
     pub(crate) fn show(&mut self, ctx: &Context) {
         let retired = self.reap_finished();
         if retired {
@@ -3115,6 +3237,16 @@ impl Link {
             self.armed = true;
             ctx.request_repaint();
         }
+        if self.phone_pair.is_open() {
+            if !self.can_start() || self.phone_wait().is_some() {
+                self.phone_pair.close();
+                self.armed = false;
+                ctx.request_repaint();
+            } else if let Some(number) = self.phone_pair.show(ctx, &mut self.armed) {
+                self.start(ctx, LinkIntent::PairPhone(number));
+            }
+            return;
+        }
         if let Some(review) = self.fresh_review {
             self.show_fresh_review(ctx, review);
             return;
@@ -3143,6 +3275,8 @@ impl Link {
             Some(
                 Status::Starting
                     | Status::Qr { .. }
+                    | Status::PhoneCode(_)
+                    | Status::PhoneCodeExpired
                     | Status::Authenticating
                     | Status::Capturing(_)
             )
@@ -3154,6 +3288,7 @@ impl Link {
             Return,
             OpenSaved,
             Start(LinkIntent),
+            ReviewPhone,
             ReviewUnlink(UnlinkReview),
             ReviewFresh(ConfirmedUnlink),
             ReviewAbout,
@@ -3174,7 +3309,7 @@ impl Link {
                         _=>{}
                     }
                     if self.fresh_prepared {
-                        ui.weak("The previous store was preserved. Start QR linking only when you’re ready to connect again.");
+                        ui.weak("The previous store was preserved. Choose a linking method only when you’re ready to connect again.");
                     }
                     if self.fresh_failed {
                         ui.label("Couldn’t confirm the local store move. No connection was started. Close and reopen this panel to recheck the store.");
@@ -3186,9 +3321,11 @@ impl Link {
                     }
                 }
                 Some(Status::Starting) => {
-                    ui.label(if self.session.as_ref().is_some_and(|s| s.intent == LinkIntent::Reconnect) {
-                        "Opening the saved link…"
-                    } else { "Starting the local QR session…" });
+                    ui.label(match self.session.as_ref().map(|session| session.intent) {
+                        Some(LinkMode::Reconnect) => "Opening the saved link…",
+                        Some(LinkMode::Phone) => "Requesting your pairing code…",
+                        _ => "Starting the local QR session…",
+                    });
                     ui.spinner();
                 }
                 Some(Status::Qr { side, expires, pixels }) => {
@@ -3199,6 +3336,21 @@ impl Link {
                     } else {
                         ui.label("This code expired. Waiting for WhatsApp to supply a new one.");
                     }
+                }
+                Some(Status::PhoneCode(code)) => {
+                    if let Some(remaining) = code.remaining() {
+                        ui.label("On your phone, open WhatsApp → Linked Devices → Link a Device → Link with phone number instead.");
+                        ui.label("Enter this code on your own phone. Don’t share it.");
+                        ui.add(egui::Label::new(egui::RichText::new(code.text()).monospace().size(26.0)).selectable(false));
+                        ui.weak(format!("Expires in {} seconds.", remaining.as_nanos().div_ceil(1_000_000_000)));
+                        ctx.request_repaint_after(remaining.min(Duration::from_secs(1)));
+                    } else {
+                        ui.label("The code is no longer shown. No replacement was requested.");
+                        ctx.request_repaint();
+                    }
+                }
+                Some(Status::PhoneCodeExpired) => {
+                    ui.label("The code is no longer shown. No replacement was requested.");
                 }
                 Some(Status::Authenticating) => { ui.label("Approved on your phone. Waiting for the authenticated connection…"); }
                 Some(Status::Capturing(_)) => { ui.label("Authenticated. Saving supported incoming messages while the connection opens…"); }
@@ -3247,7 +3399,7 @@ impl Link {
                     let review=ui.add_enabled(self.armed&&!self.fresh_failed,egui::Button::new("Review a fresh link…"));
                     if star_action::fresh_activation(ctx,&review){return Action::ReviewFresh(record);}
                 }
-                if status.is_none() && self.link_store==Some(LinkStoreState::Ready) && !self.fresh_failed {
+                if status.is_none() && self.can_start() {
                     // Store existence is not proof of usable credentials.
                     // Each explicit intent is still checked by the companion.
                     let choices = if self.has_store && !matches!(self.last_end, Some(ConnectionEnd::NoSavedLink)) {
@@ -3260,10 +3412,20 @@ impl Link {
                             LinkIntent::Pair => "Start QR linking",
                             LinkIntent::Reconnect if self.has_store => "Reconnect saved link",
                             LinkIntent::Reconnect => continue,
+                            LinkIntent::PairPhone(_) => unreachable!("phone starts after its review"),
                         };
                         let button = ui.add_enabled(self.armed, egui::Button::new(label));
                         if star_action::fresh_activation(ctx, &button) {
                             return Action::Start(intent);
+                        }
+                    }
+                    if let Some(wait) = self.phone_wait() {
+                        ui.weak("Phone-number linking is paused after WhatsApp’s refusal.");
+                        ctx.request_repaint_after(wait.min(Duration::from_secs(60)));
+                    } else {
+                        let phone = ui.add_enabled(self.armed, egui::Button::new("Link with phone number…"));
+                        if star_action::fresh_activation(ctx, &phone) {
+                            return Action::ReviewPhone;
                         }
                     }
                 }
@@ -3283,6 +3445,18 @@ impl Link {
         }
         match dialog.inner {
             Action::Stop => self.close(),
+            Action::ReviewPhone
+                if self.can_start()
+                    && self.armed
+                    && self.phone_wait().is_none()
+                    && !ctx.input(|i| {
+                        i.viewport().close_requested() || i.key_pressed(Key::Escape)
+                    }) =>
+            {
+                self.armed = false;
+                self.phone_pair.open(ctx);
+                ctx.request_repaint();
+            }
             Action::ReviewUnlink(target) => {
                 self.unlink_review = Some(target);
                 self.armed = false;
@@ -3305,38 +3479,7 @@ impl Link {
                 self.open = false;
                 self.begin_directory(ctx);
             }
-            Action::Start(intent)
-                if self.session.is_none()
-                    && self.link_store == Some(LinkStoreState::Ready)
-                    && !self.fresh_failed
-                    && self.armed
-                    && !ctx.input(|i| i.viewport().close_requested()) =>
-            {
-                self.armed = false;
-                self.launch_failed = None;
-                self.last_end = None;
-                if let Some(root) = &self.root {
-                    let session = companion::open()
-                        .map_err(|_| LaunchFailure::Companion)
-                        .and_then(|image| {
-                            root.acquire(intent)
-                                .and_then(|grant| Session::spawn(ctx, intent, grant, &image))
-                                .map_err(|_| LaunchFailure::StoreOrStart)
-                        });
-                    match session {
-                        Ok(session) => {
-                            self.has_store = true;
-                            self.fresh_prepared = false;
-                            self.session = Some(session);
-                        }
-                        Err(failure) => {
-                            self.refresh_link_store();
-                            self.launch_failed = Some(failure);
-                        }
-                    }
-                }
-                ctx.request_repaint();
-            }
+            Action::Start(intent) => self.start(ctx, intent),
             _ => {}
         }
     }

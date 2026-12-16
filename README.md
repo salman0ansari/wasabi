@@ -14,7 +14,8 @@ guide](docs/RELEASING.md). Open **Wasabi** from the application launcher. It
 creates or reopens your private Workspace at `~/.wasabi-workspaces/primary`
 without sample data or an automatic connection.
 
-To connect, open **Link** and explicitly choose QR linking or reconnect.
+To connect, open **Link** and choose QR linking, linking with your own phone number,
+or reconnecting a saved link.
 Wasabi is unofficial; WhatsApp may restrict accounts linked to unofficial
 apps. See [the companion guide](apps/studio-whatsapp-session/README.md)
 for supported linked actions and limitations.

@@ -1,7 +1,7 @@
 //! Ownership of one protocol store under a genuine Studio Workspace.
 //! The lock coordinates Wasabi processes. An active same-UID process with
 //! authority to modify private files is not an isolation boundary.
-use super::wire::{Binding, LinkIntent, Scope};
+use super::wire::{Binding, LinkMode, Scope};
 use rustix::fs::{self, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
 use std::{
     fs::File,
@@ -462,13 +462,15 @@ impl WorkspaceRoot {
         dead_code,
         reason = "the Studio side checks the held Workspace before starting a worker"
     )]
-    pub(crate) fn acquire(&self, intent: LinkIntent) -> io::Result<Grant> {
+    pub(crate) fn acquire(&self, mode: LinkMode) -> io::Result<Grant> {
         if directory(&self.directory)? != self.identity {
             return Err(invalid());
         }
         let dir = match self.named() {
             Ok(found) => found,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && intent == LinkIntent::Pair => {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && mode != LinkMode::Reconnect =>
+            {
                 self.create()?;
                 self.named()?
             }

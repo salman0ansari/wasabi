@@ -1,5 +1,6 @@
-//! Bounded private pipe protocol. A QR bitmap and opaque routing keys cross
-//! this pipe, never a registration secret or a readable account/address.
+//! Bounded private pipe protocol. Pairing carries only the explicitly reviewed
+//! number and transient approval code or QR bitmap. Saved credentials and
+//! readable linked identities stay in the held companion store.
 use std::io::{self, Read, Write};
 
 #[path = "wire_group_info.rs"]
@@ -46,12 +47,33 @@ pub(crate) use wire_contact_card::{
     ContactCardQuery, ContactCardReply, valid_card_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/56\0";
+#[path = "wire_pair_phone.rs"]
+mod wire_pair_phone;
+pub(crate) use wire_pair_phone::{OwnPhone, PhoneCode, PhonePairEnd};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const START: &[u8] = b"wasabi-studio-link/57\0";
+
 pub(crate) enum LinkIntent {
     Pair,
     Reconnect,
+    PairPhone(OwnPhone),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkMode {
+    Qr,
+    Reconnect,
+    Phone,
+}
+
+impl LinkIntent {
+    pub(crate) fn mode(&self) -> LinkMode {
+        match self {
+            Self::Pair => LinkMode::Qr,
+            Self::Reconnect => LinkMode::Reconnect,
+            Self::PairPhone(_) => LinkMode::Phone,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,15 +105,17 @@ impl Start {
         if prefix != START {
             return Err(invalid());
         }
-        let intent = match array::<1>(input)?[0] {
-            1 => LinkIntent::Pair,
-            2 => LinkIntent::Reconnect,
-            _ => return Err(invalid()),
-        };
+        let tag = array::<1>(input)?[0];
         let binding = Binding(array(input)?);
         if binding.0 == [0; Binding::LEN] {
             return Err(invalid());
         }
+        let intent = match tag {
+            1 => LinkIntent::Pair,
+            2 => LinkIntent::Reconnect,
+            3 => LinkIntent::PairPhone(OwnPhone::read(input)?),
+            _ => return Err(invalid()),
+        };
         Ok(Self { intent, binding })
     }
 
@@ -101,11 +125,15 @@ impl Start {
             return Err(invalid());
         }
         output.write_all(START)?;
-        output.write_all(&[match self.intent {
-            LinkIntent::Pair => 1,
-            LinkIntent::Reconnect => 2,
+        output.write_all(&[match self.intent.mode() {
+            LinkMode::Qr => 1,
+            LinkMode::Reconnect => 2,
+            LinkMode::Phone => 3,
         }])?;
         output.write_all(&self.binding.0)?;
+        if let LinkIntent::PairPhone(number) = &self.intent {
+            number.write(output)?;
+        }
         output.flush()
     }
 }
@@ -2639,6 +2667,8 @@ pub(crate) enum Frame {
         valid_ms: u32,
         pixels: Vec<u8>,
     },
+    PhoneCode(PhoneCode),
+    PhonePairEnded(PhonePairEnd),
     Authenticating,
     Linked {
         scope: Scope,
@@ -2783,6 +2813,8 @@ impl Frame {
                     pixels,
                 })
             }
+            50 => Ok(Self::PhoneCode(PhoneCode::read(input)?)),
+            51 => Ok(Self::PhonePairEnded(PhonePairEnd::read(input)?)),
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3162,6 +3194,14 @@ impl Frame {
                 output.write_all(&side.to_be_bytes())?;
                 output.write_all(&valid_ms.to_be_bytes())?;
                 output.write_all(pixels)?;
+            }
+            Self::PhoneCode(code) => {
+                output.write_all(&[50])?;
+                code.write(output)?;
+            }
+            Self::PhonePairEnded(end) => {
+                output.write_all(&[51])?;
+                end.write(output)?;
             }
             Self::Authenticating => output.write_all(&[2])?,
             Self::Linked {

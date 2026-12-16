@@ -5,13 +5,20 @@ A separate Linux process for the pinned public whatsapp-rust SDK. The
 workspace, installs its executable beside Wasabi, and binds the packaged app
 to that exact companion image. Ordinary startup does not start the worker.
 
-From an owned Studio Workspace, open the Link panel and separately choose QR
-linking or reconnect. Studio supervises the isolated protocol store and passes
-only the private bounded command pipe and directory capability to the worker.
-The normal SDK QR is painted as a private bitmap, not copied to a log or shown
-as a sensitive text payload. Link data is not stored in Studio's chat database.
-Stop locally ends this process; manage provider authorization via Linked
-Devices on your phone. It does not claim provider unlink.
+From an owned Studio Workspace, open **Link** and choose QR linking,
+**Link with phone number…**, or **Reconnect saved link**. Phone-number
+linking reviews your own international account number before requesting one
+SDK-generated code. On your own phone, open **WhatsApp → Linked Devices →
+Link a Device → Link with phone number instead** and enter the displayed
+code there. Don’t share the code. It expires, and Wasabi never requests a
+replacement automatically or sends a push prompt.
+
+Studio passes the held protocol-directory capability and a private bounded
+pipe to the worker. The reviewed number and short-lived pairing code aren’t
+saved in Studio’s chat database or written to logs. QR payloads are painted
+as private bitmaps, not stored or copied. A successful link is saved in the
+isolated protocol store. **Stop locally** ends the process; manage provider
+authorization via Linked Devices on your phone. Stopping does not unlink.
 
 Opening a saved WhatsApp chat shows its linked controls, not the local
 outbox composer. When disconnected or connected to a different account, the
@@ -124,7 +131,7 @@ Use WhatsApp → Linked Devices on your phone to check an uncertain result.
 A confirmed unlink is also recorded in its exact held protocol store. After
 confirmation, **Review a fresh link…** can preserve that old store under a new
 local name and make room for a fresh one. This review does not start the
-worker; **Start QR linking** is a separate choice. A suspended or uncertain
+worker; choosing QR or phone-number linking is a separate action. A suspended or uncertain
 unlink never enables store rotation or reuse. Old linked chats stay saved
 locally and aren’t automatically attached to the fresh identity.
 
