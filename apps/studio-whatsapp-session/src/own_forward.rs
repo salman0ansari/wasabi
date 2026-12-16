@@ -1,4 +1,4 @@
-//! Exact veto for an authenticated own-direct edit/revoke while its
+//! Exact veto for an authenticated own-direct edit or removal while its
 //! Studio write is pending. Nothing here can authorize or retry a send.
 use std::{collections::BTreeSet, sync::Mutex};
 
@@ -29,7 +29,7 @@ impl Veto {
             || mutation.group
             || !matches!(
                 &mutation.action,
-                MutationAction::Edit(_) | MutationAction::Revoke
+                MutationAction::Edit(_) | MutationAction::Revoke | MutationAction::RemovedForMe
             )
         {
             return;

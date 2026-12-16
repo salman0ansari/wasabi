@@ -1,6 +1,6 @@
-//! Exact local authority for one forward of unchanged, app-authored direct
-//! text. Received messages, wrappers, attachment/link previews and other-device
-//! history cannot become a source merely by painting a similar row.
+//! Exact local authority over unchanged, app-authored direct text. Received
+//! messages, wrappers, attachment/link previews and other-device history
+//! cannot become a source merely by painting a similar row.
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -50,6 +50,14 @@ pub struct Authorized {
     pub destination: Scope,
     pub destination_route: Vec<u8>,
     pub body: String,
+}
+
+/// A body-free capability for one user-confirmed private removal. It
+/// confers no authority to alter a peer's copy or to mask the local row.
+pub struct AuthorizedPrivateRemoval {
+    pub source: Source,
+    pub route: Vec<u8>,
+    pub capsule: Vec<u8>,
 }
 
 struct Row {
@@ -159,6 +167,24 @@ impl Store {
         Ok(Review {
             source: choice(self.profile, route, message, &row),
             body: row.body,
+        })
+    }
+
+    pub(crate) fn authorize_own_private_removal(
+        &self,
+        reviewed: Source,
+    ) -> Result<AuthorizedPrivateRemoval> {
+        if reviewed.profile != self.profile {
+            return Err(Error::MissingReference);
+        }
+        let row = read(&self.conn, reviewed.route, reviewed.message)?;
+        if reviewed != choice(self.profile, reviewed.route, reviewed.message, &row) {
+            return Err(Error::Conflict);
+        }
+        Ok(AuthorizedPrivateRemoval {
+            source: reviewed,
+            route: row.route,
+            capsule: row.capsule,
         })
     }
 

@@ -53,6 +53,7 @@ pub struct Item {
     pub status: Status,
     pub edited: bool,
     pub revoked: bool,
+    pub removed_for_me: bool,
     pub preview: Option<String>,
 }
 
@@ -67,7 +68,7 @@ pub(crate) fn validate(route: Route, filter: Filter, cursor: Option<Cursor>) -> 
 }
 
 // Same-chat range, capped before joins, and all projections from one read
-// snapshot. A revoked row never selects the original or replacement body.
+// snapshot. A revoked or privately removed row never selects either body.
 const SQL: &str = "
     WITH scan_rows AS MATERIALIZED (
         SELECT id FROM messages INDEXED BY messages_conversation_timeline
@@ -79,9 +80,10 @@ const SQL: &str = "
            EXISTS(SELECT 1 FROM whatsapp_own_targets t
                   WHERE t.attempt=s.attempt AND length(t.capsule) BETWEEN 29 AND 156),
            CASE WHEN length(m.request_key)<=82 THEN m.request_key END,
-           life.kind,
-           life.kind IS NULL OR (b.message_key=life.target AND s.state IN (0,1)),
-           CASE WHEN s.attempt IS NOT NULL AND life.kind IS NOT 2
+           CASE WHEN hidden.message_id IS NOT NULL THEN 3 ELSE life.kind END,
+           CASE WHEN hidden.message_id IS NOT NULL THEN b.message_key=hidden.target AND s.state IN (0,1)
+                ELSE life.kind IS NULL OR (b.message_key=life.target AND s.state IN (0,1)) END,
+           CASE WHEN s.attempt IS NOT NULL AND life.kind IS NOT 2 AND hidden.message_id IS NULL
                  AND (?6=0 OR (coalesce(b.evidence,0)=0 AND s.state IN (0,1)))
                  AND length(CAST(CASE WHEN life.kind=1 THEN life.body ELSE m.body END AS BLOB)) BETWEEN 1 AND 16384
                 THEN substr(CASE WHEN life.kind=1 THEN life.body ELSE m.body END,1,?7+1) END,
@@ -92,6 +94,7 @@ const SQL: &str = "
          AND NOT EXISTS(SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)
     LEFT JOIN whatsapp_receipt_bindings b ON b.attempt=s.attempt
     LEFT JOIN whatsapp_message_lifecycle life ON life.message_id=m.id AND life.conversation_id=m.conversation_id
+    LEFT JOIN whatsapp_removed_for_me hidden ON hidden.message_id=m.id AND hidden.conversation_id=m.conversation_id
     ORDER BY w.id DESC";
 
 impl Store {
@@ -197,16 +200,19 @@ fn item(
     {
         return Err(failed);
     }
-    let (edited, revoked) = match row.get::<_, Option<i64>>(8)? {
-        None => (false, false),
-        Some(1) if has_own && row.get::<_, bool>(9)? => (true, false),
-        Some(2) if has_own && row.get::<_, bool>(9)? => (false, true),
+    let (edited, revoked, removed_for_me) = match row.get::<_, Option<i64>>(8)? {
+        None => (false, false, false),
+        Some(1) if has_own && row.get::<_, bool>(9)? => (true, false, false),
+        Some(2) if has_own && row.get::<_, bool>(9)? => (false, true, false),
+        Some(3) if !group && evidence > 0 && has_own && row.get::<_, bool>(9)? => {
+            (false, false, true)
+        }
         _ => return Err(failed),
     };
     if filter == Filter::Unconfirmed && !status.unconfirmed() {
         return Ok(None);
     }
-    let preview = if revoked {
+    let preview = if revoked || removed_for_me {
         None
     } else {
         let text = row.get::<_, String>(10)?;
@@ -225,6 +231,7 @@ fn item(
         status,
         edited,
         revoked,
+        removed_for_me,
         preview,
     }))
 }

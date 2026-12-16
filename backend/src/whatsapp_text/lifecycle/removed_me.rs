@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{ConversationId, Error, MessageId, Result};
 
-use super::{Arrival, Change, Delta, Event, Scope, lower_hex};
+use super::{Arrival, Attempt, Change, Delta, Event, Scope, lower_hex, message_marker};
 
 pub(super) fn contains(conn: &Connection, chat: ConversationId, id: MessageId) -> Result<bool> {
     Ok(conn.query_row(
@@ -92,6 +92,59 @@ pub(super) fn apply(tx: &Transaction<'_>, account: &Scope, event: &Event) -> Res
         event.server_ms,
         indexed.as_deref(),
     )
+}
+
+/// From-me app state binds the receipt namespace, not inbound references
+/// or own-device-only echoes. A local archive or an intervening edit cannot
+/// make a positive exact removal keep exposing an otherwise eligible body.
+pub(super) fn apply_own(
+    tx: &Transaction<'_>,
+    account: &Scope,
+    event: &Event,
+) -> Result<Option<Delta>> {
+    let found = tx.query_row(
+        "SELECT m.conversation_id,m.id,s.attempt,b.evidence,m.request_key,l.kind,
+                l.target,CASE WHEN l.kind=1 THEN l.body ELSE m.body END
+         FROM whatsapp_receipt_bindings b
+         JOIN whatsapp_text_attempts s ON s.attempt=b.attempt
+         JOIN whatsapp_own_targets t ON t.attempt=s.attempt
+         JOIN whatsapp_text_routes r ON r.conversation_id=s.conversation_id
+              AND r.account_scope=b.account_scope AND r.peer=b.peer
+         JOIN messages m ON m.conversation_id=s.conversation_id AND m.id=s.message_id
+         LEFT JOIN whatsapp_message_lifecycle l ON l.conversation_id=m.conversation_id AND l.message_id=m.id
+         WHERE b.account_scope=?1 AND b.peer=?2 AND b.message_key=?3
+           AND r.kind=0 AND r.peer<>r.account_scope AND b.evidence BETWEEN 1 AND 3
+           AND s.state IN (0,1) AND m.created_ms>0 AND m.reply_message_id IS NULL
+           AND length(t.capsule) BETWEEN 29 AND 156 AND length(m.request_key)<=82
+           AND (l.kind IS NULL OR (l.kind=1 AND l.target=b.message_key))
+           AND length(CAST(CASE WHEN l.kind=1 THEN l.body ELSE m.body END AS BLOB)) BETWEEN 1 AND 16384
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me d WHERE d.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_direct_device_echoes x WHERE x.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments a WHERE a.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_link_previews u WHERE u.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_polls q WHERE q.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_locations g WHERE g.message_id=m.id)",
+        params![account, event.peer, event.target], |row| Ok((
+            row.get::<_,ConversationId>(0)?,row.get::<_,MessageId>(1)?,row.get::<_,Attempt>(2)?,
+            row.get::<_,i64>(3)?,row.get::<_,String>(4)?,row.get::<_,Option<i64>>(5)?,
+            row.get::<_,Option<Scope>>(6)?,row.get::<_,String>(7)?,
+        )),
+    ).optional()?;
+    let Some((chat, id, attempt, evidence, marker, prior, target, body)) = found else {
+        return Ok(None);
+    };
+    if attempt == [0; 16]
+        || marker != message_marker(&attempt, evidence + 2)
+        || !matches!(prior, None | Some(1))
+        || target != prior.map(|_| event.target)
+    {
+        return Ok(None);
+    }
+    // No original-message timestamp is inferred from the local send clock.
+    // The exact authenticated typed action supplies its own timestamp.
+    retain(tx, chat, id, &event.target, event.server_ms, Some(&body))
 }
 
 pub(super) fn on_arrival(

@@ -137,7 +137,9 @@ fn read(
             AND (r.kind=0 OR (r.kind=1 AND b.evidence=1
                  AND coalesce(g.posting,0)=0 AND coalesce(g.expiration,0)=0))
             AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=m.id)
-            AND NOT EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)",
+            AND NOT EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)
+            AND NOT EXISTS (SELECT 1 FROM whatsapp_removed_for_me h
+                  WHERE h.conversation_id=m.conversation_id AND h.message_id=m.id)",
          params![account,chat,message], |row| {
             let attempt=row.get::<_,Attempt>(0)?;
             let peer=row.get::<_,Scope>(1)?;

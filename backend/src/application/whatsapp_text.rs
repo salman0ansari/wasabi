@@ -85,6 +85,10 @@ pub(super) enum Request {
     ),
     ReviewedDirectRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
     ReviewOwnForward(Route, i64, Reply<forwarding::Review>),
+    AuthorizeOwnPrivateRemoval(
+        Box<forwarding::Source>,
+        Reply<forwarding::AuthorizedPrivateRemoval>,
+    ),
     AuthorizeOwnForward(
         Box<(forwarding::Source, ConversationId, SendTarget)>,
         Reply<forwarding::Authorized>,
@@ -378,6 +382,9 @@ impl Request {
             }
             Self::ReviewOwnForward(route, message, reply) => {
                 let _ = reply.send(store.review_own_forward(route, message));
+            }
+            Self::AuthorizeOwnPrivateRemoval(source, reply) => {
+                let _ = reply.send(store.authorize_own_private_removal(*source));
             }
             Self::AuthorizeOwnForward(request, reply) => {
                 let (source, destination, target) = *request;
@@ -1182,6 +1189,19 @@ impl LocalApplication {
             return Err(crate::Error::MissingReference.into());
         }
         self.submit(|reply| Command::WhatsAppText(Request::ReviewOwnForward(route, message, reply)))
+    }
+
+    pub fn authorize_own_private_removal(
+        &self,
+        reviewed: forwarding::Source,
+    ) -> Result<Ticket<forwarding::AuthorizedPrivateRemoval>> {
+        reviewed.validate()?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeOwnPrivateRemoval(
+                Box::new(reviewed),
+                reply,
+            ))
+        })
     }
 
     pub fn authorize_own_forward(

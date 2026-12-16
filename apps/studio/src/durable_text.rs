@@ -740,7 +740,7 @@ impl DurableText {
         )
     }
 
-    pub(crate) fn linked_own_forward_candidate(
+    pub(crate) fn linked_intact_own_direct_text(
         &self,
         chat: u64,
         row: &crate::model::Message,

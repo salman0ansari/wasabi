@@ -1,17 +1,23 @@
-//! Explicit removal of one exact saved received direct text for this account.
+//! Explicit private removal of one exact saved direct text. Received and
+//! positively bound Wasabi-authored text use different message-key proofs.
 //! Request results never hide content; only the authenticated stored update does.
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
-    whatsapp_text::read_receipt::{Authorized, Review},
+    whatsapp_text::{
+        own_forward::{AuthorizedPrivateRemoval, Review as OwnReview, Source},
+        read_receipt::{Authorized, Review},
+    },
 };
 
 use super::{
     Session, Status,
     star_action::{Visit, fresh_activation},
-    wire::{Control, Mutation, OutQuote, ReadReceiptCommand, Scope, SendOutcome},
+    wire::{
+        Control, Mutation, OutQuote, OwnPrivateRemoval, ReadReceiptCommand, Scope, SendOutcome,
+    },
 };
 use crate::{durable_text::DurableText, model::Model};
 
@@ -20,16 +26,33 @@ const MAX_ATTEMPTS: usize = 128;
 const UNAVAILABLE: &str =
     "This saved message could not be matched to an available WhatsApp removal target.";
 
+enum Reviewed {
+    Received(Review),
+    Authored(OwnReview),
+}
+
+impl Reviewed {
+    fn body(&self) -> &str {
+        match self {
+            Self::Received(review) => &review.body,
+            Self::Authored(review) => &review.body,
+        }
+    }
+}
+
 enum Stage {
     Load(Ticket<Review>),
-    Confirm(Review),
+    LoadOwn(Ticket<OwnReview>),
+    Confirm(Reviewed),
     Authorize(Ticket<Authorized>),
+    AuthorizeOwn(Ticket<AuthorizedPrivateRemoval>),
     Waiting,
     Note(&'static str),
 }
 
 struct View {
     visit: Visit,
+    authored: bool,
     stage: Stage,
     armed: bool,
 }
@@ -41,6 +64,25 @@ pub(super) struct Panel {
     pending: Option<(u64, (u64, u64))>,
     attempted: BTreeSet<(u64, u64)>,
     epoch: Option<u64>,
+}
+
+fn is_intact_own(durable: &DurableText, model: &Model, chat: u64, message: u64) -> bool {
+    !durable.linked_date_open(chat)
+        && model
+            .active_chat()
+            .filter(|current| current.id == chat)
+            .and_then(|current| current.messages.iter().find(|row| row.id == message))
+            .is_some_and(|row| durable.linked_intact_own_direct_text(chat, row))
+}
+
+fn owned_source_matches(source: Source, visit: Visit) -> bool {
+    let route = source.route();
+    !route.group
+        && route.peer != route.account
+        && route.peer == visit.peer
+        && route.account == visit.account
+        && u64::try_from(route.conversation).ok() == Some(visit.chat)
+        && u64::try_from(source.message()).ok() == Some(visit.message)
 }
 
 impl Panel {
@@ -66,9 +108,17 @@ impl Panel {
         worker: Option<&Session>,
         message: u64,
     ) {
-        let Some(visit) =
-            worker.and_then(|worker| Visit::capture(ctx, model, durable, worker, message))
-        else {
+        let Some(chat) = model.active_id() else {
+            return;
+        };
+        let authored = is_intact_own(durable, model, chat, message);
+        let Some(visit) = worker.and_then(|worker| {
+            if authored {
+                Visit::capture_own(ctx, model, durable, worker, message)
+            } else {
+                Visit::capture(ctx, model, durable, worker, message)
+            }
+        }) else {
             return;
         };
         if !self.available(worker, durable, visit.chat) || durable.history_pending(visit.chat) {
@@ -78,6 +128,10 @@ impl Panel {
             Stage::Note(
                 "Wasabi already requested removal of this message. It won’t send a second request.",
             )
+        } else if authored {
+            durable
+                .review_own_forward(visit.chat, visit.message, visit.account)
+                .map_or(Stage::Note(UNAVAILABLE), Stage::LoadOwn)
         } else {
             durable
                 .review_linked_read_receipt(visit.account, visit.peer, visit.chat, visit.message)
@@ -85,6 +139,7 @@ impl Panel {
         };
         self.view = Some(View {
             visit,
+            authored,
             stage,
             armed: false,
         });
@@ -160,6 +215,16 @@ impl Panel {
         ctx.request_repaint();
     }
 
+    fn record_handoff(&mut self, row: (u64, u64), sequence: Option<u64>) -> Stage {
+        if let Some(sequence) = sequence {
+            self.attempted.insert(row);
+            self.pending = Some((sequence, row));
+            Stage::Waiting
+        } else {
+            Stage::Note(UNAVAILABLE)
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ctx: &Context,
@@ -177,18 +242,29 @@ impl Panel {
         }) else {
             return;
         };
-        if durable.history_pending(visit.chat) || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if durable.history_pending(visit.chat)
+            || (view.authored && !is_intact_own(durable, model, visit.chat, visit.message))
+            || ctx.input(|i| i.key_pressed(Key::Escape))
+        {
             return;
         }
-        if let Stage::Load(ticket) = &view.stage
-            && let Some(result) = ticket.poll()
-        {
-            view.stage = match result {
+        let loaded = match &view.stage {
+            Stage::Load(ticket) => ticket.poll().map(|result| match result {
                 Ok(review) if u64::try_from(review.message).ok() == Some(visit.message) => {
-                    Stage::Confirm(review)
+                    Stage::Confirm(Reviewed::Received(review))
                 }
                 _ => Stage::Note(UNAVAILABLE),
-            };
+            }),
+            Stage::LoadOwn(ticket) => ticket.poll().map(|result| match result {
+                Ok(review) if owned_source_matches(review.source, visit) => {
+                    Stage::Confirm(Reviewed::Authored(review))
+                }
+                _ => Stage::Note(UNAVAILABLE),
+            }),
+            _ => None,
+        };
+        if let Some(stage) = loaded {
+            view.stage = stage;
             view.armed = false;
         }
         let dialog=egui::Modal::new(Id::new(("linked-delete-for-me",visit.window,visit.chat,visit.message)))
@@ -198,16 +274,20 @@ impl Panel {
                 ui.label(&model.selected().name);
                 let mut confirm=false;
                 match &view.stage {
-                    Stage::Load(_) | Stage::Authorize(_) => {
+                    Stage::Load(_) | Stage::LoadOwn(_) | Stage::Authorize(_) | Stage::AuthorizeOwn(_) => {
                         ui.spinner();ctx.request_repaint_after(WAIT);
                     }
                     Stage::Waiting=>{ui.label("Waiting for the removal request result…");}
                     Stage::Note(note)=>{ui.label(*note);}
                     Stage::Confirm(review)=>{
                         egui::ScrollArea::vertical().max_height(170.).show(ui,|ui|{
-                            ui.label(&review.body);
+                            ui.label(review.body());
                         });
-                        ui.label("Remove this one message from your WhatsApp view, not from other people’s chats. Wasabi waits for the WhatsApp update before hiding it.");
+                        if view.authored {
+                            ui.label("Remove your sent text from your WhatsApp view. Other people’s copies are not affected. Wasabi waits for the exact WhatsApp update before hiding it.");
+                        } else {
+                            ui.label("Remove this one message from your WhatsApp view, not from other people’s chats. Wasabi waits for the WhatsApp update before hiding it.");
+                        }
                         ui.weak("An internal record is retained. No attachment or other message will be deleted.");
                         let button=ui.add_enabled(view.armed && self.pending.is_none(),
                             egui::Button::new("Confirm Delete for me"));
@@ -219,8 +299,12 @@ impl Panel {
         if dialog.should_close() || dialog.inner.0 {
             return;
         }
+        let may_submit = visit.current(ctx, model, durable, worker)
+            && self.pending.is_none()
+            && self.attempted.len() < MAX_ATTEMPTS
+            && !self.attempted.contains(&visit.row());
         view.stage = match (dialog.inner.1, view.stage) {
-            (true, Stage::Confirm(review)) => {
+            (true, Stage::Confirm(Reviewed::Received(review))) => {
                 view.armed = false;
                 durable
                     .authorize_linked_read_receipt(
@@ -231,23 +315,27 @@ impl Panel {
                     )
                     .map_or(Stage::Note(UNAVAILABLE), Stage::Authorize)
             }
+            (true, Stage::Confirm(Reviewed::Authored(review))) => {
+                view.armed = false;
+                durable
+                    .authorize_own_private_removal(review.source)
+                    .map_or(Stage::Note(UNAVAILABLE), Stage::AuthorizeOwn)
+            }
             (_, Stage::Authorize(ticket)) => match ticket.poll() {
                 None => Stage::Authorize(ticket),
-                Some(Ok(plan))
-                    if plan.peer == visit.peer
-                        && visit.current(ctx, model, durable, worker)
-                        && self.pending.is_none()
-                        && self.attempted.len() < MAX_ATTEMPTS
-                        && !self.attempted.contains(&visit.row()) =>
-                {
-                    if let Some(sequence) = worker.remove_direct_for_me(visit.account, plan) {
-                        self.attempted.insert(visit.row());
-                        self.pending = Some((sequence, visit.row()));
-                        Stage::Waiting
-                    } else {
-                        Stage::Note(UNAVAILABLE)
-                    }
-                }
+                Some(Ok(plan)) if may_submit && plan.peer == visit.peer => self.record_handoff(
+                    visit.row(),
+                    worker.remove_direct_for_me(visit.account, plan),
+                ),
+                _ => Stage::Note(UNAVAILABLE),
+            },
+            (_, Stage::AuthorizeOwn(ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeOwn(ticket),
+                Some(Ok(plan)) if may_submit && owned_source_matches(plan.source, visit) => self
+                    .record_handoff(
+                        visit.row(),
+                        worker.remove_own_direct_for_me(visit.account, plan),
+                    ),
                 _ => Stage::Note(UNAVAILABLE),
             },
             (_, stage) => stage,
@@ -289,6 +377,36 @@ impl Session {
             },
         };
         if !self.reply(Control::RemoveDirectForMe(command)) {
+            return None;
+        }
+        self.private_removal_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn remove_own_direct_for_me(
+        &self,
+        account: Scope,
+        plan: AuthorizedPrivateRemoval,
+    ) -> Option<u64> {
+        let route = plan.source.route();
+        if self.private_removals_incomplete.load(Ordering::Acquire)
+            || !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(),Status::Linked(owner) if owner==account)
+            || route.account != account
+            || route.peer == account
+            || route.group
+        {
+            return None;
+        }
+        let sequence = self.private_removal_sequence.get().checked_add(1)?;
+        let command = OwnPrivateRemoval {
+            sequence,
+            peer: route.peer,
+            key: plan.source.key(),
+            route: plan.route,
+            capsule: plan.capsule,
+        };
+        if !self.reply(Control::RemoveOwnDirectForMe(command)) {
             return None;
         }
         self.private_removal_sequence.set(sequence);

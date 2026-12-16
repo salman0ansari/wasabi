@@ -306,6 +306,23 @@ impl DurableText {
         )
     }
 
+    pub(crate) fn authorize_own_private_removal(
+        &self,
+        source: wasabi_backend::whatsapp_text::own_forward::Source,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::own_forward::AuthorizedPrivateRemoval>, Error>
+    {
+        let route = source.route();
+        if self.whatsapp_compose_route(
+            u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?,
+        ) != Some(route)
+            || route.group
+            || route.account == route.peer
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.authorize_own_private_removal(source)
+    }
+
     pub(crate) fn authorize_own_forward(
         &self,
         source: wasabi_backend::whatsapp_text::own_forward::Source,

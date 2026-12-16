@@ -176,7 +176,9 @@ impl Panel {
                                             let date = ui.weak(time.label);
                                             if let Some(exact) = time.exact_utc { date.on_hover_text(format!("Saved at {exact}")); }
                                         });
-                                        if row.revoked {
+                                        if row.removed_for_me {
+                                            ui.weak("Removed for you on WhatsApp. Its text isn’t shown.");
+                                        } else if row.revoked {
                                             ui.weak("Message removed on WhatsApp. Its text isn’t shown.");
                                         } else if let Some(preview) = &row.preview {
                                             ui.label(preview);

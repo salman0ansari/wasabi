@@ -188,7 +188,7 @@ impl View {
                             })
                             .is_some_and(|row| {
                                 row.text == review.body
-                                    && durable.linked_own_forward_candidate(visit.chat, row)
+                                    && durable.linked_intact_own_direct_text(visit.chat, row)
                             }) =>
                 {
                     self.source_key = Some(review.source.key());

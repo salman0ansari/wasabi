@@ -2019,7 +2019,7 @@ fn draw_timeline(
                             linked_own_forward: linked
                                 && linked_own_forward
                                 && ui.is_rect_visible(bubble)
-                                && session.linked_own_forward_candidate(chat.id, m),
+                                && session.linked_intact_own_direct_text(chat.id, m),
                             linked_own: if linked && linked_own && ui.is_rect_visible(bubble) {
                                 session.linked_own_actions(chat.id, m)
                             } else {
@@ -2035,10 +2035,11 @@ fn draw_timeline(
                                 && ui.is_rect_visible(bubble),
                             linked_delete_for_me: linked
                                 && linked_delete_for_me
-                                && !m.mine
-                                && !m.revoked_on_whatsapp
-                                && !m.edited_on_whatsapp
-                                && session.is_linked_incoming_text(m.id)
+                                && ((!m.mine
+                                    && !m.revoked_on_whatsapp
+                                    && !m.edited_on_whatsapp
+                                    && session.is_linked_incoming_text(m.id))
+                                    || session.linked_intact_own_direct_text(chat.id, m))
                                 && ui.is_rect_visible(bubble),
                             linked_read_receipt: linked
                                 && !m.revoked_on_whatsapp

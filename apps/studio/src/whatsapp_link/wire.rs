@@ -92,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/77\0";
+const START: &[u8] = b"wasabi-studio-link/78\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -655,9 +655,7 @@ impl Mutation {
             && match &self.action {
                 MutationAction::Edit(text) => valid_text(text),
                 MutationAction::Revoke => true,
-                MutationAction::RemovedForMe => {
-                    !self.group && !self.own && self.server_ms == self.authored_ms
-                }
+                MutationAction::RemovedForMe => !self.group && self.server_ms == self.authored_ms,
             }
     }
 
@@ -1528,6 +1526,45 @@ impl ReadReceiptCommand {
     }
 }
 
+/// Body-free authority for the exact from-me direct message index.
+pub(crate) struct OwnPrivateRemoval {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) key: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) capsule: Vec<u8>,
+}
+
+impl OwnPrivateRemoval {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && self.key != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && (29..=156).contains(&self.capsule.len())
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut budget = 96 + 156;
+        let command = Self {
+            sequence: u64::from_be_bytes(array(input)?),
+            peer: array(input)?,
+            key: array(input)?,
+            route: bytes(input, 29, 96, &mut budget)?,
+            capsule: bytes(input, 29, 156, &mut budget)?,
+        };
+        command.valid().then_some(command).ok_or_else(invalid)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        output.write_all(&self.key)?;
+        write_bytes(output, &self.route)?;
+        write_bytes(output, &self.capsule)
+    }
+}
+
 pub(crate) struct GroupMessageTarget {
     pub(crate) actor: Scope,
     pub(crate) destination: GroupDestination,
@@ -2176,6 +2213,7 @@ pub(crate) enum Control {
     ApplyMessageAction(MessageActionCommand),
     SendReadReceipt(ReadReceiptCommand),
     RemoveDirectForMe(ReadReceiptCommand),
+    RemoveOwnDirectForMe(OwnPrivateRemoval),
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
     ReadGroupInvite(GroupInviteRequest),
@@ -2454,6 +2492,7 @@ impl Control {
             28 => Ok(Self::VotePoll(PollVoteCommand::read(input)?)),
             29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
             30 => Ok(Self::RemoveDirectForMe(ReadReceiptCommand::read(input)?)),
+            41 => Ok(Self::RemoveOwnDirectForMe(OwnPrivateRemoval::read(input)?)),
             31 => Ok(Self::ReadGroupJoinRequests(GroupJoinRequestsQuery::read(
                 input,
             )?)),
@@ -2578,6 +2617,10 @@ impl Control {
             }
             Self::RemoveDirectForMe(request) if request.valid() => {
                 output.write_all(&[30])?;
+                request.write(output)?;
+            }
+            Self::RemoveOwnDirectForMe(request) if request.valid() => {
+                output.write_all(&[41])?;
                 request.write(output)?;
             }
             Self::SendReadReceipt(request) if request.valid() => {

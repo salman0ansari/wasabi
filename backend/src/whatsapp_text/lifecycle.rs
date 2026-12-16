@@ -105,9 +105,7 @@ impl Event {
             && match &self.action {
                 Action::Edit(text) => crate::validate_message_text(text).is_ok(),
                 Action::Revoke => true,
-                Action::RemovedForMe => {
-                    !self.group && !self.own && self.server_ms == self.authored_ms
-                }
+                Action::RemovedForMe => !self.group && self.server_ms == self.authored_ms,
             }
     }
 }
@@ -373,7 +371,12 @@ pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> 
     let mut changes = Vec::new();
     for event in events {
         if matches!(event.action, Action::RemovedForMe) {
-            if let Some(delta) = removed_me::apply(tx, scope, &event)? {
+            let result = if event.own {
+                removed_me::apply_own(tx, scope, &event)?
+            } else {
+                removed_me::apply(tx, scope, &event)?
+            };
+            if let Some(delta) = result {
                 changes.push(delta);
             }
             continue;

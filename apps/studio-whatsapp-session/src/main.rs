@@ -622,7 +622,9 @@ async fn run(
     let mut shared_reads = std::collections::BTreeSet::new();
     let mut private_removal_sequence = 0_u64;
     let mut private_removal_disabled = false;
-    let mut removing_for_me: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    // One retirement slot; the direction flag keeps the old received
+    // request independent of own-action / own-forward exclusivity.
+    let mut removing_for_me: Option<(u64, bool, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut message_action_sequence = 0_u64;
     let mut reaction_actor_sequence = 0_u64;
@@ -1221,6 +1223,7 @@ async fn run(
                     own_sequence = command.sequence;
                     let group = command.group.is_some();
                     if sharing_content.as_ref().is_some_and(|op|op.forwarding)
+                        || (!group && removing_for_me.as_ref().is_some_and(|(_,own,_)|*own))
                         || (group && (leaving_group.is_some() || changing_member.is_some()))
                     {
                         if (Frame::OwnMutationResult { sequence:command.sequence, outcome:wire::SendOutcome::NotStarted })
@@ -1239,7 +1242,24 @@ async fn run(
                     }
                     private_removal_sequence=command.sequence;
                     if let Some(store)=leave_store.clone().filter(|_|!private_removal_disabled && !*removal_gap.borrow()) {
-                        removing_for_me=Some((command.sequence,tokio::spawn(delete_for_me::submit(
+                        removing_for_me=Some((command.sequence,false,tokio::spawn(delete_for_me::submit(
+                            client.clone(),routes.clone(),account,command,store,removal_gap.clone()))));
+                    }else if (Frame::DirectRemovalResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::RemoveOwnDirectForMe(command)) => {
+                    let Some(account)=account_scope else {break(false,None);};
+                    if !linked || removing_for_me.is_some()
+                        || private_removal_sequence.checked_add(1)!=Some(command.sequence) {
+                        break(false,None);
+                    }
+                    private_removal_sequence=command.sequence;
+                    if let Some(store)=leave_store.clone().filter(|_|gate.0.load(SeqCst)==LINKED
+                        && !private_removal_disabled && !*removal_gap.borrow()
+                        && mutating_own.is_none() && !sharing_content.as_ref().is_some_and(|op|op.forwarding)
+                        && intake.is_empty() && awaiting_store.is_none() && private_removals.is_empty())
+                    {
+                        removing_for_me=Some((command.sequence,true,tokio::spawn(delete_for_me::submit_own(
                             client.clone(),routes.clone(),account,command,store,removal_gap.clone()))));
                     }else if (Frame::DirectRemovalResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
@@ -1391,7 +1411,9 @@ async fn run(
                         && (!ticket.group || (leaving_group.is_none()
                             && changing_group_property.is_none() && intake.is_empty()
                             && awaiting_store.is_none()))
-                        && (!forwarding || (intake.is_empty() && awaiting_store.is_none()))
+                        && (!forwarding || (intake.is_empty() && awaiting_store.is_none()
+                            && !private_removal_disabled && !*removal_gap.borrow()
+                            && !removing_for_me.as_ref().is_some_and(|(_,own,_)|*own)))
                         && let Some(store)=leave_store.clone()
                     {
                         sharing_content=Some(ShareSubmission {
@@ -1542,9 +1564,9 @@ async fn run(
                 let outcome=done.unwrap_or(wire::GroupLeaveOutcome::Unknown);
                 if (Frame::GroupLeaveResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
-            done=async{(&mut removing_for_me.as_mut().expect("armed private removal").1).await},
+            done=async{(&mut removing_for_me.as_mut().expect("armed private removal").2).await},
                 if removing_for_me.is_some()=>{
-                let (sequence,_)=removing_for_me.take().expect("completed private removal");
+                let (sequence,_,_)=removing_for_me.take().expect("completed private removal");
                 let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
                 if (Frame::DirectRemovalResult{sequence,outcome}).write(&mut output).is_err(){break(false,None);}
             },
@@ -2109,7 +2131,7 @@ async fn run(
     if let Some((_, _, _, task)) = reading_group_join_requests {
         task.abort();
     }
-    if let Some((_, task)) = removing_for_me {
+    if let Some((_, _, task)) = removing_for_me {
         task.abort();
     }
     if let Some((_, task)) = voting {
