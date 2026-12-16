@@ -47,6 +47,13 @@ replays the request. Group Edit stays unavailable: the pin’s ordinary edit
 resolves current PN/LID rather than accepting the original group author
 namespace. Older group messages have no newly attested operation authority.
 
+Incoming regular WhatsApp text polls open as read-only cards in linked
+direct and group chats. The card shows the saved question, options, and
+selection limit, not vote counts or a ballot. Only bounded plain poll
+creations are saved; protected, expiring, quiz, or mutable-option variants
+aren’t retained. A matching authenticated sender revoke hides the card.
+The separate Workspace-local fixture polls are unchanged.
+
 **WhatsApp message info…** on an acknowledged own group message shows a
 local snapshot of distinct observed delivery and read receipt senders from
 this link session. It uses one identity namespace from the send's existing

@@ -18,6 +18,7 @@ pub mod media;
 pub mod notifications;
 pub mod outgoing_reactions;
 pub mod own_mutations;
+pub mod polls;
 pub mod read_receipt;
 pub mod receipts;
 pub mod relations;
@@ -45,6 +46,7 @@ pub struct LinkedText {
     pub label: String,
     pub group_author: Option<GroupAuthor>,
     pub attachment: Option<media::DeclaredMedia>,
+    pub poll: Option<polls::Definition>,
     pub reference: Option<relations::Reference>,
     pub at_ms: i64,
     pub body: String,
@@ -113,7 +115,18 @@ pub(crate) fn validate(
             || row
                 .attachment
                 .is_some_and(|a| !a.valid(!row.body.is_empty()))
-            || (!(row.attachment.is_some() && row.body.is_empty())
+            || row.poll.as_ref().is_some_and(|poll| {
+                !poll.valid()
+                    || !row.body.is_empty()
+                    || row.attachment.is_some()
+                    || !row.reference.as_ref().is_some_and(|reference| {
+                        reference.reply_capsule.is_none()
+                            && reference.quote.is_none()
+                            && !reference.forwarded
+                    })
+            })
+            || (row.poll.is_none()
+                && !(row.attachment.is_some() && row.body.is_empty())
                 && crate::validate_message_text(&row.body).is_err())
             || row.reference.as_ref().is_some_and(|r| {
                 !relations::valid_reference(r)
@@ -138,7 +151,8 @@ pub(crate) fn validate(
                     + row.label.len()
                     + 96
                     + author_size
-                    + reference_size,
+                    + reference_size
+                    + row.poll.as_ref().map_or(0, polls::Definition::charge),
             )
             .filter(|n| *n <= MAX_PAYLOAD)
             .ok_or(Error::Invalid("linked text payload limit"))?;
@@ -292,7 +306,9 @@ impl Store {
                 sequence,
                 event_key: &event,
                 conversation: chat.conversation,
-                text: if attachment.is_some_and(|m| !m.has_caption) {
+                text: if row.poll.is_some() {
+                    polls::MARKER
+                } else if attachment.is_some_and(|m| !m.has_caption) {
                     media::NO_CAPTION_MARKER
                 } else {
                     &row.body
@@ -300,7 +316,9 @@ impl Store {
                 reply_to: None,
                 created_ms: row.at_ms,
             };
-            let saved = if let Some(media) = attachment {
+            let saved = if row.poll.is_some() {
+                inbound::append_poll_in_transaction(&tx, cmd)?
+            } else if let Some(media) = attachment {
                 inbound::append_metadata_in_transaction(&tx, cmd, media.has_caption)?
             } else {
                 inbound::append_in_transaction(&tx, cmd)?
@@ -313,6 +331,7 @@ impl Store {
                 groups::attest_author(&tx, chat.conversation, message, &author, applied)?;
             }
             media::attest(&tx, chat.conversation, message, attachment, applied)?;
+            polls::attest(&tx, chat.conversation, message, row.poll.as_ref(), applied)?;
             relations::attest(
                 &tx,
                 chat.conversation,
@@ -328,7 +347,11 @@ impl Store {
                         target: reference.identity,
                         created_ms: row.at_ms,
                         body: cmd.text,
-                        media: attachment.map(|m| m.has_caption),
+                        media: if row.poll.is_some() {
+                            Some(false)
+                        } else {
+                            attachment.map(|m| m.has_caption)
+                        },
                     };
                     if let Some(delta) =
                         lifecycle::on_arrival(&tx, &account, &row.peer, is_group, arrival)?

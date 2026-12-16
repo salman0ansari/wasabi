@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/39\0";
+const START: &[u8] = b"wasabi-studio-link/40\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -534,6 +534,86 @@ impl Mutation {
     }
 }
 
+const POLL_QUESTION: usize = 384;
+const POLL_OPTION: usize = 160;
+const POLL_OPTIONS: usize = 12;
+
+#[derive(Clone)]
+pub(crate) struct Poll {
+    pub(crate) question: String,
+    pub(crate) options: Vec<String>,
+    pub(crate) selectable: u8,
+}
+
+impl Poll {
+    pub(crate) fn valid(&self) -> bool {
+        fn valid(value: &str, max: usize) -> bool {
+            !value.is_empty() && value.len()<=max && value.trim()==value
+                && !value.chars().any(|ch|ch.is_control() || matches!(ch,
+                    '\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        }
+        (2..=POLL_OPTIONS).contains(&self.options.len())
+            && (1..=self.options.len()).contains(&usize::from(self.selectable))
+            && valid(&self.question, POLL_QUESTION)
+            && self
+                .options
+                .iter()
+                .enumerate()
+                .all(|(i, label)| valid(label, POLL_OPTION) && !self.options[..i].contains(label))
+    }
+    fn charge(&self) -> usize {
+        8 + self.question.len()
+            + self
+                .options
+                .iter()
+                .map(|label| label.len() + 4)
+                .sum::<usize>()
+    }
+    fn read(input: &mut impl Read, budget: &mut usize) -> io::Result<Option<Self>> {
+        match array::<1>(input)?[0] {
+            0 => Ok(None),
+            1 => {
+                let selectable = array::<1>(input)?[0];
+                let count = usize::from(array::<1>(input)?[0]);
+                if !(2..=POLL_OPTIONS).contains(&count) {
+                    return Err(invalid());
+                }
+                *budget = budget.checked_sub(8 + 4 * count).ok_or_else(invalid)?;
+                let question = String::from_utf8(bytes(input, 1, POLL_QUESTION, budget)?)
+                    .map_err(|_| invalid())?;
+                let mut options = Vec::with_capacity(count);
+                for _ in 0..count {
+                    options.push(
+                        String::from_utf8(bytes(input, 1, POLL_OPTION, budget)?)
+                            .map_err(|_| invalid())?,
+                    );
+                }
+                let poll = Self {
+                    question,
+                    options,
+                    selectable,
+                };
+                poll.valid().then_some(Some(poll)).ok_or_else(invalid)
+            }
+            _ => Err(invalid()),
+        }
+    }
+    fn write(value: Option<&Self>, output: &mut impl Write) -> io::Result<()> {
+        let Some(poll) = value else {
+            return output.write_all(&[0]);
+        };
+        if !poll.valid() {
+            return Err(invalid());
+        }
+        output.write_all(&[1, poll.selectable, poll.options.len() as u8])?;
+        write_bytes(output, poll.question.as_bytes())?;
+        for option in &poll.options {
+            write_bytes(output, option.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Text {
     pub(crate) peer: Scope,
@@ -542,6 +622,7 @@ pub(crate) struct Text {
     pub(crate) label: String,
     pub(crate) group_author: Option<GroupAuthor>,
     pub(crate) attachment: Option<DeclaredMedia>,
+    pub(crate) poll: Option<Poll>,
     pub(crate) reference: Option<Reference>,
     pub(crate) at_ms: i64,
     pub(crate) body: String,
@@ -557,7 +638,27 @@ impl Text {
             .reference
             .as_ref()
             .map_or(0, |r| 69 + r.reply_capsule.as_ref().map_or(0, Vec::len));
-        self.route.len() + self.label.len() + self.body.len() + 96 + author + reference
+        self.route.len()
+            + self.label.len()
+            + self.body.len()
+            + 96
+            + author
+            + reference
+            + self.poll.as_ref().map_or(0, Poll::charge)
+    }
+
+    fn content_valid(&self) -> bool {
+        if let Some(poll) = &self.poll {
+            return poll.valid()
+                && self.attachment.is_none()
+                && self.body.is_empty()
+                && self.reference.as_ref().is_some_and(|reference| {
+                    reference.quote.is_none()
+                        && reference.reply_capsule.is_none()
+                        && !reference.forwarded
+                });
+        }
+        valid_text(&self.body) || self.attachment.is_some() && self.body.is_empty()
     }
 }
 
@@ -2123,21 +2224,24 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             }
             _ => return Err(invalid()),
         };
+        let poll = Poll::read(input, &mut budget)?;
         let reference = read_reference(input, &mut budget)?;
-        if !(valid_text(&body) || attachment.is_some() && body.is_empty()) {
-            return Err(invalid());
-        }
-        rows.push(Text {
+        let row = Text {
             peer,
             event,
             route,
             label,
             group_author,
             attachment,
+            poll,
             reference,
             at_ms,
             body,
-        });
+        };
+        if !row.content_valid() {
+            return Err(invalid());
+        }
+        rows.push(row);
     }
     let reaction_count = usize::from(u16::from_be_bytes(array(input)?));
     if reaction_count > MAX_BATCH
@@ -2188,7 +2292,7 @@ fn write_batch(
         || !reactions.iter().all(Reaction::valid)
         || !events.iter().all(Mutation::valid)
         || rows.iter().any(|row| {
-            !(valid_text(&row.body) || row.attachment.is_some() && row.body.is_empty())
+            !row.content_valid()
                 || row
                     .attachment
                     .is_some_and(|media| !media.valid(!row.body.is_empty()))
@@ -2233,6 +2337,7 @@ fn write_batch(
         } else {
             output.write_all(&[0])?;
         }
+        Poll::write(row.poll.as_ref(), output)?;
         write_reference(output, row.reference.as_ref())?;
     }
     output.write_all(&(reactions.len() as u16).to_be_bytes())?;

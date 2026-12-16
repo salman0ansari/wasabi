@@ -41,6 +41,8 @@ fn saved(chat: ConversationId, id: MessageId, body: &str, delivery: Delivery) ->
         #[cfg(target_os = "linux")]
         received_media: None,
         #[cfg(target_os = "linux")]
+        linked_poll: None,
+        #[cfg(target_os = "linux")]
         linked_quote: None,
         #[cfg(target_os = "linux")]
         linked_reactions: [0; 7],

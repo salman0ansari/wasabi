@@ -20,6 +20,7 @@ mod message_action_send;
 mod message_star;
 mod own_send;
 mod phone_lookup;
+mod polls;
 #[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
 mod protocol_store;
 mod read_receipt;

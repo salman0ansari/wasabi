@@ -65,6 +65,10 @@ impl Store {
                            AND m.request_key GLOB '*/attachment' THEN 17
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
                            AND m.request_key GLOB '*/attachment' THEN 16
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/poll' THEN 19
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/poll' THEN 18
                       WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL THEN 12
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL THEN 8
                       WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6

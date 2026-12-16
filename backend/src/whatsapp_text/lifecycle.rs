@@ -78,7 +78,8 @@ struct Parent {
     created_ms: i64,
     body: String,
     forwarded: Option<bool>,
-    // Some(true) has an indexed caption; Some(false) has no FTS entry.
+    // Some(true) is indexed non-text with caption; Some(false) is an
+    // unindexed media/poll. Neither permits a text replacement.
     media: Option<bool>,
 }
 
@@ -96,12 +97,14 @@ fn parent(
     target: &Scope,
 ) -> Result<Found> {
     let mut stmt = tx.prepare_cached(
-        "SELECT m.conversation_id,m.id,m.created_ms,m.body,x.forwarded,a.has_caption,i.stream_key
+        "SELECT m.conversation_id,m.id,m.created_ms,m.body,x.forwarded,
+             CASE WHEN p.message_id IS NOT NULL THEN 0 ELSE a.has_caption END,i.stream_key
          FROM whatsapp_text_routes r
          JOIN whatsapp_message_references x ON x.conversation_id=r.conversation_id
          JOIN messages m ON m.id=x.message_id AND m.conversation_id=x.conversation_id
          JOIN inbound_events i ON i.message_id=m.id
          LEFT JOIN whatsapp_received_attachments a ON a.conversation_id=m.conversation_id AND a.message_id=m.id
+         LEFT JOIN whatsapp_received_polls p ON p.conversation_id=m.conversation_id AND p.message_id=m.id
          WHERE r.account_scope=?1 AND r.peer=?2 AND r.kind=?3 AND x.own_key=?4
            AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
          LIMIT 2",
@@ -438,6 +441,8 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
                 | Delivery::WhatsAppGroupReceived
                 | Delivery::WhatsAppMediaReceived
                 | Delivery::WhatsAppGroupMediaReceived
+                | Delivery::WhatsAppPollReceived
+                | Delivery::WhatsAppGroupPollReceived
                 | Delivery::WhatsAppSubmissionUnknown
                 | Delivery::WhatsAppSubmitted
                 | Delivery::WhatsAppSent

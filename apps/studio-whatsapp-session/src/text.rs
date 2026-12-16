@@ -504,7 +504,16 @@ impl Routes {
         };
         let event_id = info.id.as_str().as_bytes();
         let at_ms = info.timestamp.as_millis();
-        let (body, attachment) = if let Some(text) = plain_text(&incoming.message) {
+        let poll = crate::polls::project(&incoming.message);
+        if poll.is_some()
+            && (!crate::relations::message_id(info.id.as_str())
+                || crate::relations::local(client, &sender))
+        {
+            return Ok(None);
+        }
+        let (body, attachment) = if poll.is_some() {
+            ("", None)
+        } else if let Some(text) = plain_text(&incoming.message) {
             (text, None)
         } else if let Some((caption, media)) = media_metadata(&incoming.message) {
             (caption, Some(media))
@@ -518,7 +527,10 @@ impl Routes {
         let peer = self.peer(account, &address);
         let reference = crate::relations::message_id(info.id.as_str()).then(|| {
             let identity = self.message_reference(account, &peer, &sender, info.id.as_str());
-            let reply_capsule = match (group_author.is_some(), attachment.is_none()) {
+            let reply_capsule = match (
+                group_author.is_some(),
+                attachment.is_none() && poll.is_none(),
+            ) {
                 (false, true) => self.seal_quote(account, &peer, &identity, body, info.id.as_str()),
                 (true, true) => self.seal_group_quote(
                     account,
@@ -532,7 +544,11 @@ impl Routes {
             };
             wire::Reference {
                 identity,
-                quote: self.quote_target(client, account, &peer, &chat, &incoming.message),
+                quote: if poll.is_some() {
+                    None
+                } else {
+                    self.quote_target(client, account, &peer, &chat, &incoming.message)
+                },
                 reply_capsule,
                 forwarded: incoming.message.is_forwarded(),
             }
@@ -555,6 +571,7 @@ impl Routes {
             },
             group_author,
             attachment,
+            poll,
             reference,
             at_ms,
             body: body.to_owned(),

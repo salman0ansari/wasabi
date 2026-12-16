@@ -36,7 +36,9 @@ pub(crate) fn decorate_authors(conn: &Connection, rows: &mut [Message]) -> Resul
     let group = |row: &Message| {
         matches!(
             row.delivery,
-            Delivery::WhatsAppGroupReceived | Delivery::WhatsAppGroupMediaReceived
+            Delivery::WhatsAppGroupReceived
+                | Delivery::WhatsAppGroupMediaReceived
+                | Delivery::WhatsAppGroupPollReceived
         )
     };
     if !rows.iter().any(group) {

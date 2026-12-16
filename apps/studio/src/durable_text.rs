@@ -596,6 +596,9 @@ impl DurableText {
             Delivery::WhatsAppMediaReceived | Delivery::WhatsAppGroupMediaReceived => {
                 "WhatsApp attachment"
             }
+            Delivery::WhatsAppPollReceived | Delivery::WhatsAppGroupPollReceived => {
+                "Read-only WhatsApp poll"
+            }
             Delivery::Queued => "Queued locally",
             Delivery::Leased => "Claimed in store",
             Delivery::RetryScheduled => "Retry recorded",
@@ -911,6 +914,8 @@ fn project_row(row: Row) -> Message {
             | Delivery::WhatsAppGroupReceived
             | Delivery::WhatsAppMediaReceived
             | Delivery::WhatsAppGroupMediaReceived
+            | Delivery::WhatsAppPollReceived
+            | Delivery::WhatsAppGroupPollReceived
     );
     #[cfg(target_os = "linux")]
     let linked_group_reply = row
@@ -921,8 +926,12 @@ fn project_row(row: Row) -> Message {
     let linked_group_reply = false;
     let author = match row.delivery {
         Delivery::Received => "Local input".into(),
-        Delivery::WhatsAppReceived | Delivery::WhatsAppMediaReceived => "WhatsApp".into(),
-        Delivery::WhatsAppGroupReceived | Delivery::WhatsAppGroupMediaReceived => {
+        Delivery::WhatsAppReceived
+        | Delivery::WhatsAppMediaReceived
+        | Delivery::WhatsAppPollReceived => "WhatsApp".into(),
+        Delivery::WhatsAppGroupReceived
+        | Delivery::WhatsAppGroupMediaReceived
+        | Delivery::WhatsAppGroupPollReceived => {
             #[cfg(target_os = "linux")]
             if let Some(author) = row.group_author {
                 let code = u32::from_be_bytes(
@@ -989,6 +998,8 @@ fn project_row(row: Row) -> Message {
         #[cfg(not(target_os = "linux"))]
         linked_quote: None,
         linked_group_reply,
+        #[cfg(target_os = "linux")]
+        linked_poll: row.linked_poll,
         #[cfg(target_os = "linux")]
         linked_reactions: row.linked_reactions,
         #[cfg(not(target_os = "linux"))]

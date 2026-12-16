@@ -25,6 +25,9 @@ pub struct Message {
     pub(crate) linked_quote: Option<String>,
     #[serde(skip)]
     pub(crate) linked_group_reply: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub(crate) linked_poll: Option<wasabi_backend::whatsapp_text::polls::Definition>,
     #[serde(skip)]
     pub(crate) linked_reactions: [u32; 7],
     #[serde(skip)]
@@ -32,6 +35,19 @@ pub struct Message {
     #[serde(skip)]
     pub(crate) revoked_on_whatsapp: bool,
     pub reply_to: Option<u64>,
+}
+
+impl Message {
+    pub(crate) fn is_linked_poll(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linked_poll.is_some() && !self.revoked_on_whatsapp
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +242,8 @@ impl Model {
             reaction: None,
             linked_quote: None,
             linked_group_reply: false,
+            #[cfg(target_os = "linux")]
+            linked_poll: None,
             linked_reactions: [0; 7],
             edited_on_whatsapp: false,
             revoked_on_whatsapp: false,
@@ -271,6 +289,8 @@ impl Default for Model {
                         reaction: None,
                         linked_quote: None,
                         linked_group_reply: false,
+                        #[cfg(target_os = "linux")]
+                        linked_poll: None,
                         linked_reactions: [0; 7],
                         edited_on_whatsapp: false,
                         revoked_on_whatsapp: false,

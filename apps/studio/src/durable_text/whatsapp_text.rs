@@ -96,6 +96,13 @@ impl DurableText {
                     byte_size: media.byte_size,
                     duration_seconds: media.duration_seconds,
                 }),
+                poll: row
+                    .poll
+                    .map(|poll| wasabi_backend::whatsapp_text::polls::Definition {
+                        question: poll.question,
+                        options: poll.options,
+                        selectable: poll.selectable,
+                    }),
                 reference: row.reference.map(|r| Reference {
                     identity: r.identity,
                     quote: r.quote.map(project_target),
@@ -890,6 +897,7 @@ pub(super) fn update_linked_rows(rows: &mut [crate::model::Message], delta: &Del
             row.edited_on_whatsapp = !revoked;
             row.revoked_on_whatsapp = revoked;
             if revoked {
+                row.linked_poll = None;
                 row.reply_to = None;
                 row.linked_quote = None;
                 row.linked_reactions = [0; 7];

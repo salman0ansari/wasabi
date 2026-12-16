@@ -1,0 +1,163 @@
+//! Read-only linked poll definitions, never vote data or protocol secrets.
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::fmt;
+
+use crate::{ConversationId, Delivery, Error, Message, MessageId, Result};
+
+const QUESTION: usize = 384;
+const OPTION: usize = 160;
+const MAX_OPTIONS: usize = 12;
+const MIN_BLOB: i64 = 11;
+const MAX_BLOB: i64 = 2332;
+pub(super) const MARKER: &str = "WhatsApp poll";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Definition {
+    pub question: String,
+    pub options: Vec<String>,
+    pub selectable: u8,
+}
+
+impl fmt::Debug for Definition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkedPollDefinition")
+            .field("option_count", &self.options.len())
+            .field("selectable", &self.selectable)
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid_text(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value.trim() == value
+        && !value.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch,
+            '\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        })
+}
+
+impl Definition {
+    pub(super) fn valid(&self) -> bool {
+        (2..=MAX_OPTIONS).contains(&self.options.len())
+            && (1..=self.options.len()).contains(&usize::from(self.selectable))
+            && valid_text(&self.question, QUESTION)
+            && self
+                .options
+                .iter()
+                .enumerate()
+                .all(|(i, label)| valid_text(label, OPTION) && !self.options[..i].contains(label))
+    }
+
+    pub(super) fn charge(&self) -> usize {
+        4 + self.question.len()
+            + self
+                .options
+                .iter()
+                .map(|label| label.len() + 2)
+                .sum::<usize>()
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        if !self.valid() {
+            return Err(Error::Invalid("linked poll definition"));
+        }
+        let mut body = Vec::with_capacity(self.charge());
+        body.extend_from_slice(&[self.selectable, self.options.len() as u8]);
+        for part in std::iter::once(&self.question).chain(&self.options) {
+            body.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            body.extend_from_slice(part.as_bytes());
+        }
+        Ok(body)
+    }
+
+    fn decode(body: &[u8]) -> Option<Self> {
+        let (&selectable, rest) = body.split_first()?;
+        let (&count, mut rest) = rest.split_first()?;
+        if !(2..=MAX_OPTIONS).contains(&usize::from(count)) {
+            return None;
+        }
+        let question = read_part(&mut rest, QUESTION)?;
+        let options = (0..count)
+            .map(|_| read_part(&mut rest, OPTION))
+            .collect::<Option<Vec<_>>>()?;
+        let found = Self {
+            question,
+            options,
+            selectable,
+        };
+        (rest.is_empty() && found.valid()).then_some(found)
+    }
+}
+
+fn read_part(input: &mut &[u8], max: usize) -> Option<String> {
+    let current = *input;
+    let (prefix, rest) = current.split_at_checked(2)?;
+    let size = usize::from(u16::from_be_bytes(prefix.try_into().ok()?));
+    if !(1..=max).contains(&size) {
+        return None;
+    }
+    let (value, tail) = rest.split_at_checked(size)?;
+    *input = tail;
+    Some(std::str::from_utf8(value).ok()?.to_owned())
+}
+
+pub(super) fn attest(
+    tx: &Transaction<'_>,
+    chat: ConversationId,
+    message: MessageId,
+    poll: Option<&Definition>,
+    applied: bool,
+) -> Result<()> {
+    if applied {
+        if let Some(poll) = poll {
+            tx.execute("INSERT INTO whatsapp_received_polls(message_id,conversation_id,definition) VALUES(?1,?2,?3)",
+                params![message,chat,poll.encode()?])?;
+        }
+        return Ok(());
+    }
+    let prior = tx
+        .query_row(
+            "SELECT CASE WHEN length(definition) BETWEEN ?3 AND ?4 THEN definition ELSE x'' END
+           FROM whatsapp_received_polls WHERE message_id=?1 AND conversation_id=?2",
+            params![message, chat, MIN_BLOB, MAX_BLOB],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?;
+    if prior != poll.map(Definition::encode).transpose()? {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
+    let is_poll = |row: &Message| {
+        !row.revoked_on_whatsapp
+            && matches!(
+                row.delivery,
+                Delivery::WhatsAppPollReceived | Delivery::WhatsAppGroupPollReceived
+            )
+    };
+    if !rows.iter().any(is_poll) {
+        return Ok(());
+    }
+    let mut read = conn.prepare_cached(
+        "SELECT definition FROM whatsapp_received_polls WHERE message_id=?1 AND conversation_id=?2
+            AND length(definition) BETWEEN ?3 AND ?4",
+    )?;
+    for row in rows.iter_mut().filter(|row| is_poll(row)) {
+        if row.body != MARKER || row.edited_on_whatsapp || row.received_media.is_some() {
+            return Err(Error::InboundLedger);
+        }
+        let bytes = read
+            .query_row(
+                params![row.id, row.conversation, MIN_BLOB, MAX_BLOB],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            .ok_or(Error::InboundLedger)?;
+        row.linked_poll = Some(Definition::decode(&bytes).ok_or(Error::InboundLedger)?);
+    }
+    Ok(())
+}

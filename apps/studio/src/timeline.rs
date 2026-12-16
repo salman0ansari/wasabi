@@ -426,6 +426,53 @@ struct Row<'a> {
     size: egui::Vec2,
 }
 
+fn message_body(
+    ui: &Ui,
+    message: &Message,
+    max_width: f32,
+    p: &Palette,
+) -> std::sync::Arc<egui::Galley> {
+    #[cfg(target_os = "linux")]
+    if let Some(poll) = message
+        .linked_poll
+        .as_ref()
+        .filter(|_| message.is_linked_poll())
+    {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = max_width;
+        let format = |size, color| egui::TextFormat {
+            font_id: FontId::proportional(size),
+            color,
+            ..Default::default()
+        };
+        job.append("WhatsApp poll\n", 0., format(12., p.accent));
+        job.append(&poll.question, 0., format(17., p.ink));
+        for (index, option) in poll.options.iter().enumerate() {
+            job.append(
+                &format!("\n{}. {option}", index + 1),
+                0.,
+                format(15., p.ink),
+            );
+        }
+        let note = if poll.selectable == 1 {
+            "\nOne choice · Voting and results aren’t available here".into()
+        } else {
+            format!(
+                "\nUp to {} choices · Voting and results aren’t available here",
+                poll.selectable
+            )
+        };
+        job.append(&note, 0., format(12., p.muted));
+        return ui.painter().layout_job(job);
+    }
+    ui.painter().layout(
+        message.text.clone(),
+        FontId::proportional(15.),
+        p.ink,
+        max_width,
+    )
+}
+
 struct RowDecor<'a> {
     status: Option<&'a str>,
     image: bool,
@@ -473,9 +520,7 @@ impl<'a> Row<'a> {
         let quote = m
             .reply_to
             .and_then(|id| chat.messages.iter().find(|row| row.id == id));
-        let body = ui
-            .painter()
-            .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
+        let body = message_body(ui, m, max_width, p);
         let reactions = linked_reaction_summary(m).map(|text| {
             ui.painter()
                 .layout(text, FontId::proportional(13.), p.ink, max_width)
@@ -571,7 +616,11 @@ impl<'a> Row<'a> {
         }
         // Register the general message target first, so quote and preview
         // controls receive clicks within their own smaller, topmost hit areas.
-        let mut action = actions(ui, p, bubble, m, menu);
+        let mut action = if m.is_linked_poll() {
+            None
+        } else {
+            actions(ui, p, bubble, m, menu)
+        };
         let quote = self
             .quote
             .map(|q| (q.id, q.author.as_str(), q.text.as_str(), false))

@@ -64,7 +64,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 36;
+const SCHEMA: i64 = 37;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -187,6 +187,8 @@ pub enum Delivery {
     WhatsAppRead = 15,
     WhatsAppMediaReceived = 16,
     WhatsAppGroupMediaReceived = 17,
+    WhatsAppPollReceived = 18,
+    WhatsAppGroupPollReceived = 19,
 }
 
 impl Delivery {
@@ -210,6 +212,8 @@ impl Delivery {
             15 => Ok(Self::WhatsAppRead),
             16 => Ok(Self::WhatsAppMediaReceived),
             17 => Ok(Self::WhatsAppGroupMediaReceived),
+            18 => Ok(Self::WhatsAppPollReceived),
+            19 => Ok(Self::WhatsAppGroupPollReceived),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
         }
     }
@@ -227,6 +231,8 @@ pub struct Message {
     pub group_author: Option<whatsapp_text::GroupAuthor>,
     #[cfg(target_os = "linux")]
     pub received_media: Option<whatsapp_text::media::ReceivedMedia>,
+    #[cfg(target_os = "linux")]
+    pub linked_poll: Option<whatsapp_text::polls::Definition>,
     #[cfg(target_os = "linux")]
     pub linked_quote: Option<whatsapp_text::relations::QuoteSnippet>,
     #[cfg(target_os = "linux")]
@@ -487,6 +493,10 @@ impl Store {
                            AND m.request_key GLOB '*/attachment' THEN 17
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
                            AND m.request_key GLOB '*/attachment' THEN 16
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/poll' THEN 19
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/poll' THEN 18
                       WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL THEN 12
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL THEN 8
                       WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
@@ -697,6 +707,8 @@ fn decode_message(row: &Row<'_>, forwarded_at: usize) -> rusqlite::Result<Messag
         #[cfg(target_os = "linux")]
         received_media: None,
         #[cfg(target_os = "linux")]
+        linked_poll: None,
+        #[cfg(target_os = "linux")]
         linked_quote: None,
         #[cfg(target_os = "linux")]
         linked_reactions: [0; 7],
@@ -717,7 +729,8 @@ pub(crate) fn decorate_whatsapp_metadata(conn: &Connection, rows: &mut [Message]
         whatsapp_text::groups::decorate_authors(conn, rows)?;
         whatsapp_text::media::decorate(conn, rows)?;
         whatsapp_text::relations::decorate(conn, rows)?;
-        whatsapp_text::lifecycle::decorate(conn, rows)
+        whatsapp_text::lifecycle::decorate(conn, rows)?;
+        whatsapp_text::polls::decorate(conn, rows)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1030,6 +1043,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 35 {
         tx.execute_batch(include_str!("../migrations/0036-linked-whatsapp-audio.sql"))?;
         tx.pragma_update(None, "user_version", 36)?;
+        current = 36;
+    }
+    if current == 36 {
+        tx.execute_batch(include_str!("../migrations/0037-linked-whatsapp-polls.sql"))?;
+        tx.pragma_update(None, "user_version", 37)?;
     }
     tx.commit()?;
     Ok(())

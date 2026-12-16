@@ -150,7 +150,7 @@ pub(crate) fn append_in_transaction(
     tx: &Transaction<'_>,
     cmd: InboundText<'_>,
 ) -> Result<InboundReceipt> {
-    append_with_kind(tx, cmd, None)
+    append_with_kind(tx, cmd, InboundKind::Text)
 }
 
 /// Only linked media may omit the text index. The fixed storage marker is
@@ -161,13 +161,30 @@ pub(crate) fn append_metadata_in_transaction(
     cmd: InboundText<'_>,
     has_caption: bool,
 ) -> Result<InboundReceipt> {
-    append_with_kind(tx, cmd, Some(has_caption))
+    append_with_kind(tx, cmd, InboundKind::Attachment(has_caption))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn append_poll_in_transaction(
+    tx: &Transaction<'_>,
+    cmd: InboundText<'_>,
+) -> Result<InboundReceipt> {
+    append_with_kind(tx, cmd, InboundKind::Poll)
+}
+
+#[derive(Clone, Copy)]
+enum InboundKind {
+    Text,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Attachment(bool),
+    #[cfg(target_os = "linux")]
+    Poll,
 }
 
 fn append_with_kind(
     tx: &Transaction<'_>,
     cmd: InboundText<'_>,
-    attachment: Option<bool>,
+    kind: InboundKind,
 ) -> Result<InboundReceipt> {
     let cursor = match inspect_slot(tx, cmd, read_cursor(tx, cmd.stream_key)?)? {
         InboundSlot::Stored(message) => return Ok(InboundReceipt::Replayed(message)),
@@ -189,8 +206,11 @@ fn append_with_kind(
     // decimal sequence. Legacy stream keys have no slash; only the internal
     // fixed closed-fixture namespace uses a slash-prefixed stream key.
     let mut request_key = format!("/inbound/{}/{}", cmd.stream_key, cmd.sequence);
-    if attachment.is_some() {
-        request_key.push_str("/attachment");
+    match kind {
+        InboundKind::Text => (),
+        InboundKind::Attachment(_) => request_key.push_str("/attachment"),
+        #[cfg(target_os = "linux")]
+        InboundKind::Poll => request_key.push_str("/poll"),
     }
     tx.execute(
         "INSERT INTO messages(conversation_id,request_key,body,reply_message_id,created_ms)
@@ -204,7 +224,7 @@ fn append_with_kind(
         ],
     )?;
     let message = tx.last_insert_rowid();
-    if attachment != Some(false) {
+    if matches!(kind, InboundKind::Text | InboundKind::Attachment(true)) {
         crate::search::index_text(tx, message, cmd.conversation, cmd.text)?;
     }
     tx.execute(
