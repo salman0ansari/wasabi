@@ -69,6 +69,14 @@ pub(super) enum Request {
         Box<(Route, send_review::Filter, Option<send_review::Cursor>)>,
         Reply<send_review::Page>,
     ),
+    ReviewNeverDispatched(
+        Box<send_review::restore::Candidate>,
+        Reply<send_review::restore::Review>,
+    ),
+    RestoreNeverDispatched(
+        Box<send_review::restore::Reviewed>,
+        Reply<send_review::restore::Outcome>,
+    ),
     FindPage(
         Box<(Route, String, Option<find::Cursor>)>,
         Reply<find::Page>,
@@ -437,6 +445,12 @@ impl Request {
                 let (route, filter, cursor) = *query;
                 let _ = reply.send(store.whatsapp_send_review(route, filter, cursor));
             }
+            Self::ReviewNeverDispatched(source, reply) => {
+                let _ = reply.send(store.review_never_dispatched(*source));
+            }
+            Self::RestoreNeverDispatched(reviewed, reply) => {
+                let _ = reply.send(store.restore_never_dispatched(*reviewed));
+            }
             Self::UnreadPage(query, reply) => {
                 let (route, cursor) = *query;
                 let _ = reply.send(store.whatsapp_unread_page(route, cursor));
@@ -604,6 +618,26 @@ impl LocalApplication {
                 Box::new((route, filter, cursor)),
                 reply,
             ))
+        })
+    }
+
+    pub fn review_never_dispatched(
+        &self,
+        source: send_review::restore::Candidate,
+    ) -> Result<Ticket<send_review::restore::Review>> {
+        source.validate()?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewNeverDispatched(Box::new(source), reply))
+        })
+    }
+
+    pub fn restore_never_dispatched(
+        &self,
+        reviewed: send_review::restore::Reviewed,
+    ) -> Result<Ticket<send_review::restore::Outcome>> {
+        reviewed.validate()?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::RestoreNeverDispatched(Box::new(reviewed), reply))
         })
     }
 

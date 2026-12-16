@@ -1,7 +1,7 @@
 //! Linked Workspace UI state. Reading it never starts a transport, mutates
 //! unread state, or reads any previous outbound attempt.
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{ConversationId, Error, MessageId, Result, Store};
 
@@ -149,8 +149,8 @@ fn write(
 }
 
 // Called only inside the same IMMEDIATE transaction that reserves a genuine
-// one-shot attempt. A rollback retains the draft; an admitted attempt cannot
-// return text or a quote to the editor as a fresh draft on restart.
+// one-shot attempt. A rollback retains the draft; a restart never
+// implicitly rehydrates an admitted attempt as a fresh draft.
 pub(super) fn consume(conn: &Connection, profile: [u8; 16], expected: Version) -> Result<()> {
     expected.validate()?;
     if expected.profile != profile || snapshot(conn, profile, expected.route)?.version != expected {
@@ -158,6 +158,66 @@ pub(super) fn consume(conn: &Connection, profile: [u8; 16], expected: Version) -
     }
     write(conn, expected, "", None)?;
     Ok(())
+}
+
+// Only metadata is read: an unrelated saved body or quote is not loaded.
+pub(super) fn empty_version(
+    conn: &Connection,
+    profile: [u8; 16],
+    route: Route,
+) -> Result<Option<Version>> {
+    current_route(conn, route)?;
+    let current = conn
+        .query_row(
+            "SELECT revision,account_scope,peer,kind,body='' AND quote_message_id IS NULL
+             FROM whatsapp_compose_drafts WHERE conversation_id=?1",
+            [route.conversation],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Scope>(1)?,
+                    row.get::<_, Scope>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    match current {
+        None => Ok(Some(Version {
+            profile,
+            route,
+            revision: 0,
+        })),
+        Some((revision, account, peer, group, empty))
+            if revision > 0
+                && account == route.account
+                && peer == route.peer
+                && group == route.group =>
+        {
+            Ok(empty.then_some(Version {
+                profile,
+                route,
+                revision,
+            }))
+        }
+        Some(_) => Err(Error::Conflict),
+    }
+}
+
+pub(super) fn write_restored_body(
+    tx: &Transaction<'_>,
+    profile: [u8; 16],
+    expected: Version,
+    body: &str,
+) -> Result<bool> {
+    crate::validate_message_text(body)?;
+    if expected.profile != profile || empty_version(tx, profile, expected.route)? != Some(expected)
+    {
+        return Ok(false);
+    }
+    write(tx, expected, body, None)?;
+    Ok(true)
 }
 
 impl Store {

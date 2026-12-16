@@ -1,5 +1,8 @@
 //! Read the existing, exact text attempt ledger. No dispatch, requeue,
-//! draft copy, receipt request, or proof by timestamp/body equality.
+//! receipt request, or proof by timestamp/body equality. Explicit draft
+//! recovery has its own exact read and conditional write.
+pub mod restore;
+
 use rusqlite::params;
 
 use crate::{Error, MessageId, Result, Store};
@@ -55,6 +58,7 @@ pub struct Item {
     pub revoked: bool,
     pub removed_for_me: bool,
     pub preview: Option<String>,
+    pub restore: Option<restore::Candidate>,
 }
 
 pub(crate) fn validate(route: Route, filter: Filter, cursor: Option<Cursor>) -> Result<()> {
@@ -87,7 +91,8 @@ const SQL: &str = "
                  AND (?6=0 OR (coalesce(b.evidence,0)=0 AND s.state IN (0,1)))
                  AND length(CAST(CASE WHEN life.kind=1 THEN life.body ELSE m.body END AS BLOB)) BETWEEN 1 AND 16384
                 THEN substr(CASE WHEN life.kind=1 THEN life.body ELSE m.body END,1,?7+1) END,
-           ?4=?5 AND m.request_key=('/whatsapp-self/v1/' || lower(hex(b.message_key)))
+           ?4=?5 AND m.request_key=('/whatsapp-self/v1/' || lower(hex(b.message_key))),
+           m.reply_message_id IS NULL
     FROM scan_rows w JOIN messages m ON m.id=w.id
     LEFT JOIN whatsapp_text_attempts s ON s.message_id=m.id AND s.conversation_id=m.conversation_id
          AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
@@ -146,7 +151,7 @@ impl Store {
                 }
                 last = Some(id);
                 if let Some(attempt) = row.get::<_, Option<Attempt>>(2)?
-                    && let Some(item) = item(row, &attempt, route.group, filter)?
+                    && let Some(item) = item(row, &attempt, self.profile, route, filter)?
                 {
                     rows.push(item);
                 }
@@ -168,9 +173,11 @@ impl Store {
 fn item(
     row: &rusqlite::Row<'_>,
     attempt: &Attempt,
-    group: bool,
+    profile: [u8; 16],
+    route: Route,
     filter: Filter,
 ) -> Result<Option<Item>> {
+    let group = route.group;
     let failed = Error::InboundLedger;
     let state = row.get::<_, i64>(3)?;
     let evidence = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
@@ -226,6 +233,23 @@ fn item(
         }
         Some(shown)
     };
+    let restore = if matches!(status, Status::NotStarted)
+        && !group
+        && route.peer != route.account
+        && !edited
+        && !revoked
+        && !removed_for_me
+        && row.get::<_, bool>(12)?
+    {
+        Some(restore::Candidate::new(
+            profile,
+            route,
+            row.get(0)?,
+            *attempt,
+        ))
+    } else {
+        None
+    };
     Ok(Some(Item {
         saved_ms,
         status,
@@ -233,5 +257,6 @@ fn item(
         revoked,
         removed_for_me,
         preview,
+        restore,
     }))
 }

@@ -1009,6 +1009,22 @@ impl DurableText {
         Ok(ticket)
     }
 
+    pub(super) fn restore_linked_unsent_draft(
+        &self,
+        reviewed: wasabi_backend::whatsapp_text::send_review::restore::Reviewed,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::send_review::restore::Outcome>, Error> {
+        let route = reviewed.route();
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let ticket = self.app.restore_never_dispatched(reviewed)?;
+        // As with an ordinary save, refresh only presence after the admitted
+        // SQLite command. Do not open the composer or change timeline state.
+        self.whatsapp_draft_badges.dirty.set(true);
+        Ok(ticket)
+    }
+
     pub(crate) fn authorize_whatsapp_text(
         &self,
         draft: ComposeVersion,

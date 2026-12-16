@@ -1,5 +1,5 @@
-//! Read-only native view over saved linked text attempts. It never accesses
-//! a session worker, an SDK request, or the composer and its draft.
+//! Saved linked text attempts and a separate, explicit unsent-draft review.
+//! This never accesses a session worker or sends a WhatsApp request.
 use std::time::Duration;
 
 use eframe::egui::{self, Context, Id, Key};
@@ -7,7 +7,7 @@ use wasabi_backend::{
     application::Ticket,
     whatsapp_text::{
         compose_drafts::Route,
-        send_review::{self, Cursor, Filter, Status},
+        send_review::{self, Cursor, Filter, Status, restore},
     },
 };
 
@@ -48,6 +48,16 @@ impl Visit {
             route: app.whatsapp_saved_route(chat)?,
         })
     }
+
+    fn can_restore(self, ctx: &Context, app: &DurableText) -> bool {
+        !self.route.group
+            && self.route.peer != self.route.account
+            && crate::inbox::ordinary_linked_route(ctx, app, self.chat)
+            && app.whatsapp_compose_route(self.chat) == Some(self.route)
+            && app.context_chat(self.chat).is_none()
+            && !app.history_pending(self.chat)
+            && !app.linked_date_open(self.chat)
+    }
 }
 
 struct View {
@@ -58,6 +68,7 @@ struct View {
     filter: Filter,
     before: Option<Cursor>,
     screen: Screen,
+    recovery: Option<Recovery>,
     armed: bool,
 }
 
@@ -65,6 +76,7 @@ impl View {
     fn reread(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.screen = Screen::Queued;
+        self.recovery = None;
         self.armed = false;
     }
 }
@@ -82,12 +94,28 @@ struct Read {
     ticket: Ticket<send_review::Page>,
 }
 
+enum Recovery {
+    Reading(Ticket<restore::Review>),
+    Ready(Box<restore::Preview>),
+    Saving,
+    Note(&'static str),
+}
+
+struct Write {
+    serial: u64,
+    revision: u64,
+    ticket: Ticket<restore::Outcome>,
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Close,
     Filter(Filter),
     Older(Cursor),
     Newest,
+    ReviewRestore(restore::Candidate),
+    RestoreDraft(restore::Reviewed),
+    BackFromRestore,
     Stay,
 }
 
@@ -95,6 +123,7 @@ enum Action {
 pub(super) struct Panel {
     view: Option<View>,
     pending: Option<Read>,
+    writing: Option<Write>,
     serial: u64,
 }
 
@@ -104,6 +133,11 @@ impl Panel {
             && read.ticket.poll().is_some()
         {
             self.pending = None;
+        }
+        if let Some(write) = &self.writing
+            && write.ticket.poll().is_some()
+        {
+            self.writing = None;
         }
     }
 
@@ -127,15 +161,69 @@ impl Panel {
             }
         }
 
+        let can_restore = view.visit.can_restore(ctx, app);
+        if view.recovery.is_some() && !can_restore {
+            view.reread();
+        }
+        if let Some(write) = &self.writing {
+            if let Some(result) = write.ticket.poll() {
+                if (write.serial, write.revision) == (view.serial, view.revision)
+                    && matches!(view.recovery, Some(Recovery::Saving))
+                {
+                    let note = match result {
+                        Ok(restore::Outcome::Restored) => {
+                            "Restored as a draft. Nothing was sent. Open the WhatsApp composer when you’re ready."
+                        }
+                        Ok(restore::Outcome::DraftChanged) => {
+                            "The chat’s draft changed. No draft was replaced, and nothing was sent."
+                        }
+                        Err(_) => {
+                            "Couldn’t confirm the local restore. Check the WhatsApp draft. Nothing was sent."
+                        }
+                    };
+                    view.recovery = Some(Recovery::Note(note));
+                }
+                self.writing = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(WAIT);
+            }
+        }
+        if let Some(Recovery::Reading(ticket)) = &view.recovery {
+            if let Some(result) = ticket.poll() {
+                view.recovery = Some(match result {
+                    Ok(restore::Review::Ready(preview))
+                        if preview.reviewed.route() == view.visit.route =>
+                    {
+                        Recovery::Ready(preview)
+                    }
+                    Ok(restore::Review::DraftExists) => Recovery::Note(
+                        "This chat already has a WhatsApp draft. The existing draft stays as it is.",
+                    ),
+                    _ => Recovery::Note("Couldn’t verify this unsent text for restoration."),
+                });
+                view.armed = false;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(WAIT);
+            }
+        }
+
         let ready = view.armed
             && self.pending.is_none()
             && !matches!(&view.screen, Screen::Loading | Screen::Queued);
         let modal = egui::Modal::new(Id::new(("linked-send-review", view.visit.window, view.serial)))
             .show(ctx, |ui| {
                 ui.set_width((ctx.screen_rect().width() - 32.0).clamp(180.0, 480.0));
+                if let Some(recovery) = &view.recovery {
+                    return show_recovery(ui, view, recovery, self.writing.is_none(), app, model);
+                }
                 ui.heading("Saved WhatsApp send status");
                 ui.add(egui::Label::new(&model.selected().name).truncate());
-                ui.weak("Saved text attempts from this Workspace. Reviewing them doesn’t send, retry, restore drafts, or ask WhatsApp for receipts.");
+                ui.weak("Reviewing these records doesn’t send, retry, or ask WhatsApp for receipts.");
+                if can_restore {
+                    ui.weak("Under All saved sends, eligible unsubmitted direct texts can be reviewed and restored to an empty WhatsApp draft.");
+                }
                 if view.visit.route.group {
                     ui.weak("A group acknowledgement does not confirm delivery to any participant.");
                 }
@@ -150,6 +238,7 @@ impl Panel {
                     }
                     None
                 }).inner;
+                let mut selected_restore = None;
                 if picked.is_some() {
                     ui.label("Opening the selected saved view…");
                 } else {
@@ -189,6 +278,15 @@ impl Panel {
                                             Status::HandedOff => { ui.weak("No matching WhatsApp receipt is recorded."); }
                                             _ => {}
                                         }
+                                        if can_restore && let Some(source) = row.restore {
+                                            let button = ui.push_id(("review-unsent", source.message()), |ui| {
+                                                ui.add_enabled(ready && self.writing.is_none(),
+                                                    egui::Button::new("Review unsent text…"))
+                                            }).inner;
+                                            if fresh_link_activation(ctx, &button) {
+                                                selected_restore = Some(source);
+                                            }
+                                        }
                                     }
                                 });
                         }
@@ -198,6 +296,7 @@ impl Panel {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Close").clicked() { return Action::Close; }
                     if let Some(filter) = picked { return Action::Filter(filter); }
+                    if let Some(source) = selected_restore { return Action::ReviewRestore(source); }
                     let top = ui.add_enabled(ready, egui::Button::new(if view.before.is_some() {
                         "Back to newest" } else { "Refresh saved view" }));
                     if fresh_link_activation(ctx, &top) { return Action::Newest; }
@@ -217,7 +316,8 @@ impl Panel {
             Action::Close | Action::Stay => {
                 if !view.armed
                     && ctx.input(|input| {
-                        !input.pointer.any_down()
+                        (view.recovery.is_none() || input.raw.events.is_empty())
+                            && !input.pointer.any_down()
                             && !input.key_down(Key::Enter)
                             && !input.key_down(Key::Space)
                     })
@@ -226,6 +326,44 @@ impl Panel {
                     ctx.request_repaint();
                 }
             }
+            Action::ReviewRestore(source) => {
+                if view.armed
+                    && can_restore
+                    && self.writing.is_none()
+                    && source.route() == view.visit.route
+                {
+                    view.armed = false;
+                    view.recovery = Some(match app.app.review_never_dispatched(source) {
+                        Ok(ticket) => Recovery::Reading(ticket),
+                        Err(_) => Recovery::Note("Couldn’t open this unsent text for review."),
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            Action::RestoreDraft(reviewed) => {
+                if view.armed
+                    && can_restore
+                    && self.writing.is_none()
+                    && reviewed.route() == view.visit.route
+                {
+                    view.armed = false;
+                    view.recovery = Some(match app.restore_linked_unsent_draft(reviewed) {
+                        Ok(ticket) => {
+                            self.writing = Some(Write {
+                                serial: view.serial,
+                                revision: view.revision,
+                                ticket,
+                            });
+                            Recovery::Saving
+                        }
+                        Err(_) => {
+                            Recovery::Note("Couldn’t start the local restore. Nothing was sent.")
+                        }
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            Action::BackFromRestore => view.reread(),
             Action::Filter(value) => {
                 view.filter = value;
                 view.before = None;
@@ -259,6 +397,66 @@ impl Panel {
                 };
             ctx.request_repaint();
         }
+    }
+}
+
+fn show_recovery(
+    ui: &mut egui::Ui,
+    view: &View,
+    recovery: &Recovery,
+    idle: bool,
+    app: &DurableText,
+    model: &Model,
+) -> Action {
+    ui.heading("Restore unsent text as a draft");
+    ui.add(egui::Label::new(&model.selected().name).truncate());
+    ui.weak(format!("Saved direct chat #{}", view.visit.chat));
+    let mut confirm = None;
+    match recovery {
+        Recovery::Reading(_) | Recovery::Saving => {
+            ui.spinner();
+            ui.label(match recovery {
+                Recovery::Saving => "Saving the local draft…",
+                _ => "Verifying the unsent text and draft…",
+            });
+        }
+        Recovery::Note(note) => {
+            ui.label(*note);
+        }
+        Recovery::Ready(preview) => {
+            let time = app.activity_clock().format(preview.saved_ms);
+            let date = ui.weak(time.label);
+            if let Some(exact) = time.exact_utc {
+                date.on_hover_text(format!("Saved at {exact}"));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("restore-never-dispatched", view.serial, view.revision))
+                .max_height((ui.ctx().screen_rect().height() - 240.0).clamp(60.0, 340.0))
+                .show(ui, |ui| {
+                    ui.label(&preview.body);
+                });
+            ui.label("Wasabi recorded that this attempt was never handed to WhatsApp. Restoring it saves a local draft only. Sending it later is a separate action.");
+            ui.weak("An existing draft will not be replaced.");
+            let button = ui
+                .push_id(
+                    ("confirm-restore-draft", view.serial, view.revision),
+                    |ui| ui.add_enabled(view.armed && idle, egui::Button::new("Restore as draft")),
+                )
+                .inner;
+            if fresh_link_activation(ui.ctx(), &button) {
+                confirm = Some(preview.reviewed);
+            }
+        }
+    }
+    ui.separator();
+    if ui.button("Close").clicked() {
+        return Action::Close;
+    }
+    let back = ui.button("Back to saved sends");
+    if fresh_link_activation(ui.ctx(), &back) {
+        Action::BackFromRestore
+    } else {
+        confirm.map_or(Action::Stay, Action::RestoreDraft)
     }
 }
 
@@ -308,6 +506,7 @@ impl DurableText {
             filter: Filter::Unconfirmed,
             before: None,
             screen: Screen::Queued,
+            recovery: None,
             armed: false,
         });
         ctx.request_repaint();
