@@ -19,6 +19,12 @@ connection control opens **Link** without starting a connection. Keyboard
 selection can focus **Write WhatsApp text…** or the connection control;
 activating Write opens the editor, not a send.
 
+In the Workspace Inbox, **WhatsApp only** shows saved linked chats, with
+**All**, **Direct**, and **Groups** views. Search looks only at messages
+already saved in that view. Filtering, searching, and opening a result do
+not request history, mark a chat read, or send a read receipt. The broader
+Inbox, local Archive, Favourites, and Starred are separate views.
+
 The Workspace reopens its last explicitly selected linked conversation if the
 same saved route is still available. This does not connect, change unread or
 resume an action. In the linked composer, **Save draft locally** keeps text

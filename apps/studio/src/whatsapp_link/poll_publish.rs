@@ -42,7 +42,7 @@ impl Owner {
             && durable.whatsapp_chat_route(self.chat).is_some_and(|route| {
                 !route.group && route.peer == self.peer && route.account == self.account
             })
-            && inbox::ordinary_all_route(ctx)
+            && inbox::ordinary_linked_route(ctx, durable, self.chat)
             && model.query.trim().is_empty()
             && !durable.archived_locally(self.chat)
             && !durable.history_pending(self.chat)

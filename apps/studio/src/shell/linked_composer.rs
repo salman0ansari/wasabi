@@ -104,7 +104,7 @@ impl Dock {
         let ctx = ui.ctx().clone();
         let group = durable.is_whatsapp_group(chat);
         let group_view = !group
-            || (crate::inbox::ordinary_all_route(&ctx)
+            || (crate::inbox::ordinary_linked_route(&ctx, durable, chat)
                 && durable.context_chat(chat).is_none()
                 && !durable.history_pending(chat));
         let write = ordinary && group_view && state == ComposeState::Ready;
@@ -161,7 +161,7 @@ impl Dock {
         if state == ComposeState::Ready && !ordinary {
             ui.weak("Return to the active chat view to write.");
         } else if state == ComposeState::Ready && !group_view {
-            ui.weak("Open Inbox → All and return to the latest group messages before writing.");
+            ui.weak("Open All chats or WhatsApp only and return to the latest group messages before writing.");
         } else if let Some(hint) = state.hint() {
             ui.weak(hint);
         }

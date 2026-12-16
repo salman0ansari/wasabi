@@ -315,7 +315,10 @@ impl Studio {
                 durable.show_blocked_media_close(ctx);
             }
         }
-        let chat = self.model.active_id();
+        let chat = self
+            .model
+            .active_id()
+            .filter(|&chat| self.starred_sidebar || inbox::inbox_scope_allows(ctx, durable, chat));
         let linked = chat.is_some_and(|chat| durable.is_whatsapp_chat(chat));
         #[cfg(target_os = "linux")]
         let linked_status = chat.and_then(|chat| self.whatsapp_link.compose_state(durable, chat));
@@ -362,7 +365,7 @@ impl Studio {
                         }
                     }
                 });
-                if !durable.scoped_editor_open() && !durable.group_info_open() {
+                if chat.is_some() && !durable.scoped_editor_open() && !durable.group_info_open() {
                     durable.draft_controls(ui, &mut self.model);
                 }
                 let reading_notice = chat.and_then(|id| durable.reading_notice(id));
@@ -860,6 +863,7 @@ impl Studio {
                     && !forward_dialog
                     && !scoped_editor_dialog
                     && !message_menu
+                    && (self.starred_sidebar || !inbox::linked_only_route(ctx))
                     && let Some(chat) = selected
                     && let Some(durable) = &mut self.durable
                     && !durable.is_whatsapp_chat(chat)
@@ -895,9 +899,11 @@ impl Studio {
                     p,
                     self.durable.is_some() && !foreign_dialog && !message_menu,
                     |id| {
-                        self.durable
-                            .as_ref()
-                            .is_some_and(|session| session.archive_contains(id, false))
+                        self.durable.as_ref().is_some_and(|session| {
+                            session.archive_contains(id, false)
+                                && (self.starred_sidebar
+                                    || inbox::inbox_scope_allows(ctx, session, id))
+                        })
                     },
                 );
                 let palette_owns_input =
@@ -927,7 +933,13 @@ impl Studio {
                         self.focus_conversation_search(ctx);
                     }
                     Some(command_palette::Action::FocusActiveSearch) => {
-                        if let Some(chat) = self.model.active_id() {
+                        if let Some(chat) = self.model.active_id().filter(|&chat| {
+                            self.starred_sidebar
+                                || self
+                                    .durable
+                                    .as_ref()
+                                    .is_none_or(|store| inbox::inbox_scope_allows(ctx, store, chat))
+                        }) {
                             self.conversation = true;
                             timeline::focus_search(ctx, chat);
                         }
@@ -1079,6 +1091,7 @@ impl Studio {
                             },
                         );
                         if !self.starred_sidebar
+                            && !inbox::linked_only_route(ctx)
                             && let Some(durable) = &mut self.durable
                         {
                             let center = top.right_center() - vec2(61.0, 0.0);
@@ -1140,7 +1153,9 @@ impl Studio {
                                                     && ui
                                                         .add_enabled(
                                                             !input_owned,
-                                                            egui::Button::new("WhatsApp Inbox…"),
+                                                            egui::Button::new(
+                                                                "Observed WhatsApp settings…",
+                                                            ),
                                                         )
                                                         .clicked()
                                                 {
@@ -1186,7 +1201,16 @@ impl Studio {
                         inbox::show(&mut pane, &mut self.model);
                     }
                 }
-                if !star_dialog
+                let linked_only = !self.starred_sidebar && inbox::linked_only_route(ctx);
+                let has_selection = self.model.active_id().is_some_and(|id| {
+                    !linked_only
+                        || self
+                            .durable
+                            .as_ref()
+                            .is_some_and(|store| inbox::inbox_scope_allows(ctx, store, id))
+                });
+                if (!linked_only || has_selection)
+                    && !star_dialog
                     && !forward_dialog
                     && !scoped_editor_dialog
                     && !message_menu
@@ -1199,8 +1223,22 @@ impl Studio {
                         timeline::preserve_earlier_scroll(ctx, chat);
                     }
                 }
-                let has_selection = self.model.active_id().is_some();
-                if let Some(rect) = chat.filter(|_| !has_selection)
+                if let Some(rect) = chat.filter(|_| linked_only && !has_selection) {
+                    ui.painter().rect_filled(rect, 0, p.canvas);
+                    if !split && !input_owned {
+                        let (top, _) = rect.split_top_bottom_at_y(rect.top() + HEADER);
+                        if back_button(ui, top, p) {
+                            self.back(ui);
+                        }
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Choose a saved WhatsApp chat",
+                        FontId::proportional(15.0),
+                        p.muted,
+                    );
+                } else if let Some(rect) = chat.filter(|_| !has_selection)
                     && let Some(durable) = &mut self.durable
                 {
                     match workspace_empty(ui, rect, p, self.model.chats.is_empty(), !input_owned) {
@@ -1423,7 +1461,7 @@ impl Studio {
                             };
                         #[cfg(target_os = "linux")]
                         let linked_download = eligible
-                            && crate::inbox::ordinary_all_route(ctx)
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
                             && matches!(
@@ -1435,7 +1473,7 @@ impl Studio {
                         let linked_download = false;
                         #[cfg(target_os = "linux")]
                         let linked_reply = eligible
-                            && crate::inbox::ordinary_all_route(ctx)
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && !durable.history_pending(chat)
                             && matches!(
                                 plan,
@@ -1446,7 +1484,7 @@ impl Studio {
                         let linked_reply = false;
                         #[cfg(target_os = "linux")]
                         let linked_star = eligible
-                            && crate::inbox::ordinary_all_route(ctx)
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
                             && matches!(
@@ -1458,7 +1496,7 @@ impl Studio {
                         let linked_star = false;
                         #[cfg(target_os = "linux")]
                         let linked_react = eligible
-                            && crate::inbox::ordinary_all_route(ctx)
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
                             && matches!(
@@ -1470,7 +1508,7 @@ impl Studio {
                         let linked_react = false;
                         #[cfg(target_os = "linux")]
                         let linked_read_receipt = eligible
-                            && crate::inbox::ordinary_all_route(ctx)
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
                             && matches!(
@@ -1482,7 +1520,7 @@ impl Studio {
                         let linked_read_receipt = false;
                         #[cfg(target_os = "linux")]
                         let linked_own = eligible
-                            && crate::inbox::ordinary_all_route(ctx)
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
                             && matches!(

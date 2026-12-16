@@ -20,6 +20,32 @@ enum Filter {
     Groups,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkedKind {
+    All,
+    Direct,
+    Groups,
+}
+
+impl LinkedKind {
+    fn contains(self, durable: &DurableText, chat: u64) -> bool {
+        durable.is_whatsapp_chat(chat)
+            && match self {
+                Self::All => true,
+                Self::Direct => !durable.is_whatsapp_group(chat),
+                Self::Groups => durable.is_whatsapp_group(chat),
+            }
+    }
+
+    fn search_visibility(self) -> wasabi_backend::SearchVisibility {
+        match self {
+            Self::All => wasabi_backend::SearchVisibility::WhatsApp,
+            Self::Direct => wasabi_backend::SearchVisibility::WhatsAppDirect,
+            Self::Groups => wasabi_backend::SearchVisibility::WhatsAppGroups,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Target {
     chat: u64,
@@ -32,6 +58,7 @@ struct Inbox {
     cursor: Option<Target>,
     archived: bool,
     favourites: bool,
+    linked: Option<LinkedKind>,
     other_query: String,
 }
 
@@ -250,6 +277,29 @@ pub(crate) fn ordinary_all_route(ctx: &egui::Context) -> bool {
         .unwrap_or_default()
 }
 
+fn linked_kind(ctx: &egui::Context) -> Option<LinkedKind> {
+    let key = inbox_input_id(ctx, "linked-kind");
+    ctx.data(|data| data.get_temp(key))
+}
+
+pub(crate) fn linked_only_route(ctx: &egui::Context) -> bool {
+    linked_kind(ctx).is_some()
+}
+
+/// Global shortcuts inside the WhatsApp tray still use its exact saved routes.
+pub(crate) fn inbox_scope_allows(ctx: &egui::Context, durable: &DurableText, chat: u64) -> bool {
+    linked_kind(ctx)
+        .is_none_or(|kind| kind.contains(durable, chat) && durable.archive_contains(chat, false))
+}
+
+/// The WhatsApp tray permits its own linked actions, never the local
+/// All-route controls of an old selection left outside this tray.
+pub(crate) fn ordinary_linked_route(ctx: &egui::Context, durable: &DurableText, chat: u64) -> bool {
+    durable.is_whatsapp_chat(chat)
+        && (ordinary_all_route(ctx)
+            || (linked_only_route(ctx) && inbox_scope_allows(ctx, durable, chat)))
+}
+
 pub(crate) fn focus_search(ctx: &egui::Context) {
     let target = inbox_input_id(ctx, "focus");
     ctx.data_mut(|data| data.insert_temp(target, true));
@@ -292,6 +342,17 @@ fn render(
     let mut favourites_toggle = false;
     if reveal.is_some() || focus_all {
         state.filter = Filter::All;
+        state.linked = if focus_all {
+            None
+        } else {
+            reveal
+                .filter(|&chat| {
+                    durable
+                        .as_deref()
+                        .is_some_and(|store| store.is_whatsapp_chat(chat))
+                })
+                .map(|_| LinkedKind::All)
+        };
         if state.favourites
             && let Some(store) = &mut durable
         {
@@ -339,26 +400,43 @@ fn render(
     let escape = interactive
         && (focused || ui.memory(|m| m.had_focus_last_frame(search)))
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-    let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-    let up = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
-    let down = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
-    let back = ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab));
-    let next = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab));
+    let enter = interactive
+        && focused
+        && ui.input_mut(|i| {
+            i.events.iter().any(|event| {
+                matches!(event,
+            egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                if *modifiers == Modifiers::NONE)
+            }) && i.consume_key(Modifiers::NONE, Key::Enter)
+        });
+    let up =
+        interactive && focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+    let down =
+        interactive && focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+    let back = interactive
+        && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab));
+    let next = interactive && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab));
     if escape {
         model.query.clear();
         ui.memory_mut(|m| m.surrender_focus(search));
     }
 
     ui.add_space(12.0);
-    let edited = !state.favourites && search_bar(ui, search, model, durable.is_some());
+    let edited = !state.favourites
+        && ui
+            .add_enabled_ui(interactive, |ui| {
+                search_bar(ui, search, model, durable.is_some(), state.linked.is_some())
+            })
+            .inner;
     ui.add_space(8.0);
     let mut archive_toggle = false;
+    let mut linked_toggle = false;
     if let Some(store) = &mut durable {
         let mut open_search = false;
         let mut toggle_favourites = false;
         ui.indent("inbox-trays", |ui| {
             ui.horizontal_wrapped(|ui| {
-                let back = (state.archived || state.favourites)
+                let back = (state.archived || state.favourites || state.linked.is_some())
                     && interactive
                     && ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::ArrowLeft));
                 let button = |ui: &mut egui::Ui, text| {
@@ -370,14 +448,29 @@ fn render(
                     open_search = button(ui, "Search all chats");
                 } else if state.archived {
                     archive_toggle = button(ui, "Back to chats") || back;
+                } else if state.linked.is_some() {
+                    linked_toggle = button(ui, "Back to all chats") || back;
+                    ui.label("Saved WhatsApp");
                 } else {
                     toggle_favourites = !favourites_toggle && button(ui, "Favourites");
                     if store.may_discover_archive() {
                         archive_toggle = button(ui, "Archived");
                     }
+                    if store.is_workspace() {
+                        linked_toggle = button(ui, "WhatsApp only");
+                    }
                 }
             });
         });
+        if linked_toggle {
+            state.linked = if state.linked.is_some() {
+                None
+            } else {
+                Some(LinkedKind::All)
+            };
+            ui.memory_mut(|memory| memory.surrender_focus(search));
+            ui.ctx().request_repaint();
+        }
         if toggle_favourites || open_search {
             state.favourites = !state.favourites;
             store.select_favourites_tray(state.favourites);
@@ -406,10 +499,15 @@ fn render(
             ui.label("Archived locally");
         });
         false
+    } else if let Some(linked) = &mut state.linked {
+        linked_filters(ui, linked, interactive)
     } else {
-        filters(ui, &mut state.filter, model, durable.as_deref())
+        ui.add_enabled_ui(interactive, |ui| {
+            filters(ui, &mut state.filter, model, durable.as_deref())
+        })
+        .inner
     };
-    let filter = if state.archived || state.favourites {
+    let filter = if state.archived || state.favourites || state.linked.is_some() {
         Filter::All
     } else {
         state.filter
@@ -420,6 +518,7 @@ fn render(
         || switched
         || archive_toggle
         || favourites_toggle
+        || linked_toggle
         || reveal.is_some()
         || focus_all;
     if reset {
@@ -434,7 +533,7 @@ fn render(
             store.favourites_page_controls(ui, interactive);
         } else if state.archived {
             store.archive_page_controls(ui);
-        } else {
+        } else if state.linked.is_none() {
             store.local_chat_page_controls(ui);
         }
         if filter == Filter::Unread {
@@ -464,6 +563,9 @@ fn render(
                 .iter()
                 .filter(|chat| {
                     store.archive_contains(chat.id, state.archived)
+                        && state
+                            .linked
+                            .is_none_or(|kind| kind.contains(store, chat.id))
                         && (filter != Filter::Groups || chat.group)
                         && (filter != Filter::Unread
                             || store.unread_badge(chat.id).is_some_and(Badge::visible))
@@ -476,7 +578,15 @@ fn render(
         } else {
             scope.iter().copied().collect()
         };
-        if state.archived || filter == Filter::All {
+        if let Some(kind) = state.linked {
+            let query = if scope.is_empty() { "" } else { &model.query };
+            store.update_whatsapp_inbox_search(
+                query,
+                kind.search_visibility(),
+                search_ids,
+                std::time::Instant::now(),
+            );
+        } else if state.archived || filter == Filter::All {
             store.update_partition_search(
                 &model.query,
                 state.archived,
@@ -533,8 +643,7 @@ fn render(
     let mut open = None;
     // An event collected against the previous scope must not act on a
     // different row just because the scope changed this frame.
-    let navigate =
-        interactive && !archive_toggle && !favourites_toggle && reveal.is_none() && !focus_all;
+    let navigate = interactive && !reset && !focused_shortcut;
     if navigate && (next || back) {
         let active = model.active_id().map(|chat| Target {
             chat,
@@ -571,6 +680,12 @@ fn render(
                 .as_ref()
                 .is_some_and(|store| store.favourites_unfinished());
         let label = match filter {
+            _ if state.linked.is_some() && !needle.is_empty() => {
+                "No matching saved WhatsApp chats or messages"
+            }
+            _ if state.linked == Some(LinkedKind::Direct) => "No saved WhatsApp direct chats",
+            _ if state.linked == Some(LinkedKind::Groups) => "No saved WhatsApp groups",
+            _ if state.linked.is_some() => "No saved WhatsApp chats",
             _ if state.favourites => "No Favourites yet",
             _ if state.archived && needle.is_empty() => "No archived chats",
             _ if state.archived
@@ -636,7 +751,15 @@ fn render(
                         ui.painter().text(
                             rect.left_center() + vec2(INSET, 0.0),
                             Align2::LEFT_CENTER,
-                            format!("{label} · {count}"),
+                            {
+                                let label = match (state.linked.is_some(), label) {
+                                    (true, "Chats") => "WhatsApp direct chats",
+                                    (true, "Groups") => "WhatsApp groups",
+                                    (true, "Messages") => "Saved WhatsApp messages",
+                                    _ => label,
+                                };
+                                format!("{label} · {count}")
+                            },
                             FontId::proportional(13.0),
                             shell::palette(model.dark).accent,
                         );
@@ -654,7 +777,7 @@ fn render(
                             &needle,
                             paint_durable.as_ref(),
                         );
-                        if interactive && response.clicked() {
+                        if navigate && response.clicked() {
                             open = Some(target);
                         }
                     }
@@ -664,9 +787,16 @@ fn render(
             ui.set_height(y);
         });
     }
-    let ordinary_all =
-        durable.is_some() && state.filter == Filter::All && !state.archived && !state.favourites;
-    if let Some(target) = open {
+    let ordinary_all = durable.is_some()
+        && state.filter == Filter::All
+        && !state.archived
+        && !state.favourites
+        && state.linked.is_none();
+    if let Some(target) = open.filter(|target| {
+        visible_ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&target.chat))
+    }) {
         state.cursor = Some(target);
         if let Some(store) = durable {
             if model.active != target.chat || target.message.is_none() {
@@ -682,7 +812,13 @@ fn render(
         }
     }
     let route = inbox_input_id(ui.ctx(), "ordinary-all-route");
+    let linked_route = inbox_input_id(ui.ctx(), "linked-kind");
     ui.data_mut(|data| {
+        if let Some(kind) = state.linked {
+            data.insert_temp(linked_route, kind);
+        } else {
+            data.remove::<LinkedKind>(linked_route);
+        }
         data.insert_temp(state_id, state);
         data.insert_temp(route, ordinary_all);
     });
@@ -720,7 +856,13 @@ fn search_controls(ui: &mut egui::Ui, store: &mut DurableText) {
     });
 }
 
-fn search_bar(ui: &mut egui::Ui, id: egui::Id, model: &mut Model, durable: bool) -> bool {
+fn search_bar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    model: &mut Model,
+    durable: bool,
+    linked: bool,
+) -> bool {
     let p = shell::palette(model.dark);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     let rect = rect.shrink2(vec2(INSET, 0.0));
@@ -734,7 +876,17 @@ fn search_bar(ui: &mut egui::Ui, id: egui::Id, model: &mut Model, durable: bool)
     let field = ui
         .interact(rect, id.with("focus"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::Text);
-    field.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Focus search (Ctrl+K)"));
+    field.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            ui.is_enabled(),
+            if linked {
+                "Focus saved WhatsApp search (Ctrl+K)"
+            } else {
+                "Focus search (Ctrl+K)"
+            },
+        )
+    });
     let edit = ui.put(
         input,
         egui::TextEdit::singleline(&mut model.query)
@@ -744,7 +896,14 @@ fn search_bar(ui: &mut egui::Ui, id: egui::Id, model: &mut Model, durable: bool)
             .vertical_align(egui::Align::Center)
             .text_color(p.ink)
             .frame(false)
-            .hint_text(egui::RichText::new("Search chats or messages").color(p.muted))
+            .hint_text(
+                egui::RichText::new(if linked {
+                    "Search saved WhatsApp"
+                } else {
+                    "Search chats or messages"
+                })
+                .color(p.muted),
+            )
             .margin(egui::Margin::ZERO)
             .desired_width(input.width()),
     );
@@ -787,6 +946,33 @@ fn search_bar(ui: &mut egui::Ui, id: egui::Id, model: &mut Model, durable: bool)
         }
     }
     edit.changed()
+}
+
+fn linked_filters(ui: &mut egui::Ui, selected: &mut LinkedKind, interactive: bool) -> bool {
+    ui.indent("whatsapp-inbox-kinds", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut changed = false;
+            for (kind, label) in [
+                (LinkedKind::All, "All"),
+                (LinkedKind::Direct, "Direct"),
+                (LinkedKind::Groups, "Groups"),
+            ] {
+                let active = *selected == kind;
+                if ui
+                    .add_enabled_ui(interactive, |ui| ui.selectable_label(active, label))
+                    .inner
+                    .clicked()
+                    && !active
+                {
+                    *selected = kind;
+                    changed = true;
+                }
+            }
+            changed
+        })
+        .inner
+    })
+    .inner
 }
 
 fn filters(

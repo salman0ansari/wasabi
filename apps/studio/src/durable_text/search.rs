@@ -399,6 +399,17 @@ impl DurableText {
             .update_partition(query, visibility, self.controls.archive_epoch(), scope, now);
         self.search.poll(&self.app, now);
     }
+    pub(crate) fn update_whatsapp_inbox_search(
+        &mut self,
+        query: &str,
+        visibility: SearchVisibility,
+        scope: Vec<u64>,
+        now: Instant,
+    ) {
+        self.search
+            .update_partition(query, visibility, self.controls.archive_epoch(), scope, now);
+        self.search.poll(&self.app, now);
+    }
     pub(crate) fn search_rows(&self) -> &[Hit] {
         &self.search.rows
     }

@@ -73,7 +73,7 @@ impl Visit {
             && self.selection == shell::selection_generation(ctx)
             && model.active_id() == Some(self.chat)
             && model.query.trim().is_empty()
-            && inbox::ordinary_all_route(ctx)
+            && inbox::ordinary_linked_route(ctx, durable, self.chat)
             && !timeline::find_open(ctx, self.chat)
             && durable.context_chat(self.chat).is_none()
             && !durable.history_pending(self.chat)

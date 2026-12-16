@@ -76,7 +76,7 @@ impl Visit {
         Self::at(ctx, model, durable, self.account, self.epoch) == Some(self)
             && !durable.archived_locally(self.chat)
             && (!self.group
-                || (crate::inbox::ordinary_all_route(ctx)
+                || (crate::inbox::ordinary_linked_route(ctx, durable, self.chat)
                     && durable.context_chat(self.chat).is_none()
                     && !durable.history_pending(self.chat)))
     }
@@ -769,7 +769,7 @@ impl Compose {
                         if super::star_action::fresh_activation(ctx,&discard) { return Action::ReviewDiscard; }
                     }
                     if !form.visit.group && form.quote_target.is_none()
-                        && crate::inbox::ordinary_all_route(ctx) && durable.context_chat(form.visit.chat).is_none()
+                        && crate::inbox::ordinary_linked_route(ctx, durable, form.visit.chat) && durable.context_chat(form.visit.chat).is_none()
                         && !durable.history_pending(form.visit.chat) && !durable.archived_locally(form.visit.chat)
                         && super::star_action::fresh_activation(ctx,&ui.add_enabled(button_ready,egui::Button::new("Create poll…"))) {
                         return Action::Poll;

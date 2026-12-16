@@ -74,7 +74,10 @@ fn matching_visible<'a>(
     for command in COMMANDS {
         if words.iter().all(|word| command.keywords.contains(word))
             && (command.action != Action::FocusActiveSearch
-                || model.chats.iter().any(|chat| chat.id == model.active))
+                || model
+                    .chats
+                    .iter()
+                    .any(|chat| chat.id == model.active && can_open(chat.id)))
         {
             items.push(command);
         }
@@ -82,7 +85,7 @@ fn matching_visible<'a>(
 
     // Test the tokens against each actual chat without copying/sorting the inbox.
     // The native inbox order is already canonical, so the first bounded matches
-    // are useful irrespective of the active conversation filter.
+    // are useful within the caller's current conversation scope.
     for chat in &model.chats {
         if items.len() == MAX_RESULTS {
             break;

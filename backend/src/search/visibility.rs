@@ -14,6 +14,21 @@ pub enum SearchVisibility {
     /// Regular inbox, including conversations without stored preferences.
     Inbox,
     Archived,
+    /// Unarchived WhatsApp history already stored in this Workspace.
+    WhatsApp,
+    WhatsAppDirect,
+    WhatsAppGroups,
+}
+
+impl SearchVisibility {
+    fn whatsapp_kind(self) -> Option<i64> {
+        match self {
+            Self::Inbox | Self::Archived => None,
+            Self::WhatsApp => Some(-1),
+            Self::WhatsAppDirect => Some(0),
+            Self::WhatsAppGroups => Some(1),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,7 +97,10 @@ impl VisibleSearchText<'_> {
 // an apparently empty result. Retain those orphaned postings and let the
 // strict row decoder refuse them. Healthy rows use the same delivery/image
 // projections and FTS ordering as unscoped results.
-const VISIBLE_SQL: &str = project_message_sql!(
+macro_rules! visible_sql {
+    ($linked_predicate: literal) => {
+        concat!(
+            project_message_sql!(
     "",
     "CASE WHEN c.id IS NULL THEN NULL
           WHEN i.message_id IS NULL AND o.message_id IS NULL
@@ -125,8 +143,35 @@ const VISIBLE_SQL: &str = project_message_sql!(
      LEFT JOIN message_images a ON a.message_id=m.id",
     "WHERE message_fts MATCH ?1 AND message_fts.rowid<=?2
         AND (?3 IS NULL OR m.conversation_id=?3 OR m.id IS NULL)
-        AND (c.id IS NULL OR COALESCE(p.archived,0)=?4)
-     ORDER BY message_fts.rowid DESC LIMIT ?5",
+        AND (c.id IS NULL OR COALESCE(p.archived,0)=?4)",
+            ),
+            $linked_predicate,
+            "\n     ORDER BY message_fts.rowid DESC LIMIT ?5",
+        )
+    };
+}
+
+const VISIBLE_SQL: &str = visible_sql!("");
+
+// Select only statements with exact saved linked provenance before LIMIT.
+// A local outbox or fixture message in that chat isn't linked history.
+// Unscoped Inbox/Archive still uses its original SQL, including on older schema fixtures.
+const WHATSAPP_SQL: &str = visible_sql!(
+    " AND o.message_id IS NULL
+      AND EXISTS(SELECT 1 FROM whatsapp_text_routes r
+          WHERE r.conversation_id=m.conversation_id
+            AND r.kind IN (0,1) AND (?6=-1 OR r.kind=?6)
+            AND length(r.account_scope)=32 AND r.account_scope<>zeroblob(32)
+            AND length(r.peer)=32 AND r.peer<>zeroblob(32)
+            AND (
+              i.stream_key=(CASE r.kind WHEN 1 THEN '/whatsapp-group-in/v1/'
+                                  ELSE '/whatsapp-in/v1/' END || lower(hex(r.peer)))
+              OR (i.message_id IS NULL AND EXISTS(SELECT 1 FROM whatsapp_text_attempts s
+                  WHERE s.conversation_id=r.conversation_id AND s.message_id=m.id
+                    AND m.request_key GLOB ('/whatsapp-out/v1/' || lower(hex(s.attempt)) || '/[0-5]')))
+            ))
+      AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle life
+          WHERE life.message_id=m.id AND life.conversation_id=m.conversation_id AND life.kind=2)"
 );
 
 impl Store {
@@ -145,18 +190,28 @@ impl Store {
             });
         };
         let through = cmd.before.map_or(i64::MAX, |cursor| cursor.before - 1);
-        let mut stmt = self.conn.prepare_cached(VISIBLE_SQL)?;
-        let results = stmt.query_map(
-            params![
-                terms,
-                through,
-                cmd.conversation,
-                cmd.visibility == SearchVisibility::Archived,
-                (cmd.limit + 1) as i64,
-            ],
-            decode_message_with_image,
-        )?;
-        let mut rows = results.collect::<rusqlite::Result<Vec<_>>>()?;
+        let limit = (cmd.limit + 1) as i64;
+        let mut rows = if let Some(kind) = cmd.visibility.whatsapp_kind() {
+            let mut stmt = self.conn.prepare_cached(WHATSAPP_SQL)?;
+            let rows = stmt.query_map(
+                params![terms, through, cmd.conversation, false, limit, kind],
+                decode_message_with_image,
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = self.conn.prepare_cached(VISIBLE_SQL)?;
+            let rows = stmt.query_map(
+                params![
+                    terms,
+                    through,
+                    cmd.conversation,
+                    cmd.visibility == SearchVisibility::Archived,
+                    limit
+                ],
+                decode_message_with_image,
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
         crate::decorate_whatsapp_metadata(&self.conn, &mut rows)?;
         let next = if rows.len() > cmd.limit {
             rows.pop();

@@ -119,7 +119,7 @@ impl Visit {
             && model.active_id() == Some(self.chat)
             && model.query.trim().is_empty()
             && !timeline::find_open(ctx, self.chat)
-            && inbox::ordinary_all_route(ctx)
+            && inbox::ordinary_linked_route(ctx, durable, self.chat)
             && !durable.archived_locally(self.chat)
             && durable.context_chat(self.chat).is_none()
             && match self.kind {
