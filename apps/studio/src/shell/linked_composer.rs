@@ -22,6 +22,7 @@ pub(super) enum Action {
     SharedMedia,
     ContactCard,
     SavedUnread,
+    RecentCalls,
     GroupInfo,
     Stars,
 }
@@ -174,6 +175,13 @@ impl Dock {
                         );
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = Action::SavedUnread;
+                            return;
+                        }
+                    }
+                    if ordinary && !group && !own && link.can_open_recent_calls(durable, chat) {
+                        let button = ui.button("Recent call observations…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::RecentCalls;
                             return;
                         }
                     }

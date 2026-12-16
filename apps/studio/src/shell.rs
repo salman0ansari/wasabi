@@ -617,6 +617,14 @@ impl Studio {
                         return;
                     }
                     self.whatsapp_link.pump_download(ctx, durable, &self.model);
+                    if self.whatsapp_link.recent_calls_open() {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                            .show(ctx, |_| {});
+                        self.whatsapp_link
+                            .show_recent_calls(ctx, durable, &self.model);
+                        return;
+                    }
                     if self.whatsapp_link.saved_unread_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
@@ -2050,6 +2058,9 @@ impl Studio {
                                     linked_composer::Action::Connection => {
                                         self.whatsapp_link.open(ctx)
                                     }
+                                    linked_composer::Action::RecentCalls => self
+                                        .whatsapp_link
+                                        .begin_recent_calls(ctx, durable, &self.model),
                                     linked_composer::Action::SavedUnread => self
                                         .whatsapp_link
                                         .begin_saved_unread(ctx, durable, &self.model),

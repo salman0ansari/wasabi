@@ -5,6 +5,7 @@
 mod about;
 mod activity;
 mod blocked_contacts;
+mod call_observations;
 mod chat_settings;
 mod contact_block;
 mod contact_card;
@@ -552,6 +553,15 @@ async fn run(
         routes: routes.clone(),
         gate: gate.clone(),
         latest: names,
+    }));
+
+    let (calls, mut call_observations) = mpsc::channel(wire::CALL_MAILBOX);
+    let (call_ready, verified_call_session) = watch::channel(None);
+    let _observe_calls = client.subscribe_handler(Arc::new(call_observations::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        ready: verified_call_session,
+        updates: calls,
     }));
 
     let (star_changes, mut star_observations) = mpsc::channel(256);
@@ -1878,6 +1888,7 @@ async fn run(
                     }
                     account_scope = Some(account);
                     linked = true;
+                    call_ready.send_replace(call_observations::Ready::current(account));
                 } else if let Some(frame) = update.frame() {
                     if matches!(frame, Frame::ReconnectRefused | Frame::Failed | Frame::PhonePairEnded(_)) {
                         break (false, Some(frame));
@@ -1885,6 +1896,14 @@ async fn run(
                     if frame.write(&mut output).is_err() {
                         break (false, None);
                     }
+                }
+            },
+            Some(call)=call_observations.recv(), if linked => {
+                if account_scope==Some(call.account) && gate.0.load(SeqCst)==LINKED
+                    && group_details::connected(&client,&routes,call.account)
+                    && held.verify_cwd().is_ok()
+                    && Frame::CallObserved(call).write(&mut output).is_err() {
+                    break(false,None);
                 }
             },
         }

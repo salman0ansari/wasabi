@@ -783,6 +783,21 @@ impl DurableText {
         self.whatsapp_chats.get(&chat).copied()
     }
 
+    pub(crate) fn known_direct_call_chat(&self, account: Scope, peer: Scope) -> Option<u64> {
+        if !self.is_workspace() || self.broken || account == peer {
+            return None;
+        }
+        let mut exact = self.whatsapp_chats.iter().filter_map(|(chat, route)| {
+            (route.account == account
+                && route.peer == peer
+                && !route.group
+                && !self.archived_locally(*chat))
+            .then_some(*chat)
+        });
+        let chat = exact.next()?;
+        exact.next().is_none().then_some(chat)
+    }
+
     pub(crate) fn is_whatsapp_self_chat(&self, chat: u64) -> bool {
         self.whatsapp_chat_route(chat)
             .is_some_and(|route| !route.group && route.account == route.peer)

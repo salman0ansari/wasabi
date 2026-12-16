@@ -83,7 +83,11 @@ pub(crate) mod link_preview_lexical;
 mod wire_link_preview;
 pub(crate) use wire_link_preview::LinkPreview;
 
-const START: &[u8] = b"wasabi-studio-link/68\0";
+#[path = "wire_call_observation.rs"]
+mod wire_call_observation;
+pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcome};
+
+const START: &[u8] = b"wasabi-studio-link/69\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -3097,6 +3101,7 @@ pub(crate) enum Frame {
         scope: Scope,
         rows: Vec<ActiveChat>,
     },
+    CallObserved(CallObservation),
     MediaReady {
         request: u64,
         available: bool,
@@ -3152,6 +3157,7 @@ impl Frame {
             55 => Ok(Self::StaticLocationResult(StaticLocationReply::read(
                 input,
             )?)),
+            56 => Ok(Self::CallObserved(CallObservation::read(input)?)),
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3723,6 +3729,10 @@ impl Frame {
             Self::StaticLocationResult(reply) => {
                 output.write_all(&[55])?;
                 reply.write(output)?;
+            }
+            Self::CallObserved(call) => {
+                output.write_all(&[56])?;
+                call.write(output)?;
             }
             Self::OwnReadPrivacy(reply) => {
                 output.write_all(&[48])?;

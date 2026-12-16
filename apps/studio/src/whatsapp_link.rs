@@ -23,6 +23,7 @@ mod reaction_action;
 mod reaction_details;
 mod read_privacy;
 mod read_receipt;
+mod recent_calls;
 mod saved_link_preview;
 mod saved_location;
 mod send_text;
@@ -276,6 +277,7 @@ struct Session {
     downloads: Receiver<download::Reply>,
     download_sequence: u64,
     receipt_rows: Receiver<ReceiptBatch>,
+    call_rows: Receiver<wire::CallObservation>,
     contact_rows: Receiver<contacts::Batch>,
     contact_block_results: Receiver<(
         u64,
@@ -377,6 +379,7 @@ impl Session {
         let (finished, results) = sync_channel(2);
         let (download_pipe, downloads) = sync_channel(2);
         let (observed, receipt_rows) = sync_channel(4);
+        let (call_pipe, call_rows) = sync_channel(wire::CALL_MAILBOX);
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
@@ -607,6 +610,14 @@ impl Session {
                                 break;
                             }
                             ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::CallObserved(call) if ready && account == Some(call.account) => {
+                            if monitoring.load(Ordering::Acquire)
+                                && call_pipe.try_send(call).is_ok()
+                            {
+                                ctx.request_repaint();
+                            }
                             continue;
                         }
                         Frame::Activity { scope, mut rows } if ready && account == Some(scope) => {
@@ -1092,6 +1103,7 @@ impl Session {
             downloads,
             download_sequence: 0,
             receipt_rows,
+            call_rows,
             contact_rows,
             contact_block_results,
             contact_block_sequence: Cell::new(0),
@@ -1999,6 +2011,7 @@ pub(crate) struct Link {
     download: download::Download,
     shared_media: shared_media::SharedMedia,
     contact_card: contact_card::Panel,
+    recent_calls: recent_calls::Panel,
     location: saved_location::Viewer,
     link_preview: saved_link_preview::Viewer,
     saved_unread: unread::Panel,
@@ -2147,6 +2160,7 @@ impl Link {
             _ => return false,
         }
         self.session = None;
+        self.recent_calls.reset();
         self.refresh_link_store();
         if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) {
             // A matching persisted typed receipt is stronger than a lost
@@ -2171,6 +2185,7 @@ impl Link {
         self.download.revoke();
         self.shared_media.close();
         self.contact_card.close();
+        self.recent_calls.reset();
         self.location.close();
         self.link_preview.close();
         self.saved_unread.close();
@@ -2415,6 +2430,35 @@ impl Link {
         model: &Model,
     ) {
         self.contact_card
+            .show(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn can_open_recent_calls(&self, durable: &DurableText, chat: u64) -> bool {
+        self.recent_calls
+            .available(durable, self.session.as_ref(), chat)
+    }
+
+    pub(super) fn begin_recent_calls(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.recent_calls
+            .open(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn recent_calls_open(&self) -> bool {
+        self.recent_calls.is_open()
+    }
+
+    pub(super) fn show_recent_calls(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.recent_calls
             .show(ctx, durable, model, self.session.as_ref());
     }
 
@@ -3102,6 +3146,7 @@ impl Link {
         self.saved_unread.poll_retired(ctx);
         self.notifications.sync(ctx, durable, self.session.as_ref());
         self.poll_intake(ctx, durable, model);
+        self.recent_calls.poll(ctx, durable, self.session.as_ref());
         self.send.poll(ctx, self.session.as_mut(), durable, model);
         self.picker.poll(ctx, self.session.as_mut(), durable);
         self.blocked_contacts.poll(
