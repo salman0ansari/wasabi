@@ -7,8 +7,8 @@ use std::{
 };
 
 use super::{
-    Location, Scope, SendOutcome, array, boot_ns, bytes, invalid, phone_digits, valid_card_name,
-    valid_group_subject, write_bytes,
+    Location, MAX_TEXT, Scope, SendOutcome, array, boot_ns, bytes, invalid, phone_digits,
+    valid_card_name, valid_group_subject, valid_text, write_bytes,
 };
 
 const REVIEW_NS: u64 = 90_000_000_000;
@@ -90,9 +90,57 @@ impl ContentShareTicket {
     }
 }
 
+pub(crate) struct OwnForward {
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) key: Scope,
+    pub(crate) capsule: Vec<u8>,
+    pub(crate) body: String,
+}
+
+impl OwnForward {
+    fn valid(&self) -> bool {
+        self.peer != [0; 32]
+            && self.key != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && (29..=156).contains(&self.capsule.len())
+            && valid_text(&self.body)
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let peer = array(input)?;
+        let key = array(input)?;
+        let mut budget = 96 + 156 + MAX_TEXT;
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let capsule = bytes(input, 29, 156, &mut budget)?;
+        let body =
+            String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?).map_err(|_| invalid())?;
+        let value = Self {
+            peer,
+            route,
+            key,
+            capsule,
+            body,
+        };
+        value.valid().then_some(value).ok_or_else(invalid)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        if !self.valid() {
+            return Err(invalid());
+        }
+        output.write_all(&self.peer)?;
+        output.write_all(&self.key)?;
+        write_bytes(output, &self.route)?;
+        write_bytes(output, &self.capsule)?;
+        write_bytes(output, self.body.as_bytes())
+    }
+}
+
 pub(crate) enum ContentShareBody {
     Location(Location),
     Contact(OutgoingContact),
+    Forward(Box<OwnForward>),
 }
 
 impl ContentShareBody {
@@ -105,6 +153,7 @@ impl ContentShareBody {
         match self {
             Self::Location(point) => point.valid(),
             Self::Contact(contact) => contact.valid(),
+            Self::Forward(forward) => forward.valid(),
         }
     }
 }
@@ -131,6 +180,12 @@ impl ContentShareCommand {
                         .is_some_and(valid_group_subject)
             } else {
                 self.group_subject.is_none()
+                    && match &self.body {
+                        ContentShareBody::Forward(forward) => {
+                            forward.peer != self.ticket.account && forward.peer != self.ticket.peer
+                        }
+                        _ => true,
+                    }
             }
     }
 
@@ -163,6 +218,7 @@ impl ContentShareCommand {
                         .map_err(|_| invalid())?;
                 ContentShareBody::Contact(OutgoingContact { name, phone })
             }
+            2 if !ticket.group => ContentShareBody::Forward(Box::new(OwnForward::read(input)?)),
             _ => return Err(invalid()),
         };
         let command = Self {
@@ -195,6 +251,10 @@ impl ContentShareCommand {
                 output.write_all(&[1])?;
                 write_bytes(output, card.name.as_bytes())?;
                 write_bytes(output, card.phone.as_bytes())
+            }
+            ContentShareBody::Forward(forward) => {
+                output.write_all(&[2])?;
+                forward.write(output)
             }
         }
     }

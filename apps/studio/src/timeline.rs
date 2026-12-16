@@ -976,6 +976,7 @@ struct DurableActionMenu {
     linked_read_receipt: bool,
     linked_delete_for_me: bool,
     linked_own: (bool, bool),
+    linked_own_forward: bool,
     linked_group_receipts: bool,
     reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
     chat: u64,
@@ -1002,6 +1003,7 @@ struct DurableMessageMenu {
     linked_read_receipt: Option<u64>,
     linked_delete_for_me: Option<u64>,
     linked_own: Option<(u64, (bool, bool))>,
+    linked_own_forward: Option<u64>,
     linked_group_receipts: Option<u64>,
 }
 
@@ -1041,6 +1043,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedDeleteForMe(u64),
     LinkedPollVote(u64),
     LinkedOwn(u64, bool),
+    LinkedOwnForward(u64),
     LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64, u64),
 }
@@ -1071,6 +1074,7 @@ enum Action {
     LinkedDeleteForMe(u64),
     LinkedPollVote(u64),
     LinkedOwn(u64, bool),
+    LinkedOwnForward(u64),
     LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64, u64),
     Edit(u64),
@@ -1166,6 +1170,7 @@ fn actions(
             linked_read_receipt,
             linked_delete_for_me,
             linked_own,
+            linked_own_forward,
             linked_group_receipts,
             ..
         }) = menu
@@ -1191,6 +1196,7 @@ fn actions(
                     linked_read_receipt: linked_read_receipt.then_some(m.id),
                     linked_delete_for_me: linked_delete_for_me.then_some(m.id),
                     linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
+                    linked_own_forward: linked_own_forward.then_some(m.id),
                     linked_group_receipts: linked_group_receipts.then_some(m.id),
                 },
             );
@@ -1235,6 +1241,7 @@ fn actions(
                 linked_read_receipt,
                 linked_delete_for_me,
                 linked_own,
+                linked_own_forward,
                 linked_group_receipts,
                 chat,
                 selection,
@@ -1307,6 +1314,28 @@ fn actions(
                                 }
                             });
                             action = Some(Action::LinkedGroupReceipts(m.id));
+                        }
+                    }
+                }
+                if linked_own_forward {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_own_forward == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "Forward your text on WhatsApp…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedOwnForward(m.id));
                         }
                     }
                 }
@@ -1687,6 +1716,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) linked_delete_for_me: bool,
     pub(crate) linked_poll_vote: bool,
     pub(crate) linked_own: bool,
+    pub(crate) linked_own_forward: bool,
 }
 
 #[derive(Default)]
@@ -1742,6 +1772,7 @@ fn draw_timeline(
         linked_delete_for_me,
         linked_poll_vote,
         linked_own,
+        linked_own_forward,
     } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -1985,6 +2016,10 @@ fn draw_timeline(
                             linked_group_receipts: linked_own
                                 && ui.is_rect_visible(bubble)
                                 && session.group_receipt_info_available(chat.id, m),
+                            linked_own_forward: linked
+                                && linked_own_forward
+                                && ui.is_rect_visible(bubble)
+                                && session.linked_own_forward_candidate(chat.id, m),
                             linked_own: if linked && linked_own && ui.is_rect_visible(bubble) {
                                 session.linked_own_actions(chat.id, m)
                             } else {
@@ -2212,6 +2247,9 @@ fn draw_timeline(
         }
         Some(Action::LinkedOwn(message, delete)) => {
             intent = Some(DurableMessageIntent::LinkedOwn(message, delete))
+        }
+        Some(Action::LinkedOwnForward(message)) => {
+            intent = Some(DurableMessageIntent::LinkedOwnForward(message))
         }
         Some(Action::LinkedPreview(message)) => {
             intent = Some(DurableMessageIntent::LinkedPreview(message))

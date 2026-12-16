@@ -740,6 +740,23 @@ impl DurableText {
         )
     }
 
+    pub(crate) fn linked_own_forward_candidate(
+        &self,
+        chat: u64,
+        row: &crate::model::Message,
+    ) -> bool {
+        row.mine
+            && !row.revoked_on_whatsapp
+            && !row.edited_on_whatsapp
+            && !row.edited
+            && !row.forwarded_locally
+            && row.reply_to.is_none()
+            && row.linked_quote.is_none()
+            && !row.is_linked_poll()
+            && !self.is_whatsapp_group(chat)
+            && self.is_linked_own_text(row.id)
+    }
+
     pub(crate) fn linked_own_actions(
         &self,
         chat: u64,

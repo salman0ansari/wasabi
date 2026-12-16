@@ -1,5 +1,7 @@
 //! Draftless explicit review for one static point or a manually entered
 //! direct contact card. Nothing from the input fields goes to Studio history.
+mod own_forward;
+
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
@@ -12,8 +14,8 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        ContentShareBody, ContentShareTicket, Location, OutgoingContact, SendOutcome,
-        content_share_remaining,
+        ContentShareBody, ContentShareTicket, Location, Mutation, OutgoingContact, Scope,
+        SendOutcome, content_share_remaining,
     },
 };
 use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
@@ -119,6 +121,20 @@ impl Kind {
     }
 }
 
+enum ReviewedBody {
+    Location(Location),
+    Contact(OutgoingContact),
+}
+
+impl From<ReviewedBody> for ContentShareBody {
+    fn from(body: ReviewedBody) -> Self {
+        match body {
+            ReviewedBody::Location(point) => Self::Location(point),
+            ReviewedBody::Contact(card) => Self::Contact(card),
+        }
+    }
+}
+
 enum Fields {
     Coordinates(String, String),
     Contact(OutgoingContact),
@@ -135,20 +151,20 @@ impl Fields {
         }
     }
 
-    fn from_body(body: ContentShareBody) -> Self {
+    fn from_body(body: ReviewedBody) -> Self {
         match body {
-            ContentShareBody::Location(point) => {
+            ReviewedBody::Location(point) => {
                 Self::Coordinates(canonical(point.latitude_e5), canonical(point.longitude_e5))
             }
-            ContentShareBody::Contact(card) => Self::Contact(card),
+            ReviewedBody::Contact(card) => Self::Contact(card),
         }
     }
 
-    fn into_body(self) -> Option<ContentShareBody> {
+    fn into_body(self) -> Option<ReviewedBody> {
         match self {
-            Self::Coordinates(lat, lon) => Some(ContentShareBody::Location(point(&lat, &lon)?)),
+            Self::Coordinates(lat, lon) => Some(ReviewedBody::Location(point(&lat, &lon)?)),
             Self::Contact(card) if OutgoingContact::valid_fields(&card.name, &card.phone) => {
-                Some(ContentShareBody::Contact(card))
+                Some(ReviewedBody::Contact(card))
             }
             Self::Contact(_) => None,
         }
@@ -247,7 +263,7 @@ impl Owner {
 }
 
 struct Proposal {
-    body: ContentShareBody,
+    body: ReviewedBody,
     until_ns: u64,
 }
 
@@ -290,6 +306,7 @@ pub(super) struct Panel {
     epoch: Option<u64>,
     pending: Option<ContentShareTicket>,
     view: Option<View>,
+    forward: Option<own_forward::View>,
 }
 
 enum Click {
@@ -306,11 +323,41 @@ impl Panel {
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.view.is_some()
+        self.view.is_some() || self.forward.is_some()
     }
 
     pub(super) fn close(&mut self) {
         self.view = None;
+        self.forward = None;
+    }
+
+    pub(super) fn cancel_forward_if_changed(&mut self, account: Scope, events: &[Mutation]) {
+        if self
+            .forward
+            .as_ref()
+            .is_some_and(|view| view.affected(account, events))
+        {
+            self.forward = None;
+        }
+    }
+
+    pub(super) fn open_forward(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        worker: Option<&Session>,
+        message: u64,
+    ) {
+        let Some(worker) = worker else {
+            return;
+        };
+        if self.pending() || self.is_open() {
+            return;
+        }
+        self.epoch = Some(worker.epoch);
+        self.forward = own_forward::View::open(ctx, durable, model, worker, message);
+        ctx.request_repaint();
     }
 
     pub(super) fn available(
@@ -414,7 +461,9 @@ impl Panel {
             return;
         }
         self.pending = None;
-        if let Some(view) = self.view.as_mut()
+        if let Some(forward) = self.forward.as_mut() {
+            forward.finish(reply.ticket, reply.outcome);
+        } else if let Some(view) = self.view.as_mut()
             && matches!(view.phase, Phase::Waiting)
             && view.owner.route.account == reply.ticket.account
             && view.owner.route.peer == reply.ticket.peer
@@ -437,6 +486,14 @@ impl Panel {
         model: &Model,
         worker: Option<&Session>,
     ) {
+        if let Some(mut forward) = self.forward.take() {
+            if let Some(worker) = worker
+                && forward.show(ctx, durable, model, worker, &mut self.pending)
+            {
+                self.forward = Some(forward);
+            }
+            return;
+        }
         let (Some(mut view), Some(worker)) = (self.view.take(), worker) else {
             return;
         };
@@ -473,7 +530,7 @@ impl Panel {
                 }
                 Phase::Review(proposal) => {
                     let edit = match &proposal.body {
-                        ContentShareBody::Location(point) => {
+                        ReviewedBody::Location(point) => {
                             ui.strong(format!("Latitude: {}°", canonical(point.latitude_e5)));
                             ui.strong(format!("Longitude: {}°", canonical(point.longitude_e5)));
                             ui.weak("This shares a fixed point, not your live location. Wasabi doesn’t set an expiry.");
@@ -482,7 +539,7 @@ impl Panel {
                             }
                             "Edit coordinates"
                         }
-                        ContentShareBody::Contact(card) => {
+                        ReviewedBody::Contact(card) => {
                             ui.weak("Display name");
                             ui.strong(card.name.as_str());
                             ui.weak("Phone number");
@@ -661,7 +718,7 @@ impl Panel {
         if let Some(ticket) = worker.send_content_share(
             owner.route,
             route,
-            proposal.body,
+            proposal.body.into(),
             proposal.until_ns,
             group_subject,
         ) {

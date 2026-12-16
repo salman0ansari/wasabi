@@ -13,6 +13,7 @@ use whatsapp_rust::{
 use crate::{
     group_details::{connected, fresh_metadata},
     group_device_echo::held_member,
+    own_forward,
     polls::matching_exact_group_routing,
     protocol_store::{MessageFenceKind, WorkerStore},
     relations::{local, message_id},
@@ -82,7 +83,23 @@ pub(crate) async fn submit(
     if !ticket.group && local(&client, &chat) {
         return NotStarted;
     }
+    let forward_target = match &command.body {
+        ContentShareBody::Forward(forward) => Some((forward.peer, forward.key)),
+        _ => None,
+    };
+    let forward_live =
+        || forward_target.is_none_or(|target| routes.own_forward.permits(account, target));
+    if !forward_live() {
+        return NotStarted;
+    }
     let (kind, item) = match &command.body {
+        ContentShareBody::Forward(forward) => (
+            MessageFenceKind::OwnTextForward,
+            routes.digest(
+                b"own-ordinary-direct-text-forward/v1",
+                &[&account, &forward.peer, &forward.key, &ticket.peer],
+            ),
+        ),
         ContentShareBody::Location(point) if ticket.group => (
             MessageFenceKind::GroupStaticLocation,
             routes.digest(
@@ -174,6 +191,7 @@ pub(crate) async fn submit(
     let ready = || {
         live()
             && current()
+            && forward_live()
             && group
                 .as_ref()
                 .is_none_or(|authority| authority.current(&client, &routes, &store, ticket))
@@ -185,11 +203,6 @@ pub(crate) async fn submit(
     if !message_id(id.as_str()) {
         return NotStarted;
     }
-    // This record contains only an account/scope-bound keyed commitment.
-    let Ok(fence) = store.reserve_message_action(kind, account, item, 0) else {
-        return NotStarted;
-    };
-
     let message = match command.body {
         ContentShareBody::Location(point) => {
             let mut leaf = wa::message::LocationMessage::default();
@@ -200,6 +213,17 @@ pub(crate) async fn submit(
             message
         }
         ContentShareBody::Contact(card) => contact_message(card),
+        ContentShareBody::Forward(forward) => {
+            let Some(message) = own_forward::message(&client, &routes, account, &chat, *forward)
+            else {
+                return NotStarted;
+            };
+            message
+        }
+    };
+    // This record contains only an account/scope-bound keyed commitment.
+    let Ok(fence) = store.reserve_message_action(kind, account, item, 0) else {
+        return NotStarted;
     };
     if !ready() {
         return if fence.release().is_ok() {
@@ -221,6 +245,7 @@ pub(crate) async fn submit(
                 && result.message_id == id
                 && result.message.as_ref() == &message
                 && live()
+                && forward_live()
                 && group.as_ref().is_none_or(|proof| {
                     result.recipient_fanout.is_none()
                         && proof.current(&client, &routes, &store, ticket)

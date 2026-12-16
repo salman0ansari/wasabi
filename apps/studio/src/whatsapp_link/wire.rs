@@ -75,7 +75,7 @@ pub(crate) use wire_reaction_details::{
 mod wire_content_share;
 pub(crate) use wire_content_share::{
     ContentShareBody, ContentShareCommand, ContentShareReply, ContentShareTicket, OutgoingContact,
-    content_share_remaining,
+    OwnForward, content_share_remaining,
 };
 
 #[path = "../../../../backend/src/whatsapp_text/link_preview_text.rs"]
@@ -92,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/75\0";
+const START: &[u8] = b"wasabi-studio-link/76\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";

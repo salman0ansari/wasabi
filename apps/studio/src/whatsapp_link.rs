@@ -2460,6 +2460,28 @@ impl Link {
         }
     }
 
+    pub(super) fn can_forward_own(&self, ctx: &Context, durable: &DurableText, chat: u64) -> bool {
+        !durable.linked_date_open(chat)
+            && self.can_change_linked_own(durable, chat)
+            && self.can_share_direct_content(ctx, durable, chat)
+    }
+
+    pub(super) fn begin_forward_own(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if model
+            .active_id()
+            .is_some_and(|chat| self.can_forward_own(ctx, durable, chat))
+        {
+            self.content_share
+                .open_forward(ctx, durable, model, self.session.as_ref(), message);
+        }
+    }
+
     pub(super) fn content_share_open(&self) -> bool {
         self.content_share.is_open()
     }
@@ -3575,6 +3597,8 @@ impl Link {
                 )
             });
         let affect_own = self.own_action.affected(received.scope, &received.events);
+        self.content_share
+            .cancel_forward_if_changed(received.scope, &received.events);
         let affect_group_receipts = self
             .group_receipts
             .affected(received.scope, &received.events);

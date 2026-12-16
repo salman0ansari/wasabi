@@ -32,6 +32,7 @@ mod media;
 mod message_action_send;
 mod message_star;
 mod own_display_name;
+mod own_forward;
 mod own_send;
 mod phone_lookup;
 mod poll_vote;
@@ -632,10 +633,12 @@ async fn run(
     let mut group_join_requests_sequence = 0_u64;
     let mut poll_publish_sequence = 0_u64;
     let mut content_share_sequence = 0_u64;
-    let mut sharing_content: Option<(
-        wire::ContentShareTicket,
-        tokio::task::JoinHandle<wire::SendOutcome>,
-    )> = None;
+    struct ShareSubmission {
+        ticket: wire::ContentShareTicket,
+        forwarding: bool,
+        task: tokio::task::JoinHandle<wire::SendOutcome>,
+    }
+    let mut sharing_content: Option<ShareSubmission> = None;
     let mut vote_sequence = 0_u64;
     let mut reviewed_vote = None;
     let mut voting: Option<(
@@ -936,7 +939,7 @@ async fn run(
                         && changing_group_property.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
                         && !sending_poll.as_ref().is_some_and(|op|op.group)
-                        && !sharing_content.as_ref().is_some_and(|(ticket,_)|ticket.group)
+                        && !sharing_content.as_ref().is_some_and(|op|op.ticket.group)
                         && !voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
                         && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
@@ -1169,7 +1172,7 @@ async fn run(
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
                         &&!sending_poll.as_ref().is_some_and(|op|op.group)
-                        &&!sharing_content.as_ref().is_some_and(|(ticket,_)|ticket.group)
+                        &&!sharing_content.as_ref().is_some_and(|op|op.ticket.group)
                         &&!voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
                         &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
@@ -1190,7 +1193,7 @@ async fn run(
                     group_property_sequence=command.target.sequence;
                     // A transport-unknown request never opens a retry path for
                     // that reviewed revision on this worker.
-                    if sharing_content.as_ref().is_some_and(|(ticket,_)|ticket.group)
+                    if sharing_content.as_ref().is_some_and(|op|op.ticket.group)
                         || reviewed_group_properties.len()>=64
                         || (command.change.kind()==wire::GroupPropertyKind::Editing && reading_group_join_requests.is_some())
                         || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
@@ -1217,7 +1220,9 @@ async fn run(
                     }
                     own_sequence = command.sequence;
                     let group = command.group.is_some();
-                    if group && (leaving_group.is_some() || changing_member.is_some()) {
+                    if sharing_content.as_ref().is_some_and(|op|op.forwarding)
+                        || (group && (leaving_group.is_some() || changing_member.is_some()))
+                    {
                         if (Frame::OwnMutationResult { sequence:command.sequence, outcome:wire::SendOutcome::NotStarted })
                             .write(&mut output).is_err(){break(false,None);}
                         continue;
@@ -1378,6 +1383,7 @@ async fn run(
                         break(false,None);
                     }
                     content_share_sequence=ticket.sequence;
+                    let forwarding=matches!(&command.body, wire::ContentShareBody::Forward(_));
                     if gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
                         && sending.is_none() && prepared_text.is_none() && sending_poll.is_none()
                         && voting.is_none() && outbound_message_action.is_none() && mutating_own.is_none()
@@ -1385,10 +1391,13 @@ async fn run(
                         && (!ticket.group || (leaving_group.is_none()
                             && changing_group_property.is_none() && intake.is_empty()
                             && awaiting_store.is_none()))
+                        && (!forwarding || (intake.is_empty() && awaiting_store.is_none()))
                         && let Some(store)=leave_store.clone()
                     {
-                        sharing_content=Some((ticket,tokio::spawn(content_share::submit(
-                            client.clone(),routes.clone(),store,command))));
+                        sharing_content=Some(ShareSubmission {
+                            ticket,forwarding,task:tokio::spawn(content_share::submit(
+                                client.clone(),routes.clone(),store,command)),
+                        });
                     }else if Frame::ContentShareResult(wire::ContentShareReply{
                         ticket,outcome:wire::SendOutcome::NotStarted,
                     }).write(&mut output).is_err(){break(false,None);}
@@ -1596,9 +1605,9 @@ async fn run(
                 if Frame::OwnReadPrivacyChanged(wire::ReadPrivacyChangeReply{command,outcome})
                     .write(&mut output).is_err() {break(false,None);}
             },
-            done=async{(&mut sharing_content.as_mut().expect("armed content share").1).await},
+            done=async{(&mut sharing_content.as_mut().expect("armed content share").task).await},
                 if sharing_content.is_some()=>{
-                let (ticket,_)=sharing_content.take().expect("completed content share");
+                let ShareSubmission{ticket,..}=sharing_content.take().expect("completed content share");
                 let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
                 if Frame::ContentShareResult(wire::ContentShareReply{ticket,outcome})
                     .write(&mut output).is_err(){break(false,None);}
@@ -2106,7 +2115,7 @@ async fn run(
     if let Some((_, task)) = voting {
         task.abort();
     }
-    if let Some((_, task)) = sharing_content {
+    if let Some(ShareSubmission { task, .. }) = sharing_content {
         task.abort();
     }
     if let Some(poll) = sending_poll {

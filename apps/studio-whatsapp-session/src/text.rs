@@ -41,6 +41,7 @@ pub(crate) struct PreparedText {
 
 pub(crate) struct Routes {
     pub(crate) group_echo: crate::group_device_echo::Book,
+    pub(crate) own_forward: crate::own_forward::Veto,
     opaque: hmac::Key,
     encryption: aead::LessSafeKey,
     quote_encryption: aead::LessSafeKey,
@@ -60,6 +61,7 @@ impl Routes {
         let own = hmac::sign(&master, b"wasabi/whatsapp/own-id-capsule/v1");
         Ok(Self {
             group_echo: Default::default(),
+            own_forward: Default::default(),
             opaque: hmac::Key::new(hmac::HMAC_SHA256, opaque.as_ref()),
             encryption: aead::LessSafeKey::new(
                 aead::UnboundKey::new(&aead::CHACHA20_POLY1305, encryption.as_ref())
@@ -1205,6 +1207,7 @@ impl InboundDurabilityHook for Intake {
             let mut mentions = Vec::new();
             for message in batch {
                 if let Some(event) = self.routes.mutation(&client, &account, message) {
+                    self.routes.own_forward.observe(account, &event);
                     if event.group
                         && !event.own
                         && matches!(&event.action, wire::MutationAction::Revoke)

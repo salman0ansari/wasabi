@@ -7,6 +7,7 @@ use crate::whatsapp_text::groups::{self, GroupChange};
 use crate::whatsapp_text::inbox_settings as observed_inbox;
 use crate::whatsapp_text::media::{LinkedMediaReference, shelf};
 use crate::whatsapp_text::outgoing_reactions as outgoing;
+use crate::whatsapp_text::own_forward as forwarding;
 use crate::whatsapp_text::own_mutations as own;
 use crate::whatsapp_text::reaction_details;
 use crate::whatsapp_text::read_receipt as read;
@@ -83,6 +84,11 @@ pub(super) enum Request {
         Reply<reaction_details::Details>,
     ),
     ReviewedDirectRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
+    ReviewOwnForward(Route, i64, Reply<forwarding::Review>),
+    AuthorizeOwnForward(
+        Box<(forwarding::Source, ConversationId, SendTarget)>,
+        Reply<forwarding::Authorized>,
+    ),
     ReviewedGroupDestination(
         Scope,
         ConversationId,
@@ -369,6 +375,13 @@ impl Request {
             }
             Self::ReviewedDirectRoute(scope, chat, target, reply) => {
                 let _ = reply.send(store.whatsapp_reviewed_direct_destination(scope, chat, target));
+            }
+            Self::ReviewOwnForward(route, message, reply) => {
+                let _ = reply.send(store.review_own_forward(route, message));
+            }
+            Self::AuthorizeOwnForward(request, reply) => {
+                let (source, destination, target) = *request;
+                let _ = reply.send(store.authorize_own_forward(source, destination, target));
             }
             Self::ReviewedGroupDestination(scope, chat, target, reply) => {
                 let _ = reply.send(store.review_group_destination(scope, chat, target));
@@ -1156,6 +1169,36 @@ impl LocalApplication {
         }
         self.submit(|reply| {
             Command::WhatsAppText(Request::ReviewedDirectRoute(scope, chat, target, reply))
+        })
+    }
+
+    pub fn review_own_forward(
+        &self,
+        route: Route,
+        message: i64,
+    ) -> Result<Ticket<forwarding::Review>> {
+        route.validate()?;
+        if route.group || route.account == route.peer || message <= 0 {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::ReviewOwnForward(route, message, reply)))
+    }
+
+    pub fn authorize_own_forward(
+        &self,
+        source: forwarding::Source,
+        destination: ConversationId,
+        target: SendTarget,
+    ) -> Result<Ticket<forwarding::Authorized>> {
+        source.validate()?;
+        if !forwarding::valid_destination(source, destination, &target) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeOwnForward(
+                Box::new((source, destination, target)),
+                reply,
+            ))
         })
     }
 

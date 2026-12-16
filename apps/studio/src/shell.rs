@@ -1779,6 +1779,11 @@ impl Studio {
                             && self.whatsapp_link.can_change_linked_own(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_own = false;
+                        #[cfg(target_os = "linux")]
+                        let linked_own_forward =
+                            linked_own && self.whatsapp_link.can_forward_own(ctx, durable, chat);
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_own_forward = false;
                         let (reaction_rows, reactions_allowed) =
                             durable.prepare_local_reaction_rows(ctx, &self.model, ordinary_visible);
                         let timeline::TimelineOutput {
@@ -1820,6 +1825,7 @@ impl Studio {
                                 linked_delete_for_me,
                                 linked_poll_vote,
                                 linked_own,
+                                linked_own_forward,
                             },
                         );
                         durable.project_local_reactions(
@@ -1929,6 +1935,14 @@ impl Studio {
                                     &self.model,
                                     id,
                                 );
+                                return;
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedOwnForward(id))
+                                if linked_own_forward =>
+                            {
+                                self.whatsapp_link
+                                    .begin_forward_own(ctx, durable, &self.model, id);
                                 return;
                             }
                             #[cfg(target_os = "linux")]

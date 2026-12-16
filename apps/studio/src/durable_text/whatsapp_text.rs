@@ -290,6 +290,51 @@ impl DurableText {
         self.app.mark_whatsapp_star_gap(account)
     }
 
+    pub(crate) fn review_own_forward(
+        &self,
+        chat: u64,
+        message: u64,
+        account: Scope,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::own_forward::Review>, Error> {
+        let route = self
+            .whatsapp_compose_route(chat)
+            .filter(|route| !route.group && route.account == account && route.peer != account)
+            .ok_or(StoreError::MissingReference)?;
+        self.app.review_own_forward(
+            route,
+            i64::try_from(message).map_err(|_| StoreError::MissingReference)?,
+        )
+    }
+
+    pub(crate) fn authorize_own_forward(
+        &self,
+        source: wasabi_backend::whatsapp_text::own_forward::Source,
+        destination: ComposeRoute,
+        label: String,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::own_forward::Authorized>, Error> {
+        let route = source.route();
+        if self.whatsapp_compose_route(
+            u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?,
+        ) != Some(route)
+            || self.whatsapp_compose_route(
+                u64::try_from(destination.conversation)
+                    .map_err(|_| StoreError::MissingReference)?,
+            ) != Some(destination)
+            || route.account != destination.account
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.authorize_own_forward(
+            source,
+            destination.conversation,
+            SendTarget {
+                peer: destination.peer,
+                group: destination.group,
+                label,
+            },
+        )
+    }
+
     pub(crate) fn review_linked_own(
         &self,
         scope: Scope,
