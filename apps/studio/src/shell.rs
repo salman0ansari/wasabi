@@ -932,14 +932,21 @@ impl Studio {
                         self.set_theme(theme);
                     }
                     #[cfg(target_os = "linux")]
-                    if self.whatsapp_link.connection_available() {
+                    if let Some(caption) = self.whatsapp_link.connection_caption() {
+                        let target = Rect::from_center_size(
+                            pos2(rail.center().x, rail.bottom() - 84.0), vec2(44.0, 28.0),
+                        );
                         let response = ui.add_enabled_ui(!input_owned, |ui| {
-                            let target = Rect::from_center_size(
-                                pos2(rail.center().x, rail.bottom() - 84.0), vec2(42.0, 30.0),
-                            );
                             ui.put(target, desktop::history_button("Link", p))
-                                .on_hover_text("WhatsApp connection")
-                        }).inner;
+                        }).inner.on_hover_text(caption.description);
+                        response.widget_info(|| egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button, !input_owned, caption.description,
+                        ));
+                        ui.painter().text(
+                            pos2(target.center().x, target.bottom() + 3.0), egui::Align2::CENTER_TOP,
+                            caption.short, FontId::proportional(9.0),
+                            if caption.connected { p.accent } else { p.muted },
+                        );
                         if response.clicked() {
                             self.whatsapp_link.open(ctx);
                             return;

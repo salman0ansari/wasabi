@@ -66,16 +66,49 @@ enum Status {
     Authenticating,
     Capturing(Scope),
     Linked(Scope),
+    Finished(ConnectionEnd),
+    Unlinking,
+    UnlinkDone(UnlinkOutcome),
+    Stopping,
+}
+
+#[derive(Clone, Copy)]
+enum ConnectionEnd {
     Failed,
     TimedOut,
     NoSavedLink,
     SavedLinkExists,
     ReconnectRefused,
     Ended,
-    Unlinking,
-    UnlinkDone(UnlinkOutcome),
-    Stopping,
+    Stopped,
     StoragePaused,
+}
+
+impl ConnectionEnd {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Failed => "Couldn’t confirm the connection.",
+            Self::TimedOut => "The connection did not finish in time.",
+            Self::NoSavedLink => "No usable saved link was found.",
+            Self::SavedLinkExists => {
+                "The private store already has a device record. It wasn’t replaced."
+            }
+            Self::ReconnectRefused => {
+                "The saved link could not be resumed. Check Linked Devices on your phone before trying again."
+            }
+            Self::Ended => "The local connection ended. It won’t reconnect by itself.",
+            Self::Stopped => "The connection was stopped locally.",
+            Self::StoragePaused => {
+                "Incoming data could not be confirmed as saved locally. The connection stopped."
+            }
+        }
+    }
+}
+
+pub(crate) struct ConnectionCaption {
+    pub(crate) short: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) connected: bool,
 }
 
 struct Reap(Child);
@@ -343,7 +376,9 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::StoragePaused if account.is_some() => Status::StoragePaused,
+                        Frame::StoragePaused if account.is_some() => {
+                            Status::Finished(ConnectionEnd::StoragePaused)
+                        }
                         Frame::ContactBatch { batch, rows } if ready => {
                             let Some(scope) = account else {
                                 break;
@@ -676,23 +711,22 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::Failed => Status::Failed,
-                        Frame::NoSavedLink if account.is_none() => Status::NoSavedLink,
-                        Frame::SavedLinkExists if account.is_none() => Status::SavedLinkExists,
-                        Frame::ReconnectRefused if account.is_none() => Status::ReconnectRefused,
-                        Frame::TimedOut if account.is_none() => Status::TimedOut,
+                        Frame::Failed => Status::Finished(ConnectionEnd::Failed),
+                        Frame::NoSavedLink if account.is_none() => {
+                            Status::Finished(ConnectionEnd::NoSavedLink)
+                        }
+                        Frame::SavedLinkExists if account.is_none() => {
+                            Status::Finished(ConnectionEnd::SavedLinkExists)
+                        }
+                        Frame::ReconnectRefused if account.is_none() => {
+                            Status::Finished(ConnectionEnd::ReconnectRefused)
+                        }
+                        Frame::TimedOut if account.is_none() => {
+                            Status::Finished(ConnectionEnd::TimedOut)
+                        }
                         _ => break,
                     };
-                    let terminal = matches!(
-                        status,
-                        Status::Failed
-                            | Status::TimedOut
-                            | Status::NoSavedLink
-                            | Status::SavedLinkExists
-                            | Status::ReconnectRefused
-                            | Status::StoragePaused
-                            | Status::UnlinkDone(_)
-                    );
+                    let terminal = matches!(status, Status::Finished(_) | Status::UnlinkDone(_));
                     *next.lock().unwrap_or_else(|e| e.into_inner()) = status;
                     ctx.request_repaint();
                     if terminal {
@@ -707,7 +741,7 @@ impl Session {
                 }
                 // EOF may be worker failure or a normal disconnect; neither is
                 // evidence of an account unlink. Malformed input retires it too.
-                monitoring.store(false, Ordering::Release);
+                let already_stopping = !monitoring.swap(false, Ordering::AcqRel);
                 observed_activity
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -719,10 +753,14 @@ impl Session {
                     .is_some()
                 {
                     Status::UnlinkDone(UnlinkOutcome::Unknown)
-                } else if account.is_some() {
-                    Status::Ended
                 } else {
-                    Status::Failed
+                    Status::Finished(if already_stopping {
+                        ConnectionEnd::Stopped
+                    } else if account.is_some() {
+                        ConnectionEnd::Ended
+                    } else {
+                        ConnectionEnd::Failed
+                    })
                 };
                 ctx.request_repaint();
             })?;
@@ -1254,12 +1292,20 @@ impl Session {
                 Status::Unlinking
             };
         }
-        if self.control.is_none() {
-            return if self.monitor.is_finished() {
-                Status::Ended
+        if matches!(observed, Status::Finished(_)) {
+            return observed;
+        }
+        if self.monitor.is_finished() {
+            return Status::Finished(if self.control.is_none() {
+                ConnectionEnd::Stopped
+            } else if matches!(observed, Status::Linked(_) | Status::Capturing(_)) {
+                ConnectionEnd::Ended
             } else {
-                Status::Stopping
-            };
+                ConnectionEnd::Failed
+            });
+        }
+        if self.control.is_none() || !self.live.load(Ordering::Acquire) {
+            return Status::Stopping;
         }
         observed
     }
@@ -1304,6 +1350,7 @@ pub(crate) struct Link {
     open: bool,
     armed: bool,
     launch_failed: bool,
+    last_end: Option<ConnectionEnd>,
     unlink_review: Option<UnlinkReview>,
     unlink_result: Option<UnlinkOutcome>,
     link_store: Option<LinkStoreState>,
@@ -1317,6 +1364,8 @@ impl Link {
         // No unlink review or terminal result is transferable between Workspace capabilities.
         self.close();
         self.session = None;
+        self.launch_failed = false;
+        self.last_end = None;
         self.unlink_result = None;
         self.fresh_prepared = false;
         self.fresh_failed = false;
@@ -1329,16 +1378,63 @@ impl Link {
         self.link_store = self.root.as_ref().and_then(|root| root.link_state().ok());
     }
 
-    pub(crate) fn connection_available(&self) -> bool {
-        self.root.is_some()
+    pub(crate) fn connection_caption(&self) -> Option<ConnectionCaption> {
+        self.root.as_ref()?;
+        let (short, description, connected) = match self.session.as_ref().map(Session::status) {
+            Some(Status::Linked(_)) => ("Connected", "WhatsApp connection: connected", true),
+            Some(
+                Status::Starting
+                | Status::Qr { .. }
+                | Status::Authenticating
+                | Status::Capturing(_),
+            ) => ("Opening", "WhatsApp connection: opening", false),
+            Some(Status::Stopping) => ("Stopping", "WhatsApp connection: stopping locally", false),
+            Some(Status::Unlinking | Status::UnlinkDone(_)) => {
+                ("Review", "WhatsApp connection: device unlink status", false)
+            }
+            Some(Status::Finished(ConnectionEnd::Stopped)) => {
+                ("Offline", "WhatsApp connection: stopped locally", false)
+            }
+            Some(Status::Finished(_)) => (
+                "Review",
+                "WhatsApp connection: ended; open for details",
+                false,
+            ),
+            None if self.unlink_result.is_some()
+                || self.link_store == Some(LinkStoreState::UnlinkPending) =>
+            {
+                ("Review", "WhatsApp connection: device unlink status", false)
+            }
+            None if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) => (
+                "Offline",
+                "WhatsApp connection: device unlink confirmed",
+                false,
+            ),
+            None if self.launch_failed
+                || self.link_store.is_none()
+                || self
+                    .last_end
+                    .is_some_and(|end| !matches!(end, ConnectionEnd::Stopped)) =>
+            {
+                (
+                    "Review",
+                    "WhatsApp connection: not connected; open for details",
+                    false,
+                )
+            }
+            None => ("Offline", "WhatsApp connection: not connected", false),
+        };
+        Some(ConnectionCaption {
+            short,
+            description,
+            connected,
+        })
     }
 
     pub(crate) fn open(&mut self, ctx: &Context) {
-        self.reap_finished();
         if self.root.is_some() {
             self.open = true;
             self.armed = false;
-            self.launch_failed = false;
             self.unlink_review = None;
             self.fresh_review = None;
             self.fresh_failed = false;
@@ -1349,26 +1445,35 @@ impl Link {
         }
     }
 
-    fn reap_finished(&mut self) {
-        if let Some(run) = self
+    fn reap_finished(&mut self) -> bool {
+        let Some(run) = self
             .session
             .as_ref()
             .filter(|run| run.monitor.is_finished())
+        else {
+            return false;
+        };
+        // The pump runs before this panel. Let the already-admitted SQLite
+        // projections finish before replacing the epoch; nothing is resubmitted.
+        if self.importing.is_some()
+            || self.observing_groups.is_some()
+            || self.observing_receipts.is_some()
         {
-            if let Status::UnlinkDone(outcome) = run.status() {
-                self.unlink_result = Some(outcome);
-            }
-            self.session = None;
-            self.importing = None;
-            self.observing_groups = None;
-            self.observing_receipts = None;
-            self.refresh_link_store();
-            if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) {
-                // A matching persisted typed receipt is stronger than a lost
-                // response over the pipe from the same held Workspace.
-                self.unlink_result = Some(UnlinkOutcome::Confirmed);
-            }
+            return false;
         }
+        match run.status() {
+            Status::Finished(end) => self.last_end = Some(end),
+            Status::UnlinkDone(outcome) => self.unlink_result = Some(outcome),
+            _ => return false,
+        }
+        self.session = None;
+        self.refresh_link_store();
+        if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) {
+            // A matching persisted typed receipt is stronger than a lost
+            // response over the pipe from the same held Workspace.
+            self.unlink_result = Some(UnlinkOutcome::Confirmed);
+        }
+        true
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -1928,9 +2033,6 @@ impl Link {
         let Some(session) = &mut self.session else {
             return;
         };
-        let Status::Linked(scope) = session.status() else {
-            return;
-        };
         if self
             .observing_groups
             .as_ref()
@@ -1960,6 +2062,9 @@ impl Link {
             }
             ctx.request_repaint();
         }
+        let Status::Linked(scope) = session.status() else {
+            return;
+        };
         if let Ok(batch) = session.group_rows.try_recv() {
             let sequence = batch.sequence;
             if batch.scope == scope
@@ -2309,12 +2414,12 @@ impl Link {
     }
 
     pub(crate) fn show(&mut self, ctx: &Context) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.unlink_requested() && session.monitor.is_finished())
-        {
-            self.reap_finished();
+        let retired = self.reap_finished();
+        if retired {
+            // A fresh action on a later neutral pass is required even if an
+            // old activation happened to arrive as the process exited.
+            self.armed = false;
+            ctx.request_repaint();
         }
         let status = self.session.as_ref().map(Session::status);
         if self.about.is_open() {
@@ -2325,7 +2430,8 @@ impl Link {
             }
             return;
         }
-        if !self.armed
+        if !retired
+            && !self.armed
             && ctx.input(|i| {
                 i.raw.events.is_empty()
                     && !i.pointer.any_down()
@@ -2359,6 +2465,16 @@ impl Link {
             self.show_unlink_result(ctx, Some(result), true);
             return;
         }
+        let opening = matches!(
+            status,
+            Some(
+                Status::Starting
+                    | Status::Qr { .. }
+                    | Status::Authenticating
+                    | Status::Capturing(_)
+            )
+        );
+        let can_stop = opening || matches!(status, Some(Status::Linked(_)));
         enum Action {
             None,
             Stop,
@@ -2375,7 +2491,7 @@ impl Link {
             match &status {
                 None => {
                     ui.label("Wasabi is unofficial. WhatsApp may restrict accounts linked to unofficial apps.");
-                    ui.label("Explicitly link or reconnect. This workspace never reconnects by itself or sends its local queue.");
+                    ui.label("Linking or reconnecting requires your choice. It doesn’t send the local queue.");
                     ui.weak("Use Linked Devices on your phone to manage the account connection. Stopping here does not unlink it.");
                     match self.link_store {
                         Some(LinkStoreState::Unlinked(_))=>{ui.label("This device’s unlink is confirmed. Review preserving the old local protocol store before creating a fresh link.");}
@@ -2391,6 +2507,8 @@ impl Link {
                     }
                     if self.launch_failed {
                         ui.label("Couldn’t open this workspace’s private protocol store or start its companion process.");
+                    } else if let Some(end)=self.last_end {
+                        ui.label(end.notice());
                     }
                 }
                 Some(Status::Starting) => {
@@ -2414,14 +2532,12 @@ impl Link {
                     ui.label("Connected. Your link is saved in this workspace.");
                     ui.weak("Open a saved direct or supported group chat to review a text send. Opening a chat alone does not send a message. Wasabi does not request history.");
                 }
-                Some(Status::Failed) => { ui.label("Couldn’t confirm the connection."); }
-                Some(Status::TimedOut) => { ui.label("The connection did not finish in time."); }
-                Some(Status::NoSavedLink) => { ui.label("This workspace has no saved authenticated link."); }
-                Some(Status::SavedLinkExists) => { ui.label("This workspace already has a saved link. Close this panel and choose Reconnect saved link."); }
-                Some(Status::ReconnectRefused) => { ui.label("The saved link could not be resumed. Check Linked Devices on your phone."); }
-                Some(Status::Ended) => { ui.label("The local connection ended."); }
+                Some(Status::Finished(end)) => {
+                    ui.label(end.notice());
+                    ui.weak("Finishing the previous local session…");
+                    ctx.request_repaint_after(Duration::from_millis(75));
+                }
                 Some(Status::Unlinking | Status::UnlinkDone(_)) => unreachable!("unlink owns its panel"),
-                Some(Status::StoragePaused) => { ui.label("Couldn’t save incoming messages locally. The connection stopped without acknowledging that batch."); }
                 Some(Status::Stopping) => {
                     ui.label("Stopping the local connection…");
                     ctx.request_repaint_after(Duration::from_millis(75));
@@ -2429,8 +2545,9 @@ impl Link {
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button(if status.is_some() { "Stop locally" } else { "Cancel" }).clicked() {
-                    return Action::Stop;
+                let exit = if can_stop { "Stop locally" } else { "Close" };
+                if ui.button(exit).clicked() {
+                    return if can_stop { Action::Stop } else { Action::Return };
                 }
                 if matches!(status, Some(Status::Linked(_))) {
                     if ui.button("Back to workspace").clicked() {
@@ -2454,14 +2571,22 @@ impl Link {
                     if star_action::fresh_activation(ctx,&review){return Action::ReviewFresh(record);}
                 }
                 if status.is_none() && self.link_store==Some(LinkStoreState::Ready) && !self.fresh_failed {
-                    let pair = ui.add_enabled(self.armed, egui::Button::new("Start QR linking"));
-                    if star_action::fresh_activation(ctx, &pair) {
-                        return Action::Start(LinkIntent::Pair);
-                    }
-                    if self.has_store {
-                        let resume = ui.add_enabled(self.armed, egui::Button::new("Reconnect saved link"));
-                        if star_action::fresh_activation(ctx, &resume) {
-                            return Action::Start(LinkIntent::Reconnect);
+                    // Store existence is not proof of usable credentials.
+                    // Each explicit intent is still checked by the companion.
+                    let choices = if self.has_store && !matches!(self.last_end, Some(ConnectionEnd::NoSavedLink)) {
+                        [LinkIntent::Reconnect, LinkIntent::Pair]
+                    } else {
+                        [LinkIntent::Pair, LinkIntent::Reconnect]
+                    };
+                    for intent in choices {
+                        let label = match intent {
+                            LinkIntent::Pair => "Start QR linking",
+                            LinkIntent::Reconnect if self.has_store => "Reconnect saved link",
+                            LinkIntent::Reconnect => continue,
+                        };
+                        let button = ui.add_enabled(self.armed, egui::Button::new(label));
+                        if star_action::fresh_activation(ctx, &button) {
+                            return Action::Start(intent);
                         }
                     }
                 }
@@ -2469,7 +2594,14 @@ impl Link {
             }).inner
         });
         if dialog.should_close() {
-            self.close();
+            if opening {
+                self.close();
+            } else {
+                // Dismissing status is not the explicit Stop action on an
+                // already connected session. Preserve admitted local work.
+                self.open = false;
+                self.armed = false;
+            }
             return;
         }
         match dialog.inner {
@@ -2499,6 +2631,7 @@ impl Link {
             {
                 self.armed = false;
                 self.launch_failed = false;
+                self.last_end = None;
                 if let Some(root) = &self.root {
                     match root
                         .acquire(intent)
@@ -2506,6 +2639,7 @@ impl Link {
                     {
                         Ok(session) => {
                             self.has_store = true;
+                            self.fresh_prepared = false;
                             self.session = Some(session);
                         }
                         Err(_) => {
