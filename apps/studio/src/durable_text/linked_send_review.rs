@@ -50,8 +50,7 @@ impl Visit {
     }
 
     fn can_restore(self, ctx: &Context, app: &DurableText) -> bool {
-        !self.route.group
-            && self.route.peer != self.route.account
+        self.route.peer != self.route.account
             && crate::inbox::ordinary_linked_route(ctx, app, self.chat)
             && app.whatsapp_compose_route(self.chat) == Some(self.route)
             && app.context_chat(self.chat).is_none()
@@ -222,7 +221,11 @@ impl Panel {
                 ui.add(egui::Label::new(&model.selected().name).truncate());
                 ui.weak("Reviewing these records doesn’t send, retry, or ask WhatsApp for receipts.");
                 if can_restore {
-                    ui.weak("Under All saved sends, eligible unsubmitted direct texts can be reviewed and restored to an empty WhatsApp draft.");
+                    ui.weak(if view.visit.route.group {
+                        "Under All saved sends, eligible unsubmitted group texts can be restored to an empty draft. Restoring does not check current group membership or send anything."
+                    } else {
+                        "Under All saved sends, eligible unsubmitted direct texts can be reviewed and restored to an empty WhatsApp draft."
+                    });
                 }
                 if view.visit.route.group {
                     ui.weak("A group acknowledgement does not confirm delivery to any participant.");
@@ -410,7 +413,11 @@ fn show_recovery(
 ) -> Action {
     ui.heading("Restore unsent text as a draft");
     ui.add(egui::Label::new(&model.selected().name).truncate());
-    ui.weak(format!("Saved direct chat #{}", view.visit.chat));
+    ui.weak(if view.visit.route.group {
+        format!("Saved WhatsApp group #{}", view.visit.chat)
+    } else {
+        format!("Saved direct chat #{}", view.visit.chat)
+    });
     let mut confirm = None;
     match recovery {
         Recovery::Reading(_) | Recovery::Saving => {
@@ -437,6 +444,9 @@ fn show_recovery(
                 });
             ui.label("Wasabi recorded that this attempt was never handed to WhatsApp. Restoring it saves a local draft only. Sending it later is a separate action.");
             ui.weak("An existing draft will not be replaced.");
+            if view.visit.route.group {
+                ui.weak("This only uses saved group settings for your local draft. If you later send, Wasabi checks the group and your membership separately.");
+            }
             let button = ui
                 .push_id(
                     ("confirm-restore-draft", view.serial, view.revision),

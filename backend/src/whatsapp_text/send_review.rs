@@ -123,6 +123,8 @@ impl Store {
         if !owns {
             return Err(Error::MissingReference);
         }
+        let group_recovery =
+            route.group && filter == Filter::All && restore::eligible_group(&tx, route);
         let upper = cursor.map_or(i64::MAX, |value| value.before - 1);
         let mut last = None;
         let mut more = false;
@@ -151,7 +153,8 @@ impl Store {
                 }
                 last = Some(id);
                 if let Some(attempt) = row.get::<_, Option<Attempt>>(2)?
-                    && let Some(item) = item(row, &attempt, self.profile, route, filter)?
+                    && let Some(item) =
+                        item(row, &attempt, self.profile, route, filter, group_recovery)?
                 {
                     rows.push(item);
                 }
@@ -176,6 +179,7 @@ fn item(
     profile: [u8; 16],
     route: Route,
     filter: Filter,
+    group_recovery: bool,
 ) -> Result<Option<Item>> {
     let group = route.group;
     let failed = Error::InboundLedger;
@@ -234,7 +238,7 @@ fn item(
         Some(shown)
     };
     let restore = if matches!(status, Status::NotStarted)
-        && !group
+        && (!group || group_recovery)
         && route.peer != route.account
         && !edited
         && !revoked
