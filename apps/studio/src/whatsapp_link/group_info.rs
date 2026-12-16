@@ -113,6 +113,8 @@ enum Stage {
 struct Loaded {
     snapshot: GroupInfoData,
     names: KnownRoster,
+    // Only this loaded visit owns the name filter, never the profile or worker.
+    roster_query: String,
 }
 
 #[derive(Clone, Copy)]
@@ -124,7 +126,11 @@ struct MemberReview {
 
 impl Loaded {
     fn new(snapshot: GroupInfoData, names: KnownRoster) -> Self {
-        Self { snapshot, names }
+        Self {
+            snapshot,
+            names,
+            roster_query: String::new(),
+        }
     }
 
     fn review_member(
@@ -226,6 +232,7 @@ pub(super) struct Panel {
 }
 
 const MAX_PROPERTY_ATTEMPTS: usize = 64;
+const MAX_ROSTER_QUERY_CHARS: usize = 64;
 
 fn closing(ctx: &Context) -> bool {
     ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
@@ -493,6 +500,7 @@ impl Panel {
         worker: Option<&Session>,
     ) {
         let (Some(mut view), Some(worker)) = (self.view.take(), worker) else {
+            self.clear_editor();
             return;
         };
         if !view.visit.current(ctx, model, durable, worker) {
@@ -506,6 +514,26 @@ impl Panel {
             visit.selection,
             visit.epoch,
         ));
+        let roster_filter = Id::new((
+            "linked-group-roster-filter",
+            visit.actor,
+            visit.window,
+            visit.selection,
+            visit.epoch,
+            visit.chat,
+        ));
+        let roster_owns_editor = self
+            .editor
+            .as_ref()
+            .is_some_and(|(_, id)| *id == roster_filter);
+        if matches!(&view.stage, Stage::Show(_)) {
+            if !roster_owns_editor {
+                self.clear_editor();
+                self.editor = Some((ctx.clone(), roster_filter));
+            }
+        } else if roster_owns_editor {
+            self.clear_editor();
+        }
         let contact_filter = Id::new((
             "linked-group-add-filter",
             visit.window,
@@ -532,8 +560,14 @@ impl Panel {
                 }
                 Stage::Show(loaded)=>{
                     let member_live=self.idle() && loaded.member_live(ctx,worker);
-                    if let Some((index, change))=roster(ui,loaded,member_live,view.armed) {
-                        action=Action::PickMember(index, change);
+                    let (picked, filtered) = roster(ui, loaded, roster_filter, member_live, view.armed);
+                    if filtered {
+                        // Text input cannot also activate a row after it moves.
+                        view.armed = false;
+                        ctx.request_repaint();
+                    }
+                    if let Some((index, change)) = picked {
+                        action = Action::PickMember(index, change);
                     }
                     if member_live && loaded.addition().is_some() {
                         let button=ui.add_enabled(view.armed,egui::Button::new("Add member…"));
@@ -1005,10 +1039,11 @@ fn member_result(change: GroupMemberChange, outcome: GroupMemberOutcome) -> &'st
 
 fn roster(
     ui: &mut egui::Ui,
-    loaded: &Loaded,
+    loaded: &mut Loaded,
+    filter_id: Id,
     allow_action: bool,
     armed: bool,
-) -> Option<(usize, GroupMemberChange)> {
+) -> (Option<(usize, GroupMemberChange)>, bool) {
     let snapshot = &loaded.snapshot;
     let mut chosen = None;
     if let Ok(time) = jiff::Timestamp::from_millisecond(snapshot.fetched_ms) {
@@ -1050,7 +1085,7 @@ fn roster(
         ui.weak(format!("WhatsApp reports {reported} participants."));
     }
     ui.separator();
-    ui.strong(format!("Roster · {} shown", snapshot.roster.len()));
+    ui.strong(format!("Roster · {} loaded", snapshot.roster.len()));
     if usize::from(snapshot.returned) > snapshot.roster.len() {
         ui.weak(format!(
             "WhatsApp returned {} rows. The visible roster is bounded.",
@@ -1058,25 +1093,73 @@ fn roster(
         ));
     }
     ui.weak("Names appear only when saved in this workspace’s linked contacts.");
-    egui::ScrollArea::vertical()
-        .id_salt("linked-group-roster")
-        .max_height(230.0)
-        .show(ui, |ui| {
-            for (i, member) in snapshot.roster.iter().enumerate() {
-                let name = if member.mine {
-                    "You"
-                } else {
-                    loaded
-                        .names
-                        .get(i)
-                        .and_then(Option::as_ref)
-                        .map_or("Unnamed member", |known| known.label.as_str())
-                };
-                let role = match member.role {
-                    RosterRole::Member => "Member",
-                    RosterRole::Admin => "Admin",
-                    RosterRole::SuperAdmin => "Super admin",
-                };
+    let changed = ui
+        .horizontal(|ui| {
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut loaded.roster_query)
+                    .id(filter_id)
+                    .hint_text("Search loaded member names")
+                    .char_limit(MAX_ROSTER_QUERY_CHARS)
+                    .desired_width(310.0),
+            );
+            if !loaded.roster_query.is_empty() && ui.button("Clear filter").clicked() {
+                loaded.roster_query.clear();
+                true
+            } else {
+                search.changed()
+            }
+        })
+        .inner;
+    if changed {
+        loaded.roster_query.retain(|ch| !ch.is_control() && !matches!(ch,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+    }
+    let query = loaded.roster_query.trim().to_lowercase();
+    let visible: Vec<_> = snapshot
+        .roster
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let known = if row.mine {
+                Some("You")
+            } else {
+                loaded
+                    .names
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|known| known.label.as_str())
+            };
+            (query.is_empty() || known.is_some_and(|name| name.to_lowercase().contains(&query)))
+                .then_some((index, row, known.unwrap_or("Unnamed member")))
+        })
+        .collect();
+    if !query.is_empty() {
+        if visible.is_empty() {
+            ui.weak("No matching names in this loaded roster.");
+        } else {
+            ui.weak(format!(
+                "{} matching names in this loaded roster.",
+                visible.len()
+            ));
+        }
+    }
+    let armed = armed && !changed;
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(("linked-group-roster", filter_id))
+        .max_height(230.0);
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        for (i, member, name) in visible {
+            let role = match member.role {
+                RosterRole::Member => "Member",
+                RosterRole::Admin => "Admin",
+                RosterRole::SuperAdmin => "Super admin",
+            };
+            // Keep the original snapshot index as the widget and review
+            // identity even when a filter removes earlier rows.
+            ui.push_id(i, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
                     ui.weak(role);
@@ -1111,9 +1194,10 @@ fn roster(
                             }
                         }
                     }
-                });
-            }
-        });
+                })
+            });
+        }
+    });
     if snapshot
         .roster
         .iter()
@@ -1121,5 +1205,5 @@ fn roster(
     {
         ui.weak("You’re an admin in the roster WhatsApp returned.");
     }
-    chosen
+    (chosen, changed)
 }
