@@ -19,6 +19,7 @@ mod send_text;
 mod shared_media;
 mod star_action;
 mod starred;
+mod unread;
 pub(crate) mod wire;
 
 use eframe::egui::{self, Color32, Context, Id, Key, Rect, Sense, Ui, vec2};
@@ -1390,6 +1391,7 @@ pub(crate) struct Link {
     picker: contacts::Picker,
     download: download::Download,
     shared_media: shared_media::SharedMedia,
+    saved_unread: unread::Panel,
     stars: starred::Panel,
     star_action: star_action::Panel,
     reaction_action: reaction_action::Panel,
@@ -1542,6 +1544,7 @@ impl Link {
         self.observing_receipts = None;
         self.download.revoke();
         self.shared_media.close();
+        self.saved_unread.close();
         self.stars.close();
         self.star_action.close();
         self.reaction_action.close();
@@ -1587,6 +1590,32 @@ impl Link {
             (true, wire::ChatActivity::Composing) => "Someone is composing…",
             (true, wire::ChatActivity::Recording) => "Someone is recording audio…",
         })
+    }
+
+    pub(super) fn can_review_saved_unread(&self, durable: &DurableText, chat: u64) -> bool {
+        self.saved_unread.can_open(durable, chat)
+    }
+
+    pub(super) fn begin_saved_unread(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.saved_unread.open(ctx, durable, model);
+    }
+
+    pub(super) fn saved_unread_open(&self) -> bool {
+        self.saved_unread.is_open()
+    }
+
+    pub(super) fn show_saved_unread(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.saved_unread.show(ctx, durable, model);
     }
 
     pub(super) fn begin_shared_media(
@@ -2090,6 +2119,7 @@ impl Link {
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, durable: &mut DurableText, model: &mut Model) {
+        self.saved_unread.poll_retired(ctx);
         self.notifications.sync(ctx, durable, self.session.as_ref());
         self.poll_intake(ctx, durable, model);
         self.send.poll(ctx, self.session.as_mut(), durable, model);
@@ -2251,6 +2281,7 @@ impl Link {
                     durable.refresh_whatsapp_reactions(chat as u64);
                 }
                 for change in &committed.lifecycle {
+                    self.saved_unread.changed_chat(change.chat);
                     if matches!(
                         &change.change,
                         wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
@@ -2298,6 +2329,7 @@ impl Link {
             return;
         }
         let lifecycle = !received.events.is_empty();
+        let affects_unread = self.saved_unread.affected(received.scope, &received.events);
         let affects_star = self
             .star_action
             .affected_by_lifecycle(received.scope, &received.events);
@@ -2328,6 +2360,9 @@ impl Link {
                 }
                 if affects_reaction {
                     self.reaction_action.close();
+                }
+                if affects_unread {
+                    self.saved_unread.changed();
                 }
                 if affect_receipt {
                     self.read_receipt.close();

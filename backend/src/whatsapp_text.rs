@@ -24,6 +24,7 @@ pub mod read_receipt;
 pub mod receipts;
 pub mod relations;
 pub mod stars;
+pub mod unread;
 
 pub const MAX_BATCH: usize = 400;
 pub const MAX_PAYLOAD: usize = 4 * 1024 * 1024;

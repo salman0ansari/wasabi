@@ -18,6 +18,7 @@ pub(super) enum Action {
     Write,
     Connection,
     SharedMedia,
+    SavedUnread,
     GroupInfo,
     Stars,
 }
@@ -139,6 +140,15 @@ impl Dock {
                             button.request_focus();
                         } else if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = next;
+                            return;
+                        }
+                    }
+                    if ordinary && link.can_review_saved_unread(durable, chat) {
+                        let button = ui.button("Review unread…").on_hover_text(
+                            "Open locally saved unread messages without marking them read",
+                        );
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::SavedUnread;
                             return;
                         }
                     }

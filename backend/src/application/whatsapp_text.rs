@@ -7,7 +7,6 @@ use crate::whatsapp_text::groups::{self, GroupChange};
 use crate::whatsapp_text::inbox_settings as observed_inbox;
 use crate::whatsapp_text::lifecycle::Event;
 use crate::whatsapp_text::media::{LinkedMediaReference, shelf};
-use crate::whatsapp_text::notifications;
 use crate::whatsapp_text::outgoing_reactions as outgoing;
 use crate::whatsapp_text::own_mutations as own;
 use crate::whatsapp_text::read_receipt as read;
@@ -15,6 +14,7 @@ use crate::whatsapp_text::receipts::{self, GroupReceiptTarget, Receipt};
 use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
 use crate::whatsapp_text::{group_create, group_details};
+use crate::whatsapp_text::{notifications, unread};
 use crate::{
     ConversationId, Store,
     whatsapp_text::{
@@ -45,6 +45,7 @@ pub(super) enum Request {
     SaveComposeDraft(Box<SaveCompose>, Reply<Version>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
+    UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
     DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
@@ -298,6 +299,10 @@ impl Request {
             Self::MediaReference(scope, chat, message, reply) => {
                 let _ = reply.send(store.linked_media_reference(scope, chat, message));
             }
+            Self::UnreadPage(query, reply) => {
+                let (route, cursor) = *query;
+                let _ = reply.send(store.whatsapp_unread_page(route, cursor));
+            }
             Self::SharedMedia(scope, reply) => {
                 let (route, cursor) = *scope;
                 let _ = reply.send(store.whatsapp_shared_media(route, cursor));
@@ -338,6 +343,17 @@ impl LocalApplication {
         }
         self.submit(|reply| {
             Command::WhatsAppText(Request::QuoteReview(account, chat, id, group, reply))
+        })
+    }
+
+    pub fn whatsapp_unread_page(
+        &self,
+        route: Route,
+        cursor: Option<unread::Cursor>,
+    ) -> Result<Ticket<unread::Page>> {
+        unread::validate(route, cursor)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::UnreadPage(Box::new((route, cursor)), reply))
         })
     }
 

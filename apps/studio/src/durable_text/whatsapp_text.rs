@@ -14,6 +14,7 @@ use wasabi_backend::whatsapp_text::relations::{
 use wasabi_backend::whatsapp_text::stars::{
     AuthorizedStar, Choice, Cursor, Observation, Page, StarChoice, StarReview,
 };
+use wasabi_backend::whatsapp_text::unread;
 use wasabi_backend::whatsapp_text::{
     GroupAuthor,
     groups::{Fact, GroupChange, GroupFacts},
@@ -393,6 +394,18 @@ impl DurableText {
             return Err(StoreError::MissingReference.into());
         }
         i64::try_from(chat).map_err(|_| StoreError::MissingReference.into())
+    }
+
+    pub(crate) fn whatsapp_unread_page(
+        &self,
+        route: ComposeRoute,
+        cursor: Option<unread::Cursor>,
+    ) -> Result<Ticket<unread::Page>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_unread_page(route, cursor)
     }
 
     pub(crate) fn whatsapp_shared_media(
