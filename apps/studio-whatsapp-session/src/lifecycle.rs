@@ -58,6 +58,7 @@ impl Routes {
         {
             return None;
         }
+        let own_chat = crate::self_chat::from_own_chat(client, incoming);
         let chat = if source.is_group {
             let group = group_jid(&source.chat)?;
             if remote != group {
@@ -67,7 +68,11 @@ impl Routes {
         } else {
             let chat = direct(&source.chat)?;
             if source.is_from_me {
-                if local(client, &chat) || remote != chat {
+                if own_chat {
+                    if !local(client, &remote) {
+                        return None;
+                    }
+                } else if local(client, &chat) || remote != chat {
                     return None;
                 }
             } else if chat != actor || (remote != chat && !local(client, &remote)) {
@@ -90,7 +95,14 @@ impl Routes {
                     return None;
                 }
                 (
-                    MutationAction::Edit(plain_text(edited)?.to_owned()),
+                    MutationAction::Edit(
+                        if own_chat {
+                            crate::self_chat::ordinary_text(edited)?
+                        } else {
+                            plain_text(edited)?
+                        }
+                        .to_owned(),
+                    ),
                     protocol.timestamp_ms.unwrap_or(server_ms),
                 )
             }
@@ -106,25 +118,43 @@ impl Routes {
         if server_ms <= 0 || authored_ms <= 0 || authored_ms > server_ms.saturating_add(600_000) {
             return None;
         }
-        let peer = self.peer(scope, &chat.to_string());
+        let peer = if own_chat {
+            *scope
+        } else {
+            self.peer(scope, &chat.to_string())
+        };
         let target = if source.is_from_me {
             self.receipt_key(scope, &peer, target)
         } else {
             self.message_reference(scope, &peer, &actor, target)
         };
-        let event = self.digest(
-            if source.is_from_me {
-                b"own-message-lifecycle"
-            } else {
-                b"sender-message-lifecycle"
-            },
-            &[
-                scope,
-                source.chat.to_string().as_bytes(),
-                source.sender.to_string().as_bytes(),
-                info.id.as_str().as_bytes(),
-            ],
-        );
+        let event = if own_chat {
+            self.digest(
+                b"own-self-chat-lifecycle/v1",
+                &[
+                    scope,
+                    &target,
+                    info.id.as_str().as_bytes(),
+                    &server_ms.to_be_bytes(),
+                    &authored_ms.to_be_bytes(),
+                    &[u8::from(matches!(&action, MutationAction::Revoke))],
+                ],
+            )
+        } else {
+            self.digest(
+                if source.is_from_me {
+                    b"own-message-lifecycle"
+                } else {
+                    b"sender-message-lifecycle"
+                },
+                &[
+                    scope,
+                    source.chat.to_string().as_bytes(),
+                    source.sender.to_string().as_bytes(),
+                    info.id.as_str().as_bytes(),
+                ],
+            )
+        };
         Some(Mutation {
             peer,
             key: event,

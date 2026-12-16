@@ -114,6 +114,11 @@ impl Store {
                            AND m.request_key GLOB '/whatsapp-out/v1/*/4' THEN 14
                       WHEN i.message_id IS NULL AND o.message_id IS NULL
                            AND m.request_key GLOB '/whatsapp-out/v1/*/5' THEN 15
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-self/v1/*'
+                           AND length(m.request_key)=82
+                           AND substr(m.request_key,19) NOT GLOB '*[^0-9a-f]*'
+                           AND substr(m.request_key,19) GLOB '*[1-9a-f]*' THEN 22
                       WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
                            AND m.request_key GLOB '*/attachment' THEN 17
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL

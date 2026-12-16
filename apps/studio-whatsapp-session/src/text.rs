@@ -129,6 +129,30 @@ impl Routes {
         group: bool,
         mut capsule: Vec<u8>,
     ) -> Option<Jid> {
+        // The own-account capability has its own, disjoint peer namespace.
+        // Generic contact/receipt/poll/media actions cannot open it.
+        if account == peer {
+            return None;
+        }
+        let address = self.open_recipient_capsule(account, peer, &mut capsule)?;
+        let recipient = address.parse::<Jid>().ok()?;
+        let expected = if group {
+            group_jid(&recipient)?
+        } else {
+            direct(&recipient)?
+        };
+        if expected.to_string() != address || self.peer(account, address) != *peer {
+            return None;
+        }
+        Some(expected)
+    }
+
+    pub(crate) fn open_recipient_capsule<'a>(
+        &self,
+        account: &Scope,
+        peer: &Scope,
+        capsule: &'a mut [u8],
+    ) -> Option<&'a str> {
         if !(29..=96).contains(&capsule.len()) {
             return None;
         }
@@ -141,17 +165,7 @@ impl Routes {
                 &mut capsule[12..],
             )
             .ok()?;
-        let address = std::str::from_utf8(opened).ok()?;
-        let recipient = address.parse::<Jid>().ok()?;
-        let expected = if group {
-            group_jid(&recipient)?
-        } else {
-            direct(&recipient)?
-        };
-        if expected.to_string() != address || self.peer(account, address) != *peer {
-            return None;
-        }
-        Some(expected)
+        std::str::from_utf8(opened).ok()
     }
 
     pub(crate) fn receipt_key(&self, scope: &Scope, peer: &Scope, id: &str) -> Scope {
@@ -305,14 +319,25 @@ impl Routes {
         client: &Client,
         send: wire::SendText,
     ) -> Option<PreparedText> {
-        let recipient =
-            self.open_chat_route(&scope, &send.peer, send.group.is_some(), send.route)?;
         if !client.is_logged_in()
             || !client.is_socket_connected()
             || self.account_scope(client) != Some(scope)
         {
             return None;
         }
+        let recipient = if scope == send.peer {
+            if send.group.is_some() || send.quote.is_some() || send.group_quote_actor.is_some() {
+                return None;
+            }
+            self.open_self_chat(client, &scope, send.route)?
+        } else {
+            let recipient =
+                self.open_chat_route(&scope, &send.peer, send.group.is_some(), send.route)?;
+            if crate::relations::local(client, &recipient) {
+                return None;
+            }
+            recipient
+        };
         let (quote, group_quote_author) =
             match (send.group.is_some(), send.quote, send.group_quote_actor) {
                 (false, Some(quote), None) => (
@@ -363,6 +388,27 @@ impl Routes {
         {
             return SendOutcome::NotStarted;
         }
+        let recipient = if send.peer == send.account {
+            // Local alias checks only. The normal SDK performs its own
+            // device fan-out as part of the one explicit send below.
+            let Ok(Some(exact)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::self_chat::send_address(&client, &send.recipient),
+            )
+            .await
+            else {
+                return SendOutcome::NotStarted;
+            };
+            if !client.is_logged_in()
+                || !client.is_socket_connected()
+                || self.account_scope(&client) != Some(send.account)
+            {
+                return SendOutcome::NotStarted;
+            }
+            exact
+        } else {
+            send.recipient
+        };
         let message = if let Some(quote) = send.quote {
             wa::Message::text_with_context(send.body, *quote)
         } else {
@@ -372,7 +418,7 @@ impl Routes {
         let audience = if let Some(group) = &send.group {
             let Some(metadata) = group_preflight(
                 &client,
-                &send.recipient,
+                &recipient,
                 group.observed_subject.as_deref(),
                 send.group_quote_author.as_ref(),
                 send.group_quote_author.is_some(),
@@ -409,13 +455,13 @@ impl Routes {
                 NodeFilter::tag("ack")
                     .attr("class", "message")
                     .attr("id", send.id.as_str())
-                    .from_jid(&send.recipient),
+                    .from_jid(&recipient),
             )
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let request = SendRequest::new(&send.recipient, message).with_options(options);
+        let request = SendRequest::new(&recipient, message).with_options(options);
         match tokio::time::timeout_at(deadline, client.send(request)).await {
-            Ok(Ok(result)) if result.message_id == send.id && result.to == send.recipient => {
+            Ok(Ok(result)) if result.message_id == send.id && result.to == recipient => {
                 if let Some(waiter) = group_ack
                     && let Ok(Ok(ack)) = tokio::time::timeout_at(
                         deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
@@ -468,7 +514,6 @@ impl Routes {
         let info = &incoming.info;
         let src = &info.source;
         if info.is_status_stanza
-            || src.is_from_me
             || info.unavailable_request_id.is_some()
             || !matches!(info.edit, EditAttribute::Empty)
             || incoming.edit_origin.is_some()
@@ -477,9 +522,15 @@ impl Routes {
         {
             return Ok(None);
         }
+        if src.is_from_me {
+            return self.project_self_text(client, account, incoming);
+        }
         let Some(sender) = direct(&src.sender) else {
             return Ok(None);
         };
+        if crate::relations::local(client, &sender) {
+            return Ok(None);
+        }
         let (chat, group_author) = if src.is_group {
             let Some(group) = group_jid(&src.chat) else {
                 return Ok(None);

@@ -83,7 +83,18 @@ pub(crate) mod link_preview_lexical;
 mod wire_link_preview;
 pub(crate) use wire_link_preview::LinkPreview;
 
-const START: &[u8] = b"wasabi-studio-link/65\0";
+const START: &[u8] = b"wasabi-studio-link/66\0";
+
+// A reserved private route: peer == the authenticated account tag.
+pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
+
+// Read and open are available without send authority. This capability
+// contains only a sealed own PN, never either readable account address.
+#[derive(Clone)]
+pub(crate) struct SelfChatOffer {
+    pub(crate) capsule: Vec<u8>,
+    pub(crate) can_send: bool,
+}
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -2857,6 +2868,7 @@ pub(crate) enum Frame {
     Linked {
         scope: Scope,
         own_direct_reactor: Scope,
+        self_chat_route: Option<SelfChatOffer>,
         unlink_ticket: Option<Scope>,
     },
     UnlinkResult {
@@ -3018,9 +3030,18 @@ impl Frame {
                     return Err(invalid());
                 }
                 let ticket: Scope = array(input)?;
+                let self_chat_route = match array::<1>(input)?[0] {
+                    0 => None,
+                    mode @ (1 | 2) => Some(SelfChatOffer {
+                        capsule: bytes(input, 29, 96, &mut 96usize)?,
+                        can_send: mode == 2,
+                    }),
+                    _ => return Err(invalid()),
+                };
                 Ok(Self::Linked {
                     scope,
                     own_direct_reactor,
+                    self_chat_route,
                     unlink_ticket: (ticket != [0; 32]).then_some(ticket),
                 })
             }
@@ -3404,11 +3425,15 @@ impl Frame {
             Self::Linked {
                 scope,
                 own_direct_reactor,
+                self_chat_route,
                 unlink_ticket,
             } => {
                 if *scope == [0; 32]
                     || *own_direct_reactor == [0; 32]
                     || *unlink_ticket == Some([0; 32])
+                    || self_chat_route
+                        .as_ref()
+                        .is_some_and(|route| !(29..=96).contains(&route.capsule.len()))
                 {
                     return Err(invalid());
                 }
@@ -3416,6 +3441,12 @@ impl Frame {
                 output.write_all(scope)?;
                 output.write_all(own_direct_reactor)?;
                 output.write_all(&unlink_ticket.unwrap_or([0; 32]))?;
+                if let Some(route) = self_chat_route {
+                    output.write_all(&[if route.can_send { 2 } else { 1 }])?;
+                    write_bytes(output, &route.capsule)?;
+                } else {
+                    output.write_all(&[0])?;
+                }
             }
             Self::PhoneLookup {
                 sequence,

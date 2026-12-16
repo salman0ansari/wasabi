@@ -28,6 +28,7 @@ pub mod reaction_details;
 pub mod read_receipt;
 pub mod receipts;
 pub mod relations;
+pub(crate) mod self_chat;
 pub mod send_review;
 pub mod stars;
 pub mod unread;
@@ -105,8 +106,12 @@ pub(crate) fn validate(
         || reactions.len() > MAX_BATCH
         || events.len() > MAX_BATCH
         || !(1..=MAX_BATCH).contains(&(rows.len() + reactions.len() + events.len()))
-        || !reactions.iter().all(relations::valid_reaction)
-        || !events.iter().all(lifecycle::Event::valid)
+        || !reactions
+            .iter()
+            .all(|row| row.peer != *account && relations::valid_reaction(row))
+        || !events
+            .iter()
+            .all(|event| event.valid() && (event.peer != *account || (event.own && !event.group)))
     {
         return Err(Error::Invalid("linked text batch"));
     }
@@ -116,6 +121,14 @@ pub(crate) fn validate(
             || row.event == [0; 32]
             || !(29..=96).contains(&row.route.len())
             || !label_valid(&row.label)
+            || (row.peer == *account
+                && (row.label != self_chat::TITLE
+                    || row.group_author.is_some()
+                    || row.attachment.is_some()
+                    || row.poll.is_some()
+                    || row.location.is_some()
+                    || row.link_preview.is_some()
+                    || row.reference.is_some()))
             || row.group_author.as_ref().is_some_and(|a| {
                 a.actor == [0; 32]
                     || a.replyable
@@ -225,6 +238,10 @@ fn persist_route(
     capsule: &[u8],
     group: bool,
 ) -> Result<LinkedChat> {
+    let own = account == peer;
+    if own && (group || supplied != self_chat::TITLE) {
+        return Err(Error::MissingReference);
+    }
     let prior = tx
         .query_row(
             "SELECT r.account_scope,c.id,c.label,r.kind
@@ -242,7 +259,7 @@ fn persist_route(
         )
         .optional()?;
     if let Some((owner, conversation, label, is_group)) = prior {
-        if owner != *account || is_group != group {
+        if owner != *account || is_group != group || (own && label != self_chat::TITLE) {
             return Err(Error::Conflict);
         }
         return Ok(LinkedChat {
@@ -270,7 +287,9 @@ fn persist_route(
     } else {
         None
     };
-    let label = if let Some(group) = &facts {
+    let label = if own {
+        self_chat::TITLE.to_owned()
+    } else if let Some(group) = &facts {
         groups::group_title(group, conversation)
     } else if supplied.is_empty() {
         format!("WhatsApp chat #{conversation}")
@@ -316,6 +335,13 @@ impl Store {
         let mut lifecycle = Vec::new();
         let mut notify = Vec::new();
         for row in rows {
+            if row.peer == account {
+                if let Some((chat, delta)) = self_chat::record(&tx, &account, row)? {
+                    lifecycle.extend(delta);
+                    changed.insert(chat.conversation, chat);
+                }
+                continue; // No peer inbound row, unread, notification, or receipt.
+            }
             let is_group = row.group_author.is_some();
             let chat = persist_route(&tx, &account, &row.peer, &row.label, &row.route, is_group)?;
             let stream = format!(
@@ -550,6 +576,7 @@ pub(crate) fn eligible_direct_destination(
     scope != [0; 32]
         && chat > 0
         && !target.group
+        && target.peer != scope
         && target.peer != [0; 32]
         && (1..=256).contains(&target.label.len())
 }
@@ -608,6 +635,10 @@ impl AuthorizeText {
             || self.attempt == [0; 16]
             || self.created_ms <= 0
             || self.target.peer == [0; 32]
+            || (self.target.peer == self.account
+                && (self.quote.is_some()
+                    || self.target.group
+                    || self.target.label != self_chat::TITLE))
             || !(1..=256).contains(&self.target.label.len())
             || self
                 .quote
@@ -736,19 +767,27 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (message, evidence) = tx
+        let (message, evidence, own_key, marker) = tx
             .query_row(
-                "SELECT s.message_id,coalesce(b.evidence,0) FROM whatsapp_text_attempts s
+                "SELECT s.message_id,coalesce(b.evidence,0),
+                    CASE WHEN r.kind=0 AND r.peer=r.account_scope
+                         AND b.account_scope=r.account_scope AND b.peer=r.peer THEN b.message_key END,
+                    m.request_key
+                 FROM whatsapp_text_attempts s
                  JOIN whatsapp_text_routes r ON r.conversation_id=s.conversation_id
+                 JOIN messages m ON m.id=s.message_id AND m.conversation_id=s.conversation_id
                  LEFT JOIN whatsapp_receipt_bindings b ON b.attempt=s.attempt
                  WHERE s.attempt=?1 AND s.conversation_id=?2 AND s.state=0 AND r.account_scope=?3",
                 params![attempt, chat, account],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?,
+                     r.get::<_, Option<Scope>>(2)?, r.get::<_, String>(3)?)),
             )
             .optional()?
             .ok_or(Error::MissingReference)?;
-        if (state == 2 && evidence > 0)
+        let own_echo = own_key.is_some_and(|key| marker == self_chat::marker(&key));
+        if (state == 2 && (evidence > 0 || own_echo))
             || (evidence == 0
+                && !own_echo
                 && tx.execute(
                     "UPDATE messages SET request_key=?3
                  WHERE id=?1 AND conversation_id=?2 AND request_key=?4",

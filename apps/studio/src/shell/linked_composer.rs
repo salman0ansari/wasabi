@@ -108,7 +108,8 @@ impl Dock {
         };
         let ctx = ui.ctx().clone();
         let group = durable.is_whatsapp_group(chat);
-        let group_view = !group
+        let own = durable.is_whatsapp_self_chat(chat);
+        let group_view = (!group && !own)
             || (crate::inbox::ordinary_linked_route(&ctx, durable, chat)
                 && durable.context_chat(chat).is_none()
                 && !durable.history_pending(chat));
@@ -130,6 +131,8 @@ impl Dock {
                             (
                                 if group {
                                     "Write WhatsApp group text…"
+                                } else if own {
+                                    "Write to yourself…"
                                 } else {
                                     "Write WhatsApp text…"
                                 },
@@ -160,7 +163,7 @@ impl Dock {
                             return;
                         }
                     }
-                    if ordinary && link.can_review_saved_unread(durable, chat) {
+                    if ordinary && !own && link.can_review_saved_unread(durable, chat) {
                         let button = ui.button("Review unread…").on_hover_text(
                             "Open locally saved unread messages without marking them read",
                         );
@@ -169,14 +172,18 @@ impl Dock {
                             return;
                         }
                     }
-                    if ordinary && durable.whatsapp_saved_route(chat).is_some() {
+                    if ordinary && !own && durable.whatsapp_saved_route(chat).is_some() {
                         let button = ui.button("Shared media & files…");
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = Action::SharedMedia;
                             return;
                         }
                     }
-                    if !group && ordinary && link.can_review_contact_card(&ctx, durable, chat) {
+                    if !group
+                        && !own
+                        && ordinary
+                        && link.can_review_contact_card(&ctx, durable, chat)
+                    {
                         let button = ui.button("Recent contact card…");
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = Action::ContactCard;
@@ -190,7 +197,7 @@ impl Dock {
                             return;
                         }
                     }
-                    if ordinary && link.can_open_linked_stars(durable, chat) {
+                    if ordinary && !own && link.can_open_linked_stars(durable, chat) {
                         let button = ui.button("Stars observed in WhatsApp…");
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = Action::Stars;
@@ -203,14 +210,21 @@ impl Dock {
         if state == ComposeState::Ready && !ordinary {
             ui.weak("Return to the active chat view to write.");
         } else if state == ComposeState::Ready && !group_view {
-            ui.weak("Open All chats or WhatsApp only and return to the latest group messages before writing.");
+            ui.weak(if own {
+                "Return to the latest messages in your own chat before writing."
+            } else {
+                "Open All chats or WhatsApp only and return to the latest group messages before writing."
+            });
         } else if let Some(hint) = state.hint() {
             ui.weak(hint);
         }
         if let Some(note) = link.send_notice(chat) {
             ui.weak(note);
         }
-        if !group && let Some(note) = link.private_removals_notice() {
+        if !group
+            && !own
+            && let Some(note) = link.private_removals_notice()
+        {
             ui.weak(note);
         }
         action

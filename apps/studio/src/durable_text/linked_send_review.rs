@@ -273,6 +273,7 @@ fn label(status: Status) -> &'static str {
         Status::Delivered => "Delivery reported by WhatsApp",
         Status::Read => "Read reported by WhatsApp",
         Status::GroupAcknowledged => "Group send acknowledged by WhatsApp",
+        Status::OwnDeviceObserved => "Observed on your WhatsApp account",
     }
 }
 

@@ -82,6 +82,10 @@ pub(super) fn linked_row(
                   AND m.request_key IN ('/inbound/' || i.stream_key || '/' || i.sequence,
                      '/inbound/' || i.stream_key || '/' || i.sequence || '/attachment',
                      '/inbound/' || i.stream_key || '/' || i.sequence || '/poll'))
+                OR (i.message_id IS NULL AND ?4
+                    AND m.request_key GLOB '/whatsapp-self/v1/*' AND length(m.request_key)=82
+                    AND substr(m.request_key,19) NOT GLOB '*[^0-9a-f]*'
+                    AND substr(m.request_key,19) GLOB '*[1-9a-f]*')
                 OR (i.message_id IS NULL AND EXISTS(
                     SELECT 1 FROM whatsapp_text_attempts s
                     WHERE s.conversation_id=?1 AND s.message_id=m.id
@@ -90,11 +94,15 @@ pub(super) fn linked_row(
               )
          )",
     )?;
-    Ok(
-        statement.query_row(params![route.conversation, message, stream], |row| {
-            row.get(0)
-        })?,
-    )
+    Ok(statement.query_row(
+        params![
+            route.conversation,
+            message,
+            stream,
+            !route.group && route.peer == route.account
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn validate_quote_jump(

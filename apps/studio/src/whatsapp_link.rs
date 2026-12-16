@@ -166,6 +166,7 @@ pub(super) enum ComposeState {
     Busy,
     Archived,
     StorageUnavailable,
+    SelfSendUnavailable,
 }
 
 impl ComposeState {
@@ -178,6 +179,7 @@ impl ComposeState {
             Self::Busy => "WhatsApp · Waiting for an existing action",
             Self::Archived => "WhatsApp · Archived locally",
             Self::StorageUnavailable => "WhatsApp · Local storage unavailable",
+            Self::SelfSendUnavailable => "WhatsApp · Your own chat is read-only on this link",
         }
     }
 
@@ -198,6 +200,9 @@ impl ComposeState {
             Self::StorageUnavailable => {
                 Some("Writing is unavailable until this workspace can be reopened safely.")
             }
+            Self::SelfSendUnavailable => Some(
+                "This link hasn’t proved an exact own-account address for sending. Saved text is still available.",
+            ),
         }
     }
 
@@ -342,6 +347,7 @@ struct Session {
     monitor: JoinHandle<()>,
     view: Arc<Mutex<Status>>,
     own_direct_reactor: Arc<Mutex<Option<Scope>>>,
+    own_chat: Arc<Mutex<Option<wire::SelfChatOffer>>>,
     unlink_offer: Arc<Mutex<Option<Scope>>>,
     unlink_pending: Arc<Mutex<Option<Scope>>>,
 }
@@ -429,6 +435,8 @@ impl Session {
         let observed_cards = card_notices.clone();
         let own_direct_reactor = Arc::new(Mutex::new(None));
         let authenticated_reactor = own_direct_reactor.clone();
+        let own_chat = Arc::new(Mutex::new(None));
+        let authenticated_self_chat = own_chat.clone();
         let unlink_offer = Arc::new(Mutex::new(None));
         let unlink_pending = Arc::new(Mutex::new(None));
         let observed_offer = unlink_offer.clone();
@@ -485,6 +493,7 @@ impl Session {
                         Frame::Linked {
                             scope,
                             own_direct_reactor,
+                            self_chat_route,
                             unlink_ticket,
                         } if !ready && account.is_none_or(|known| known == scope) => {
                             account = Some(scope);
@@ -492,6 +501,9 @@ impl Session {
                             *authenticated_reactor
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner()) = Some(own_direct_reactor);
+                            *authenticated_self_chat
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = self_chat_route;
                             *observed_offer.lock().unwrap_or_else(|e| e.into_inner()) =
                                 unlink_ticket;
                             Status::Linked(scope)
@@ -1146,6 +1158,7 @@ impl Session {
             monitor,
             view,
             own_direct_reactor,
+            own_chat,
             unlink_offer,
             unlink_pending,
         })
@@ -1763,6 +1776,18 @@ impl Session {
         Some(sequence)
     }
 
+    fn self_chat_offer(&self, account: Scope) -> Option<wire::SelfChatOffer> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(scope) if scope == account)
+        {
+            return None;
+        }
+        self.own_chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn direct_reactor(&self, account: Scope) -> Option<Scope> {
         if !self.live.load(Ordering::Acquire)
             || !matches!(self.status(), Status::Linked(scope) if scope == account)
@@ -2269,6 +2294,7 @@ impl Link {
             && !self.poll_publish.pending()
             && !self.poll_vote.pending()
             && self.can_send(durable, chat)
+            && !durable.is_whatsapp_self_chat(chat)
             && self
                 .location_publish
                 .available(ctx, durable, self.session.as_ref(), chat)
@@ -2475,6 +2501,16 @@ impl Link {
         let status = self.session.as_ref().map(Session::status);
         Some(match status {
             Some(Status::Linked(account)) if account != scope => ComposeState::OtherAccount,
+            Some(Status::Linked(account))
+                if durable.is_whatsapp_self_chat(chat)
+                    && !self
+                        .session
+                        .as_ref()
+                        .and_then(|worker| worker.self_chat_offer(account))
+                        .is_some_and(|offer| offer.can_send) =>
+            {
+                ComposeState::SelfSendUnavailable
+            }
             Some(Status::Linked(_))
                 if self.send.busy()
                     || self.poll_publish.pending()
@@ -3234,6 +3270,11 @@ impl Link {
                 }
                 if !committed.chats.is_empty() {
                     self.observed_inbox.invalidate();
+                }
+                for chat in &committed.chats {
+                    if chat.peer == chat.scope {
+                        durable.outbound_review_changed(chat.conversation as u64);
+                    }
                 }
                 durable.project_whatsapp_changes(model, committed.chats);
                 for chat in committed.reaction_chats {

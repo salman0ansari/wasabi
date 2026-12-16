@@ -351,7 +351,7 @@ impl Panel {
                                 {
                                     action = Action::Open(chat);
                                 }
-                                if !visible.suppressed {
+                                if !visible.suppressed && row.peer != visible.visit.account {
                                     let flags = captions(ctx, row);
                                     ui.weak(flags);
                                     if let Some(chat) = visible.visit.exact_row(durable, row) {

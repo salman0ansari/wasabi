@@ -66,16 +66,24 @@ impl Visit {
         }
     }
 
+    fn is_self_chat(self) -> bool {
+        !self.group && self.peer == self.account
+    }
+
     fn session(self, worker: &Session) -> bool {
         worker.epoch == self.epoch
             && worker.live.load(Ordering::Acquire)
             && matches!(worker.status(),Status::Linked(account) if account==self.account)
+            && (!self.is_self_chat()
+                || worker
+                    .self_chat_offer(self.account)
+                    .is_some_and(|offer| offer.can_send))
     }
 
     fn current(self, ctx: &Context, model: &Model, durable: &DurableText) -> bool {
         Self::at(ctx, model, durable, self.account, self.epoch) == Some(self)
             && !durable.archived_locally(self.chat)
-            && (!self.group
+            && ((!self.group && !self.is_self_chat())
                 || (crate::inbox::ordinary_linked_route(ctx, durable, self.chat)
                     && durable.context_chat(self.chat).is_none()
                     && !durable.history_pending(self.chat)))
@@ -259,12 +267,12 @@ impl Compose {
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        self.pending.is_none() && durable.whatsapp_compose_route(chat).is_some() && session.is_some_and(|worker| {
-            worker.live.load(Ordering::Acquire)
-                && matches!(
-                    worker.status(),
-                    Status::Linked(account) if durable.whatsapp_chat_scope(chat) == Some(account)
-                )
+        self.pending.is_none() && durable.whatsapp_compose_route(chat).is_some_and(|route| {
+            session.is_some_and(|worker| {
+                worker.live.load(Ordering::Acquire)
+                    && matches!(worker.status(), Status::Linked(account) if route.account == account)
+                    && (route.peer != route.account || worker.self_chat_offer(route.account).is_some_and(|offer| offer.can_send))
+            })
         })
     }
 
@@ -331,7 +339,10 @@ impl Compose {
         } else {
             durable.is_linked_incoming_text(message)
         };
-        if !replyable || !self.can_open(session, durable, chat) {
+        if durable.is_whatsapp_self_chat(chat)
+            || !replyable
+            || !self.can_open(session, durable, chat)
+        {
             return;
         }
         self.open(ctx, model, durable, session);
@@ -681,9 +692,14 @@ impl Compose {
                 if form.group_review { "Confirm group reply" } else { "Reply in WhatsApp group" }
             } else if form.visit.group {
                 if form.group_review { "Confirm group text" } else { "Write WhatsApp group text" }
-            } else if form.quote_target.is_some() { "Reply on WhatsApp" } else { "Write WhatsApp text" });
+            } else if form.visit.is_self_chat() { "Write to yourself on WhatsApp" }
+            else if form.quote_target.is_some() { "Reply on WhatsApp" } else { "Write WhatsApp text" });
             ui.label(&form.recipient_label);
-            ui.weak(format!("{} #{}", if form.visit.group { "Saved WhatsApp group" } else { "Conversation" }, form.visit.chat));
+            if form.visit.is_self_chat() {
+                ui.weak("Only addresses your own linked WhatsApp account. This isn’t a local note.");
+            } else {
+                ui.weak(format!("{} #{}", if form.visit.group { "Saved WhatsApp group" } else { "Conversation" }, form.visit.chat));
+            }
             let ready = form.draft.ready();
             let button_ready = form.armed && !busy;
             if form.discard_review {
@@ -766,7 +782,7 @@ impl Compose {
                 let send = ui.add_enabled(button_ready && quote_confirmable && wire::valid_text(&form.body),
                     egui::Button::new(if form.visit.group {
                         if form.group_review { "Confirm group send" } else { "Review group send" }
-                    } else { "Send on WhatsApp" }));
+                    } else if form.visit.is_self_chat() { "Send to yourself" } else { "Send on WhatsApp" }));
                 if super::star_action::fresh_activation(ctx,&send) { return Action::Send; }
                 if !form.group_review {
                     let save=ui.add_enabled(button_ready && quote_confirmable && form.body.len()<=wire::MAX_TEXT
@@ -781,7 +797,7 @@ impl Compose {
                         let discard=ui.add_enabled(button_ready,egui::Button::new("Discard saved draft…"));
                         if super::star_action::fresh_activation(ctx,&discard) { return Action::ReviewDiscard; }
                     }
-                    if !form.visit.group && form.quote_target.is_none()
+                    if !form.visit.group && !form.visit.is_self_chat() && form.quote_target.is_none()
                         && crate::inbox::ordinary_linked_route(ctx, durable, form.visit.chat) && durable.context_chat(form.visit.chat).is_none()
                         && !durable.history_pending(form.visit.chat) && !durable.archived_locally(form.visit.chat)
                         && super::star_action::fresh_activation(ctx,&ui.add_enabled(button_ready,egui::Button::new("Create poll…"))) {

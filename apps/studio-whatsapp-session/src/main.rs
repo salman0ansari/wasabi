@@ -36,6 +36,7 @@ mod read_privacy;
 mod read_receipt;
 mod receipts;
 mod relations;
+mod self_chat;
 mod stars;
 mod static_location_send;
 mod text;
@@ -1844,6 +1845,7 @@ async fn run(
                     if (Frame::Linked{
                         scope:account,
                         own_direct_reactor:routes.own_direct_reactor(&account),
+                        self_chat_route: routes.self_chat_offer(&client, &account),
                         unlink_ticket:unlink_offer.as_ref().map(|offer|offer.ticket),
                     }).write(&mut output).is_err() {
                         break (false, None);

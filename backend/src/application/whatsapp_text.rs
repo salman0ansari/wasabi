@@ -211,6 +211,7 @@ pub(super) enum Request {
     Directory(Scope, Reply<LinkedDirectory>),
     BlockedContactNames(Scope, Vec<Scope>, Reply<Vec<String>>),
     OpenLookedUpDirect(Scope, LookedUpDirect, Reply<LinkedChat>),
+    OpenSelfChat(Scope, Vec<u8>, Reply<LinkedChat>),
     ReviewGroupCreate(
         Scope,
         Vec<group_create::MemberSelection>,
@@ -271,6 +272,9 @@ impl Request {
             }
             Self::OpenLookedUpDirect(scope, verified, reply) => {
                 let _ = reply.send(store.open_looked_up_direct(scope, verified));
+            }
+            Self::OpenSelfChat(scope, capsule, reply) => {
+                let _ = reply.send(store.open_whatsapp_self_chat(scope, capsule));
             }
             Self::OpenContact(scope, contact, reply) => {
                 let _ = reply.send(store.open_whatsapp_contact(scope, contact));
@@ -778,6 +782,17 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::OpenLookedUpDirect(scope, verified, reply))
         })
+    }
+
+    pub fn open_whatsapp_self_chat(
+        &self,
+        scope: Scope,
+        capsule: Vec<u8>,
+    ) -> Result<Ticket<LinkedChat>> {
+        if !whatsapp_text::self_chat::valid_route(scope, &capsule) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::OpenSelfChat(scope, capsule, reply)))
     }
 
     pub fn open_whatsapp_contact(

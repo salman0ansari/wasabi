@@ -289,6 +289,7 @@ impl Store {
             || choice.profile != self.profile
             || choice.account != account
             || choice.chat != chat
+            || choice.peer == account
             || choice.peer == [0; 32]
             || account == [0; 32]
             || chat <= 0

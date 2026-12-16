@@ -651,6 +651,17 @@ impl DurableText {
         self.app.open_looked_up_direct(scope, verified)
     }
 
+    pub(crate) fn open_whatsapp_self_chat(
+        &self,
+        scope: Scope,
+        capsule: Vec<u8>,
+    ) -> Result<Ticket<LinkedChat>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.open_whatsapp_self_chat(scope, capsule)
+    }
+
     pub(crate) fn open_whatsapp_contact(
         &self,
         scope: Scope,
@@ -748,6 +759,11 @@ impl DurableText {
 
     pub(crate) fn whatsapp_chat_route(&self, chat: u64) -> Option<LinkedRoute> {
         self.whatsapp_chats.get(&chat).copied()
+    }
+
+    pub(crate) fn is_whatsapp_self_chat(&self, chat: u64) -> bool {
+        self.whatsapp_chat_route(chat)
+            .is_some_and(|route| !route.group && route.account == route.peer)
     }
 
     pub(crate) fn review_whatsapp_quote(
@@ -1220,6 +1236,7 @@ impl DurableText {
     fn attach_whatsapp_chat(&mut self, model: &mut Model, chat: LinkedChat) {
         let id = chat.conversation as u64;
         let group = chat.group.is_some();
+        let own = !group && chat.scope == chat.peer;
         let route = LinkedRoute {
             account: chat.scope,
             peer: chat.peer,
@@ -1246,11 +1263,21 @@ impl DurableText {
         model.chats.push(Chat {
             id,
             name: chat.label,
-            initials: if group { "WG" } else { "W" }.into(),
-            about: chat
-                .group
-                .as_ref()
-                .map_or_else(|| "WhatsApp · Direct text".to_owned(), group_caption),
+            initials: (if own {
+                "You"
+            } else if group {
+                "WG"
+            } else {
+                "W"
+            })
+            .into(),
+            about: if own {
+                "WhatsApp · Your own account · Text only".to_owned()
+            } else {
+                chat.group
+                    .as_ref()
+                    .map_or_else(|| "WhatsApp · Direct text".to_owned(), group_caption)
+            },
             group,
             unread: 0,
             pinned: false,

@@ -12,7 +12,7 @@ use wasabi_backend::{
 use super::{
     Session, Status, contact_block, group_create, phone_lookup,
     star_action::fresh_activation,
-    wire::{Contact, Control, Scope},
+    wire::{Contact, Control, SELF_CHAT_TITLE, Scope},
 };
 
 pub(super) struct Batch {
@@ -46,9 +46,15 @@ struct Form {
     read: Option<Ticket<LinkedDirectory>>,
     directory: Option<LinkedDirectory>,
     read_failed: bool,
-    opening: Option<(bool, Ticket<LinkedChat>)>,
+    opening: Option<(Opening, Ticket<LinkedChat>)>,
     note: Option<&'static str>,
     focus: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Opening {
+    Contact { existing: bool },
+    OwnChat,
 }
 
 fn linked(session: Option<&Session>) -> Option<Scope> {
@@ -262,20 +268,41 @@ impl Picker {
             }
             return None;
         }
-        if let Some((was_existing, ticket)) = &form.opening
+        let self_route = session
+            .and_then(|worker| worker.self_chat_offer(form.scope))
+            .map(|offer| offer.capsule);
+        if let Some((opening, ticket)) = &form.opening
             && let Some(result) = ticket.poll()
         {
-            let existing = *was_existing;
+            let opening = *opening;
             form.opening = None;
             match result {
-                Ok(chat) if chat.scope == form.scope && (existing || !self.gap) => {
+                Ok(chat)
+                    if chat.scope == form.scope
+                        && match opening {
+                            Opening::Contact { existing } => {
+                                chat.peer != form.scope && (existing || !self.gap)
+                            }
+                            Opening::OwnChat => {
+                                chat.peer == form.scope
+                                    && chat.group.is_none()
+                                    && chat.label == SELF_CHAT_TITLE
+                                    && self_route.is_some()
+                            }
+                        } =>
+                {
                     self.close(ctx);
                     return Some(chat);
                 }
                 _ => {
-                    form.note = Some(
-                        "That contact changed or is unavailable. Choose again from the refreshed list.",
-                    );
+                    form.note = Some(match opening {
+                        Opening::Contact { .. } => {
+                            "That contact changed or is unavailable. Choose again from the refreshed list."
+                        }
+                        Opening::OwnChat => {
+                            "Couldn’t open your own chat. If it’s archived, find it in Archived chats."
+                        }
+                    });
                     form.directory = None;
                     form.read = None;
                 }
@@ -306,6 +333,9 @@ impl Picker {
             ui.set_width(460.0);
             ui.heading("New WhatsApp chat");
             ui.label("Choose a saved contact seen on this link or an existing WhatsApp chat.");
+            let open_self = self_route.is_some() && fresh_activation(ctx,
+                &ui.add_enabled(form.opening.is_none(), egui::Button::new(SELF_CHAT_TITLE))
+                   .on_hover_text("Open your own WhatsApp text chat. Nothing is sent."));
             let input = ui.add(egui::TextEdit::singleline(&mut form.query)
                 .id(query_id()).char_limit(80).desired_width(440.).hint_text("Search name or phone ending"));
             if form.focus {
@@ -383,11 +413,22 @@ impl Picker {
             let create=eligible_group && fresh_activation(ctx,&ui.add_enabled(
                 !self.group_create.pending() && form.opening.is_none(),
                 egui::Button::new("New WhatsApp group…")));
-            (choice,block_choice,ui.button("Cancel").clicked(), fresh_activation(ctx,&find),create)
+            (choice,block_choice,ui.button("Cancel").clicked(), fresh_activation(ctx,&find),create,open_self)
         });
-        let (choice, block_choice, cancel, find_phone, create_group) = modal.inner;
+        let (choice, block_choice, cancel, find_phone, create_group, open_self) = modal.inner;
         if cancel || modal.should_close() {
             self.close(ctx);
+            return None;
+        }
+        if open_self && let Some(route) = self_route {
+            match store.open_whatsapp_self_chat(form.scope, route) {
+                Ok(ticket) => {
+                    form.opening = Some((Opening::OwnChat, ticket));
+                    form.note = None;
+                    ctx.request_repaint_after(Duration::from_millis(45));
+                }
+                Err(_) => form.note = Some("Couldn’t open your own chat. Nothing was sent."),
+            }
             return None;
         }
         if let Some(choice) = block_choice {
@@ -418,7 +459,7 @@ impl Picker {
         if let Some((choice, existing)) = choice {
             match store.open_whatsapp_contact(form.scope, choice) {
                 Ok(ticket) => {
-                    form.opening = Some((existing, ticket));
+                    form.opening = Some((Opening::Contact { existing }, ticket));
                     form.note = None;
                 }
                 Err(_) => form.note = Some("Couldn’t open this contact. Nothing was sent."),

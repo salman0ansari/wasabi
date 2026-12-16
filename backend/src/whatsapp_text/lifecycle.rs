@@ -191,6 +191,20 @@ fn own_parent(
     group: bool,
     key: &Scope,
 ) -> Result<Found> {
+    if scope == peer
+        && !group
+        && let Some(echo) = super::self_chat::lookup(tx, scope, key)?
+    {
+        return Ok(Found::Exact(Parent {
+            chat: echo.chat,
+            message: echo.message,
+            key: *key,
+            created_ms: echo.created_ms,
+            body: echo.body,
+            forwarded: Some(false),
+            media: None,
+        }));
+    }
     let found = tx.query_row(
         "SELECT m.conversation_id,m.id,m.created_ms,m.body,s.attempt,m.request_key,s.state,b.evidence
          FROM whatsapp_receipt_bindings b
@@ -347,9 +361,10 @@ pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> 
         } else {
             parent(tx, scope, &event.peer, event.group, &event.target)?
         };
-        // Only peer revocations may wait for a new ingress row. App-authored
-        // messages must have a reserved exact identity before leaving Studio.
-        let pending = !event.own && revoke && matches!(found, Found::Missing);
+        // Ordinary app-authored DMs reserve their exact identity. An own
+        // note from another device may arrive only after its exact revoke.
+        let own_chat = event.own && !event.group && event.peer == *scope;
+        let pending = (!event.own || own_chat) && revoke && matches!(found, Found::Missing);
         if !pending && !matches!(found, Found::Exact(_)) {
             // Do not hold replacement text for an unknown target. No lookup
             // or change is made from an ambiguous saved identity.
@@ -477,6 +492,52 @@ pub(crate) fn on_arrival(
     Ok(delta)
 }
 
+// An own-device row is not in inbound_events or the peer send ledger.
+pub(super) fn on_self_arrival(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    key: &Scope,
+    chat: ConversationId,
+    message: MessageId,
+) -> Result<Option<Delta>> {
+    let Found::Exact(parent) = own_parent(tx, scope, scope, false, key)? else {
+        return Err(Error::InboundLedger);
+    };
+    if parent.chat != chat || parent.message != message {
+        return Err(Error::InboundLedger);
+    }
+    let approved = tx
+        .query_row(
+            "SELECT server_ms,authored_ms FROM whatsapp_lifecycle_events
+         WHERE account_scope=?1 AND peer=?1 AND target=?2 AND group_chat=0 AND pending=1
+           AND kind=2 AND server_ms>=?3 AND server_ms<=?4 ORDER BY server_ms LIMIT 1",
+            params![
+                scope,
+                key,
+                parent.created_ms,
+                parent.created_ms.saturating_add(REVOKE_WINDOW)
+            ],
+            |r| {
+                Ok(Time {
+                    server: r.get(0)?,
+                    authored: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    let change = if let Some(time) = approved {
+        change(tx, &parent, time, Action::Revoke)?
+    } else {
+        None
+    };
+    tx.execute(
+        "UPDATE whatsapp_lifecycle_events SET pending=0
+         WHERE account_scope=?1 AND peer=?1 AND target=?2 AND group_chat=0 AND pending=1",
+        params![scope, key],
+    )?;
+    Ok(change)
+}
+
 pub(crate) struct Arrival<'a> {
     pub chat: ConversationId,
     pub message: MessageId,
@@ -516,6 +577,7 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
                 | Delivery::WhatsAppSent
                 | Delivery::WhatsAppDelivered
                 | Delivery::WhatsAppRead
+                | Delivery::WhatsAppSelfEcho
         )
     };
     if !rows.iter().any(linked) {

@@ -99,6 +99,9 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if scope == peer && super::self_chat::lookup(&tx, &scope, &key)?.is_some() {
+            return Err(Error::Conflict);
+        }
         let changed=tx.execute(
             "INSERT INTO whatsapp_receipt_bindings(attempt,account_scope,peer,message_key)
              SELECT s.attempt,r.account_scope,r.peer,?5
@@ -135,6 +138,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = std::collections::BTreeSet::new();
         for row in rows {
+            if row.peer == scope {
+                continue; // Only authenticated self-chat text is echo evidence.
+            }
             let group = matches!(row.evidence, Evidence::GroupAcknowledged);
             let next = if group { 1 } else { row.evidence as i64 };
             let found = tx

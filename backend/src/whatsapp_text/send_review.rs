@@ -39,6 +39,7 @@ pub enum Status {
     Delivered,
     Read,
     GroupAcknowledged,
+    OwnDeviceObserved,
 }
 
 impl Status {
@@ -77,13 +78,14 @@ const SQL: &str = "
                 AND length(b.message_key)=32 AND b.message_key<>zeroblob(32)),
            EXISTS(SELECT 1 FROM whatsapp_own_targets t
                   WHERE t.attempt=s.attempt AND length(t.capsule) BETWEEN 29 AND 156),
-           CASE WHEN length(m.request_key)<=64 THEN m.request_key END,
+           CASE WHEN length(m.request_key)<=82 THEN m.request_key END,
            life.kind,
            life.kind IS NULL OR (b.message_key=life.target AND s.state IN (0,1)),
            CASE WHEN s.attempt IS NOT NULL AND life.kind IS NOT 2
                  AND (?6=0 OR (coalesce(b.evidence,0)=0 AND s.state IN (0,1)))
                  AND length(CAST(CASE WHEN life.kind=1 THEN life.body ELSE m.body END AS BLOB)) BETWEEN 1 AND 16384
-                THEN substr(CASE WHEN life.kind=1 THEN life.body ELSE m.body END,1,?7+1) END
+                THEN substr(CASE WHEN life.kind=1 THEN life.body ELSE m.body END,1,?7+1) END,
+           ?4=?5 AND m.request_key=('/whatsapp-self/v1/' || lower(hex(b.message_key)))
     FROM scan_rows w JOIN messages m ON m.id=w.id
     LEFT JOIN whatsapp_text_attempts s ON s.message_id=m.id AND s.conversation_id=m.conversation_id
          AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
@@ -171,20 +173,27 @@ fn item(
     let evidence = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
     let has_own = row.get::<_, bool>(6)?;
     let (status, expected) = match (state, evidence, group) {
-        (0, 0, _) => (Status::HandoffUnknown, 0),
-        (1, 0, _) => (Status::HandedOff, 1),
-        (2, 0, _) => (Status::NotStarted, 2),
-        (0 | 1, 1, true) if has_own => (Status::GroupAcknowledged, 3),
-        (0 | 1, 1, false) => (Status::Sent, 3),
-        (0 | 1, 2, false) => (Status::Delivered, 4),
-        (0 | 1, 3, false) => (Status::Read, 5),
+        (0 | 1, 0, false) if has_own && row.get::<_, Option<bool>>(11)? == Some(true) => {
+            (Status::OwnDeviceObserved, None)
+        }
+        (0, 0, _) => (Status::HandoffUnknown, Some(0)),
+        (1, 0, _) => (Status::HandedOff, Some(1)),
+        (2, 0, _) => (Status::NotStarted, Some(2)),
+        (0 | 1, 1, true) if has_own => (Status::GroupAcknowledged, Some(3)),
+        (0 | 1, 1, false) => (Status::Sent, Some(3)),
+        (0 | 1, 2, false) => (Status::Delivered, Some(4)),
+        (0 | 1, 3, false) => (Status::Read, Some(5)),
         _ => return Err(failed),
     };
     let saved_ms = row.get(1)?;
     if *attempt == [0; 16]
         || saved_ms <= 0
         || !row.get::<_, bool>(5)?
-        || row.get::<_, String>(7)? != message_marker(attempt, expected)
+        || (if let Some(expected) = expected {
+            row.get::<_, String>(7)? != message_marker(attempt, expected)
+        } else {
+            false
+        })
     {
         return Err(failed);
     }

@@ -637,6 +637,7 @@ impl DurableText {
                         | Delivery::WhatsAppSent
                         | Delivery::WhatsAppDelivered
                         | Delivery::WhatsAppRead
+                        | Delivery::WhatsAppSelfEcho
                 )
             )
     }
@@ -739,6 +740,7 @@ impl DurableText {
             Delivery::WhatsAppSent => "Sent",
             Delivery::WhatsAppDelivered => "Delivered",
             Delivery::WhatsAppRead => "Read",
+            Delivery::WhatsAppSelfEcho => "Observed on your WhatsApp account",
             Delivery::WhatsAppMediaReceived | Delivery::WhatsAppGroupMediaReceived => {
                 "WhatsApp attachment"
             }

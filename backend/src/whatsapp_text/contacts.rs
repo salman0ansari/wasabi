@@ -321,7 +321,7 @@ impl Store {
                 "SELECT r.peer,c.id,c.label,coalesce(p.archived,0) FROM whatsapp_text_routes r
                  JOIN conversations c ON c.id=r.conversation_id
                  LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
-                 WHERE r.account_scope=?1 AND r.kind=0",
+                 WHERE r.account_scope=?1 AND r.kind=0 AND r.peer<>r.account_scope",
             )?;
             let mut rows = stmt.query([scope])?;
             while let Some(row) = rows.next()? {
