@@ -92,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/76\0";
+const START: &[u8] = b"wasabi-studio-link/77\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -2449,7 +2449,7 @@ impl Control {
             24 => Ok(Self::ChangeContactBlock(ContactBlockCommand::read(input)?)),
             25 => Ok(Self::ChangeOwnAbout(AboutCommand::read(input)?)),
             26 => Ok(Self::SendDirectPoll(PollPublishCommand::read(input)?)),
-            38 => Ok(Self::SendGroupPoll(GroupPollCommand::read(input)?)),
+            40 => Ok(Self::SendGroupPoll(GroupPollCommand::read(input)?)),
             27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
             28 => Ok(Self::VotePoll(PollVoteCommand::read(input)?)),
             29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
@@ -2613,7 +2613,7 @@ impl Control {
                 command.write(output)?;
             }
             Self::SendGroupPoll(command) if command.valid() => {
-                output.write_all(&[38])?;
+                output.write_all(&[40])?;
                 command.write(output)?;
             }
             Self::ChangeOwnReadPrivacy(command) if command.valid() => {
