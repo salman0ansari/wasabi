@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/33\0";
+const START: &[u8] = b"wasabi-studio-link/34\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1116,12 +1116,18 @@ impl ReadReceiptCommand {
     }
 }
 
+pub(crate) struct GroupReactionTarget {
+    pub(crate) actor: Scope,
+    pub(crate) destination: GroupDestination,
+}
+
 pub(crate) struct ReactCommand {
     pub(crate) sequence: u64,
     pub(crate) peer: Scope,
     pub(crate) route: Vec<u8>,
     pub(crate) proof: OutQuote,
     pub(crate) glyph: u8,
+    pub(crate) group: Option<GroupReactionTarget>,
 }
 
 impl ReactCommand {
@@ -1131,13 +1137,37 @@ impl ReactCommand {
             && (29..=96).contains(&self.route.len())
             && self.proof.valid()
             && self.glyph <= 7
+            && self
+                .group
+                .as_ref()
+                .is_none_or(|group| group.actor != [0; 32] && group.destination.valid())
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
         let sequence = u64::from_be_bytes(array(input)?);
         let peer = array(input)?;
         let glyph = array::<1>(input)?[0];
-        let mut budget = 96 + 156 + MAX_TEXT;
+        let mut budget = 96 + 156 + MAX_TEXT + 120;
+        let kind = array::<1>(input)?[0];
+        let group = match kind {
+            0 => None,
+            1 | 2 => {
+                let actor = array(input)?;
+                let observed_subject = if kind == 2 {
+                    Some(
+                        String::from_utf8(bytes(input, 1, 120, &mut budget)?)
+                            .map_err(|_| invalid())?,
+                    )
+                } else {
+                    None
+                };
+                Some(GroupReactionTarget {
+                    actor,
+                    destination: GroupDestination { observed_subject },
+                })
+            }
+            _ => return Err(invalid()),
+        };
         let route = bytes(input, 29, 96, &mut budget)?;
         let proof = OutQuote {
             identity: array(input)?,
@@ -1151,6 +1181,7 @@ impl ReactCommand {
             route,
             proof,
             glyph,
+            group,
         };
         if !command.valid() {
             return Err(invalid());
@@ -1162,6 +1193,20 @@ impl ReactCommand {
         output.write_all(&self.sequence.to_be_bytes())?;
         output.write_all(&self.peer)?;
         output.write_all(&[self.glyph])?;
+        match &self.group {
+            None => output.write_all(&[0])?,
+            Some(group) => {
+                output.write_all(&[if group.destination.observed_subject.is_some() {
+                    2
+                } else {
+                    1
+                }])?;
+                output.write_all(&group.actor)?;
+                if let Some(subject) = &group.destination.observed_subject {
+                    write_bytes(output, subject.as_bytes())?;
+                }
+            }
+        }
         write_bytes(output, &self.route)?;
         output.write_all(&self.proof.identity)?;
         write_bytes(output, &self.proof.capsule)?;

@@ -126,3 +126,13 @@ embedded quoted content or display labels. The exact group and current
 membership are rechecked at confirmation. Older group rows without a
 reference, edited or revoked text, media, or an unresolved author don’t
 produce a quoted send. An uncertain submission is never repeated by Wasabi.
+
+
+**React on WhatsApp…** can separately confirm an emoji or removal on a saved,
+intact received group text with an exact protected author and message ID.
+Wasabi checks current ordinary-group membership and uses the normal typed
+reaction call. No source message body is sent as part of the reaction. If
+the outcome is uncertain, the saved target stays blocked even after this
+protocol store reconnects. The result reports handoff only; reaction counts
+change only on matching authenticated events, including exact own group
+echoes when they are received.

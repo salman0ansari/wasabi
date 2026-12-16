@@ -19,6 +19,13 @@ const POLL: Duration = Duration::from_millis(45);
 const MAX_PENDING: usize = 64;
 
 #[derive(Clone, Copy)]
+enum Kind {
+    ReceivedDirect,
+    OwnDirect,
+    GroupReaction,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Visit {
     pub(super) account: Scope,
     pub(super) peer: Scope,
@@ -28,7 +35,7 @@ pub(super) struct Visit {
     selection: u64,
     pub(super) chat: u64,
     pub(super) message: u64,
-    own: bool,
+    kind: Kind,
 }
 
 impl Visit {
@@ -39,7 +46,7 @@ impl Visit {
         worker: &Session,
         message: u64,
     ) -> Option<Self> {
-        Self::capture_kind(ctx, model, durable, worker, message, false)
+        Self::capture_kind(ctx, model, durable, worker, message, Kind::ReceivedDirect)
     }
 
     pub(super) fn capture_own(
@@ -49,7 +56,26 @@ impl Visit {
         worker: &Session,
         message: u64,
     ) -> Option<Self> {
-        Self::capture_kind(ctx, model, durable, worker, message, true)
+        Self::capture_kind(ctx, model, durable, worker, message, Kind::OwnDirect)
+    }
+
+    pub(super) fn capture_reaction(
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: &Session,
+        message: u64,
+    ) -> Option<Self> {
+        let kind = if durable.is_whatsapp_group(model.active_id()?) {
+            Kind::GroupReaction
+        } else {
+            Kind::ReceivedDirect
+        };
+        Self::capture_kind(ctx, model, durable, worker, message, kind)
+    }
+
+    pub(super) fn group(self) -> bool {
+        matches!(self.kind, Kind::GroupReaction)
     }
 
     fn capture_kind(
@@ -58,7 +84,7 @@ impl Visit {
         durable: &DurableText,
         worker: &Session,
         message: u64,
-        own: bool,
+        kind: Kind,
     ) -> Option<Self> {
         let chat = model.active_id()?;
         let route = durable.whatsapp_chat_route(chat)?;
@@ -71,7 +97,7 @@ impl Visit {
             selection: shell::selection_generation(ctx),
             chat,
             message,
-            own,
+            kind,
         };
         visit.current(ctx, model, durable, worker).then_some(visit)
     }
@@ -95,14 +121,26 @@ impl Visit {
             && inbox::ordinary_all_route(ctx)
             && !durable.archived_locally(self.chat)
             && durable.context_chat(self.chat).is_none()
-            && (if self.own {
-                !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
-            } else {
-                durable.is_linked_incoming_text(self.message)
+            && match self.kind {
+                Kind::OwnDirect => {
+                    !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
+                }
+                Kind::ReceivedDirect => durable.is_linked_incoming_text(self.message),
+                Kind::GroupReaction => {
+                    !durable.history_pending(self.chat)
+                        && model
+                            .active_chat()
+                            .and_then(|chat| {
+                                chat.messages.iter().find(|row| row.id == self.message)
+                            })
+                            .is_some_and(|row| {
+                                row.linked_group_reply && durable.can_linked_reply(row)
+                            })
+                }
+            }
+            && durable.whatsapp_chat_route(self.chat).is_some_and(|r| {
+                r.account == self.account && r.peer == self.peer && r.group == self.group()
             })
-            && durable
-                .whatsapp_chat_route(self.chat)
-                .is_some_and(|r| r.account == self.account && r.peer == self.peer && !r.group)
             && !ctx.input(|i| i.viewport().close_requested())
     }
 

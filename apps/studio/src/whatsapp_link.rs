@@ -949,11 +949,21 @@ impl Session {
         plan: wasabi_backend::whatsapp_text::outgoing_reactions::AuthorizedReaction,
     ) -> Option<u64> {
         let sequence = self.reaction_sequence.get().checked_add(1)?;
+        let group = plan
+            .proof
+            .group_actor
+            .map(|actor| wire::GroupReactionTarget {
+                actor,
+                destination: wire::GroupDestination {
+                    observed_subject: plan.group_subject,
+                },
+            });
         if !self.reply(Control::ReactToMessage(wire::ReactCommand {
             sequence,
             peer: plan.peer,
             route: plan.route,
             glyph: plan.emoji as u8,
+            group,
             proof: wire::OutQuote {
                 identity: plan.proof.identity,
                 capsule: plan.proof.capsule,
@@ -1442,6 +1452,9 @@ impl Link {
 
     pub(super) fn can_send_linked_reaction(&self, durable: &DurableText, chat: u64) -> bool {
         !self.open
+            && !self.group_info.is_open()
+            && !self.group_info.leave_pending()
+            && !self.group_info.member_action_pending()
             && !self.send.is_open()
             && !self.download.is_open()
             && !self.stars.is_open()

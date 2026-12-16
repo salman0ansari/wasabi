@@ -1,13 +1,13 @@
-//! Direct, previously received message only. The typed SDK builder targets
-//! the recovered exact ID; normal transport device/session resolution stays
-//! within that one SDK call. No app target lookup, retries, or delivery claim.
+//! A previously received direct or ordinary group text. The standard SDK
+//! builder gets only the exact stored author/message key, never its body.
 use std::{sync::Arc, time::Duration};
 
 use whatsapp_rust::{MessageRef, prelude::Client};
 
 use crate::{
+    protocol_store::WorkerStore,
     relations::local,
-    text::Routes,
+    text::{Routes, group_may_send},
     wire::{ReactCommand, Scope, SendOutcome},
 };
 
@@ -30,58 +30,110 @@ pub(crate) async fn submit(
     routes: Arc<Routes>,
     account: Scope,
     mut command: ReactCommand,
+    store: Option<Arc<WorkerStore>>,
 ) -> SendOutcome {
     let Some(emoji) = emoji(command.glyph) else {
         return SendOutcome::NotStarted;
     };
-    let Some(chat) = routes.open_chat_route(&account, &command.peer, false, command.route) else {
+    let group = command.group.is_some();
+    let Some(chat) = routes.open_chat_route(&account, &command.peer, group, command.route) else {
         return SendOutcome::NotStarted;
     };
-    if !client.is_logged_in()
-        || !client.is_socket_connected()
-        || routes.account_scope(&client) != Some(account)
-        || local(&client, &chat)
-    {
+    let live = || {
+        client.is_logged_in()
+            && client.is_socket_connected()
+            && routes.account_scope(&client) == Some(account)
+    };
+    if !live() || local(&client, &chat) {
         return SendOutcome::NotStarted;
     }
-    let Some(id) =
-        routes.open_direct_message_id(&account, &command.peer, &chat, &mut command.proof)
-    else {
-        return SendOutcome::NotStarted;
+    let (id, author, fence) = if let Some(group) = &command.group {
+        let Some((id, author)) = routes.open_group_message_ref(
+            &account,
+            &command.peer,
+            &chat,
+            &group.actor,
+            &mut command.proof,
+        ) else {
+            return SendOutcome::NotStarted;
+        };
+        let Some(store) = store.as_ref() else {
+            return SendOutcome::NotStarted;
+        };
+        let intent = routes.digest(
+            b"one-group-reaction-in-flight/v1",
+            &[&account, &command.peer, &command.proof.identity],
+        );
+        match store.group_reaction_pending(intent) {
+            Ok(true) => return SendOutcome::Unknown,
+            Ok(false) => (),
+            Err(_) => return SendOutcome::NotStarted,
+        }
+        if local(&client, &author)
+            || !group_may_send(
+                &client,
+                &chat,
+                group.destination.observed_subject.as_deref(),
+                Some(&author),
+            )
+            .await
+            || !live()
+        {
+            return SendOutcome::NotStarted;
+        }
+        let Ok(fence) = store.reserve_group_reaction(account, intent, command.glyph) else {
+            return SendOutcome::NotStarted;
+        };
+        (id, author, Some(fence))
+    } else {
+        let Some(id) =
+            routes.open_direct_message_id(&account, &command.peer, &chat, &mut command.proof)
+        else {
+            return SendOutcome::NotStarted;
+        };
+        (id, chat.clone(), None)
     };
-    // Never send the saved body or the capsule; only use the protected
-    // original addressing inside the standard MessageRef.
     drop(command.proof);
-    let Ok(target) = MessageRef::new(&chat, id, Some(&chat), false) else {
+    let (Ok(target), true) = (MessageRef::new(&chat, id, Some(&author), false), live()) else {
+        // No call was admitted; the privately held reservation can be released.
+        if let Some(fence) = fence {
+            let _ = fence.release();
+        }
         return SendOutcome::NotStarted;
     };
     let chat_index = chat.to_string();
-    match tokio::time::timeout(
+    let expected_author = group.then(|| author.to_string());
+    let result = tokio::time::timeout(
         Duration::from_secs(45),
         client.send_reaction(&target, emoji),
     )
-    .await
-    {
-        Ok(Ok(result))
-            if result.to == chat
-                && result
-                    .message
-                    .reaction_message
-                    .as_option()
-                    .is_some_and(|reaction| {
-                        reaction.text.as_deref() == Some(emoji)
-                            && reaction.key.as_option().is_some_and(|key| {
-                                key.remote_jid.as_deref() == Some(chat_index.as_str())
-                                    && key.id.as_deref() == Some(target.id().as_str())
-                                    && key.from_me == Some(false)
-                                    && key.participant.is_none()
-                            })
-                    }) =>
-        {
-            SendOutcome::HandedToConnection
-        }
-        // A transport/SDK error after calling the verb is not proof that
-        // the reaction wasn't sent, and must not initiate a resend.
-        _ => SendOutcome::Unknown,
+    .await;
+    let Ok(Ok(result)) = result else {
+        return SendOutcome::Unknown;
+    };
+    let exact = result.to == chat
+        && result
+            .message
+            .reaction_message
+            .as_option()
+            .is_some_and(|reaction| {
+                reaction.text.as_deref() == Some(emoji)
+                    && reaction.key.as_option().is_some_and(|key| {
+                        key.remote_jid.as_deref() == Some(chat_index.as_str())
+                            && key.id.as_deref() == Some(target.id().as_str())
+                            && key.from_me == Some(false)
+                            && key.participant.as_deref() == expected_author.as_deref()
+                    })
+            });
+    if !exact || (group && !live()) {
+        return SendOutcome::Unknown;
     }
+    // Only the same typed handoff releases a group reaction intent for a
+    // later deliberate action. A cleanup failure can keep the hold, but
+    // doesn't turn the known typed handoff into an uncertain provider result.
+    if let Some(guard) = fence {
+        let _ = guard.release();
+    }
+    // No peer delivery or optimistic badge.
+    SendOutcome::HandedToConnection
 }

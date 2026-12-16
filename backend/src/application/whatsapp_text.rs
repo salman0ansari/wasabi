@@ -64,7 +64,13 @@ pub(super) enum Request {
         read::Choice,
         Reply<read::Authorized>,
     ),
-    ReviewReaction(Scope, ConversationId, i64, Reply<outgoing::ReactionReview>),
+    ReviewReaction(
+        Scope,
+        ConversationId,
+        i64,
+        bool,
+        Reply<outgoing::ReactionReview>,
+    ),
     AuthorizeReaction(
         Scope,
         ConversationId,
@@ -186,8 +192,8 @@ impl Request {
                 let _ =
                     reply.send(store.authorize_whatsapp_read_receipt(scope, peer, chat, choice));
             }
-            Self::ReviewReaction(scope, chat, message, reply) => {
-                let _ = reply.send(store.review_whatsapp_reaction(scope, chat, message));
+            Self::ReviewReaction(scope, chat, message, group, reply) => {
+                let _ = reply.send(store.review_whatsapp_reaction(scope, chat, message, group));
             }
             Self::AuthorizeReaction(scope, chat, choice, emoji, reply) => {
                 let _ = reply.send(store.authorize_whatsapp_reaction(scope, chat, choice, emoji));
@@ -472,9 +478,10 @@ impl LocalApplication {
         scope: Scope,
         chat: ConversationId,
         message: i64,
+        group: bool,
     ) -> Result<Ticket<outgoing::ReactionReview>> {
         self.submit(|reply| {
-            Command::WhatsAppText(Request::ReviewReaction(scope, chat, message, reply))
+            Command::WhatsAppText(Request::ReviewReaction(scope, chat, message, group, reply))
         })
     }
 

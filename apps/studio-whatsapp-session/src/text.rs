@@ -487,7 +487,7 @@ impl Routes {
     }
 }
 
-async fn group_may_send(
+pub(crate) async fn group_may_send(
     client: &Client,
     expected: &Jid,
     reviewed_subject: Option<&str>,

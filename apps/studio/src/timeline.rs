@@ -1573,10 +1573,8 @@ fn draw_timeline(
                                 (false, false)
                             },
                             linked_react: linked
-                                && !m.revoked_on_whatsapp
-                                && !m.edited_on_whatsapp
                                 && linked_react
-                                && session.is_linked_incoming_text(m.id)
+                                && session.can_linked_reply(m)
                                 && ui.is_rect_visible(bubble),
                             linked_read_receipt: linked
                                 && !m.revoked_on_whatsapp

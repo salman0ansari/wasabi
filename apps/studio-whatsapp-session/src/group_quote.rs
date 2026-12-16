@@ -82,6 +82,27 @@ impl Routes {
         actor: &Scope,
         mut quote: OutQuote,
     ) -> Option<(Box<wa::ContextInfo>, Jid)> {
+        let (id, sender) = self.open_group_message_ref(scope, peer, group, actor, &mut quote)?;
+        // Both target and quoted chat are this authenticated group.
+        let original = wa::Message::text(quote.body);
+        let context = whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
+            id.as_str(),
+            &sender,
+            group,
+            group,
+            &original,
+        );
+        Some((Box::new(context), sender))
+    }
+
+    pub(crate) fn open_group_message_ref(
+        &self,
+        scope: &Scope,
+        peer: &Scope,
+        group: &Jid,
+        actor: &Scope,
+        quote: &mut OutQuote,
+    ) -> Option<(MessageId, Jid)> {
         if !(31..=156).contains(&quote.capsule.len()) || !wire::valid_text(&quote.body) {
             return None;
         }
@@ -103,17 +124,6 @@ impl Routes {
         {
             return None;
         }
-        let id = MessageId::new(id).ok()?;
-        // Both target and quoted chat are the same authenticated group.
-        // The pin omits remote_jid in this case and uses the actual author.
-        let original = wa::Message::text(quote.body);
-        let context = whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
-            id.as_str(),
-            &sender,
-            group,
-            group,
-            &original,
-        );
-        Some((Box::new(context), sender))
+        Some((MessageId::new(id).ok()?, sender))
     }
 }

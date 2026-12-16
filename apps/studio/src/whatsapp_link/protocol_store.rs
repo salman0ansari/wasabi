@@ -29,6 +29,8 @@ const REMOVE_FENCES: &str = "group-remove-intents-v1";
 const REMOVE_MAGIC: &[u8] = b"wasabi-review-group-remove/1\n";
 const ADD_FENCES: &str = "group-add-intents-v1";
 const ADD_MAGIC: &[u8] = b"wasabi-review-group-add/1\n";
+const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
+const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
 const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
 const MAX_GROUP_ACTION_FENCES: usize = 256;
@@ -127,6 +129,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             CREATE_FENCES.as_bytes(),
             REMOVE_FENCES.as_bytes(),
             ADD_FENCES.as_bytes(),
+            GROUP_REACTION_FENCES.as_bytes(),
         ]
         .contains(&bytes)
         {
@@ -499,6 +502,31 @@ impl WorkspaceRoot {
     }
 }
 
+// No Drop cleanup: a lost worker/response keeps this exact intent fenced.
+pub(crate) struct GroupActionFence {
+    directory: OwnedFd,
+    leaf: std::ffi::CString,
+    file: File,
+}
+
+impl GroupActionFence {
+    #[allow(dead_code, reason = "only the worker sees a typed send result")]
+    pub(crate) fn release(self) -> io::Result<()> {
+        let named = child(
+            &self.directory,
+            &self.leaf,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if Identity::from(&checked_file(&named)?) != Identity::from(&checked_file(&self.file)?) {
+            return Err(invalid());
+        }
+        fs::unlinkat(&self.directory, self.leaf.as_c_str(), fs::AtFlags::empty())?;
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+}
+
 pub(crate) struct WorkerStore {
     directory: OwnedFd,
     binding: Binding,
@@ -733,6 +761,36 @@ impl WorkerStore {
         self.reserve_group_action(c"group-add-intents-v1", ADD_MAGIC, scope, intent, &proof)
     }
 
+    #[allow(dead_code, reason = "only the worker checks pending reaction intents")]
+    pub(crate) fn group_reaction_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(c"group-reaction-pending-v1") {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(dead_code, reason = "only the worker can admit a group reaction")]
+    pub(crate) fn reserve_group_reaction(
+        &self,
+        scope: Scope,
+        item: Scope,
+        glyph: u8,
+    ) -> io::Result<GroupActionFence> {
+        if glyph > 7 {
+            return Err(invalid());
+        }
+        self.group_action_record(
+            c"group-reaction-pending-v1",
+            GROUP_REACTION_MAGIC,
+            scope,
+            item,
+            &[glyph],
+        )
+    }
+
     fn reserve_group_action(
         &self,
         dir_name: &std::ffi::CStr,
@@ -741,6 +799,18 @@ impl WorkerStore {
         item: Scope,
         witness: &[u8],
     ) -> io::Result<()> {
+        self.group_action_record(dir_name, magic, scope, item, witness)
+            .map(|_| ())
+    }
+
+    fn group_action_record(
+        &self,
+        dir_name: &std::ffi::CStr,
+        magic: &[u8],
+        scope: Scope,
+        item: Scope,
+        witness: &[u8],
+    ) -> io::Result<GroupActionFence> {
         self.verify_cwd()?;
         if scope == [0; 32] {
             return Err(invalid());
@@ -777,7 +847,11 @@ impl WorkerStore {
         file.sync_all()?;
         fs::fsync(&dir)?;
         fs::fsync(&self.directory)?;
-        Ok(())
+        Ok(GroupActionFence {
+            directory: dir,
+            leaf,
+            file,
+        })
     }
 
     /// Used only under the existing exclusive grant. A half-written key

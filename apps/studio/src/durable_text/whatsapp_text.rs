@@ -303,9 +303,10 @@ impl DurableText {
         chat: u64,
         message: u64,
     ) -> Result<Ticket<outgoing::ReactionReview>, Error> {
-        let chat = self.star_chat(account, chat)?;
+        let (chat, group) = self.reaction_chat(account, chat)?;
         let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
-        self.app.review_whatsapp_reaction(account, chat, message)
+        self.app
+            .review_whatsapp_reaction(account, chat, message, group)
     }
 
     pub(crate) fn authorize_linked_reaction(
@@ -315,8 +316,24 @@ impl DurableText {
         choice: outgoing::ReactionChoice,
         emoji: outgoing::Emoji,
     ) -> Result<Ticket<outgoing::AuthorizedReaction>, Error> {
-        self.app
-            .authorize_whatsapp_reaction(account, self.star_chat(account, chat)?, choice, emoji)
+        self.app.authorize_whatsapp_reaction(
+            account,
+            self.reaction_chat(account, chat)?.0,
+            choice,
+            emoji,
+        )
+    }
+
+    fn reaction_chat(&self, account: Scope, chat: u64) -> Result<(i64, bool), Error> {
+        if !self.is_workspace() || self.broken || self.archived_locally(chat) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let route = self
+            .whatsapp_chat_route(chat)
+            .filter(|route| route.account == account)
+            .ok_or(StoreError::MissingReference)?;
+        let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
+        Ok((chat, route.group))
     }
 
     pub(crate) fn review_linked_star(

@@ -1,4 +1,4 @@
-//! Read-only authorization to draw an exact received DM reference for a
+//! Read-only authorization to draw an exact received linked reference for a
 //! user-chosen reaction. This never creates an outbox row or updates badges.
 use rusqlite::{OptionalExtension, params};
 
@@ -35,6 +35,7 @@ pub struct ReactionReview {
     pub choice: ReactionChoice,
     pub message: MessageId,
     pub body: String,
+    pub group_caption: Option<String>,
 }
 
 pub struct AuthorizedReaction {
@@ -42,6 +43,7 @@ pub struct AuthorizedReaction {
     pub route: Vec<u8>,
     pub proof: AuthorizedQuote,
     pub emoji: Emoji,
+    pub group_subject: Option<String>,
 }
 
 impl Store {
@@ -50,12 +52,14 @@ impl Store {
         account: Scope,
         chat: ConversationId,
         message: MessageId,
+        group: bool,
     ) -> Result<ReactionReview> {
         if account == [0; 32] || chat <= 0 || message <= 0 {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let (proof, row) = relations::reviewed(&tx, account, chat, message)?;
+        let (proof, row) = relations::reviewed_in(&tx, account, chat, message, group)?;
+        let group_caption = relations::group_caption(&tx, proof)?;
         tx.commit()?;
         Ok(ReactionReview {
             choice: ReactionChoice {
@@ -67,6 +71,7 @@ impl Store {
             },
             message,
             body: row.body,
+            group_caption,
         })
     }
 
@@ -81,26 +86,33 @@ impl Store {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let (verified, proof) = relations::reviewed(&tx, account, chat, choice.message)?;
+        let group = choice.proof.is_group();
+        let (verified, proof) = relations::reviewed_in(&tx, account, chat, choice.message, group)?;
         if verified != choice.proof {
             return Err(Error::Conflict);
         }
         let (peer, route) = tx
             .query_row(
                 "SELECT peer,route FROM whatsapp_text_routes WHERE account_scope=?1
-               AND conversation_id=?2 AND kind=0 AND length(route) BETWEEN 29 AND 96",
-                params![account, chat],
+               AND conversation_id=?2 AND kind=?3 AND length(route) BETWEEN 29 AND 96",
+                params![account, chat, group],
                 |r| Ok((r.get::<_, Scope>(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .optional()?
             .filter(|(peer, _)| *peer != [0; 32])
             .ok_or(Error::MissingReference)?;
+        let group_subject = if group {
+            super::groups::facts(&tx, &account, &peer)?.subject
+        } else {
+            None
+        };
         tx.commit()?;
         Ok(AuthorizedReaction {
             peer,
             route,
             proof,
             emoji,
+            group_subject,
         })
     }
 }

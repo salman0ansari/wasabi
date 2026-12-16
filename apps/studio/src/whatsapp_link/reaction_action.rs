@@ -1,4 +1,4 @@
-//! Deliberate outgoing DM reaction/removal. Authorization reads an exact
+//! Deliberate outgoing direct/group reaction or removal. Authorization reads an exact
 //! received-row proof; only the matching owning window may hand it off.
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
@@ -67,10 +67,11 @@ impl Panel {
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        session.is_some_and(|worker| worker.live.load(Ordering::Acquire)
-            && matches!(worker.status(),Status::Linked(owner)
-                if durable.whatsapp_chat_route(chat).is_some_and(|route|route.account==owner&&!route.group)))
-            && !durable.archived_locally(chat)
+        session.is_some_and(|worker| {
+            worker.live.load(Ordering::Acquire)
+                && matches!(worker.status(),Status::Linked(owner)
+                if durable.whatsapp_chat_route(chat).is_some_and(|route|route.account==owner))
+        }) && !durable.archived_locally(chat)
     }
 
     pub(super) fn open(
@@ -81,8 +82,8 @@ impl Panel {
         session: Option<&Session>,
         message: u64,
     ) {
-        let Some(visit) =
-            session.and_then(|worker| Visit::capture(ctx, model, durable, worker, message))
+        let Some(visit) = session
+            .and_then(|worker| Visit::capture_reaction(ctx, model, durable, worker, message))
         else {
             return;
         };
@@ -115,7 +116,7 @@ impl Panel {
             view.visit.account == account
                 && events
                     .iter()
-                    .any(|event| event.peer == view.visit.peer && !event.group)
+                    .any(|event| event.peer == view.visit.peer && event.group == view.visit.group())
         })
     }
 
@@ -191,13 +192,13 @@ impl Panel {
                     Phase::Pick(review)
                 }
                 _ => Phase::Note(
-                    "This saved message cannot be matched to a supported direct WhatsApp reaction.",
+                    "This saved message doesn’t have a supported exact WhatsApp reaction reference.",
                 ),
             };
         }
         let modal=egui::Modal::new(Id::new(("linked-reaction-send",visit.window,visit.message))).show(ctx,|ui| {
             ui.set_width(414.0);
-            ui.heading("React on WhatsApp");
+            ui.heading(if visit.group(){"React in WhatsApp group"}else{"React on WhatsApp"});
             ui.label(&model.selected().name);
             ui.weak(format!("Saved message #{}",visit.message));
             let mut action=Action::None;
@@ -222,7 +223,12 @@ impl Panel {
                 Phase::Confirm(review,emoji) => {
                     preview(ui,review);
                     ui.strong(GLYPHS.iter().find(|(value,_)| value==emoji).map_or("Reaction",|(_,label)|*label));
-                    ui.weak("This changes your reaction to the displayed WhatsApp message. Wasabi doesn’t change the visible reaction count from the result of a send.");
+                    if visit.group() {
+                        ui.weak("This asks WhatsApp to change your reaction in this group. The group may see it.");
+                    } else {
+                        ui.weak("This changes your reaction to the displayed WhatsApp message.");
+                    }
+                    ui.weak("The visible count changes only when Wasabi observes a matching WhatsApp event.");
                     let button=ui.add_enabled(view.armed && self.ready(visit),egui::Button::new("Confirm on WhatsApp"));
                     if fresh_activation(ctx,&button) {action=Action::Confirm;}
                 }
@@ -259,6 +265,7 @@ impl Panel {
                     if visit.current(ctx, model, durable, worker)
                         && self.ready(visit)
                         && plan.peer == visit.peer
+                        && plan.proof.group_actor.is_some() == visit.group()
                         && plan.emoji == emoji =>
                 {
                     match worker.submit_reaction(plan) {
@@ -293,6 +300,9 @@ impl Panel {
 }
 
 fn preview(ui: &mut egui::Ui, review: &ReactionReview) {
+    if let Some(author) = &review.group_caption {
+        ui.weak(author);
+    }
     egui::ScrollArea::vertical()
         .max_height(165.0)
         .show(ui, |ui| {

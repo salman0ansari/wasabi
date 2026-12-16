@@ -395,7 +395,7 @@ pub(super) fn reviewed(
     reviewed_in(conn, account, chat, id, false)
 }
 
-fn reviewed_in(
+pub(super) fn reviewed_in(
     conn: &Connection,
     account: Scope,
     chat: ConversationId,
@@ -498,6 +498,24 @@ pub(crate) fn authorize_linked_reply(
     Ok((choice.message, quote))
 }
 
+pub(super) fn group_caption(conn: &Connection, choice: QuoteChoice) -> Result<Option<String>> {
+    let Some(actor) = choice.group_actor else {
+        return Ok(None);
+    };
+    let label: Option<String> = conn.query_row(
+        "SELECT display_name FROM whatsapp_group_authors WHERE message_id=?1
+            AND conversation_id=?2 AND actor=?3",
+        params![choice.message, choice.chat, actor],
+        |r| r.get(0),
+    )?;
+    let name = label
+        .as_deref()
+        .filter(|name| !name.is_empty() && super::label_valid(name))
+        .unwrap_or("Participant");
+    let code = u32::from_be_bytes(actor[..4].try_into().expect("fixed author fingerprint"));
+    Ok(Some(format!("{name} · {code:08X}")))
+}
+
 impl crate::Store {
     pub(crate) fn review_whatsapp_quote(
         &self,
@@ -508,22 +526,7 @@ impl crate::Store {
     ) -> Result<QuoteReview> {
         let tx = self.conn.unchecked_transaction()?;
         let (choice, quote) = reviewed_in(&tx, account, chat, id, group)?;
-        let group_caption = if let Some(actor) = choice.group_actor {
-            let label: Option<String> = tx.query_row(
-                "SELECT display_name FROM whatsapp_group_authors WHERE message_id=?1
-                    AND conversation_id=?2 AND actor=?3",
-                params![id, chat, actor],
-                |r| r.get(0),
-            )?;
-            let name = label
-                .as_deref()
-                .filter(|name| !name.is_empty() && super::label_valid(name))
-                .unwrap_or("Participant");
-            let code = u32::from_be_bytes(actor[..4].try_into().expect("fixed author fingerprint"));
-            Some(format!("{name} · {code:08X}"))
-        } else {
-            None
-        };
+        let group_caption = group_caption(&tx, choice)?;
         tx.commit()?;
         Ok(QuoteReview {
             choice,

@@ -109,7 +109,7 @@ impl Routes {
         let reaction = incoming.message.reaction_message.as_option()?;
         let text = reaction.text.as_deref()?;
         if info.is_status_stanza
-            || src.is_from_me
+            || (src.is_from_me && !src.is_group)
             || info.unavailable_request_id.is_some()
             || !(matches!(info.edit, EditAttribute::Empty)
                 || (text.is_empty() && matches!(info.edit, EditAttribute::SenderRevoke)))
@@ -137,6 +137,9 @@ impl Routes {
         }
         let actor = direct(&src.sender)?;
         let chat = if src.is_group {
+            if src.is_from_me != local(client, &actor) {
+                return None;
+            }
             group_jid(&src.chat)?
         } else {
             let chat = direct(&src.chat)?;
@@ -181,10 +184,16 @@ impl Routes {
                 info.id.as_str().as_bytes(),
             ],
         );
-        let actor = self.digest(
-            b"reaction-actor",
-            &[scope, &peer, actor.to_string().as_bytes()],
-        );
+        // Our own authenticated group echoes may arrive under either linked
+        // address family. Project one local actor; never invent a send echo.
+        let actor = if src.is_from_me {
+            self.digest(b"reaction-actor-own/v1", &[scope, &peer])
+        } else {
+            self.digest(
+                b"reaction-actor",
+                &[scope, &peer, actor.to_string().as_bytes()],
+            )
+        };
         let glyph = match text {
             "" => 0,
             "👍" => 1,
