@@ -13,6 +13,15 @@ as a sensitive text payload. Link data is not stored in Studio's chat database.
 Stop locally ends this process; manage provider authorization via Linked
 Devices on your phone. It does not claim provider unlink.
 
+The Workspace reopens its last explicitly selected linked conversation if the
+same saved route is still available. This does not connect, change unread or
+resume an action. In the linked composer, **Save draft locally** keeps text
+and any exact saved reply for that chat in this Workspace. The draft opens
+when you choose to compose with the matching authenticated link. A missing
+or changed quote must be removed explicitly before sending plain text.
+Admitting a confirmed send removes that draft as part of recording the
+attempt; an unknown result never comes back as an unsent draft.
+
 Live sends require explicit action. Plain text to an exact saved standalone
 group requires a separate review and
 confirmation. The worker checks current membership and posting settings for

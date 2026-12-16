@@ -3,10 +3,14 @@
 //! action outside this currently scoped confirmation.
 use std::{sync::atomic::Ordering, time::Duration};
 
-use eframe::egui::{self, Context, Id, Key, Modifiers, PointerButton};
+use eframe::egui::{self, Context, Id, Key, PointerButton};
 use wasabi_backend::{
     application::{Error, Ticket},
-    whatsapp_text::{AuthorizedText, SendTarget, Submission, relations::QuoteReview},
+    whatsapp_text::{
+        AuthorizedText, SendTarget, Submission,
+        compose_drafts::{Route, Snapshot, Version},
+        relations::QuoteReview,
+    },
 };
 
 use crate::{durable_text::DurableText, model::Model, shell};
@@ -53,6 +57,15 @@ impl Visit {
         })
     }
 
+    fn route(self) -> Route {
+        Route {
+            conversation: self.chat as i64,
+            account: self.account,
+            peer: self.peer,
+            group: self.group,
+        }
+    }
+
     fn session(self, worker: &Session) -> bool {
         worker.epoch == self.epoch
             && worker.live.load(Ordering::Acquire)
@@ -61,6 +74,7 @@ impl Visit {
 
     fn current(self, ctx: &Context, model: &Model, durable: &DurableText) -> bool {
         Self::at(ctx, model, durable, self.account, self.epoch) == Some(self)
+            && !durable.archived_locally(self.chat)
             && (!self.group
                 || (crate::inbox::ordinary_all_route(ctx)
                     && durable.context_chat(self.chat).is_none()
@@ -74,6 +88,29 @@ enum Quote {
     Missing,
 }
 
+enum Draft {
+    Loading(Ticket<Snapshot>),
+    Ready {
+        version: Version,
+        stored: bool,
+    },
+    Different(Snapshot),
+    Writing {
+        ticket: Ticket<Version>,
+        stored: bool,
+    },
+    Unavailable,
+}
+
+impl Draft {
+    fn ready(&self) -> Option<(Version, bool)> {
+        match self {
+            Self::Ready { version, stored } => Some((*version, *stored)),
+            _ => None,
+        }
+    }
+}
+
 struct Form {
     visit: Visit,
     recipient_label: String,
@@ -81,8 +118,115 @@ struct Form {
     quote: Option<Quote>,
     quote_target: Option<u64>,
     body: String,
+    draft: Draft,
+    discard_review: bool,
     armed: bool,
     note: Option<&'static str>,
+}
+
+impl Form {
+    fn review_quote(&mut self, durable: &DurableText) {
+        self.quote = self.quote_target.map(|id| {
+            durable
+                .review_whatsapp_quote(self.visit.account, self.visit.chat, id)
+                .map_or(Quote::Missing, Quote::Loading)
+        });
+    }
+
+    fn load_draft(&mut self, durable: &DurableText, saved: Snapshot, requested: Option<u64>) {
+        if saved.version.route() != self.visit.route() {
+            self.draft = Draft::Unavailable;
+            return;
+        }
+        let saved_quote = saved.quote.and_then(|id| u64::try_from(id).ok());
+        let had_draft = !saved.body.is_empty() || saved_quote.is_some();
+        if had_draft && requested.is_some() && requested != saved_quote {
+            // Do not silently reuse the text against a different target.
+            self.draft = Draft::Different(saved);
+            return;
+        }
+        self.body = saved.body;
+        self.quote_target = requested.or(saved_quote);
+        self.review_quote(durable);
+        self.draft = Draft::Ready {
+            version: saved.version,
+            stored: had_draft,
+        };
+    }
+
+    fn poll_draft(&mut self, ctx: &Context, durable: &DurableText) {
+        match &self.draft {
+            Draft::Loading(ticket) => {
+                let Some(result) = ticket.poll() else {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                    return;
+                };
+                let requested = self.quote_target;
+                match result {
+                    Ok(saved) => self.load_draft(durable, saved, requested),
+                    Err(_) => self.draft = Draft::Unavailable,
+                }
+            }
+            Draft::Writing { ticket, stored } => {
+                let Some(result) = ticket.poll() else {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                    return;
+                };
+                let stored = *stored;
+                if let Ok(version) = result
+                    && version.route() == self.visit.route()
+                {
+                    self.draft = Draft::Ready { version, stored };
+                    if stored {
+                        self.note = Some("Draft saved locally. Nothing was sent.");
+                    } else {
+                        self.body.clear();
+                        self.quote = None;
+                        self.quote_target = None;
+                        self.group_review = false;
+                        egui::text_edit::TextEditState::default().store(ctx, editor());
+                        self.note = Some("Saved draft discarded. Nothing was sent.");
+                    }
+                } else {
+                    self.draft = Draft::Unavailable;
+                    self.note =
+                        Some("Couldn’t confirm the draft change. Close and reopen to check it.");
+                }
+            }
+            _ => return,
+        }
+        self.armed = false;
+        ctx.request_repaint();
+    }
+
+    fn write_draft(&mut self, ctx: &Context, durable: &DurableText, stored: bool) {
+        let Some((version, _)) = self.draft.ready() else {
+            return;
+        };
+        let (body, quote) = if stored {
+            let quote = match &self.quote {
+                None => None,
+                Some(Quote::Ready(quote)) => Some(quote.choice),
+                _ => return,
+            };
+            (self.body.as_str(), quote)
+        } else {
+            ("", None)
+        };
+        match durable.save_whatsapp_compose(version, body, quote) {
+            Ok(ticket) => self.draft = Draft::Writing { ticket, stored },
+            Err(Error::QueueFull) => {
+                self.note = Some("Local storage is busy. No draft change was accepted.")
+            }
+            Err(_) => {
+                self.draft = Draft::Unavailable;
+                self.note = Some("This draft is not available in the current chat.");
+            }
+        }
+        self.armed = false;
+        self.discard_review = false;
+        ctx.request_repaint();
+    }
 }
 
 enum Pending {
@@ -151,6 +295,10 @@ impl Compose {
                 body: String::new(),
                 quote: None,
                 quote_target: None,
+                draft: durable
+                    .read_whatsapp_compose(visit.route())
+                    .map_or(Draft::Unavailable, Draft::Loading),
+                discard_review: false,
                 armed: false,
                 note: None,
             });
@@ -187,13 +335,9 @@ impl Compose {
             .as_mut()
             .filter(|form| form.visit.chat == chat && form.visit.current(ctx, model, durable))
         {
+            // The load resolves any saved text and quote before a new
+            // target may be reviewed. It never sends or changes the draft.
             form.quote_target = Some(message);
-            form.quote = Some(
-                match durable.review_whatsapp_quote(form.visit.account, chat, message) {
-                    Ok(ticket) => Quote::Loading(ticket),
-                    Err(_) => Quote::Missing,
-                },
-            );
         }
     }
 
@@ -245,22 +389,27 @@ impl Compose {
         model: &Model,
     ) {
         if self.form.as_ref().is_some_and(|form| {
-            !form.visit.current(ctx, model, durable)
+            closing(ctx)
+                || !session
+                    .as_deref()
+                    .is_some_and(|worker| form.visit.session(worker))
+                || !form.visit.current(ctx, model, durable)
                 || !model
                     .active_chat()
                     .is_some_and(|c| c.name == form.recipient_label)
         }) {
             self.hide(ctx);
         }
-        if let Some(form) = &mut self.form
-            && let Some(Quote::Loading(ticket)) = &form.quote
-        {
-            if let Some(quote) = ticket.poll() {
-                form.quote = Some(quote.map_or(Quote::Missing, Quote::Ready));
-                form.armed = false;
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(40));
+        if let Some(form) = &mut self.form {
+            form.poll_draft(ctx, durable);
+            if let Some(Quote::Loading(ticket)) = &form.quote {
+                if let Some(quote) = ticket.poll() {
+                    form.quote = Some(quote.map_or(Quote::Missing, Quote::Ready));
+                    form.armed = false;
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
             }
         }
         let Some(pending) = self.pending.take() else {
@@ -458,7 +607,13 @@ impl Compose {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, model: &Model, durable: &DurableText) {
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        session: Option<&Session>,
+    ) {
         if closing(ctx) {
             self.hide(ctx);
             return;
@@ -466,7 +621,8 @@ impl Compose {
         let Some(form) = &mut self.form else {
             return;
         };
-        if !form.visit.current(ctx, model, durable)
+        if !session.is_some_and(|worker| form.visit.session(worker))
+            || !form.visit.current(ctx, model, durable)
             || !model
                 .active_chat()
                 .is_some_and(|chat| chat.name == form.recipient_label)
@@ -481,17 +637,50 @@ impl Compose {
                 && !input.key_down(Key::Space)
                 && !input.pointer.any_down()
         });
+        enum Action {
+            None,
+            Close,
+            ResumeSaved,
+            SaveDraft,
+            ReviewDiscard,
+            KeepDraft,
+            DiscardDraft,
+            RemoveReply,
+            Revise,
+            Send,
+            Poll,
+        }
         let modal = egui::Modal::new(Id::new("whatsapp-outbound")).show(ctx, |ui| {
             ui.set_width(430.0);
-            ui.heading(if form.visit.group && form.quote.is_some() {
+            ui.heading(if form.discard_review {
+                "Discard this saved draft?"
+            } else if form.visit.group && form.quote_target.is_some() {
                 if form.group_review { "Confirm group reply" } else { "Reply in WhatsApp group" }
             } else if form.visit.group {
                 if form.group_review { "Confirm group text" } else { "Write WhatsApp group text" }
-            } else if form.quote.is_some() {
-                "Reply on WhatsApp"
-            } else { "Send WhatsApp text" });
+            } else if form.quote_target.is_some() { "Reply on WhatsApp" } else { "Write WhatsApp text" });
             ui.label(&form.recipient_label);
             ui.weak(format!("{} #{}", if form.visit.group { "Saved WhatsApp group" } else { "Conversation" }, form.visit.chat));
+            let ready = form.draft.ready();
+            let button_ready = form.armed && !busy;
+            if form.discard_review {
+                ui.label("Remove this text and reply from the local draft. No message will be sent.");
+                return ui.horizontal_wrapped(|ui| {
+                    if ui.button("Keep draft").clicked() { return Action::KeepDraft; }
+                    let discard=ui.add_enabled(button_ready && ready.is_some(), egui::Button::new("Discard saved draft"));
+                    if super::star_action::fresh_activation(ctx,&discard) { return Action::DiscardDraft; }
+                    Action::None
+                }).inner;
+            }
+            match &form.draft {
+                Draft::Loading(_) => { ui.weak("Checking this chat’s saved draft…"); }
+                Draft::Writing { .. } => { ui.weak("Saving changes to this workspace…"); }
+                Draft::Different(_) => { ui.label("This chat already has a saved draft for a different reply or for a plain message. Open that draft without changing its target, or close this form."); }
+                Draft::Unavailable => { ui.weak("Couldn’t verify this chat’s draft. Nothing will be sent. Close and reopen the composer to check."); }
+                Draft::Ready { stored: true, .. } if !form.group_review => { ui.weak("This chat has a local saved draft. Saving an edit doesn’t send it."); }
+                Draft::Ready { stored: false, .. } if !form.group_review => { ui.weak("Save draft locally to keep unsent text when closing."); }
+                Draft::Ready { .. } => {}
+            }
             if form.visit.group && form.group_review {
                 if form.quote.is_some() {
                     ui.weak("This sends your reply and the saved quote to this group, not just to the author. Wasabi rechecks group membership and the quoted author.");
@@ -507,24 +696,19 @@ impl Compose {
                         egui::ScrollArea::vertical().id_salt("linked-group-quote-review")
                             .max_height(105.0).show(ui,|ui|{ui.label(&quote.body);});
                     } else {
-                        ui.add(egui::Label::new(quote.body.chars().take(180).collect::<String>())
-                            .truncate());
+                        ui.add(egui::Label::new(quote.body.chars().take(180).collect::<String>()).truncate());
                     }
                 }
-                Some(Quote::Loading(_)) => {
-                    ui.weak("Checking the exact saved quote…");
-                }
-                Some(Quote::Missing) => {
-                    ui.weak("Wasabi couldn’t verify this reply target. Nothing will be sent.");
-                }
+                Some(Quote::Loading(_)) => { ui.weak("Checking the exact saved quote…"); }
+                Some(Quote::Missing) => { ui.weak("Wasabi couldn’t verify this reply target. Remove it explicitly to write a plain message."); }
                 None => {}
             }
-            let quote_confirmable = matches!(&form.quote, None | Some(Quote::Ready(_)));
+            let quote_confirmable = form.quote_target.is_none() || matches!(&form.quote, Some(Quote::Ready(_)));
             if form.visit.group && form.group_review && !busy {
                 egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| { ui.label(&form.body); });
-            } else if !form.group_review {
+            } else if ready.is_some() || !form.body.is_empty() {
                 ui.add_enabled(
-                    !busy && quote_confirmable,
+                    !busy && ready.is_some(),
                     egui::TextEdit::multiline(&mut form.body)
                         .id(editor())
                         .desired_width(415.0)
@@ -532,118 +716,145 @@ impl Compose {
                         .char_limit(wire::MAX_TEXT),
                 );
             }
-            if let Some(note) = form.note {
-                ui.weak(note);
-            }
-            if !busy && form.body.len() > wire::MAX_TEXT {
-                ui.weak("The text is too long to send.");
-            }
-            if busy {
-                ui.weak("Waiting for the result. Closing this panel won’t resend anything.");
-            }
-            ui.horizontal(|ui| {
-                let close = ui
-                    .button(if busy { "Close" } else { "Cancel" })
-                    .clicked_by(PointerButton::Primary);
-                let revise = form.group_review && !busy && ui.button("Edit text").clicked_by(PointerButton::Primary);
-                let enabled =
-                    form.armed && !busy && quote_confirmable && wire::valid_text(&form.body);
-                let button = ui.add_enabled(enabled, egui::Button::new(if form.visit.group {
-                    if form.group_review { "Confirm group send" } else { "Review group send" }
-                } else { "Send on WhatsApp" }));
-                let send = enabled
-                    && (button.clicked_by(PointerButton::Primary)
-                        || (button.has_focus()
-                            && !button.gained_focus()
-                            && ui.input(|input| {
-                                input.events.iter().any(|event| {
-                                    matches!(
-                                        event,
-                                        egui::Event::Key {
-                                            key: Key::Enter | Key::Space,
-                                            pressed: true,
-                                            repeat: false,
-                                            modifiers: Modifiers::NONE,
-                                            ..
-                                        }
-                                    )
-                                })
-                            })));
-                let create_poll=!form.visit.group && form.quote.is_none() && !busy
-                    && crate::inbox::ordinary_all_route(ctx) && durable.context_chat(form.visit.chat).is_none()
-                    && !durable.history_pending(form.visit.chat) && !durable.archived_locally(form.visit.chat)
-                    && super::star_action::fresh_activation(ctx,
-                        &ui.add_enabled(form.armed,egui::Button::new("Create poll…")));
-                (close, send, revise,create_poll)
-            })
-            .inner
+            if let Some(note) = form.note { ui.weak(note); }
+            if !busy && form.body.len() > wire::MAX_TEXT { ui.weak("The text is too long to save or send."); }
+            if busy { ui.weak("Waiting for the result. Closing this panel won’t resend anything."); }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Close").clicked() { return Action::Close; }
+                if matches!(&form.draft, Draft::Different(_)) {
+                    let resume=ui.add_enabled(button_ready,egui::Button::new("Open saved draft"));
+                    if super::star_action::fresh_activation(ctx,&resume) { return Action::ResumeSaved; }
+                    return Action::None;
+                }
+                let Some((_, stored)) = ready else { return Action::None; };
+                if form.group_review && !busy && ui.button("Edit text").clicked_by(PointerButton::Primary) { return Action::Revise; }
+                let send = ui.add_enabled(button_ready && quote_confirmable && wire::valid_text(&form.body),
+                    egui::Button::new(if form.visit.group {
+                        if form.group_review { "Confirm group send" } else { "Review group send" }
+                    } else { "Send on WhatsApp" }));
+                if super::star_action::fresh_activation(ctx,&send) { return Action::Send; }
+                if !form.group_review {
+                    let save=ui.add_enabled(button_ready && quote_confirmable && form.body.len()<=wire::MAX_TEXT
+                        && !form.body.contains('\0') && (!form.body.is_empty() || form.quote_target.is_some()),
+                        egui::Button::new("Save draft locally"));
+                    if super::star_action::fresh_activation(ctx,&save) { return Action::SaveDraft; }
+                    if form.quote_target.is_some() {
+                        let remove=ui.add_enabled(button_ready,egui::Button::new("Remove reply"));
+                        if super::star_action::fresh_activation(ctx,&remove) { return Action::RemoveReply; }
+                    }
+                    if stored {
+                        let discard=ui.add_enabled(button_ready,egui::Button::new("Discard saved draft…"));
+                        if super::star_action::fresh_activation(ctx,&discard) { return Action::ReviewDiscard; }
+                    }
+                    if !form.visit.group && form.quote_target.is_none()
+                        && crate::inbox::ordinary_all_route(ctx) && durable.context_chat(form.visit.chat).is_none()
+                        && !durable.history_pending(form.visit.chat) && !durable.archived_locally(form.visit.chat)
+                        && super::star_action::fresh_activation(ctx,&ui.add_enabled(button_ready,egui::Button::new("Create poll…"))) {
+                        return Action::Poll;
+                    }
+                }
+                Action::None
+            }).inner
         });
-        let (close, send, revise, create_poll) = modal.inner;
-        if close || modal.should_close() {
+        if closing(ctx) || modal.should_close() || matches!(modal.inner, Action::Close) {
             self.hide(ctx);
             return;
         }
-        if create_poll {
-            form.armed = false;
-            self.poll_requested = true;
-            ctx.memory_mut(|memory| memory.surrender_focus(editor()));
-            ctx.request_repaint();
+        if !session.is_some_and(|worker| form.visit.session(worker)) {
+            self.hide(ctx);
             return;
         }
-        if revise {
-            form.group_review = false;
-            form.armed = false;
-            ctx.request_repaint();
-            return;
-        }
-        if send {
-            if form.visit.group && !form.group_review {
-                form.group_review = true;
+        match modal.inner {
+            Action::Close | Action::None => {
+                if neutral && !form.armed {
+                    form.armed = true;
+                    ctx.request_repaint();
+                }
+            }
+            Action::ResumeSaved => {
+                if let Draft::Different(saved) =
+                    std::mem::replace(&mut form.draft, Draft::Unavailable)
+                {
+                    form.load_draft(durable, saved, None);
+                }
+                form.armed = false;
+                ctx.request_repaint();
+            }
+            Action::SaveDraft => form.write_draft(ctx, durable, true),
+            Action::DiscardDraft => form.write_draft(ctx, durable, false),
+            Action::ReviewDiscard | Action::KeepDraft => {
+                form.discard_review = matches!(modal.inner, Action::ReviewDiscard);
                 form.armed = false;
                 ctx.memory_mut(|memory| memory.surrender_focus(editor()));
                 ctx.request_repaint();
-                return;
             }
-            let quote = match &form.quote {
-                None => None,
-                Some(Quote::Ready(quote)) => Some(quote.choice),
-                _ => return,
-            };
-            form.armed = false;
-            let mut attempt = [0; 16];
-            if getrandom::fill(&mut attempt).is_err() || attempt == [0; 16] {
-                form.note =
-                    Some("Couldn’t prepare a unique send. Nothing was handed to the connection.");
-                return;
+            Action::RemoveReply => {
+                form.quote = None;
+                form.quote_target = None;
+                form.armed = false;
+                ctx.request_repaint();
             }
-            match durable.authorize_whatsapp_text(
-                form.visit.chat,
-                form.visit.account,
-                attempt,
-                form.body.clone(),
-                quote,
-                SendTarget {
-                    peer: form.visit.peer,
-                    group: form.visit.group,
-                    label: form.recipient_label.clone(),
-                },
-            ) {
-                Ok(ticket) => {
-                    form.body.clear();
-                    egui::text_edit::TextEditState::default().store(ctx, editor());
-                    self.pending = Some(Pending::Prepare(form.visit, attempt, ticket));
-                }
-                Err(Error::QueueFull) => {
-                    form.note = Some("Local storage is busy. Nothing was sent.");
-                }
-                Err(_) => {
-                    form.note = Some("This chat isn’t available for sending on this connection.");
-                }
+            Action::Poll => {
+                form.armed = false;
+                self.poll_requested = true;
+                ctx.memory_mut(|memory| memory.surrender_focus(editor()));
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
-        } else if neutral && !form.armed {
-            form.armed = true;
-            ctx.request_repaint();
+            Action::Revise => {
+                form.group_review = false;
+                form.armed = false;
+                ctx.request_repaint();
+            }
+            Action::Send => {
+                if form.visit.group && !form.group_review {
+                    form.group_review = true;
+                    form.armed = false;
+                    ctx.memory_mut(|memory| memory.surrender_focus(editor()));
+                    ctx.request_repaint();
+                    return;
+                }
+                let Some((draft, _)) = form.draft.ready() else {
+                    return;
+                };
+                let quote = match &form.quote {
+                    None if form.quote_target.is_none() => None,
+                    Some(Quote::Ready(quote)) => Some(quote.choice),
+                    _ => return,
+                };
+                form.armed = false;
+                let mut attempt = [0; 16];
+                if getrandom::fill(&mut attempt).is_err() || attempt == [0; 16] {
+                    form.note = Some(
+                        "Couldn’t prepare a unique send. Nothing was handed to the connection.",
+                    );
+                    return;
+                }
+                match durable.authorize_whatsapp_text(
+                    draft,
+                    attempt,
+                    form.body.clone(),
+                    quote,
+                    SendTarget {
+                        peer: form.visit.peer,
+                        group: form.visit.group,
+                        label: form.recipient_label.clone(),
+                    },
+                ) {
+                    Ok(ticket) => {
+                        form.body.clear();
+                        egui::text_edit::TextEditState::default().store(ctx, editor());
+                        self.pending = Some(Pending::Prepare(form.visit, attempt, ticket));
+                    }
+                    Err(Error::QueueFull) => {
+                        form.note = Some("Local storage is busy. Nothing was sent.")
+                    }
+                    Err(_) => {
+                        form.note =
+                            Some("This chat isn’t available for sending on this connection.")
+                    }
+                }
+                ctx.request_repaint();
+            }
         }
     }
 }

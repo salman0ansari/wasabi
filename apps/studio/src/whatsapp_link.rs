@@ -1593,7 +1593,7 @@ impl Link {
                 .show(ctx, model, durable, self.session.as_ref());
             return;
         }
-        self.send.show(ctx, model, durable);
+        self.send.show(ctx, model, durable, self.session.as_ref());
         if self.send.take_poll_request() && !self.send.busy() {
             self.poll_publish
                 .open(ctx, model, durable, self.session.as_ref());

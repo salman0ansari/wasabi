@@ -8,6 +8,7 @@ use crate::{
     inbound::{self, InboundText},
 };
 
+pub mod compose_drafts;
 pub mod contacts;
 pub mod group_create;
 pub mod group_details;
@@ -475,11 +476,20 @@ pub struct AuthorizeText {
     pub created_ms: i64,
     pub body: String,
     pub quote: Option<relations::QuoteChoice>,
+    pub draft: compose_drafts::Version,
 }
 
 impl AuthorizeText {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.account == [0; 32]
+        self.draft.validate()?;
+        if self.draft.route()
+            != (compose_drafts::Route {
+                conversation: self.conversation,
+                account: self.account,
+                peer: self.target.peer,
+                group: self.target.group,
+            })
+            || self.account == [0; 32]
             || self.conversation <= 0
             || self.attempt == [0; 16]
             || self.created_ms <= 0
@@ -575,6 +585,7 @@ impl Store {
         } else {
             (None, None)
         };
+        compose_drafts::consume(&tx, self.profile, send.draft)?;
         tx.execute(
             "INSERT INTO messages(conversation_id,request_key,body,created_ms,reply_message_id) VALUES (?1,?2,?3,?4,?5)",
             params![send.conversation, message_marker(&send.attempt, 0), send.body, send.created_ms, reply_to],

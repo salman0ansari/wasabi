@@ -227,6 +227,8 @@ pub(crate) struct DurableText {
     closed_outbound: closed_outbound::ClosedOutbound,
     #[cfg(target_os = "linux")]
     whatsapp_chats: HashMap<u64, whatsapp_text::LinkedRoute>,
+    #[cfg(target_os = "linux")]
+    whatsapp_recent_write: Option<Option<wasabi_backend::whatsapp_text::compose_drafts::Route>>,
     archive: archive::Archive,
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
@@ -366,6 +368,8 @@ impl DurableText {
             closed_outbound: closed_outbound::ClosedOutbound::default(),
             #[cfg(target_os = "linux")]
             whatsapp_chats: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            whatsapp_recent_write: None,
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
@@ -452,6 +456,10 @@ impl DurableText {
             .controls
             .initialize(&session.app, &mut model)
             .map_err(|_| OpenError("Could not load the preview's saved chat preferences."))?;
+        #[cfg(target_os = "linux")]
+        if workspace {
+            session.restore_whatsapp_chat(&mut model);
+        }
         Ok((session, model))
     }
 

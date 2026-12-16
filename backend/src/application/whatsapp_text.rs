@@ -1,4 +1,5 @@
 use super::{Command, LocalApplication, Reply, Result, Ticket};
+use crate::whatsapp_text::compose_drafts::{self, Route, Snapshot, Version};
 use crate::whatsapp_text::contacts::{
     self, ContactChange, ContactChoice, LinkedDirectory, LookedUpDirect,
 };
@@ -11,7 +12,7 @@ use crate::whatsapp_text::outgoing_reactions as outgoing;
 use crate::whatsapp_text::own_mutations as own;
 use crate::whatsapp_text::read_receipt as read;
 use crate::whatsapp_text::receipts::{self, GroupReceiptTarget, Receipt};
-use crate::whatsapp_text::relations::{QuoteReview, Reaction};
+use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
 use crate::whatsapp_text::{group_create, group_details};
 use crate::{
@@ -21,6 +22,12 @@ use crate::{
         SendTarget, Submission,
     },
 };
+
+pub(super) struct SaveCompose {
+    version: Version,
+    body: String,
+    quote: Option<QuoteChoice>,
+}
 
 pub(super) enum Request {
     Ingest(
@@ -32,6 +39,10 @@ pub(super) enum Request {
         Reply<LinkedCommit>,
     ),
     Chats(Reply<Vec<LinkedChat>>),
+    RecentChat(Reply<Option<Route>>),
+    RememberChat(Option<Route>, Reply<()>),
+    ComposeDraft(Route, Reply<Snapshot>),
+    SaveComposeDraft(Box<SaveCompose>, Reply<Version>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
@@ -148,7 +159,7 @@ pub(super) enum Request {
     ),
     SaveCreatedGroup(Scope, group_create::CreatedGroup, Reply<LinkedChat>),
     OpenContact(Scope, ContactChoice, Reply<LinkedChat>),
-    Authorize(AuthorizeText, Reply<AuthorizedText>),
+    Authorize(Box<AuthorizeText>, Reply<AuthorizedText>),
     Settle(Scope, ConversationId, Attempt, Submission, Reply<()>),
 }
 
@@ -159,8 +170,21 @@ impl Request {
                 let _ = reply
                     .send(store.ingest_whatsapp_text(account, rows, reactions, events, notices));
             }
+            Self::RecentChat(reply) => {
+                let _ = reply.send(store.whatsapp_recent_chat());
+            }
+            Self::RememberChat(route, reply) => {
+                let _ = reply.send(store.remember_whatsapp_chat(route));
+            }
+            Self::ComposeDraft(route, reply) => {
+                let _ = reply.send(store.whatsapp_compose_draft(route));
+            }
+            Self::SaveComposeDraft(save, reply) => {
+                let _ =
+                    reply.send(store.save_whatsapp_compose(save.version, &save.body, save.quote));
+            }
             Self::Authorize(send, reply) => {
-                let _ = reply.send(store.authorize_whatsapp_text(send));
+                let _ = reply.send(store.authorize_whatsapp_text(*send));
             }
             Self::Settle(account, chat, attempt, outcome, reply) => {
                 let _ = reply.send(store.settle_whatsapp_text(account, chat, attempt, outcome));
@@ -329,9 +353,45 @@ impl LocalApplication {
     pub fn linked_whatsapp_chats(&self) -> Result<Ticket<Vec<LinkedChat>>> {
         self.submit(|reply| Command::WhatsAppText(Request::Chats(reply)))
     }
+    pub fn whatsapp_recent_chat(&self) -> Result<Ticket<Option<Route>>> {
+        self.submit(|reply| Command::WhatsAppText(Request::RecentChat(reply)))
+    }
+
+    pub fn remember_whatsapp_chat(&self, route: Option<Route>) -> Result<Ticket<()>> {
+        if let Some(route) = route {
+            route.validate()?;
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::RememberChat(route, reply)))
+    }
+
+    pub fn whatsapp_compose_draft(&self, route: Route) -> Result<Ticket<Snapshot>> {
+        route.validate()?;
+        self.submit(|reply| Command::WhatsAppText(Request::ComposeDraft(route, reply)))
+    }
+
+    pub fn save_whatsapp_compose(
+        &self,
+        version: Version,
+        body: &str,
+        quote: Option<QuoteChoice>,
+    ) -> Result<Ticket<Version>> {
+        version.validate()?;
+        compose_drafts::validate_body(body)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::SaveComposeDraft(
+                Box::new(SaveCompose {
+                    version,
+                    body: body.into(),
+                    quote,
+                }),
+                reply,
+            ))
+        })
+    }
+
     pub fn authorize_whatsapp_text(&self, send: AuthorizeText) -> Result<Ticket<AuthorizedText>> {
         send.validate()?;
-        self.submit(|reply| Command::WhatsAppText(Request::Authorize(send, reply)))
+        self.submit(|reply| Command::WhatsAppText(Request::Authorize(Box::new(send), reply)))
     }
 
     pub fn settle_whatsapp_text(

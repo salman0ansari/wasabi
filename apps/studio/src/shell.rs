@@ -130,6 +130,17 @@ pub(crate) fn view_session_id(ctx: &Context) -> u64 {
     view_session::current(ctx)
 }
 
+#[cfg(target_os = "linux")]
+const RECENT_LINKED_SELECTION: &str = "linked-workspace-explicit-selection";
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct OpenedWorkspaceChat {
+    view: u64,
+    selection: u64,
+    chat: u64,
+}
+
 pub(crate) fn selection_generation(ctx: &Context) -> u64 {
     ctx.data(|data| data.get_temp(Id::new("explicit-chat-selection")))
         .unwrap_or_default()
@@ -153,9 +164,17 @@ pub(crate) fn open_saved_chat(ui: &Ui, model: &mut Model, id: u64) {
 fn announce_selection(ui: &Ui, model: &Model, id: u64) {
     if model.active_id() == Some(id) {
         let generation = selection_generation(ui.ctx()).wrapping_add(1);
+        #[cfg(target_os = "linux")]
+        let recent = OpenedWorkspaceChat {
+            view: view_session_id(ui.ctx()),
+            selection: generation,
+            chat: id,
+        };
         ui.data_mut(|data| {
             data.insert_temp(Id::new("explicit-chat-selection"), generation);
             data.insert_temp(Id::new("open-chat"), id);
+            #[cfg(target_os = "linux")]
+            data.insert_temp(Id::new(RECENT_LINKED_SELECTION), recent);
         });
         ui.ctx().request_repaint();
     }
@@ -231,10 +250,12 @@ impl Studio {
         let mut desktop = desktop::Desktop::default();
         let desktop_preferences =
             desktop::preferences::Sync::new(durable.initial_desktop_preferences()?, &mut desktop);
+        let conversation = durable.is_workspace() && model.active_id().is_some();
         Ok(Self {
             durable: Some(durable),
             desktop,
             desktop_preferences: Some(desktop_preferences),
+            conversation,
             model,
             ..Self::default()
         })
@@ -487,6 +508,25 @@ impl Studio {
     }
 
     pub fn show(&mut self, ctx: &Context) {
+        self.show_frame(ctx);
+        #[cfg(target_os = "linux")]
+        {
+            let opened = ctx
+                .data_mut(|data| {
+                    data.remove_temp::<OpenedWorkspaceChat>(Id::new(RECENT_LINKED_SELECTION))
+                })
+                .filter(|open| {
+                    open.view == view_session_id(ctx)
+                        && open.selection == selection_generation(ctx)
+                        && self.model.active_id() == Some(open.chat)
+                });
+            if let Some(durable) = &mut self.durable {
+                durable.remember_whatsapp_chat(ctx, opened.map(|open| open.chat));
+            }
+        }
+    }
+
+    fn show_frame(&mut self, ctx: &Context) {
         if self.view_session.enter(ctx) {
             #[cfg(target_os = "linux")]
             {

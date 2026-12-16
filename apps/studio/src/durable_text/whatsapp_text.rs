@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use wasabi_backend::whatsapp_text::compose_drafts::{
+    Route as ComposeRoute, Snapshot as ComposeDraft, Version as ComposeVersion,
+};
 use wasabi_backend::whatsapp_text::inbox_settings as observed_inbox;
 use wasabi_backend::whatsapp_text::lifecycle::{self, Change, Delta};
 use wasabi_backend::whatsapp_text::media::{DeclaredMedia, LinkedMediaReference, MediaKind};
@@ -601,33 +604,101 @@ impl DurableText {
             .review_whatsapp_quote(account, chat, message, route.group)
     }
 
+    fn whatsapp_compose_route(&self, chat: u64) -> Option<ComposeRoute> {
+        if !self.is_workspace() || self.broken || self.archived_locally(chat) {
+            return None;
+        }
+        let route = self.whatsapp_chat_route(chat)?;
+        Some(ComposeRoute {
+            conversation: i64::try_from(chat).ok()?,
+            account: route.account,
+            peer: route.peer,
+            group: route.group,
+        })
+    }
+
+    pub(super) fn restore_whatsapp_chat(&self, model: &mut Model) {
+        if let Ok(Some(route)) = self.app.whatsapp_recent_chat().and_then(Ticket::wait)
+            && let Ok(chat) = u64::try_from(route.conversation)
+            && self.whatsapp_compose_route(chat) == Some(route)
+            && model.chats.iter().any(|candidate| candidate.id == chat)
+        {
+            // Restore local selection only, not explicit opening/focus,
+            // search text, acknowledgements, or the connection.
+            model.active = chat;
+        }
+    }
+
+    pub(crate) fn remember_whatsapp_chat(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        opened: Option<u64>,
+    ) {
+        if !self.is_workspace() || self.broken {
+            return;
+        }
+        if let Some(chat) = opened {
+            self.whatsapp_recent_write = Some(self.whatsapp_compose_route(chat));
+        }
+        if let Some(route) = self.whatsapp_recent_write {
+            match self.app.remember_whatsapp_chat(route) {
+                // Accepted local preference changes are ordered with scope
+                // reads by the existing SQLite worker. No send is involved.
+                Ok(_) => self.whatsapp_recent_write = None,
+                Err(Error::QueueFull) => ctx.request_repaint_after(Duration::from_millis(45)),
+                Err(_) => self.whatsapp_recent_write = None,
+            }
+        }
+    }
+
+    pub(crate) fn read_whatsapp_compose(
+        &self,
+        route: ComposeRoute,
+    ) -> Result<Ticket<ComposeDraft>, Error> {
+        if self.whatsapp_compose_route(route.conversation as u64) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_compose_draft(route)
+    }
+
+    pub(crate) fn save_whatsapp_compose(
+        &self,
+        draft: ComposeVersion,
+        body: &str,
+        quote: Option<QuoteChoice>,
+    ) -> Result<Ticket<ComposeVersion>, Error> {
+        let route = draft.route();
+        if self.whatsapp_compose_route(route.conversation as u64) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.save_whatsapp_compose(draft, body, quote)
+    }
+
     pub(crate) fn authorize_whatsapp_text(
         &self,
-        chat: u64,
-        account: Scope,
+        draft: ComposeVersion,
         attempt: Attempt,
         body: String,
         quote: Option<QuoteChoice>,
         target: SendTarget,
     ) -> Result<Ticket<AuthorizedText>, Error> {
-        if self.broken
-            || !self.is_workspace()
-            || !self.whatsapp_chat_route(chat).is_some_and(|route| {
-                route.account == account && route.peer == target.peer && route.group == target.group
-            })
-            || self.archived_locally(chat)
+        let route = draft.route();
+        if self.whatsapp_compose_route(route.conversation as u64) != Some(route)
+            || target.peer != route.peer
+            || target.group != route.group
         {
             return Err(StoreError::MissingReference.into());
         }
         let created_ms = super::now_millis().ok_or(StoreError::Invalid("local clock"))?;
         self.app.authorize_whatsapp_text(AuthorizeText {
-            account,
-            conversation: chat as i64,
+            account: route.account,
+            conversation: route.conversation,
             target,
             attempt,
             body,
             created_ms,
             quote,
+            draft,
         })
     }
 
