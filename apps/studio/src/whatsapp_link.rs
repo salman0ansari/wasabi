@@ -3,6 +3,7 @@ mod contacts;
 mod download;
 mod group_create;
 mod group_info;
+mod group_receipts;
 mod notifications;
 mod observed_inbox;
 mod own_action;
@@ -133,6 +134,8 @@ struct Session {
     contact_rows: Receiver<contacts::Batch>,
     group_rows: Receiver<GroupFactsBatch>,
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
+    group_receipt_results: Receiver<(wire::GroupReceiptQuery, Option<wire::GroupReceiptCounts>)>,
+    group_receipt_sequence: Cell<u64>,
     group_create_results: Receiver<(u64, Scope, wire::GroupCreateOutcome)>,
     group_create_sequence: Cell<u64>,
     group_info_sequence: Cell<u64>,
@@ -216,6 +219,7 @@ impl Session {
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
+        let (group_receipt_pipe, group_receipt_results) = sync_channel(1);
         let (group_create_pipe, group_create_results) = sync_channel(1);
         let (group_description_pipe, group_description_results) = sync_channel(1);
         let (group_leave_pipe, group_leave_results) = sync_channel(1);
@@ -411,6 +415,15 @@ impl Session {
                                 .try_send((sequence, peer, outcome))
                                 .is_err()
                             {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::GroupReceiptInfo { request, counts }
+                            if ready && account.is_some() =>
+                        {
+                            if group_receipt_pipe.try_send((request, counts)).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -666,6 +679,8 @@ impl Session {
             group_rows,
             group_info_results,
             group_info_sequence: Cell::new(0),
+            group_receipt_results,
+            group_receipt_sequence: Cell::new(0),
             group_create_results,
             group_create_sequence: Cell::new(0),
             group_description_results,
@@ -878,6 +893,32 @@ impl Session {
         }
         self.group_description_sequence.set(sequence);
         Some(sequence)
+    }
+
+    fn group_receipt_info(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        key: Scope,
+    ) -> Option<wire::GroupReceiptQuery> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(),Status::Linked(owner) if owner==scope)
+            || peer == [0; 32]
+            || key == [0; 32]
+        {
+            return None;
+        }
+        let sequence = self.group_receipt_sequence.get().checked_add(1)?;
+        let request = wire::GroupReceiptQuery {
+            sequence,
+            peer,
+            key,
+        };
+        if !self.reply(Control::ReadGroupReceipts(request)) {
+            return None;
+        }
+        self.group_receipt_sequence.set(sequence);
+        Some(request)
     }
 
     fn mutate_own(
@@ -1112,6 +1153,7 @@ pub(crate) struct Link {
     reaction_action: reaction_action::Panel,
     read_receipt: read_receipt::Panel,
     own_action: own_action::Panel,
+    group_receipts: group_receipts::Panel,
     group_info: group_info::Panel,
     observed_inbox: observed_inbox::Panel,
     notifications: notifications::Panel,
@@ -1204,6 +1246,7 @@ impl Link {
         self.picker.retire_phone();
         self.picker.retire_group_create();
         self.own_action.close();
+        self.group_receipts.close();
         self.group_info.close();
         self.observed_inbox.close();
         if let Some(session) = &mut self.session {
@@ -1381,6 +1424,7 @@ impl Link {
             && !self.star_action.is_open()
             && !self.reaction_action.is_open()
             && !self.own_action.is_open()
+            && !self.group_receipts.is_open()
             && !self.picker.is_open()
             && !self.observed_inbox_open()
             && !self.linked_notifications_open()
@@ -1407,6 +1451,33 @@ impl Link {
             self.own_action
                 .open(ctx, model, durable, self.session.as_ref(), (id, kind));
         }
+    }
+
+    pub(super) fn begin_group_receipts(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        id: u64,
+    ) {
+        if self.can_change_linked_own(durable, model.active) {
+            self.group_receipts
+                .open(ctx, durable, model, self.session.as_ref(), id);
+        }
+    }
+
+    pub(super) fn group_receipts_open(&self) -> bool {
+        self.group_receipts.is_open()
+    }
+
+    pub(super) fn show_group_receipts(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.group_receipts
+            .show(ctx, durable, model, self.session.as_ref());
     }
 
     pub(super) fn linked_own_open(&self) -> bool {
@@ -1650,6 +1721,7 @@ impl Link {
         self.reaction_action.poll(ctx, self.session.as_ref());
         self.read_receipt.poll(ctx, self.session.as_ref());
         self.own_action.poll(ctx, self.session.as_ref());
+        self.group_receipts.poll(ctx, self.session.as_ref());
         self.group_info
             .poll(ctx, model, durable, self.session.as_ref());
         self.observed_inbox
@@ -1849,6 +1921,9 @@ impl Link {
             .reaction_action
             .affected_by_lifecycle(received.scope, &received.events);
         let affect_own = self.own_action.affected(received.scope, &received.events);
+        let affect_group_receipts = self
+            .group_receipts
+            .affected(received.scope, &received.events);
         let affect_receipt = self.read_receipt.affected(received.scope, &received.events);
         let notify = self
             .notifications
@@ -1876,6 +1951,9 @@ impl Link {
                 if affect_own {
                     self.own_action.close();
                 }
+                if affect_group_receipts {
+                    self.group_receipts.close();
+                }
                 self.importing = Some((received.batch, ticket, notify));
             }
             Err(_) => {
@@ -1900,6 +1978,7 @@ impl Link {
             || self.group_info.is_open()
             || self.read_receipt.is_open()
             || self.own_action.is_open()
+            || self.group_receipts.is_open()
             || self.star_action.is_open()
             || self.reaction_action.is_open()
             || self.picker.phone_pending()

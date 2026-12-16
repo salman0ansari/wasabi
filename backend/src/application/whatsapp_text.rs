@@ -10,7 +10,7 @@ use crate::whatsapp_text::notifications;
 use crate::whatsapp_text::outgoing_reactions as outgoing;
 use crate::whatsapp_text::own_mutations as own;
 use crate::whatsapp_text::read_receipt as read;
-use crate::whatsapp_text::receipts::{self, Receipt};
+use crate::whatsapp_text::receipts::{self, GroupReceiptTarget, Receipt};
 use crate::whatsapp_text::relations::{QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
 use crate::whatsapp_text::{group_create, group_details};
@@ -34,6 +34,7 @@ pub(super) enum Request {
     Chats(Reply<Vec<LinkedChat>>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
+    GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
     BindReceipt(
         Scope,
         ConversationId,
@@ -237,6 +238,9 @@ impl Request {
             }
             Self::GroupFacts(scope, rows, reply) => {
                 let _ = reply.send(store.update_whatsapp_groups(scope, rows));
+            }
+            Self::GroupReceiptTarget(scope, chat, message, reply) => {
+                let _ = reply.send(store.whatsapp_group_receipt_target(scope, chat, message));
             }
             Self::BindReceipt(scope, chat, attempt, peer, key, capsule, reply) => {
                 let _ = reply
@@ -638,6 +642,17 @@ impl LocalApplication {
         action.validate()?;
         self.submit(|reply| {
             Command::WhatsAppText(Request::AuthorizeOwn(scope, chat, choice, action, reply))
+        })
+    }
+
+    pub fn whatsapp_group_receipt_target(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: i64,
+    ) -> Result<Ticket<GroupReceiptTarget>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::GroupReceiptTarget(scope, chat, message, reply))
         })
     }
 

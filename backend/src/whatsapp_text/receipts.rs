@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{Attempt, Scope, message_marker};
-use crate::{ConversationId, Error, Result, Store};
+use crate::{ConversationId, Error, MessageId, Result, Store};
 
 pub const MAX_RECEIPTS: usize = 64;
 
@@ -22,6 +22,13 @@ pub struct Receipt {
     pub evidence: Evidence,
 }
 
+/// Authorizes one local counts lookup, not message or member access.
+pub struct GroupReceiptTarget {
+    pub message: MessageId,
+    pub peer: Scope,
+    pub key: Scope,
+}
+
 pub(crate) fn validate(scope: Scope, rows: &[Receipt]) -> Result<()> {
     if scope == [0; 32]
         || !(1..=MAX_RECEIPTS).contains(&rows.len())
@@ -35,6 +42,42 @@ pub(crate) fn validate(scope: Scope, rows: &[Receipt]) -> Result<()> {
 }
 
 impl Store {
+    pub(crate) fn whatsapp_group_receipt_target(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: MessageId,
+    ) -> Result<GroupReceiptTarget> {
+        if scope == [0; 32] || chat <= 0 || message <= 0 {
+            return Err(Error::MissingReference);
+        }
+        let (peer, key, attempt, marker) = self.conn.query_row(
+            "SELECT r.peer,b.message_key,s.attempt,m.request_key
+             FROM messages m
+             JOIN whatsapp_text_routes r ON r.conversation_id=m.conversation_id AND r.kind=1
+             JOIN whatsapp_text_attempts s ON s.conversation_id=r.conversation_id AND s.message_id=m.id
+             JOIN whatsapp_receipt_bindings b ON b.attempt=s.attempt AND b.account_scope=r.account_scope AND b.peer=r.peer
+             JOIN whatsapp_own_targets t ON t.attempt=s.attempt
+             LEFT JOIN conversation_preferences p ON p.conversation_id=r.conversation_id
+             WHERE r.account_scope=?1 AND r.conversation_id=?2 AND m.id=?3
+               AND b.evidence=1 AND s.state IN (0,1) AND coalesce(p.archived,0)=0
+               AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
+               AND NOT EXISTS(SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)
+               AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
+                   WHERE l.conversation_id=m.conversation_id AND l.message_id=m.id AND l.kind=2)",
+            params![scope,chat,message],
+            |r| Ok((r.get::<_,Scope>(0)?,r.get::<_,Scope>(1)?,r.get::<_,Attempt>(2)?,r.get::<_,String>(3)?)),
+        ).optional()?.ok_or(Error::MissingReference)?;
+        if peer == [0; 32]
+            || key == [0; 32]
+            || attempt == [0; 16]
+            || marker != message_marker(&attempt, 3)
+        {
+            return Err(Error::MissingReference);
+        }
+        Ok(GroupReceiptTarget { message, peer, key })
+    }
+
     pub(crate) fn bind_whatsapp_receipt(
         &mut self,
         scope: Scope,

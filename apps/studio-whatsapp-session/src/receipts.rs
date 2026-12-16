@@ -3,7 +3,7 @@
 use std::sync::{Arc, Weak};
 
 use crate::{
-    text::{Routes, direct},
+    text::{Routes, direct, group_jid},
     wire::{Evidence, Receipt, Scope},
 };
 use tokio::sync::mpsc;
@@ -22,6 +22,7 @@ pub(crate) struct Observer {
     pub(crate) client: Weak<Client>,
     pub(crate) routes: Arc<Routes>,
     pub(crate) updates: mpsc::Sender<Observed>,
+    pub(crate) group_receipts: Arc<crate::group_receipts::Book>,
 }
 
 impl Observer {
@@ -73,7 +74,17 @@ impl EventHandler for Observer {
                     self.push(scope, &address, &ack.id, Evidence::Sent);
                 }
             }
-            Event::Receipt(receipt) if !receipt.source.is_from_me && !receipt.source.is_group => {
+            Event::Receipt(receipt) => {
+                // The pinned parser's group receipt DTO does not set is_group.
+                // A canonical group chat, not the participant field, owns it.
+                if let Some(group) = group_jid(&receipt.source.chat) {
+                    self.group_receipts
+                        .observe(&client, &self.routes, &scope, &group, receipt);
+                    return;
+                }
+                if receipt.source.is_from_me || receipt.source.is_group {
+                    return;
+                }
                 let evidence = match receipt.r#type {
                     ReceiptType::Delivered => Evidence::Delivered,
                     ReceiptType::Read => Evidence::Read,

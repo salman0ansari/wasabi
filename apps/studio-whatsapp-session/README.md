@@ -47,6 +47,14 @@ replays the request. Group Edit stays unavailable: the pin’s ordinary edit
 resolves current PN/LID rather than accepting the original group author
 namespace. Older group messages have no newly attested operation authority.
 
+**WhatsApp message info…** on an acknowledged own group message shows a
+local snapshot of distinct observed delivery and read receipt senders from
+this link session. It uses one identity namespace from the send's existing
+roster preflight, and only receipts observed after the matching ACK. Counts
+are separate, not a roster or a claim about everyone. Missing receipts and
+older, evicted or stored-only messages remain unconfirmed. No member identity
+is shown or persisted, and opening Message Info makes no network request.
+
 In a saved linked group, **WhatsApp group info…** opens a review. Only
 **Load group info** requests current metadata. This view requires exact current
 membership and shows when it was fetched. The roster is limited to 64 rows and

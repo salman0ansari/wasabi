@@ -9,6 +9,7 @@ mod group_create;
 mod group_details;
 mod group_leave;
 mod group_member;
+mod group_receipts;
 mod groups;
 mod inbox_settings;
 mod lifecycle;
@@ -361,10 +362,12 @@ async fn run(
     }));
 
     let (receipt_updates, mut receipts) = mpsc::channel(256);
+    let group_receipts = Arc::new(group_receipts::Book::default());
     let _observe_receipts = client.subscribe_handler(Arc::new(receipts::Observer {
         client: Arc::downgrade(&client),
         routes: routes.clone(),
         updates: receipt_updates.clone(),
+        group_receipts: group_receipts.clone(),
     }));
 
     let (inbox_changes, mut inbox_observations) = mpsc::channel(256);
@@ -423,6 +426,7 @@ async fn run(
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
+    let mut group_receipt_sequence = 0_u64;
     let mut group_create_sequence = 0_u64;
     let mut creating_group: Option<(
         u64,
@@ -604,6 +608,16 @@ async fn run(
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
                 }
+                Some(Control::ReadGroupReceipts(request)) => {
+                    let Some(account)=account_scope else {break(false,None);};
+                    if !linked || group_receipt_sequence.checked_add(1)!=Some(request.sequence) {
+                        break(false,None);
+                    }
+                    group_receipt_sequence=request.sequence;
+                    let counts=group_details::connected(&client,&routes,account)
+                        .then(|| group_receipts.counts(account,request)).flatten();
+                    if (Frame::GroupReceiptInfo{request,counts}).write(&mut output).is_err(){break(false,None);}
+                }
                 Some(Control::ReadGroupInfo(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
                     if !linked || reading_group.is_some() || describing_group.is_some() || leaving_group.is_some()
@@ -767,7 +781,8 @@ async fn run(
                     let routes=routes.clone();
                     let client=client.clone();
                     let receipts = receipt_updates.clone();
-                    sending=Some((attempt,tokio::spawn(async move{routes.submit(client,proof,&receipts).await})));
+                    let book = group_receipts.clone();
+                    sending=Some((attempt,tokio::spawn(async move{routes.submit(client,proof,&receipts,&book).await})));
                 }
                 Some(Control::Discard{attempt})=>{
                     if prepared_text.as_ref().is_some_and(|held|held.attempt==attempt) {

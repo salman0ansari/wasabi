@@ -561,6 +561,17 @@ impl DurableText {
         (false, false)
     }
 
+    pub(crate) fn group_receipt_info_available(
+        &self,
+        chat: u64,
+        row: &crate::model::Message,
+    ) -> bool {
+        row.mine
+            && !row.revoked_on_whatsapp
+            && self.is_whatsapp_group(chat)
+            && self.displayed_delivery(row.id) == Some(Delivery::WhatsAppSent)
+    }
+
     pub(crate) fn is_linked_attachment(&self, id: u64) -> bool {
         matches!(
             self.displayed_delivery(id),

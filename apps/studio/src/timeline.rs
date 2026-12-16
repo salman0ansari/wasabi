@@ -735,6 +735,7 @@ struct DurableActionMenu {
     linked_react: bool,
     linked_read_receipt: bool,
     linked_own: (bool, bool),
+    linked_group_receipts: bool,
     reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
     chat: u64,
     selection: u64,
@@ -757,6 +758,7 @@ struct DurableMessageMenu {
     linked_react: Option<u64>,
     linked_read_receipt: Option<u64>,
     linked_own: Option<(u64, (bool, bool))>,
+    linked_group_receipts: Option<u64>,
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
@@ -790,6 +792,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedPin(u64),
     LinkedReadReceipt(u64),
     LinkedOwn(u64, bool),
+    LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64),
 }
 
@@ -814,6 +817,7 @@ enum Action {
     LinkedPin(u64),
     LinkedReadReceipt(u64),
     LinkedOwn(u64, bool),
+    LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64),
     Edit(u64),
     Delete(u64),
@@ -902,6 +906,7 @@ fn actions(
             linked_react,
             linked_read_receipt,
             linked_own,
+            linked_group_receipts,
             ..
         }) = menu
     {
@@ -923,6 +928,7 @@ fn actions(
                     linked_react: linked_react.then_some(m.id),
                     linked_read_receipt: linked_read_receipt.then_some(m.id),
                     linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
+                    linked_group_receipts: linked_group_receipts.then_some(m.id),
                 },
             );
         });
@@ -963,6 +969,7 @@ fn actions(
                 linked_react,
                 linked_read_receipt,
                 linked_own,
+                linked_group_receipts,
                 chat,
                 selection,
                 star,
@@ -1012,6 +1019,28 @@ fn actions(
                                 }
                             });
                             action = Some(Action::LinkedReply(m.id));
+                        }
+                    }
+                }
+                if linked_group_receipts {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_group_receipts == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "WhatsApp message info…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedGroupReceipts(m.id));
                         }
                     }
                 }
@@ -1574,6 +1603,9 @@ fn draw_timeline(
                                 && linked_reply
                                 && session.can_linked_reply(m)
                                 && ui.is_rect_visible(bubble),
+                            linked_group_receipts: linked_own
+                                && ui.is_rect_visible(bubble)
+                                && session.group_receipt_info_available(chat.id, m),
                             linked_own: if linked && linked_own && ui.is_rect_visible(bubble) {
                                 session.linked_own_actions(chat.id, m)
                             } else {
@@ -1775,6 +1807,9 @@ fn draw_timeline(
         Some(Action::LinkedPin(message)) => intent = Some(DurableMessageIntent::LinkedPin(message)),
         Some(Action::LinkedReadReceipt(message)) => {
             intent = Some(DurableMessageIntent::LinkedReadReceipt(message))
+        }
+        Some(Action::LinkedGroupReceipts(message)) => {
+            intent = Some(DurableMessageIntent::LinkedGroupReceipts(message))
         }
         Some(Action::LinkedOwn(message, delete)) => {
             intent = Some(DurableMessageIntent::LinkedOwn(message, delete))

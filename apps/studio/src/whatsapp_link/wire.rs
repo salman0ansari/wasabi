@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/36\0";
+const START: &[u8] = b"wasabi-studio-link/37\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1380,6 +1380,78 @@ impl UnlinkOutcome {
     }
 }
 
+pub(crate) const MAX_GROUP_RECEIPT_PARTICIPANTS: u16 = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupReceiptQuery {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) key: Scope,
+}
+
+impl GroupReceiptQuery {
+    fn valid(self) -> bool {
+        self.sequence != 0 && self.peer != [0; 32] && self.key != [0; 32]
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let request = Self {
+            sequence: u64::from_be_bytes(array(input)?),
+            peer: array(input)?,
+            key: array(input)?,
+        };
+        request.valid().then_some(request).ok_or_else(invalid)
+    }
+
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        if !self.valid() {
+            return Err(invalid());
+        }
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        output.write_all(&self.key)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GroupReceiptCounts {
+    pub(crate) delivered: u16,
+    pub(crate) read: u16,
+}
+
+impl GroupReceiptCounts {
+    fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
+        match array::<1>(input)?[0] {
+            0 => Ok(None),
+            1 => {
+                let value = Self {
+                    delivered: u16::from_be_bytes(array(input)?),
+                    read: u16::from_be_bytes(array(input)?),
+                };
+                (value.delivered <= MAX_GROUP_RECEIPT_PARTICIPANTS
+                    && value.read <= MAX_GROUP_RECEIPT_PARTICIPANTS)
+                    .then_some(Some(value))
+                    .ok_or_else(invalid)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    fn write(value: Option<Self>, output: &mut impl Write) -> io::Result<()> {
+        let Some(value) = value else {
+            return output.write_all(&[0]);
+        };
+        if value.delivered > MAX_GROUP_RECEIPT_PARTICIPANTS
+            || value.read > MAX_GROUP_RECEIPT_PARTICIPANTS
+        {
+            return Err(invalid());
+        }
+        output.write_all(&[1])?;
+        output.write_all(&value.delivered.to_be_bytes())?;
+        output.write_all(&value.read.to_be_bytes())
+    }
+}
+
 pub(crate) enum Control {
     LookupPhone(PhoneQuery),
     Unlink {
@@ -1398,6 +1470,7 @@ pub(crate) enum Control {
     SendReadReceipt(ReadReceiptCommand),
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
+    ReadGroupReceipts(GroupReceiptQuery),
     ChangeGroupDescription(GroupDescriptionRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
@@ -1617,6 +1690,7 @@ impl Control {
             20 => Ok(Self::LeaveGroup(GroupLeaveRequest::read(input)?)),
             21 => Ok(Self::CreateGroup(CreateGroupRequest::read(input)?)),
             22 => Ok(Self::ChangeGroupMember(GroupMemberRequest::read(input)?)),
+            23 => Ok(Self::ReadGroupReceipts(GroupReceiptQuery::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1705,6 +1779,10 @@ impl Control {
             }
             Self::ChangeGroupDescription(request) if request.valid() => {
                 output.write_all(&[16])?;
+                request.write(output)?;
+            }
+            Self::ReadGroupReceipts(request) => {
+                output.write_all(&[23])?;
                 request.write(output)?;
             }
             Self::ReadGroupInfo(request) if request.valid() => {
@@ -2002,6 +2080,10 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    GroupReceiptInfo {
+        request: GroupReceiptQuery,
+        counts: Option<GroupReceiptCounts>,
+    },
     GroupMemberResult {
         sequence: u64,
         scope: Scope,
@@ -2304,6 +2386,10 @@ impl Frame {
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
                 })
             }
+            37 => Ok(Self::GroupReceiptInfo {
+                request: GroupReceiptQuery::read(input)?,
+                counts: GroupReceiptCounts::read(input)?,
+            }),
             36 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let scope = array(input)?;
@@ -2607,6 +2693,11 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(peer)?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::GroupReceiptInfo { request, counts } => {
+                output.write_all(&[37])?;
+                request.write(output)?;
+                GroupReceiptCounts::write(*counts, output)?;
             }
             Self::GroupInfo {
                 sequence,

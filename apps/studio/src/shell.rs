@@ -538,6 +538,14 @@ impl Studio {
                             .show_read_receipt(ctx, durable, &self.model);
                         return;
                     }
+                    if self.whatsapp_link.group_receipts_open() {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                            .show(ctx, |_| {});
+                        self.whatsapp_link
+                            .show_group_receipts(ctx, durable, &self.model);
+                        return;
+                    }
                     if self.whatsapp_link.linked_own_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
@@ -1460,6 +1468,11 @@ impl Studio {
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedReply(id)) if linked_reply => {
                                 self.whatsapp_link.begin_quoted_send(ctx, durable, &self.model, id);
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedGroupReceipts(id)) if linked_own => {
+                                self.whatsapp_link.begin_group_receipts(ctx,durable,&self.model,id);
+                                return;
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedOwn(id,delete)) if linked_own => {

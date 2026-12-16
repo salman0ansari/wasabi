@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use whatsapp_rust::{
     Client, InboundDurabilityHook, Jid, MessageId, NodeFilter, SendOptions, SendRequest,
     cache::Freshness,
+    features::GroupMetadata,
     prelude::{InboundMessage, MessageBuilderExt, MessageExt, ProtoMessage, wa},
     types::message::EditAttribute,
     wacore_binary::JidExt,
@@ -353,6 +354,7 @@ impl Routes {
         client: Arc<Client>,
         send: PreparedText,
         receipts: &mpsc::Sender<crate::receipts::Observed>,
+        group_receipts: &crate::group_receipts::Book,
     ) -> wire::SendOutcome {
         use wire::SendOutcome;
         if !client.is_logged_in()
@@ -367,15 +369,19 @@ impl Routes {
             wa::Message::text(send.body)
         };
         let mut options = SendOptions::default().with_message_id(send.id.clone());
-        if let Some(group) = &send.group {
-            if !group_may_send(
+        let audience = if let Some(group) = &send.group {
+            let Some(metadata) = group_preflight(
                 &client,
                 &send.recipient,
                 group.observed_subject.as_deref(),
                 send.group_quote_author.as_ref(),
+                send.group_quote_author.is_some(),
             )
             .await
-                || !client.is_logged_in()
+            else {
+                return SendOutcome::NotStarted;
+            };
+            if !client.is_logged_in()
                 || !client.is_socket_connected()
                 || self.account_scope(&client) != Some(send.account)
             {
@@ -385,7 +391,16 @@ impl Routes {
             // The canonical SDK alone can do same-ID delta repair to uncovered
             // devices; Studio never replays this command.
             options = options.with_group_metadata_freshness(Freshness::Refresh);
-        }
+            crate::group_receipts::Audience::from_preflight(
+                &client,
+                self,
+                &send.account,
+                &send.peer,
+                &metadata,
+            )
+        } else {
+            None
+        };
         // The pin's general ServerAck projection loses the raw 'code'
         // rejection attribute. Observe only this exact authenticated ACK
         // through the public one-shot waiter, never a general raw feed.
@@ -420,6 +435,14 @@ impl Routes {
                             .and_then(|value| value.as_str().parse::<i64>().ok())
                             .is_some_and(|seconds| seconds > 0)
                     {
+                        if let Some(audience) = audience {
+                            group_receipts.acknowledged(
+                                send.account,
+                                send.peer,
+                                send.key,
+                                audience,
+                            );
+                        }
                         let _ = receipts.try_send(crate::receipts::Observed {
                             scope: send.account,
                             receipt: wire::Receipt {
@@ -553,6 +576,7 @@ pub(crate) async fn group_may_send(
         quoted_author.is_some(),
     )
     .await
+    .is_some()
 }
 
 pub(crate) async fn own_group_may_revoke(
@@ -560,7 +584,9 @@ pub(crate) async fn own_group_may_revoke(
     expected: &Jid,
     reviewed_subject: Option<&str>,
 ) -> bool {
-    group_preflight(client, expected, reviewed_subject, None, true).await
+    group_preflight(client, expected, reviewed_subject, None, true)
+        .await
+        .is_some()
 }
 
 async fn group_preflight(
@@ -569,14 +595,14 @@ async fn group_preflight(
     reviewed_subject: Option<&str>,
     quoted_author: Option<&Jid>,
     require_ordinary: bool,
-) -> bool {
+) -> Option<GroupMetadata> {
     // The standard exact-group lookup runs only inside the explicit action.
     // It is never a background roster or history import.
     let groups = client.groups();
     let Ok(Ok(metadata)) =
         tokio::time::timeout(Duration::from_secs(12), groups.fetch_metadata(expected)).await
     else {
-        return false;
+        return None;
     };
     if group_jid(&metadata.id).as_ref() != Some(expected)
         || metadata.is_parent_group
@@ -600,11 +626,11 @@ async fn group_preflight(
             metadata.subject.as_deref().map(display_name).as_deref() != Some(subject)
         })
     {
-        return false;
+        return None;
     }
     // Never treat the group send helper's synthetic self append as
     // membership. The authenticated group reply itself must name this account.
-    metadata
+    let exact = metadata
         .participants
         .iter()
         .filter(|p| direct(&p.jid).is_some_and(|author| crate::relations::local(client, &author)))
@@ -619,7 +645,8 @@ async fn group_preflight(
                 .take(2)
                 .count()
                 == 1
-        })
+        });
+    exact.then_some(metadata)
 }
 
 pub(crate) fn group_jid(jid: &Jid) -> Option<Jid> {

@@ -645,6 +645,27 @@ impl DurableText {
             .bind_whatsapp_receipt(scope, chat as i64, attempt, peer, key, capsule)
     }
 
+    pub(crate) fn whatsapp_group_receipt_target(
+        &self,
+        chat: u64,
+        scope: Scope,
+        message: u64,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::receipts::GroupReceiptTarget>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || !self
+                .whatsapp_chat_route(chat)
+                .is_some_and(|route| route.account == scope && route.group)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_group_receipt_target(
+            scope,
+            i64::try_from(chat).map_err(|_| StoreError::MissingReference)?,
+            i64::try_from(message).map_err(|_| StoreError::MissingReference)?,
+        )
+    }
+
     pub(crate) fn apply_whatsapp_receipts(
         &self,
         scope: Scope,
