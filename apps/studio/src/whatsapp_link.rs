@@ -1005,6 +1005,23 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::GroupVoiceVerdict { request, until_ns } if ready => {
+                            let until_ns =
+                                until_ns.filter(|until| wire::group_voice_output_live(*until));
+                            #[cfg(feature = "voice-playback")]
+                            if let Some(scope) = account
+                                && let Some(voice) = observed_voice
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                            {
+                                voice.group_verdict(scope, request, until_ns);
+                            }
+                            #[cfg(not(feature = "voice-playback"))]
+                            let _ = (request, until_ns);
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::MediaReady { request, available } if ready => {
                             if download_pipe
                                 .try_send(download::Reply::Ready(request, available))

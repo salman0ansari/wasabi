@@ -1205,6 +1205,16 @@ impl InboundDurabilityHook for Intake {
             let mut mentions = Vec::new();
             for message in batch {
                 if let Some(event) = self.routes.mutation(&client, &account, message) {
+                    if event.group
+                        && !event.own
+                        && matches!(&event.action, wire::MutationAction::Revoke)
+                    {
+                        // Revoke audio before queuing the corresponding
+                        // durable event, even if Studio is still busy.
+                        self.routes
+                            .group_echo
+                            .withhold_voice(Some((account, event.peer)));
+                    }
                     charge += event.charge();
                     if rows.len() + reactions.len() + events.len() == wire::MAX_BATCH
                         || charge > wire::MAX_BYTES
@@ -1232,6 +1242,8 @@ impl InboundDurabilityHook for Intake {
                         && candidates.len() < media::CAPACITY
                         && let Some(bytes) = media.byte_size
                         && let Some(capability) = media::Capability::capture(
+                            &client,
+                            &self.routes,
                             account,
                             wire::MediaLookup {
                                 key: (row.peer, row.event),
@@ -1239,7 +1251,7 @@ impl InboundDurabilityHook for Intake {
                                 bytes,
                             },
                             &row,
-                            &message.message,
+                            message,
                         )
                     {
                         candidates.push(capability);

@@ -16,6 +16,7 @@ use whatsapp_rust::{
 
 use crate::{
     group_details::connected,
+    group_voice,
     relations::message_id,
     self_chat::ordinary_text,
     text::{Routes, direct, group_can_post, group_jid},
@@ -41,6 +42,7 @@ pub(crate) struct Review {
     account: Scope,
     peer: Scope,
     serial: u64,
+    voice_generation: u64,
 }
 
 struct Proof {
@@ -48,12 +50,14 @@ struct Proof {
     authority: Scope,
     after: i64,
     until: Instant,
+    voice: Option<group_voice::Roster>,
 }
 
 #[derive(Default)]
 struct State {
     serial: u64,
     rows: VecDeque<Proof>,
+    voice_generation: u64,
 }
 
 #[derive(Default)]
@@ -81,6 +85,7 @@ impl Book {
             account,
             peer,
             serial: state.serial,
+            voice_generation: state.voice_generation,
         })
     }
 
@@ -120,11 +125,19 @@ impl Book {
         if state.rows.len() == CAPACITY {
             let _ = state.rows.pop_front();
         }
+        let voice = if review.voice_generation == state.voice_generation
+            && state.voice_generation < u64::MAX
+        {
+            group_voice::Roster::from_review(routes, review.account, chat, metadata)
+        } else {
+            None
+        };
         state.rows.push_back(Proof {
             review,
             authority: authority_key(routes, &review.account, &review.peer, &author, &device),
             after,
             until,
+            voice,
         });
     }
 
@@ -137,6 +150,47 @@ impl Book {
     ) -> bool {
         self.live_serial(account, peer, echo.authority, at_ms)
             .is_some()
+    }
+
+    // A scoped or group-wide ambiguity retires only voice authority. Fence
+    // any Group Details response which was in flight when it occurred.
+    pub(crate) fn withhold_voice(&self, target: Option<(Scope, Scope)>) {
+        if let Ok(mut state) = self.0.lock() {
+            state.voice_generation = state.voice_generation.saturating_add(1);
+            for proof in &mut state.rows {
+                if target.is_none_or(|(account, peer)| {
+                    proof.review.account == account && proof.review.peer == peer
+                }) {
+                    proof.voice = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn voice_stamp(
+        &self,
+        account: Scope,
+        peer: Scope,
+        authority: Scope,
+        mode: AddressingMode,
+        actor: Scope,
+        at_ms: i64,
+    ) -> Option<(u64, u64)> {
+        let now = now_ms()?;
+        let state = self.0.lock().ok()?;
+        state.rows.iter().find_map(|proof| {
+            let voice = proof.voice.as_ref()?;
+            (proof.review.account == account
+                && proof.review.peer == peer
+                && proof.authority == authority
+                && voice.mode == mode
+                && voice.authors.contains(&actor)
+                && group_voice::review_live(voice.until_ns)
+                && at_ms > proof.after
+                && at_ms <= now.saturating_add(FUTURE_MS)
+                && Instant::now() < proof.until)
+                .then_some((proof.review.serial, voice.until_ns))
+        })
     }
 
     pub(crate) fn live_serial(

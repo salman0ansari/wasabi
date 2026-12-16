@@ -34,13 +34,14 @@ pub(crate) struct Observer {
 
 impl EventHandler for Observer {
     fn interest(&self) -> EventInterest {
-        EventInterest::of(&[EventKind::GroupUpdate])
+        EventInterest::of(&[
+            EventKind::GroupUpdate,
+            EventKind::DisappearingModeChanged,
+            EventKind::Notification,
+        ])
     }
 
     fn handle_event(&self, event: Arc<Event>) {
-        let Event::GroupUpdate(update) = &*event else {
-            return;
-        };
         let Some(client) = self.client.upgrade() else {
             return;
         };
@@ -48,6 +49,33 @@ impl EventHandler for Observer {
             return;
         }
         let Some(scope) = self.routes.account_scope(&client) else {
+            return;
+        };
+        // These are vetoes only. A dirty aggregate or disappearing-mode
+        // change can never establish membership or select a note.
+        match &*event {
+            Event::Notification(node)
+                if node
+                    .get()
+                    .children()
+                    .and_then(|children| children.first())
+                    // Same pinned aggregate shape as parse_groups_dirty,
+                    // without creating a second list of group identifiers.
+                    .is_some_and(|first| first.tag.as_ref() == "groups_dirty") =>
+            {
+                self.routes.group_echo.withhold_voice(None);
+                return;
+            }
+            Event::DisappearingModeChanged(change) => {
+                if let Some(group) = group_jid(&change.from) {
+                    let peer = self.routes.peer(&scope, &group.to_string());
+                    self.routes.group_echo.withhold_voice(Some((scope, peer)));
+                }
+                return;
+            }
+            _ => (),
+        }
+        let Event::GroupUpdate(update) = &*event else {
             return;
         };
         let Some(group) = group_jid(&update.group_jid) else {

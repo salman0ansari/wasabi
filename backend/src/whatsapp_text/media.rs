@@ -196,9 +196,15 @@ pub struct LinkedMediaReference {
     pub bytes: u64,
     message: MessageId,
     directory: (u64, u64),
+    group_voice_author: Option<Scope>,
 }
 
 impl LinkedMediaReference {
+    /// Opaque same-row author witness for group voice review only.
+    pub fn group_voice_author(self) -> Option<Scope> {
+        self.group_voice_author
+    }
+
     /// For the private companion's integrity-checked result only. The exact
     /// saved PNG reference must be re-authorized in the UI before display.
     /// No paths, cache, export, filenames or encoded bytes are returned.
@@ -288,8 +294,12 @@ impl Store {
             .as_ref()
             .map(AttachmentProfile::identity)
             .ok_or(Error::MissingReference)?;
-        let (media, peer, group, stream, event) = self.conn.query_row(
-            "SELECT a.content_kind,a.declared_size,a.has_caption,a.duration_seconds,r.peer,r.kind,e.stream_key,e.event_key
+        let (media, peer, group, stream, event, group_voice_author) = self.conn.query_row(
+            "SELECT a.content_kind,a.declared_size,a.has_caption,a.duration_seconds,r.peer,r.kind,e.stream_key,e.event_key,
+                    CASE WHEN r.kind=1 AND a.content_kind=5 THEN
+                      (SELECT ga.actor FROM whatsapp_group_authors ga
+                       WHERE ga.message_id=m.id AND ga.conversation_id=m.conversation_id)
+                    ELSE NULL END
              FROM whatsapp_received_attachments a
              JOIN whatsapp_text_routes r ON r.conversation_id=a.conversation_id
              JOIN messages m ON m.id=a.message_id AND m.conversation_id=a.conversation_id
@@ -303,7 +313,7 @@ impl Store {
                AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)",
             params![message, chat, account, MAX_LINKED_COPY],
             |r| Ok((decode(r)?, r.get::<_, Scope>(4)?, r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?, r.get::<_, String>(7)?)),
+                r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, Option<Scope>>(8)?)),
         ).optional()?.ok_or(Error::MissingReference)?;
         let prefix = match group {
             0 => "/whatsapp-in/v1",
@@ -324,6 +334,7 @@ impl Store {
                 .ok_or(Error::InboundLedger)?,
             message,
             directory,
+            group_voice_author: group_voice_author.filter(|author| *author != [0; 32]),
         })
     }
 }

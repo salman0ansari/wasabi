@@ -23,6 +23,7 @@ mod group_member;
 mod group_mentions;
 mod group_name;
 mod group_receipts;
+mod group_voice;
 mod groups;
 mod inbox_settings;
 mod lifecycle;
@@ -758,6 +759,14 @@ async fn run(
         tokio::task::JoinHandle<Option<Vec<u8>>>,
     );
     let mut fetching: Option<MediaJob> = None;
+    struct GroupVoice {
+        request: u64,
+        scope: media::MemoryScope,
+        output_until: Option<u64>,
+    }
+    let mut group_voice: Option<GroupVoice> = None;
+    let mut voice_tick = tokio::time::interval(Duration::from_millis(40));
+    voice_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let output = io::stdout();
     let mut output = BufWriter::new(output);
     let (finished, terminal) = loop {
@@ -777,6 +786,42 @@ async fn run(
                 break (true, terminal);
             },
             _ = &mut deadline, if !linked => break (false, Some(Frame::TimedOut)),
+            _ = voice_tick.tick(), if group_voice.is_some() || fetching.as_ref()
+                .is_some_and(|(_,scope,_)|scope.is_some_and(|scope|scope.group_voice().is_some())) => {
+                // Observe the synchronous SDK veto and exact held roster even
+                // if the UI-facing group-facts mailbox coalesces or drops.
+                let live=|scope| gate.0.load(SeqCst)==LINKED && !private_removal_disabled
+                    && !*removal_gap.borrow() && media_cache.voice_live(scope,&client,&routes);
+                if let Some((_,Some(scope),fetch))=fetching.as_ref()
+                    && scope.group_voice().is_some() && !live(*scope)
+                {
+                    fetch.abort();
+                }
+                if group_voice.as_ref().is_some_and(|grant|!live(grant.scope)
+                    || grant.output_until.is_some_and(|until| !wire::group_voice_output_live(until)))
+                {
+                    let request=group_voice.take().expect("expired group media authority").request;
+                    if (Frame::GroupVoiceVerdict{request,until_ns:None}).write(&mut output).is_err(){
+                        break(false,None);
+                    }
+                } else if let Some(grant)=group_voice.as_mut()
+                    && let Some(prior)=grant.output_until
+                    && let Some(now)=wire::boot_ns()
+                    && let Some(claim)=grant.scope.group_voice()
+                    && prior.saturating_sub(now) <= wire::GROUP_VOICE_OUTPUT_NS / 2
+                    && let Some(until)=now.checked_add(wire::GROUP_VOICE_OUTPUT_NS)
+                        .map(|until|until.min(claim.until_ns)).filter(|until|*until>prior)
+                {
+                    // A small, renewable local lease: loss of this worker
+                    // or a stalled pipe cannot leave output authorized.
+                    grant.output_until=Some(until);
+                    if (Frame::GroupVoiceVerdict{request:grant.request,until_ns:Some(until)})
+                        .write(&mut output).is_err()
+                    {
+                        break(false,None);
+                    }
+                }
+            },
             control = controls.recv() => match control {
                 Some(Control::LookupPhone(request))=>{
                     if !linked || account_scope!=Some(request.scope) || looking_up_phone.is_some()
@@ -894,6 +939,7 @@ async fn run(
                         && !voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
                         && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
+                        routes.group_echo.withhold_voice(Some((scope,peer)));
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
@@ -1383,25 +1429,33 @@ async fn run(
                         break(false,None);
                     }
                 }
-                Some(Control::ReviewMedia {request, media, purpose}) => {
+                Some(Control::ReviewMedia {request, media, purpose, group_author}) => {
                     let Some(account) = account_scope else { break (false,None); };
                     if !linked || media_request.checked_add(1) != Some(request) {
                         break (false,None);
                     }
                     media_request = request;
+                    if let Some(old)=group_voice.take()
+                        && (Frame::GroupVoiceVerdict{request:old.request,until_ns:None})
+                            .write(&mut output).is_err()
+                    {
+                        break(false,None);
+                    }
                     let voice_ok=purpose!=wire::MediaPurpose::PlayVoice
                         || (!private_removal_disabled && !*removal_gap.borrow() && private_removals.is_empty());
                     let available = voice_ok && fetching.is_none() && client.is_logged_in()
                         && client.is_socket_connected() && routes.account_scope(&client) == Some(account)
                         && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
-                        && media_cache.has(account, media, purpose);
-                    reviewed_media = available.then_some((request, account, media, purpose));
+                        && media_cache.find(account,media,purpose,group_author).is_some_and(|capability| {
+                            capability.preview_scope(purpose).is_none_or(|scope| scope.current(&client,&routes))
+                        });
+                    reviewed_media = available.then_some((request, account, media, purpose, group_author));
                     if (Frame::MediaReady{request,available}).write(&mut output).is_err() {
                         break (false,None);
                     }
                 }
                 Some(Control::FetchMedia {request}) => {
-                    let Some((expected, account, media, purpose)) = reviewed_media.take() else {
+                    let Some((expected, account, media, purpose, group_author)) = reviewed_media.take() else {
                         break (false,None);
                     };
                     if !linked || request != expected || fetching.is_some() {
@@ -1410,11 +1464,46 @@ async fn run(
                     let voice_ok=purpose!=wire::MediaPurpose::PlayVoice
                         || (!private_removal_disabled && !*removal_gap.borrow() && private_removals.is_empty());
                     if voice_ok && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
-                        && let Some(capability)=media_cache.take(account,media,purpose) {
+                        && let Some(capability)=media_cache.take(account,media,purpose,group_author)
+                        && capability.preview_scope(purpose).is_none_or(|scope| scope.current(&client,&routes))
+                    {
                         let preview=capability.preview_scope(purpose);
-                        fetching=Some((request,preview,tokio::spawn(capability.fetch(client.clone(),routes.clone()))));
+                        fetching=Some((request,preview,tokio::spawn(capability.fetch(client.clone(),routes.clone(),preview))));
                     } else if (Frame::MediaData{request,data:None}).write(&mut output).is_err() {
                         break (false,None);
+                    }
+                }
+                Some(Control::RetireGroupVoice{request}) => {
+                    if group_voice.as_ref().is_some_and(|grant|grant.request==request) {
+                        group_voice=None;
+                    }
+                    if let Some((running,Some(scope),fetch))=fetching.as_ref()
+                        && *running==request && scope.group_voice().is_some()
+                    {
+                        fetch.abort();
+                    }
+                }
+                Some(Control::AuthorizeGroupVoice{request}) => {
+                    let until_ns=if linked && gate.0.load(SeqCst)==LINKED
+                        && !private_removal_disabled && !*removal_gap.borrow()
+                        && private_removals.is_empty() && intake.is_empty() && awaiting_store.is_none()
+                        && let Some(grant)=group_voice.as_mut()
+                        && grant.request==request && grant.output_until.is_none()
+                        && media_cache.voice_live(grant.scope,&client,&routes)
+                        && let Some(claim)=grant.scope.group_voice()
+                        && let Some(until)=wire::boot_ns().and_then(|n| n.checked_add(wire::GROUP_VOICE_OUTPUT_NS))
+                    {
+                        let until=until.min(claim.until_ns);
+                        grant.output_until=Some(until);
+                        Some(until)
+                    } else {
+                        if group_voice.as_ref().is_some_and(|grant|grant.request==request) {
+                            group_voice=None;
+                        }
+                        None
+                    };
+                    if (Frame::GroupVoiceVerdict{request,until_ns}).write(&mut output).is_err() {
+                        break(false,None);
                     }
                 }
                 None => break (false, None),
@@ -1616,10 +1705,12 @@ async fn run(
             done = async { (&mut fetching.as_mut().expect("armed download").2).await }, if fetching.is_some() => {
                 let (request, preview, _) = fetching.take().expect("completed download");
                 let data = done.ok().flatten().filter(|_| preview.is_none_or(|scope|
-                    !scope.voice() || (media_cache.voice_enabled()
+                    !scope.voice() || (media_cache.voice_live(scope,&client,&routes)
                         && !private_removal_disabled && !*removal_gap.borrow()
                         && private_removals.is_empty() && intake.is_empty() && awaiting_store.is_none())));
-
+                if data.is_some() && let Some(scope)=preview && scope.group_voice().is_some() {
+                    group_voice=Some(GroupVoice{request,scope,output_until:None});
+                }
                 if (Frame::MediaData{request,data}).write(&mut output).is_err() {
                     break (false,None);
                 }

@@ -92,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/73\0";
+const START: &[u8] = b"wasabi-studio-link/74\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -205,6 +205,12 @@ pub(crate) const MAX_DECLARED_MEDIA: u64 = 2_147_483_648;
 pub(crate) const MAX_AUDIO_SECONDS: u32 = 86_400;
 pub(crate) const MAX_VOICE_PLAY_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_VOICE_PLAY_SECONDS: u32 = 120;
+pub(crate) const GROUP_VOICE_OUTPUT_NS: u64 = 480_000_000;
+
+pub(crate) fn group_voice_output_live(until_ns: u64) -> bool {
+    boot_ns().is_some_and(|now| now < until_ns && until_ns - now <= GROUP_VOICE_OUTPUT_NS)
+}
+
 pub(crate) const MAX_VIDEO_SECONDS: u32 = 7_200;
 pub(crate) const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_STATIC_STICKER_BYTES: u64 = 512 * 1024;
@@ -2218,6 +2224,13 @@ pub(crate) enum Control {
         request: u64,
         media: MediaLookup,
         purpose: MediaPurpose,
+        group_author: Option<Scope>,
+    },
+    AuthorizeGroupVoice {
+        request: u64,
+    },
+    RetireGroupVoice {
+        request: u64,
     },
     FetchMedia {
         request: u64,
@@ -2380,10 +2393,17 @@ impl Control {
                 if request == 0 || !purpose.allows(media) {
                     return Err(invalid());
                 }
+                let group_author = if purpose == MediaPurpose::PlayVoice {
+                    let author: Scope = array(input)?;
+                    (author != [0; 32]).then_some(author)
+                } else {
+                    None
+                };
                 Ok(Self::ReviewMedia {
                     request,
                     media,
                     purpose,
+                    group_author,
                 })
             }
             8 => {
@@ -2447,6 +2467,17 @@ impl Control {
                 input,
             )?)),
             37 => Ok(Self::SendDirectShare(DirectShareCommand::read(input)?)),
+            tag @ (38 | 39) => {
+                let request = u64::from_be_bytes(array(input)?);
+                if request == 0 {
+                    return Err(invalid());
+                }
+                if tag == 38 {
+                    Ok(Self::AuthorizeGroupVoice { request })
+                } else {
+                    Ok(Self::RetireGroupVoice { request })
+                }
+            }
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2492,7 +2523,13 @@ impl Control {
                 request,
                 media,
                 purpose,
-            } if *request != 0 && purpose.allows(*media) => {
+                group_author,
+            } if *request != 0
+                && purpose.allows(*media)
+                && group_author.is_none_or(|actor| {
+                    *purpose == MediaPurpose::PlayVoice && actor != [0; 32]
+                }) =>
+            {
                 output.write_all(&[7])?;
                 output.write_all(&request.to_be_bytes())?;
                 output.write_all(&media.key.0)?;
@@ -2500,6 +2537,17 @@ impl Control {
                 output.write_all(&[media.kind as u8])?;
                 output.write_all(&media.bytes.to_be_bytes())?;
                 output.write_all(&[*purpose as u8])?;
+                if *purpose == MediaPurpose::PlayVoice {
+                    output.write_all(&group_author.unwrap_or([0; 32]))?;
+                }
+            }
+            Self::AuthorizeGroupVoice { request } if *request != 0 => {
+                output.write_all(&[38])?;
+                output.write_all(&request.to_be_bytes())?;
+            }
+            Self::RetireGroupVoice { request } if *request != 0 => {
+                output.write_all(&[39])?;
+                output.write_all(&request.to_be_bytes())?;
             }
             Self::FetchMedia { request } if *request != 0 => {
                 output.write_all(&[8])?;
@@ -3152,6 +3200,10 @@ pub(crate) enum Frame {
         request: u64,
         data: Option<Vec<u8>>,
     },
+    GroupVoiceVerdict {
+        request: u64,
+        until_ns: Option<u64>,
+    },
     GroupBatch {
         batch: u64,
         rows: Vec<GroupChange>,
@@ -3201,6 +3253,17 @@ impl Frame {
             57 => {
                 let (scope, rows) = wire_shared_wallpaper::read(input)?;
                 Ok(Self::SharedWallpapers { scope, rows })
+            }
+            58 => {
+                let request = u64::from_be_bytes(array(input)?);
+                let until = u64::from_be_bytes(array(input)?);
+                if request == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::GroupVoiceVerdict {
+                    request,
+                    until_ns: (until != 0).then_some(until),
+                })
             }
             2 => Ok(Self::Authenticating),
             3 => {
@@ -3965,6 +4028,14 @@ impl Frame {
                 output.write_all(&[18])?;
                 output.write_all(&request.to_be_bytes())?;
                 output.write_all(&[u8::from(*available)])?;
+            }
+            Self::GroupVoiceVerdict { request, until_ns } => {
+                if *request == 0 || *until_ns == Some(0) {
+                    return Err(invalid());
+                }
+                output.write_all(&[58])?;
+                output.write_all(&request.to_be_bytes())?;
+                output.write_all(&until_ns.unwrap_or(0).to_be_bytes())?;
             }
             Self::MediaData { request, data } => {
                 if *request == 0

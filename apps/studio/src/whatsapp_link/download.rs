@@ -49,20 +49,43 @@ pub(super) struct VoiceWatch {
     account: Scope,
     peer: Scope,
     permit: std::sync::Weak<AtomicBool>,
+    group: Option<(u64, std::sync::Weak<std::sync::atomic::AtomicU64>)>,
 }
 
 #[cfg(feature = "voice-playback")]
 impl VoiceWatch {
+    pub(super) fn group_verdict(&self, account: Scope, request: u64, until_ns: Option<u64>) {
+        let Some((expected, expires)) = &self.group else {
+            return;
+        };
+        if self.account != account || *expected != request {
+            return;
+        }
+        let (Some(permit), Some(expires)) = (self.permit.upgrade(), expires.upgrade()) else {
+            return;
+        };
+        let prior = expires.load(Ordering::Acquire);
+        if permit.load(Ordering::Acquire)
+            && (prior == 0 || wire::group_voice_output_live(prior))
+            && let Some(until) =
+                until_ns.filter(|until| *until > prior && wire::group_voice_output_live(*until))
+            && expires
+                .compare_exchange(prior, until, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+        permit.store(false, Ordering::Release);
+    }
+
     pub(super) fn revoke_if_changed(&self, account: Scope, events: &[Mutation]) {
         if self.account == account
             && events.iter().any(|event| {
                 !event.own
-                    && !event.group
+                    && event.group == self.group.is_some()
                     && event.peer == self.peer
-                    && matches!(
-                        &event.action,
-                        MutationAction::Revoke | MutationAction::RemovedForMe
-                    )
+                    && (matches!(&event.action, MutationAction::Revoke)
+                        || !event.group && matches!(&event.action, MutationAction::RemovedForMe))
             })
             && let Some(permit) = self.permit.upgrade()
         {
@@ -116,8 +139,7 @@ impl Visit {
                     && durable.context_chat(self.chat).is_none()
                     && !durable.history_pending(self.chat)))
             && (purpose != MediaPurpose::PlayVoice
-                || (!self.route.group
-                    && self.route.account != self.route.peer
+                || (self.route.account != self.route.peer
                     && !worker.private_removals_incomplete.load(Ordering::Acquire)
                     && !durable.linked_date_open(self.chat)))
             && !durable.archived_locally(self.chat)
@@ -147,6 +169,8 @@ enum Stage {
     VoiceDecode(Reviewed, Receiver<Option<voice::Clip>>),
     #[cfg(feature = "voice-playback")]
     BeforePlayback(Reviewed, voice::Clip, Ticket<LinkedMediaReference>),
+    #[cfg(feature = "voice-playback")]
+    AwaitGroupVoice(voice::Clip, std::time::Instant),
     #[cfg(feature = "voice-playback")]
     Playing(Receiver<voice::Played>),
     Save(
@@ -210,6 +234,26 @@ struct Form {
     armed: bool,
     #[cfg(feature = "voice-playback")]
     voice_permit: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "voice-playback")]
+    group_playback: Option<GroupPlayback>,
+}
+
+#[cfg(feature = "voice-playback")]
+struct GroupPlayback {
+    request: u64,
+    expires: Arc<std::sync::atomic::AtomicU64>,
+    retired: std::cell::Cell<bool>,
+}
+
+#[cfg(feature = "voice-playback")]
+impl GroupPlayback {
+    fn retire(&self, worker: &Session, visit: Visit) {
+        if worker.epoch == visit.epoch && !self.retired.replace(true) {
+            let _ = worker.reply(Control::RetireGroupVoice {
+                request: self.request,
+            });
+        }
+    }
 }
 
 impl Form {
@@ -224,20 +268,66 @@ impl Form {
     fn permit_live(&self) -> bool {
         #[cfg(feature = "voice-playback")]
         if let Some(permit) = &self.voice_permit {
-            return permit.load(Ordering::Acquire);
+            return permit.load(Ordering::Acquire)
+                && self.group_playback.as_ref().is_none_or(|group| {
+                    let until = group.expires.load(Ordering::Acquire);
+                    until == 0 || wire::group_voice_output_live(until)
+                });
         }
         true
     }
 
     #[cfg(feature = "voice-playback")]
-    fn watch_playback(&mut self, worker: &Session) {
+    fn watch_playback(&mut self, worker: &Session, request: u64) {
         let permit = Arc::new(AtomicBool::new(true));
+        self.group_playback = self.visit.route.group.then(|| GroupPlayback {
+            request,
+            expires: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            retired: std::cell::Cell::new(false),
+        });
         *worker.voice_watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(VoiceWatch {
             account: self.visit.route.account,
             peer: self.visit.route.peer,
             permit: Arc::downgrade(&permit),
+            group: self
+                .group_playback
+                .as_ref()
+                .map(|group| (group.request, Arc::downgrade(&group.expires))),
         });
         self.voice_permit = Some(permit);
+    }
+}
+
+#[cfg(feature = "voice-playback")]
+fn start_voice_output(
+    ctx: &Context,
+    worker: &Session,
+    clip: voice::Clip,
+    permit: Arc<AtomicBool>,
+    group_until: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Stage {
+    let linked = worker.live.clone();
+    let gap = worker.private_removals_incomplete.clone();
+    let (send, done) = sync_channel(1);
+    let repaint = ctx.clone();
+    let start = thread::Builder::new()
+        .name("wasabi-voice-play".into())
+        .spawn(move || {
+            let outcome = clip.play(|| {
+                permit.load(Ordering::Acquire)
+                    && linked.load(Ordering::Acquire)
+                    && !gap.load(Ordering::Acquire)
+                    && group_until.as_ref().is_none_or(|until| {
+                        wire::group_voice_output_live(until.load(Ordering::Acquire))
+                    })
+            });
+            let _ = send.send(outcome);
+            repaint.request_repaint();
+        });
+    if start.is_ok() {
+        Stage::Playing(done)
+    } else {
+        Stage::note("Couldn’t start the Linux audio output.")
     }
 }
 
@@ -268,9 +358,7 @@ impl Download {
         self.form.is_none()
             && durable.whatsapp_compose_route(chat).is_some_and(|route| {
                 purpose != MediaPurpose::PlayVoice
-                    || (cfg!(feature = "voice-playback")
-                        && !route.group
-                        && route.account != route.peer)
+                    || (cfg!(feature = "voice-playback") && route.account != route.peer)
             })
             && (purpose != MediaPurpose::Save || durable.pdf_copy_root().is_some())
             && session.is_some_and(|worker| {
@@ -376,6 +464,8 @@ impl Download {
             armed: false,
             #[cfg(feature = "voice-playback")]
             voice_permit: None,
+            #[cfg(feature = "voice-playback")]
+            group_playback: None,
         });
         ctx.request_repaint();
     }
@@ -405,6 +495,11 @@ impl Download {
         }) {
             // Stop even if a competing cover wins this frame and normal
             // media polling/painting below it never runs.
+            if let (Some(form), Some(worker)) = (self.form.as_ref(), worker)
+                && let Some(group) = &form.group_playback
+            {
+                group.retire(worker, form.visit);
+            }
             self.revoke();
         }
     }
@@ -479,6 +574,10 @@ impl Download {
                 .current(ctx, model, durable, worker, form.purpose);
         if !current {
             let _ = form.revoke();
+            #[cfg(feature = "voice-playback")]
+            if let Some(group) = &form.group_playback {
+                group.retire(worker, form.visit);
+            }
             form.visible = false;
         }
         let exact_session = worker.epoch == form.visit.epoch
@@ -490,7 +589,9 @@ impl Download {
             &form.stage,
             Stage::Ready(_) | Stage::Done(..) | Stage::Photo(_)
         );
-        let unavailable = if playing_voice {
+        let unavailable = if playing_voice && visit.route.group {
+            "Playback isn’t available. Group voice notes must arrive during this connection after a recent Group Details review, from a verified member."
+        } else if playing_voice {
             "Playback isn’t available for this voice note. Only a short ordinary voice note received on this connection can be played."
         } else if preview {
             "This connection can’t verify a viewable original PNG. Only ordinary PNGs received in this connection are eligible, while the preview remains available."
@@ -512,6 +613,8 @@ impl Download {
                 Some(Ok(reference))
                     if reference.peer == visit.route.peer
                         && accepts(form.purpose, reference.kind, reference.bytes)
+                        && (!playing_voice
+                            || visit.route.group == reference.group_voice_author().is_some())
                         && form.declared.is_none_or(|expected| {
                             expected == (reference.kind, reference.bytes)
                         }) =>
@@ -686,32 +789,51 @@ impl Download {
                 match ticket.poll() {
                     None => Stage::BeforePlayback(reviewed, clip, ticket),
                     Some(Ok(reference)) if reference == reviewed.reference => {
-                        if let Some(permit) = form.voice_permit.clone() {
-                            let linked = worker.live.clone();
-                            let gap = worker.private_removals_incomplete.clone();
-                            let (send, done) = sync_channel(1);
-                            let repaint = ctx.clone();
-                            let start = thread::Builder::new()
-                                .name("wasabi-voice-play".into())
-                                .spawn(move || {
-                                    let outcome = clip.play(|| {
-                                        permit.load(Ordering::Acquire)
-                                            && linked.load(Ordering::Acquire)
-                                            && !gap.load(Ordering::Acquire)
-                                    });
-                                    let _ = send.send(outcome);
-                                    repaint.request_repaint();
-                                });
-                            if start.is_ok() {
-                                Stage::Playing(done)
+                        if let Some(group) = &form.group_playback {
+                            if group.request == reviewed.request
+                                && worker.reply(Control::AuthorizeGroupVoice {
+                                    request: group.request,
+                                })
+                            {
+                                Stage::AwaitGroupVoice(
+                                    clip,
+                                    std::time::Instant::now() + Duration::from_secs(3),
+                                )
                             } else {
-                                Stage::note("Couldn’t start the Linux audio output.")
+                                Stage::note(changed)
                             }
+                        } else if let Some(permit) = form.voice_permit.clone() {
+                            start_voice_output(ctx, worker, clip, permit, None)
                         } else {
                             Stage::note(changed)
                         }
                     }
                     _ => Stage::note(changed),
+                }
+            }
+            #[cfg(feature = "voice-playback")]
+            Stage::AwaitGroupVoice(clip, deadline) if current => {
+                match (&form.group_playback, &form.voice_permit) {
+                    (Some(group), Some(permit))
+                        if wire::group_voice_output_live(group.expires.load(Ordering::Acquire)) =>
+                    {
+                        start_voice_output(
+                            ctx,
+                            worker,
+                            clip,
+                            permit.clone(),
+                            Some(group.expires.clone()),
+                        )
+                    }
+                    (Some(group), Some(_))
+                        if group.expires.load(Ordering::Acquire) == 0
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        Stage::AwaitGroupVoice(clip, deadline)
+                    }
+                    _ => Stage::note(
+                        "The group membership review is no longer current. Playback didn’t start.",
+                    ),
                 }
             }
             #[cfg(feature = "voice-playback")]
@@ -747,6 +869,12 @@ impl Download {
             state @ (Stage::Ready(_) | Stage::Done(..) | Stage::Photo(_)) if current => state,
             _ => return,
         };
+        #[cfg(feature = "voice-playback")]
+        if matches!(&form.stage, Stage::Done(..))
+            && let Some(group) = &form.group_playback
+        {
+            group.retire(worker, form.visit);
+        }
         if form.visible || form.stage.outstanding() {
             if !matches!(
                 form.stage,
@@ -775,6 +903,12 @@ impl Download {
                         .current(ctx, model, durable, worker, form.purpose)
             })
         }) {
+            #[cfg(feature = "voice-playback")]
+            if let (Some(form), Some(worker)) = (self.form.as_ref(), session)
+                && let Some(group) = &form.group_playback
+            {
+                group.retire(worker, form.visit);
+            }
             self.revoke();
             return;
         }
@@ -813,6 +947,9 @@ impl Download {
                         } else {
                             "Download one copy into this Workspace. Wasabi won’t open the file."
                         });
+                        if playing_voice && form.visit.route.group {
+                            ui.weak("Playback depends on the current group review and stops if it changes.");
+                        }
                     }
                     Stage::Read(_) | Stage::Inspect(_) => {
                         ui.label("Checking availability…");
@@ -829,6 +966,8 @@ impl Download {
                     Stage::Decode(..) | Stage::BeforeDisplay(..) => {ui.label("Preparing the verified still PNG…");}
                     #[cfg(feature = "voice-playback")]
                     Stage::VoiceDecode(..) | Stage::BeforePlayback(..) => {ui.label("Preparing the verified voice note…");}
+                    #[cfg(feature = "voice-playback")]
+                    Stage::AwaitGroupVoice(..) => {ui.label("Rechecking the current group review…");}
                     #[cfg(feature = "voice-playback")]
                     Stage::Playing(_) => {ui.label("Voice note playback on the default Linux audio output.");}
                     Stage::Photo(texture) => {
@@ -871,6 +1010,10 @@ impl Download {
             });
         let (close, start) = modal.inner;
         if close || modal.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            #[cfg(feature = "voice-playback")]
+            if let (Some(group), Some(worker)) = (&form.group_playback, session) {
+                group.retire(worker, form.visit);
+            }
             self.revoke();
             ctx.request_repaint();
         } else if start {
@@ -885,7 +1028,7 @@ impl Download {
                     Ok(ticket) => {
                         #[cfg(feature = "voice-playback")]
                         if playing_voice && let Some(worker) = session {
-                            form.watch_playback(worker);
+                            form.watch_playback(worker, reviewed.request);
                         }
                         Stage::BeforeFetch(reviewed, ticket)
                     }
@@ -928,6 +1071,11 @@ impl Session {
         if !self.reply(Control::ReviewMedia {
             request,
             purpose,
+            group_author: if purpose == MediaPurpose::PlayVoice {
+                reference.group_voice_author()
+            } else {
+                None
+            },
             media: wire::MediaLookup {
                 key: (reference.peer, reference.event),
                 kind,

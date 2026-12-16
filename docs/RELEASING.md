@@ -45,13 +45,20 @@ on Debian/Ubuntu or `alsa-lib` on Arch). An audio-enabled desktop needs a
 configured ALSA default playback endpoint and its distro runtime library.
 The bundle does not install or provide ALSA, or start an audio service.
 
-In a linked direct chat, **Shared media & files → Audio → Play voice note**
+In a linked chat, **Shared media & files → Audio → Play voice note**
 checks whether the currently connected companion still has an authorized
 one-use original. Confirm **Download and play voice note** to fetch into
 memory. Only ordinary received mono Ogg Opus notes up to 2 MiB and two
 minutes are eligible. **Stop playback** or closing the panel stops output;
 there is no automatic playback, file export or played receipt. A note
 saved earlier as a file is not reopened for playback.
+
+In an ordinary group, the note must arrive after an explicit **Group Details**
+review in the same connection. The sender and the linked account must both
+match that review’s complete roster of up to 256 members. Older notes and
+notes from an expired or invalidated review cannot be played. Playback stops
+when that review is lost, and Wasabi does not refresh the roster in the
+background.
 
 Before distributing an archive, check the release prerequisites and notices.
 `packaging/studio/verify.sh ARCHIVE.tar.gz` checks the archive and installer
