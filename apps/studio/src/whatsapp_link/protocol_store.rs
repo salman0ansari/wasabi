@@ -51,6 +51,8 @@ const READ_PRIVACY_FENCES: &std::ffi::CStr = c"own-read-receipt-privacy-pending-
 const READ_PRIVACY_MAGIC: &[u8] = b"wasabi-own-read-receipt-privacy-pending/1\n";
 const OWN_ABOUT_FENCES: &std::ffi::CStr = c"own-about-pending-v1";
 const OWN_ABOUT_MAGIC: &[u8] = b"wasabi-own-about-pending/1\n";
+const DISPLAY_NAME_FENCES: &std::ffi::CStr = c"own-display-name-pending-v1";
+const DISPLAY_NAME_MAGIC: &[u8] = b"wasabi-own-display-name-pending/1\n";
 const DIRECT_POLL_FENCES: &std::ffi::CStr = c"direct-poll-send-pending-v1";
 const DIRECT_POLL_SEND_MAGIC: &[u8] = b"wasabi-direct-poll-send-pending/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
@@ -161,6 +163,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             PRIVATE_REMOVAL_FENCES.to_bytes(),
             CONTACT_BLOCK_FENCES.to_bytes(),
             OWN_ABOUT_FENCES.to_bytes(),
+            DISPLAY_NAME_FENCES.to_bytes(),
             READ_PRIVACY_FENCES.to_bytes(),
             DIRECT_POLL_FENCES.to_bytes(),
         ]
@@ -1081,6 +1084,30 @@ impl WorkerStore {
             item,
             &[u8::from(clear)],
         )
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker checks pending own display-name changes"
+    )]
+    pub(crate) fn display_name_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(DISPLAY_NAME_FENCES) {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(dead_code, reason = "only the worker admits own display-name changes")]
+    pub(crate) fn reserve_display_name(
+        &self,
+        scope: Scope,
+        item: Scope,
+    ) -> io::Result<GroupActionFence> {
+        // The fence holds this account and setting only, never either name.
+        self.group_action_record(DISPLAY_NAME_FENCES, DISPLAY_NAME_MAGIC, scope, item, &[])
     }
 
     #[allow(

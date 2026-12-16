@@ -58,7 +58,14 @@ pub(crate) use wire_blocked_contacts::{
     MAX_BLOCKED_CONTACTS, blocked_contacts_remaining,
 };
 
-const START: &[u8] = b"wasabi-studio-link/59\0";
+#[path = "wire_own_display_name.rs"]
+mod wire_own_display_name;
+pub(crate) use wire_own_display_name::{
+    DisplayNameAccess, DisplayNameAction, DisplayNameOutcome, DisplayNameReply, DisplayNameRequest,
+    DisplayNameSnapshot, DisplayNameTicket, MAX_DISPLAY_NAME, valid_display_name,
+};
+
+const START: &[u8] = b"wasabi-studio-link/60\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -1959,6 +1966,7 @@ pub(crate) enum Control {
     ChangeContactBlock(ContactBlockCommand),
     ReadBlockedContacts(BlockedContactsQuery),
     ChangeOwnAbout(AboutCommand),
+    OwnDisplayName(DisplayNameRequest),
     ReadOwnReadPrivacy(ReadPrivacyQuery),
     ChangeOwnReadPrivacy(ReadPrivacyChange),
     SendDirectPoll(DirectPollCommand),
@@ -2218,6 +2226,7 @@ impl Control {
             34 => Ok(Self::ReadBlockedContacts(BlockedContactsQuery::read(
                 input,
             )?)),
+            35 => Ok(Self::OwnDisplayName(DisplayNameRequest::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2353,6 +2362,10 @@ impl Control {
             Self::ReadBlockedContacts(query) if query.valid() => {
                 output.write_all(&[34])?;
                 query.write(output)?;
+            }
+            Self::OwnDisplayName(request) if request.valid() => {
+                output.write_all(&[35])?;
+                request.write(output)?;
             }
             Self::ChangeContactBlock(command) if command.valid() => {
                 output.write_all(&[24])?;
@@ -2793,6 +2806,7 @@ pub(crate) enum Frame {
     GroupJoinRequests(GroupJoinRequestsReply),
     OwnReadPrivacy(ReadPrivacyReply),
     BlockedContacts(BlockedContactsReply),
+    OwnDisplayName(DisplayNameReply),
     OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
@@ -2884,6 +2898,7 @@ impl Frame {
             50 => Ok(Self::PhoneCode(PhoneCode::read(input)?)),
             51 => Ok(Self::PhonePairEnded(PhonePairEnd::read(input)?)),
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
+            53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3423,6 +3438,10 @@ impl Frame {
             }
             Self::BlockedContacts(reply) => {
                 output.write_all(&[52])?;
+                reply.write(output)?;
+            }
+            Self::OwnDisplayName(reply) => {
+                output.write_all(&[53])?;
                 reply.write(output)?;
             }
             Self::OwnReadPrivacy(reply) => {

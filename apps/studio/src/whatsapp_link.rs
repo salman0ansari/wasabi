@@ -13,6 +13,7 @@ mod group_receipts;
 mod notifications;
 mod observed_inbox;
 mod own_action;
+mod own_display_name;
 mod pair_phone;
 mod phone_lookup;
 mod poll_publish;
@@ -279,6 +280,8 @@ struct Session {
     blocked_contacts_sequence: Cell<u64>,
     about_results: Receiver<(u64, Scope, wire::AboutKind, wire::AboutOutcome)>,
     about_sequence: Cell<u64>,
+    display_name_results: Receiver<wire::DisplayNameReply>,
+    display_name_sequence: Cell<u64>,
     read_privacy_results: Receiver<wire::ReadPrivacyReply>,
     read_privacy_sequence: Cell<u64>,
     change_read_privacy_results: Receiver<wire::ReadPrivacyChangeReply>,
@@ -366,6 +369,7 @@ impl Session {
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (blocked_contacts_pipe, blocked_contacts_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
+        let (display_name_pipe, display_name_results) = sync_channel(1);
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
@@ -733,6 +737,15 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::OwnDisplayName(reply)
+                            if ready && account == Some(reply.ticket.scope) =>
+                        {
+                            if display_name_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::AboutResult {
                             sequence,
                             scope,
@@ -1047,6 +1060,8 @@ impl Session {
             blocked_contacts_sequence: Cell::new(0),
             about_results,
             about_sequence: Cell::new(0),
+            display_name_results,
+            display_name_sequence: Cell::new(0),
             read_privacy_results,
             read_privacy_sequence: Cell::new(0),
             change_read_privacy_results,
@@ -1436,6 +1451,26 @@ impl Session {
         Some(command)
     }
 
+    fn own_display_name(
+        &self,
+        scope: Scope,
+        action: wire::DisplayNameAction,
+    ) -> Option<wire::DisplayNameTicket> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == scope)
+        {
+            return None;
+        }
+        let sequence = self.display_name_sequence.get().checked_add(1)?;
+        let ticket = wire::DisplayNameTicket { sequence, scope };
+        let request = wire::DisplayNameRequest { ticket, action };
+        if !request.valid() || !self.reply(Control::OwnDisplayName(request)) {
+            return None;
+        }
+        self.display_name_sequence.set(sequence);
+        Some(ticket)
+    }
+
     fn change_about(&self, scope: Scope, action: wire::AboutAction) -> Option<u64> {
         if !self.live.load(Ordering::Acquire)
             || !matches!(self.status(),Status::Linked(owner) if owner==scope)
@@ -1814,6 +1849,7 @@ pub(crate) struct Link {
     own_action: own_action::Panel,
     group_receipts: group_receipts::Panel,
     about: about::Panel,
+    display_name: own_display_name::Panel,
     blocked_contacts: blocked_contacts::Panel,
     read_privacy: read_privacy::Panel,
     group_info: group_info::Panel,
@@ -1986,6 +2022,7 @@ impl Link {
         self.own_action.close();
         self.group_receipts.close();
         self.about.close();
+        self.display_name.close();
         self.blocked_contacts.close();
         self.read_privacy.close();
         self.poll_publish.close();
@@ -2757,6 +2794,7 @@ impl Link {
         self.own_action.poll(ctx, self.session.as_ref());
         self.group_receipts.poll(ctx, self.session.as_ref());
         self.about.poll(ctx, self.session.as_ref());
+        self.display_name.poll(ctx, self.session.as_ref());
         self.read_privacy.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
         self.poll_vote.poll(ctx, self.session.as_ref());
@@ -3081,6 +3119,8 @@ impl Link {
             || self.blocked_contacts.pending()
             || self.about.pending()
             || self.about.is_open()
+            || self.display_name.pending()
+            || self.display_name.is_open()
             || self.read_privacy.pending()
             || self.read_privacy.is_open()
             || self.poll_publish.is_open()
@@ -3327,6 +3367,14 @@ impl Link {
             }
             return;
         }
+        if self.display_name.is_open() {
+            if self.root.is_some() && store.is_some_and(DurableText::is_workspace) {
+                self.display_name.show(ctx, self.session.as_ref());
+            } else {
+                self.display_name.close();
+            }
+            return;
+        }
         if self.about.is_open() {
             if self.root.is_some() {
                 self.about.show(ctx, self.session.as_ref());
@@ -3402,6 +3450,7 @@ impl Link {
             ReviewUnlink(UnlinkReview),
             ReviewFresh(ConfirmedUnlink),
             ReviewAbout,
+            ReviewDisplayName,
             ReviewBlockedContacts,
             ReviewReadPrivacy,
         }
@@ -3496,7 +3545,12 @@ impl Link {
                     } else {
                         ui.weak("Use Linked Devices on your phone to remove this device if unlink here is unavailable.");
                     }
-                    let about=ui.add_enabled(self.armed && self.root.is_some() && !self.about.pending(),
+                    if self.root.is_some() && store.is_some_and(DurableText::is_workspace) {
+                        let name=ui.add_enabled(self.armed && !self.display_name.pending() && !self.about.pending(),
+                            egui::Button::new("My WhatsApp display name…"));
+                        if star_action::fresh_activation(ctx,&name){return Action::ReviewDisplayName;}
+                    }
+                    let about=ui.add_enabled(self.armed && self.root.is_some() && !self.about.pending() && !self.display_name.pending(),
                         egui::Button::new("My WhatsApp About…"));
                     if star_action::fresh_activation(ctx,&about){return Action::ReviewAbout;}
                     let privacy=ui.add_enabled(self.armed && self.root.is_some() && !self.read_privacy.pending(),
@@ -3580,6 +3634,16 @@ impl Link {
                 ctx.request_repaint();
             }
             Action::ReviewFresh(record) => self.review_fresh_link(ctx, record),
+            Action::ReviewDisplayName
+                if self.armed
+                    && self.root.is_some()
+                    && store.is_some_and(DurableText::is_workspace) =>
+            {
+                if let Some(session) = &self.session {
+                    self.armed = false;
+                    self.display_name.open(ctx, session);
+                }
+            }
             Action::ReviewAbout if self.root.is_some() => {
                 if let Some(session) = &self.session {
                     self.about.open(ctx, session);

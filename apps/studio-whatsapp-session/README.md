@@ -135,6 +135,16 @@ worker; choosing QR or phone-number linking is a separate action. A suspended or
 unlink never enables store rotation or reuse. Old linked chats stay saved
 locally and aren’t automatically attached to the fresh identity.
 
+**WhatsApp connection → My WhatsApp display name…** reads only a name
+observed on this exact linked connection through the SDK's own-account
+app-state event. It does not read the device label, other people's push names,
+or request a name refresh from WhatsApp. An explicit reviewed replacement
+uses the SDK's name-only app-state operation without advertising presence.
+A request result alone does not update the displayed name. Without a later
+matching observation, the result stays unconfirmed and a private, name-free
+hold prevents Wasabi from repeating the change from that store. Check the
+name in WhatsApp on your phone if unconfirmed.
+
 With an authenticated link, **WhatsApp connection → My WhatsApp About…**
 lets you review a replacement (no expiration) or separately confirm clearing
 your own About through the SDK's modern profile call. Wasabi doesn’t read the

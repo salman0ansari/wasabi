@@ -24,6 +24,7 @@ mod lifecycle;
 mod media;
 mod message_action_send;
 mod message_star;
+mod own_display_name;
 mod own_send;
 mod phone_lookup;
 mod poll_vote;
@@ -533,6 +534,14 @@ async fn run(
         gap,
     }));
 
+    let (names, display_names) = watch::channel(own_display_name::Observation::default());
+    let _observe_display_name = client.subscribe_handler(Arc::new(own_display_name::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        gate: gate.clone(),
+        latest: names,
+    }));
+
     let (star_changes, mut star_observations) = mpsc::channel(256);
     let (gap, mut star_gap) = watch::channel(false);
     let _observe_stars = client.subscribe_handler(Arc::new(stars::Observer {
@@ -596,6 +605,12 @@ async fn run(
     let mut sending_poll: Option<(u64, wire::Scope, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut about_sequence = 0_u64;
+    let mut display_name_sequence = 0_u64;
+    let mut display_name_offer: Option<own_display_name::Offer> = None;
+    let mut changing_display_name: Option<(
+        wire::DisplayNameTicket,
+        tokio::task::JoinHandle<wire::DisplayNameOutcome>,
+    )> = None;
     let mut read_privacy_sequence = 0_u64;
     let mut change_read_privacy_sequence = 0_u64;
     let mut read_privacy_offer: Option<(wire::ReadPrivacyQuery, wire::ReadPrivacyObservation)> =
@@ -749,7 +764,7 @@ async fn run(
                         || reading_group_join_requests.is_some() || changing_member.is_some()
                         || blocking_contact.is_some() || reading_blocked_contacts.is_some()
                         || changing_about.is_some() || reading_privacy.is_some()
-                        || changing_read_privacy.is_some()
+                        || changing_read_privacy.is_some() || changing_display_name.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
@@ -888,12 +903,47 @@ async fn run(
                         break(false,None);
                     }
                 }
+                Some(Control::OwnDisplayName(request)) => {
+                    use wire::{DisplayNameAction, DisplayNameOutcome, DisplayNameReply};
+                    let ticket=request.ticket;
+                    if !linked || account_scope!=Some(ticket.scope) || changing_display_name.is_some()
+                        || display_name_sequence.checked_add(1)!=Some(ticket.sequence) {
+                        break(false,None);
+                    }
+                    display_name_sequence=ticket.sequence;
+                    let live=gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
+                        && group_details::connected(&client,&routes,ticket.scope);
+                    let prior=display_name_offer.take();
+                    let outcome=match request.action {
+                        DisplayNameAction::Read if live => {
+                            let (outcome,offer)=own_display_name::review(
+                                &routes,leave_store.as_deref(),ticket,&display_names);
+                            display_name_offer=offer;
+                            outcome
+                        }
+                        DisplayNameAction::Read => DisplayNameOutcome::NotStarted,
+                        DisplayNameAction::Replace{reviewed,name} if live && changing_about.is_none() => {
+                            if let Some(offer)=prior.filter(|offer|{
+                                offer.ticket.scope==ticket.scope && offer.ticket.sequence==reviewed
+                            }) && let Some(store)=leave_store.clone() {
+                                changing_display_name=Some((ticket,tokio::spawn(own_display_name::submit(
+                                    client.clone(),routes.clone(),store,offer,name,display_names.clone()))));
+                                continue;
+                            }
+                            DisplayNameOutcome::Stale
+                        }
+                        DisplayNameAction::Replace{..} => DisplayNameOutcome::NotStarted,
+                    };
+                    if Frame::OwnDisplayName(DisplayNameReply{ticket,outcome}).write(&mut output).is_err(){
+                        break(false,None);
+                    }
+                }
                 Some(Control::ChangeOwnAbout(command))=>{
                     if !linked || account_scope!=Some(command.scope) || changing_about.is_some()
                         || about_sequence.checked_add(1)!=Some(command.sequence) {break(false,None);}
                     about_sequence=command.sequence;
                     let (sequence,scope,kind)=(command.sequence,command.scope,command.action.kind());
-                    if let Some(store)=leave_store.clone(){
+                    if let Some(store)=leave_store.clone().filter(|_|changing_display_name.is_none()){
                         changing_about=Some((sequence,scope,kind,tokio::spawn(
                             about::submit(client.clone(),routes.clone(),store,command))));
                     }else if (Frame::AboutResult{sequence,scope,kind,outcome:wire::AboutOutcome::NotStarted})
@@ -1333,6 +1383,19 @@ async fn run(
                 if Frame::OwnReadPrivacyChanged(wire::ReadPrivacyChangeReply{command,outcome})
                     .write(&mut output).is_err() {break(false,None);}
             },
+            done=async{(&mut changing_display_name.as_mut().expect("armed display-name request").1).await},
+                if changing_display_name.is_some()=>{
+                let (ticket,_)=changing_display_name.take().expect("completed display-name request");
+                let outcome=if gate.0.load(SeqCst)==LINKED
+                    && group_details::connected(&client,&routes,ticket.scope) {
+                    done.unwrap_or(wire::DisplayNameOutcome::Unknown)
+                } else {
+                    wire::DisplayNameOutcome::Unknown
+                };
+                if Frame::OwnDisplayName(wire::DisplayNameReply{ticket,outcome}).write(&mut output).is_err(){
+                    break(false,None);
+                }
+            },
             done=async{(&mut changing_about.as_mut().expect("armed About request").3).await},
                 if changing_about.is_some()=>{
                 let (sequence,scope,kind,_)=changing_about.take().expect("completed About request");
@@ -1751,6 +1814,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, task)) = changing_read_privacy {
+        task.abort();
+    }
+    if let Some((_, task)) = changing_display_name {
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {
