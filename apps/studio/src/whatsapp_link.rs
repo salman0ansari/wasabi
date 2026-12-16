@@ -150,8 +150,8 @@ struct Session {
     setting_sequence: Cell<u64>,
     star_action_results: Receiver<(u64, wire::SettingOutcome)>,
     star_action_sequence: Cell<u64>,
-    reaction_results: Receiver<(u64, wire::SendOutcome)>,
-    reaction_sequence: Cell<u64>,
+    message_action_results: Receiver<(u64, wire::SendOutcome)>,
+    message_action_sequence: Cell<u64>,
     read_receipt_results: Receiver<(u64, wire::SendOutcome)>,
     read_receipt_sequence: Cell<u64>,
     phone_results: Receiver<(u64, Scope, wire::PhoneOutcome)>,
@@ -228,7 +228,7 @@ impl Session {
         let inbox_gap = inbox_incomplete.clone();
         let (setting_pipe, setting_results) = sync_channel(1);
         let (star_action_pipe, star_action_results) = sync_channel(1);
-        let (reaction_pipe, reaction_results) = sync_channel(1);
+        let (message_action_pipe, message_action_results) = sync_channel(1);
         let (read_receipt_pipe, read_receipt_results) = sync_channel(1);
         let (phone_pipe, phone_results) = sync_channel(1);
         let (own_pipe, own_results) = sync_channel(1);
@@ -469,8 +469,8 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::MessageReactionResult { sequence, outcome } if ready => {
-                            if reaction_pipe.try_send((sequence, outcome)).is_err() {
+                        Frame::MessageActionResult { sequence, outcome } if ready => {
+                            if message_action_pipe.try_send((sequence, outcome)).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -682,8 +682,8 @@ impl Session {
             setting_sequence: Cell::new(0),
             star_action_results,
             star_action_sequence: Cell::new(0),
-            reaction_results,
-            reaction_sequence: Cell::new(0),
+            message_action_results,
+            message_action_sequence: Cell::new(0),
             read_receipt_results,
             read_receipt_sequence: Cell::new(0),
             phone_results,
@@ -944,25 +944,35 @@ impl Session {
         Some(sequence)
     }
 
-    fn submit_reaction(
+    fn submit_message_action(
         &self,
-        plan: wasabi_backend::whatsapp_text::outgoing_reactions::AuthorizedReaction,
+        plan: wasabi_backend::whatsapp_text::outgoing_reactions::AuthorizedMessageAction,
     ) -> Option<u64> {
-        let sequence = self.reaction_sequence.get().checked_add(1)?;
+        use wasabi_backend::whatsapp_text::outgoing_reactions::{MessageAction, PinAction};
+        let sequence = self.message_action_sequence.get().checked_add(1)?;
+        let action = match plan.action {
+            MessageAction::Reaction(emoji) => wire::MessageAction::Reaction(emoji as u8),
+            MessageAction::Pin(pin) => wire::MessageAction::Pin(match pin {
+                PinAction::Hours24 => wire::PinAction::Hours24,
+                PinAction::Days7 => wire::PinAction::Days7,
+                PinAction::Days30 => wire::PinAction::Days30,
+                PinAction::Unpin => wire::PinAction::Unpin,
+            }),
+        };
         let group = plan
             .proof
             .group_actor
-            .map(|actor| wire::GroupReactionTarget {
+            .map(|actor| wire::GroupMessageTarget {
                 actor,
                 destination: wire::GroupDestination {
                     observed_subject: plan.group_subject,
                 },
             });
-        if !self.reply(Control::ReactToMessage(wire::ReactCommand {
+        if !self.reply(Control::ApplyMessageAction(wire::MessageActionCommand {
             sequence,
             peer: plan.peer,
             route: plan.route,
-            glyph: plan.emoji as u8,
+            action,
             group,
             proof: wire::OutQuote {
                 identity: plan.proof.identity,
@@ -972,7 +982,7 @@ impl Session {
         })) {
             return None;
         }
-        self.reaction_sequence.set(sequence);
+        self.message_action_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1476,6 +1486,19 @@ impl Link {
         if self.can_send_linked_reaction(durable, model.active) {
             self.reaction_action
                 .open(ctx, durable, model, self.session.as_ref(), message);
+        }
+    }
+
+    pub(super) fn begin_linked_message_pin(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if self.can_send_linked_reaction(durable, model.active) {
+            self.reaction_action
+                .open_pin(ctx, durable, model, self.session.as_ref(), message);
         }
     }
 

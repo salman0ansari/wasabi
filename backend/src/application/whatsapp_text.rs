@@ -64,19 +64,19 @@ pub(super) enum Request {
         read::Choice,
         Reply<read::Authorized>,
     ),
-    ReviewReaction(
+    ReviewMessageAction(
         Scope,
         ConversationId,
         i64,
         bool,
-        Reply<outgoing::ReactionReview>,
+        Reply<outgoing::MessageReview>,
     ),
-    AuthorizeReaction(
+    AuthorizeMessageAction(
         Scope,
         ConversationId,
-        outgoing::ReactionChoice,
-        outgoing::Emoji,
-        Reply<outgoing::AuthorizedReaction>,
+        outgoing::MessageChoice,
+        outgoing::MessageAction,
+        Reply<outgoing::AuthorizedMessageAction>,
     ),
     AuthorizeStar(
         Scope,
@@ -192,11 +192,13 @@ impl Request {
                 let _ =
                     reply.send(store.authorize_whatsapp_read_receipt(scope, peer, chat, choice));
             }
-            Self::ReviewReaction(scope, chat, message, group, reply) => {
-                let _ = reply.send(store.review_whatsapp_reaction(scope, chat, message, group));
+            Self::ReviewMessageAction(scope, chat, message, group, reply) => {
+                let _ =
+                    reply.send(store.review_whatsapp_message_action(scope, chat, message, group));
             }
-            Self::AuthorizeReaction(scope, chat, choice, emoji, reply) => {
-                let _ = reply.send(store.authorize_whatsapp_reaction(scope, chat, choice, emoji));
+            Self::AuthorizeMessageAction(scope, chat, choice, action, reply) => {
+                let _ = reply
+                    .send(store.authorize_whatsapp_message_action(scope, chat, choice, action));
             }
             Self::ReviewStar(scope, chat, message, reply) => {
                 let _ = reply.send(store.review_whatsapp_star(scope, chat, message));
@@ -473,28 +475,30 @@ impl LocalApplication {
         })
     }
 
-    pub fn review_whatsapp_reaction(
+    pub fn review_whatsapp_message_action(
         &self,
         scope: Scope,
         chat: ConversationId,
         message: i64,
         group: bool,
-    ) -> Result<Ticket<outgoing::ReactionReview>> {
+    ) -> Result<Ticket<outgoing::MessageReview>> {
         self.submit(|reply| {
-            Command::WhatsAppText(Request::ReviewReaction(scope, chat, message, group, reply))
+            Command::WhatsAppText(Request::ReviewMessageAction(
+                scope, chat, message, group, reply,
+            ))
         })
     }
 
-    pub fn authorize_whatsapp_reaction(
+    pub fn authorize_whatsapp_message_action(
         &self,
         scope: Scope,
         chat: ConversationId,
-        choice: outgoing::ReactionChoice,
-        emoji: outgoing::Emoji,
-    ) -> Result<Ticket<outgoing::AuthorizedReaction>> {
+        choice: outgoing::MessageChoice,
+        action: outgoing::MessageAction,
+    ) -> Result<Ticket<outgoing::AuthorizedMessageAction>> {
         self.submit(|reply| {
-            Command::WhatsAppText(Request::AuthorizeReaction(
-                scope, chat, choice, emoji, reply,
+            Command::WhatsAppText(Request::AuthorizeMessageAction(
+                scope, chat, choice, action, reply,
             ))
         })
     }

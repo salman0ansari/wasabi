@@ -1,11 +1,13 @@
-//! Deliberate outgoing direct/group reaction or removal. Authorization reads an exact
-//! received-row proof; only the matching owning window may hand it off.
+//! Deliberate linked message reactions and Pin/Unpin, using the same
+//! exact received-row proof and separate confirmation.
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
-    whatsapp_text::outgoing_reactions::{AuthorizedReaction, Emoji, ReactionReview},
+    whatsapp_text::outgoing_reactions::{
+        AuthorizedMessageAction, Emoji, MessageAction, MessageReview, PinAction,
+    },
 };
 
 use crate::{durable_text::DurableText, model::Model};
@@ -29,17 +31,37 @@ const GLYPHS: [(Emoji, &str); 8] = [
     (Emoji::Remove, "Remove my reaction"),
 ];
 
+const PIN_OPTIONS: [(PinAction, &str); 4] = [
+    (PinAction::Hours24, "Pin for 24 hours"),
+    (PinAction::Days7, "Pin for 7 days"),
+    (PinAction::Days30, "Pin for 30 days"),
+    (PinAction::Unpin, "Unpin message"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Mode {
+    React,
+    Pin,
+}
+
+type ActionKey = (u64, u64, Mode);
+
+fn action_key(visit: Visit, mode: Mode) -> ActionKey {
+    (visit.chat, visit.message, mode)
+}
+
 enum Phase {
-    Read(Ticket<ReactionReview>),
-    Pick(ReactionReview),
-    Confirm(ReactionReview, Emoji),
-    Authorize(Emoji, Ticket<AuthorizedReaction>),
+    Read(Ticket<MessageReview>),
+    Pick(MessageReview),
+    Confirm(MessageReview, MessageAction),
+    Authorize(MessageAction, Ticket<AuthorizedMessageAction>),
     HandedOff,
     Note(&'static str),
 }
 
 struct View {
     visit: Visit,
+    mode: Mode,
     phase: Phase,
     armed: bool,
 }
@@ -48,15 +70,15 @@ struct View {
 pub(super) struct Panel {
     epoch: Option<u64>,
     view: Option<View>,
-    handing_off: Option<(u64, (u64, u64))>,
-    unknown: BTreeSet<(u64, u64)>,
+    handing_off: Option<(u64, ActionKey)>,
+    unknown: BTreeSet<ActionKey>,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     None,
     Close,
-    Choose(Emoji),
+    Choose(MessageAction),
     Confirm,
 }
 
@@ -82,21 +104,47 @@ impl Panel {
         session: Option<&Session>,
         message: u64,
     ) {
+        self.open_for(ctx, durable, model, session, message, Mode::React);
+    }
+
+    pub(super) fn open_pin(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        session: Option<&Session>,
+        message: u64,
+    ) {
+        self.open_for(ctx, durable, model, session, message, Mode::Pin);
+    }
+
+    fn open_for(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        session: Option<&Session>,
+        message: u64,
+        mode: Mode,
+    ) {
         let Some(visit) = session
             .and_then(|worker| Visit::capture_reaction(ctx, model, durable, worker, message))
         else {
             return;
         };
-        let phase = if self.unknown.contains(&visit.row()) {
-            Phase::Note("A reaction to this message has an unknown outcome. Wasabi won’t retry it.")
+        let phase = if self.unknown.contains(&action_key(visit, mode)) {
+            Phase::Note(
+                "A previous action on this message has an unknown outcome. Wasabi won’t retry it.",
+            )
         } else {
-            match durable.review_linked_reaction(visit.account, visit.chat, visit.message) {
+            match durable.review_linked_message_action(visit.account, visit.chat, visit.message) {
                 Ok(ticket) => Phase::Read(ticket),
                 Err(_) => Phase::Note("Couldn’t load the protected WhatsApp message reference."),
             }
         };
         self.view = Some(View {
             visit,
+            mode,
             phase,
             armed: false,
         });
@@ -141,32 +189,39 @@ impl Panel {
             self.handing_off = None;
             self.unknown.clear();
         }
-        if let Ok((sequence, outcome)) = worker.reaction_results.try_recv()
+        if let Ok((sequence, outcome)) = worker.message_action_results.try_recv()
             && let Some((expected, target)) = self.handing_off
             && expected == sequence
         {
             self.handing_off = None;
             let note = match outcome {
+                SendOutcome::HandedToConnection if target.2 == Mode::Pin => {
+                    "Pin request handed to WhatsApp. Wasabi hasn’t confirmed the current pinned list."
+                }
                 SendOutcome::HandedToConnection => {
                     "Handed to the WhatsApp connection. Delivery isn’t confirmed."
                 }
-                SendOutcome::NotStarted => "The link worker did not start the reaction.",
+                SendOutcome::NotStarted => "Wasabi didn’t hand this action to WhatsApp.",
                 SendOutcome::Unknown => {
                     self.unknown.insert(target);
-                    "The reaction outcome is unknown. Wasabi won’t retry it."
+                    "The outcome is unknown. Wasabi won’t retry this action."
                 }
             };
-            if let Some(view) = self.view.as_mut().filter(|view| view.visit.row() == target) {
+            if let Some(view) = self
+                .view
+                .as_mut()
+                .filter(|view| action_key(view.visit, view.mode) == target)
+            {
                 view.phase = Phase::Note(note);
             }
             ctx.request_repaint();
         }
     }
 
-    fn ready(&self, visit: Visit) -> bool {
+    fn ready(&self, visit: Visit, mode: Mode) -> bool {
         self.handing_off.is_none()
             && self.unknown.len() < HELD_LIMIT
-            && !self.unknown.contains(&visit.row())
+            && !self.unknown.contains(&action_key(visit, mode))
     }
 
     pub(super) fn show(
@@ -184,6 +239,7 @@ impl Panel {
             return;
         };
         let visit = view.visit;
+        let mode = view.mode;
         if let Phase::Read(ticket) = &view.phase
             && let Some(result) = ticket.poll()
         {
@@ -192,13 +248,17 @@ impl Panel {
                     Phase::Pick(review)
                 }
                 _ => Phase::Note(
-                    "This saved message doesn’t have a supported exact WhatsApp reaction reference.",
+                    "Wasabi couldn’t verify an exact WhatsApp reference for this saved message.",
                 ),
             };
         }
-        let modal=egui::Modal::new(Id::new(("linked-reaction-send",visit.window,visit.message))).show(ctx,|ui| {
+        let modal=egui::Modal::new(Id::new(("linked-message-action",visit.window,visit.message,mode==Mode::Pin))).show(ctx,|ui| {
             ui.set_width(414.0);
-            ui.heading(if visit.group(){"React in WhatsApp group"}else{"React on WhatsApp"});
+            ui.heading(match mode {
+                Mode::Pin=>"Pin or unpin on WhatsApp",
+                Mode::React if visit.group()=>"React in WhatsApp group",
+                Mode::React=>"React on WhatsApp",
+            });
             ui.label(&model.selected().name);
             ui.weak(format!("Saved message #{}",visit.message));
             let mut action=Action::None;
@@ -211,25 +271,41 @@ impl Panel {
                 Phase::HandedOff => {ui.label("Handed to the link worker. Waiting for a local result.");}
                 Phase::Pick(review) => {
                     preview(ui,review);
-                    ui.label("Choose an emoji, or remove your reaction.");
-                    ui.horizontal_wrapped(|ui| {
-                        for (emoji,label) in GLYPHS {
-                            if ui.button(label).clicked() {
-                                action=Action::Choose(emoji);
-                            }
+                    match mode{
+                        Mode::React=>{
+                            ui.label("Choose an emoji, or remove your reaction.");
+                            ui.horizontal_wrapped(|ui|{
+                                for (emoji,label) in GLYPHS {
+                                    if ui.button(label).clicked(){action=Action::Choose(MessageAction::Reaction(emoji));}
+                                }
+                            });
                         }
-                    });
-                }
-                Phase::Confirm(review,emoji) => {
-                    preview(ui,review);
-                    ui.strong(GLYPHS.iter().find(|(value,_)| value==emoji).map_or("Reaction",|(_,label)|*label));
-                    if visit.group() {
-                        ui.weak("This asks WhatsApp to change your reaction in this group. The group may see it.");
-                    } else {
-                        ui.weak("This changes your reaction to the displayed WhatsApp message.");
+                        Mode::Pin=>{
+                            ui.label("Choose a pin duration or request to unpin this exact message.");
+                            ui.horizontal_wrapped(|ui|{
+                                for (pin,label) in PIN_OPTIONS {
+                                    if ui.button(label).clicked(){action=Action::Choose(MessageAction::Pin(pin));}
+                                }
+                            });
+                        }
                     }
-                    ui.weak("The visible count changes only when Wasabi observes a matching WhatsApp event.");
-                    let button=ui.add_enabled(view.armed && self.ready(visit),egui::Button::new("Confirm on WhatsApp"));
+                }
+                Phase::Confirm(review,choice) => {
+                    preview(ui,review);
+                    match choice {
+                        MessageAction::Reaction(emoji)=>{
+                            ui.strong(GLYPHS.iter().find(|(value,_)|value==emoji).map_or("Reaction",|(_,label)|*label));
+                            ui.weak(if visit.group(){
+                                "This asks WhatsApp to change your reaction in this group. The group may see it."
+                            }else{"This changes your reaction to the displayed WhatsApp message."});
+                            ui.weak("The visible count changes only on a matching WhatsApp event.");
+                        }
+                        MessageAction::Pin(pin)=>{
+                            ui.strong(PIN_OPTIONS.iter().find(|(value,_)|value==pin).map_or("Pin request",|(_,label)|*label));
+                            ui.weak("This requests a change for everyone in this WhatsApp chat. It doesn’t change your local Wasabi pins.");
+                        }
+                    }
+                    let button=ui.add_enabled(view.armed && self.ready(visit,mode),egui::Button::new("Confirm on WhatsApp"));
                     if fresh_activation(ctx,&button) {action=Action::Confirm;}
                 }
             }
@@ -240,45 +316,47 @@ impl Panel {
             return;
         }
         view.phase = match (modal.inner, view.phase) {
-            (Action::Choose(emoji), Phase::Pick(review)) => {
+            (Action::Choose(choice), Phase::Pick(review)) => {
                 view.armed = false;
                 ctx.request_repaint();
-                Phase::Confirm(review, emoji)
+                Phase::Confirm(review, choice)
             }
-            (Action::Confirm, Phase::Confirm(review, emoji)) => {
+            (Action::Confirm, Phase::Confirm(review, choice)) => {
                 ctx.request_repaint_after(POLL);
-                match durable.authorize_linked_reaction(
+                match durable.authorize_linked_message_action(
                     visit.account,
                     visit.chat,
                     review.choice,
-                    emoji,
+                    choice,
                 ) {
-                    Ok(ticket) => Phase::Authorize(emoji, ticket),
+                    Ok(ticket) => Phase::Authorize(choice, ticket),
                     Err(_) => Phase::Note(
-                        "Couldn’t authorize that saved message. The reaction was not submitted.",
+                        "Couldn’t authorize that saved message. The action was not submitted.",
                     ),
                 }
             }
-            (_, Phase::Authorize(emoji, ticket)) => match ticket.poll() {
-                None => Phase::Authorize(emoji, ticket),
+            (_, Phase::Authorize(choice, ticket)) => match ticket.poll() {
+                None => Phase::Authorize(choice, ticket),
                 Some(Ok(plan))
                     if visit.current(ctx, model, durable, worker)
-                        && self.ready(visit)
+                        && self.ready(visit, mode)
                         && plan.peer == visit.peer
                         && plan.proof.group_actor.is_some() == visit.group()
-                        && plan.emoji == emoji =>
+                        && plan.action == choice =>
                 {
-                    match worker.submit_reaction(plan) {
+                    match worker.submit_message_action(plan) {
                         Some(sequence) => {
-                            self.handing_off = Some((sequence, visit.row()));
+                            self.handing_off = Some((sequence, action_key(visit, mode)));
                             ctx.request_repaint();
                             Phase::HandedOff
                         }
-                        None => Phase::Note("Couldn’t hand off the reaction. It wasn’t submitted."),
+                        None => Phase::Note(
+                            "Couldn’t hand off the message action. It wasn’t submitted.",
+                        ),
                     }
                 }
                 Some(_) => Phase::Note(
-                    "The selected message changed or isn’t available. The reaction wasn’t submitted.",
+                    "The selected message changed or isn’t available. The action wasn’t submitted.",
                 ),
             },
             (_, phase) => phase,
@@ -299,7 +377,7 @@ impl Panel {
     }
 }
 
-fn preview(ui: &mut egui::Ui, review: &ReactionReview) {
+fn preview(ui: &mut egui::Ui, review: &MessageReview) {
     if let Some(author) = &review.group_caption {
         ui.weak(author);
     }

@@ -31,6 +31,8 @@ const ADD_FENCES: &str = "group-add-intents-v1";
 const ADD_MAGIC: &[u8] = b"wasabi-review-group-add/1\n";
 const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
 const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
+const MESSAGE_PIN_FENCES: &str = "message-pin-pending-v1";
+const MESSAGE_PIN_MAGIC: &[u8] = b"wasabi-message-pin-pending/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
 const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
 const MAX_GROUP_ACTION_FENCES: usize = 256;
@@ -130,6 +132,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             REMOVE_FENCES.as_bytes(),
             ADD_FENCES.as_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
+            MESSAGE_PIN_FENCES.as_bytes(),
         ]
         .contains(&bytes)
         {
@@ -502,6 +505,34 @@ impl WorkspaceRoot {
     }
 }
 
+#[derive(Clone, Copy)]
+#[allow(dead_code, reason = "only the worker chooses message action fences")]
+pub(crate) enum MessageFenceKind {
+    GroupReaction,
+    MessagePin,
+}
+
+impl MessageFenceKind {
+    fn directory(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::GroupReaction => c"group-reaction-pending-v1",
+            Self::MessagePin => c"message-pin-pending-v1",
+        }
+    }
+    fn magic(self) -> &'static [u8] {
+        match self {
+            Self::GroupReaction => GROUP_REACTION_MAGIC,
+            Self::MessagePin => MESSAGE_PIN_MAGIC,
+        }
+    }
+    fn valid(self, tag: u8) -> bool {
+        match self {
+            Self::GroupReaction => tag <= 7,
+            Self::MessagePin => (8..=11).contains(&tag),
+        }
+    }
+}
+
 // No Drop cleanup: a lost worker/response keeps this exact intent fenced.
 pub(crate) struct GroupActionFence {
     directory: OwnedFd,
@@ -761,34 +792,33 @@ impl WorkerStore {
         self.reserve_group_action(c"group-add-intents-v1", ADD_MAGIC, scope, intent, &proof)
     }
 
-    #[allow(dead_code, reason = "only the worker checks pending reaction intents")]
-    pub(crate) fn group_reaction_pending(&self, item: Scope) -> io::Result<bool> {
+    #[allow(dead_code, reason = "only the worker checks pending message actions")]
+    pub(crate) fn message_action_pending(
+        &self,
+        kind: MessageFenceKind,
+        item: Scope,
+    ) -> io::Result<bool> {
         self.verify_cwd()?;
         let leaf = Self::group_action_leaf(item)?;
-        match self.group_action_directory(c"group-reaction-pending-v1") {
+        match self.group_action_directory(kind.directory()) {
             Ok(dir) => unlink_entry_exists(&dir, &leaf),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    #[allow(dead_code, reason = "only the worker can admit a group reaction")]
-    pub(crate) fn reserve_group_reaction(
+    #[allow(dead_code, reason = "only the worker can admit a message action")]
+    pub(crate) fn reserve_message_action(
         &self,
+        kind: MessageFenceKind,
         scope: Scope,
         item: Scope,
-        glyph: u8,
+        tag: u8,
     ) -> io::Result<GroupActionFence> {
-        if glyph > 7 {
+        if !kind.valid(tag) {
             return Err(invalid());
         }
-        self.group_action_record(
-            c"group-reaction-pending-v1",
-            GROUP_REACTION_MAGIC,
-            scope,
-            item,
-            &[glyph],
-        )
+        self.group_action_record(kind.directory(), kind.magic(), scope, item, &[tag])
     }
 
     fn reserve_group_action(

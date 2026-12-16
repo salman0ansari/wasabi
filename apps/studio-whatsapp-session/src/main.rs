@@ -13,12 +13,12 @@ mod groups;
 mod inbox_settings;
 mod lifecycle;
 mod media;
+mod message_action_send;
 mod message_star;
 mod own_send;
 mod phone_lookup;
 #[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
 mod protocol_store;
-mod reaction_send;
 mod read_receipt;
 mod receipts;
 mod relations;
@@ -419,8 +419,9 @@ async fn run(
     let mut receipt_sequence = 0_u64;
     let mut shared_reads = std::collections::BTreeSet::new();
     let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
-    let mut reaction_sequence = 0_u64;
-    let mut outbound_reaction: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    let mut message_action_sequence = 0_u64;
+    let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
+        None;
     let mut group_info_sequence = 0_u64;
     let mut group_create_sequence = 0_u64;
     let mut creating_group: Option<(
@@ -514,7 +515,7 @@ async fn run(
                     // action or an unacknowledged local inbound commit.
                     if sending.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
-                        || mutating_own.is_some() || outbound_reaction.is_some() || sharing_read.is_some()
+                        || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || changing_member.is_some() || held.verify_cwd().is_err() {
@@ -596,7 +597,7 @@ async fn run(
                     if let Some(store)=leave_store.clone().filter(|_| reading_group.is_none()
                         && describing_group.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
-                        && sending.is_none() && prepared_text.is_none() && outbound_reaction.is_none()){
+                        && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()){
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
@@ -636,7 +637,7 @@ async fn run(
                     group_leave_sequence=command.target.sequence;
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
-                        &&creating_group.is_none()&&changing_member.is_none()&&outbound_reaction.is_none()) {
+                        &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()) {
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
                             client.clone(),routes.clone(),account,command,store,observed_membership.clone()))));
                     }else if (Frame::GroupLeaveResult{sequence,peer,outcome:wire::GroupLeaveOutcome::NotStarted})
@@ -692,22 +693,22 @@ async fn run(
                     sharing_read=Some((command.sequence,tokio::spawn(
                         read_receipt::submit(client.clone(),routes.clone(),account,command))));
                 }
-                Some(Control::ReactToMessage(command)) => {
+                Some(Control::ApplyMessageAction(command)) => {
                     let Some(account) = account_scope else { break (false,None); };
-                    if !linked || outbound_reaction.is_some()
-                        || reaction_sequence.checked_add(1) != Some(command.sequence)
+                    if !linked || outbound_message_action.is_some()
+                        || message_action_sequence.checked_add(1) != Some(command.sequence)
                     {
                         break (false,None);
                     }
-                    reaction_sequence = command.sequence;
+                    message_action_sequence = command.sequence;
                     if command.group.is_some() && (leaving_group.is_some()||changing_member.is_some()) {
-                        if (Frame::MessageReactionResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
+                        if (Frame::MessageActionResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
                             .write(&mut output).is_err(){break(false,None);}
                         continue;
                     }
-                    outbound_reaction = Some((
+                    outbound_message_action = Some((
                         command.sequence,
-                        tokio::spawn(reaction_send::submit(
+                        tokio::spawn(message_action_send::submit(
                             client.clone(),routes.clone(),account,command,leave_store.clone())),
                     ));
                 }
@@ -845,11 +846,11 @@ async fn run(
                     break(false,None);
                 }
             },
-            done = async { (&mut outbound_reaction.as_mut().expect("armed reaction").1).await },
-                if outbound_reaction.is_some() => {
-                let (sequence, _) = outbound_reaction.take().expect("completed reaction");
+            done = async { (&mut outbound_message_action.as_mut().expect("armed message action").1).await },
+                if outbound_message_action.is_some() => {
+                let (sequence, _) = outbound_message_action.take().expect("completed message action");
                 let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
-                if (Frame::MessageReactionResult { sequence, outcome }).write(&mut output).is_err() {
+                if (Frame::MessageActionResult { sequence, outcome }).write(&mut output).is_err() {
                     break (false,None);
                 }
             },
@@ -1135,7 +1136,7 @@ async fn run(
     if let Some((_, task)) = sharing_read {
         task.abort();
     }
-    if let Some((_, task)) = outbound_reaction {
+    if let Some((_, task)) = outbound_message_action {
         task.abort();
     }
     if let Some((_, fetch)) = fetching {

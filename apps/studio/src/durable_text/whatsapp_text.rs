@@ -297,30 +297,30 @@ impl DurableText {
         )
     }
 
-    pub(crate) fn review_linked_reaction(
+    pub(crate) fn review_linked_message_action(
         &self,
         account: Scope,
         chat: u64,
         message: u64,
-    ) -> Result<Ticket<outgoing::ReactionReview>, Error> {
+    ) -> Result<Ticket<outgoing::MessageReview>, Error> {
         let (chat, group) = self.reaction_chat(account, chat)?;
         let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
         self.app
-            .review_whatsapp_reaction(account, chat, message, group)
+            .review_whatsapp_message_action(account, chat, message, group)
     }
 
-    pub(crate) fn authorize_linked_reaction(
+    pub(crate) fn authorize_linked_message_action(
         &self,
         account: Scope,
         chat: u64,
-        choice: outgoing::ReactionChoice,
-        emoji: outgoing::Emoji,
-    ) -> Result<Ticket<outgoing::AuthorizedReaction>, Error> {
-        self.app.authorize_whatsapp_reaction(
+        choice: outgoing::MessageChoice,
+        action: outgoing::MessageAction,
+    ) -> Result<Ticket<outgoing::AuthorizedMessageAction>, Error> {
+        self.app.authorize_whatsapp_message_action(
             account,
             self.reaction_chat(account, chat)?.0,
             choice,
-            emoji,
+            action,
         )
     }
 

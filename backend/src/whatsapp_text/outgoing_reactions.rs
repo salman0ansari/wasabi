@@ -1,5 +1,5 @@
 //! Read-only authorization to draw an exact received linked reference for a
-//! user-chosen reaction. This never creates an outbox row or updates badges.
+//! user-chosen message add-on. No outbox row or optimistic remote state.
 use rusqlite::{OptionalExtension, params};
 
 use crate::{ConversationId, Error, MessageId, Result, Store};
@@ -22,8 +22,22 @@ pub enum Emoji {
     Fire = 7,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinAction {
+    Hours24,
+    Days7,
+    Days30,
+    Unpin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MessageAction {
+    Reaction(Emoji),
+    Pin(PinAction),
+}
+
 #[derive(Clone, Copy)]
-pub struct ReactionChoice {
+pub struct MessageChoice {
     profile: [u8; 16],
     account: Scope,
     chat: ConversationId,
@@ -31,29 +45,29 @@ pub struct ReactionChoice {
     proof: QuoteChoice,
 }
 
-pub struct ReactionReview {
-    pub choice: ReactionChoice,
+pub struct MessageReview {
+    pub choice: MessageChoice,
     pub message: MessageId,
     pub body: String,
     pub group_caption: Option<String>,
 }
 
-pub struct AuthorizedReaction {
+pub struct AuthorizedMessageAction {
     pub peer: Scope,
     pub route: Vec<u8>,
     pub proof: AuthorizedQuote,
-    pub emoji: Emoji,
+    pub action: MessageAction,
     pub group_subject: Option<String>,
 }
 
 impl Store {
-    pub(crate) fn review_whatsapp_reaction(
+    pub(crate) fn review_whatsapp_message_action(
         &self,
         account: Scope,
         chat: ConversationId,
         message: MessageId,
         group: bool,
-    ) -> Result<ReactionReview> {
+    ) -> Result<MessageReview> {
         if account == [0; 32] || chat <= 0 || message <= 0 {
             return Err(Error::MissingReference);
         }
@@ -61,8 +75,8 @@ impl Store {
         let (proof, row) = relations::reviewed_in(&tx, account, chat, message, group)?;
         let group_caption = relations::group_caption(&tx, proof)?;
         tx.commit()?;
-        Ok(ReactionReview {
-            choice: ReactionChoice {
+        Ok(MessageReview {
+            choice: MessageChoice {
                 profile: self.profile,
                 account,
                 chat,
@@ -75,13 +89,13 @@ impl Store {
         })
     }
 
-    pub(crate) fn authorize_whatsapp_reaction(
+    pub(crate) fn authorize_whatsapp_message_action(
         &self,
         account: Scope,
         chat: ConversationId,
-        choice: ReactionChoice,
-        emoji: Emoji,
-    ) -> Result<AuthorizedReaction> {
+        choice: MessageChoice,
+        action: MessageAction,
+    ) -> Result<AuthorizedMessageAction> {
         if choice.profile != self.profile || choice.account != account || choice.chat != chat {
             return Err(Error::MissingReference);
         }
@@ -107,11 +121,11 @@ impl Store {
             None
         };
         tx.commit()?;
-        Ok(AuthorizedReaction {
+        Ok(AuthorizedMessageAction {
             peer,
             route,
             proof,
-            emoji,
+            action,
             group_subject,
         })
     }

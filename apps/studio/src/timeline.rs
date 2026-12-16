@@ -787,6 +787,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
+    LinkedPin(u64),
     LinkedReadReceipt(u64),
     LinkedOwn(u64, bool),
     LinkedQuoteJump(u64),
@@ -810,6 +811,7 @@ enum Action {
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
+    LinkedPin(u64),
     LinkedReadReceipt(u64),
     LinkedOwn(u64, bool),
     LinkedQuoteJump(u64),
@@ -1054,14 +1056,19 @@ fn actions(
                                 && state.linked_react == Some(m.id)
                         });
                     if scoped {
-                        let button = menu_response(ui, "React on WhatsApp…", p);
-                        if !opened && local_reactions::menu_activated(ui, button) {
-                            ui.memory_mut(|memory| {
-                                if memory.is_popup_open(popup) {
-                                    memory.close_popup();
-                                }
-                            });
-                            action = Some(Action::LinkedReact(m.id));
+                        for (label, intent) in [
+                            ("React on WhatsApp…", Action::LinkedReact(m.id)),
+                            ("Pin or unpin on WhatsApp…", Action::LinkedPin(m.id)),
+                        ] {
+                            let button = menu_response(ui, label, p);
+                            if !opened && local_reactions::menu_activated(ui, button) {
+                                ui.memory_mut(|memory| {
+                                    if memory.is_popup_open(popup) {
+                                        memory.close_popup();
+                                    }
+                                });
+                                action = Some(intent);
+                            }
                         }
                     }
                 }
@@ -1765,6 +1772,7 @@ fn draw_timeline(
         Some(Action::LinkedReact(message)) => {
             intent = Some(DurableMessageIntent::LinkedReact(message))
         }
+        Some(Action::LinkedPin(message)) => intent = Some(DurableMessageIntent::LinkedPin(message)),
         Some(Action::LinkedReadReceipt(message)) => {
             intent = Some(DurableMessageIntent::LinkedReadReceipt(message))
         }

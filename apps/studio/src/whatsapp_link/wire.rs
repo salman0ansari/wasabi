@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/34\0";
+const START: &[u8] = b"wasabi-studio-link/35\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1116,27 +1116,69 @@ impl ReadReceiptCommand {
     }
 }
 
-pub(crate) struct GroupReactionTarget {
+pub(crate) struct GroupMessageTarget {
     pub(crate) actor: Scope,
     pub(crate) destination: GroupDestination,
 }
 
-pub(crate) struct ReactCommand {
+#[derive(Clone, Copy)]
+pub(crate) enum PinAction {
+    Hours24,
+    Days7,
+    Days30,
+    Unpin,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MessageAction {
+    Reaction(u8),
+    Pin(PinAction),
+}
+
+impl MessageAction {
+    fn read(tag: u8) -> io::Result<Self> {
+        use PinAction as Pin;
+        match tag {
+            0..=7 => Ok(Self::Reaction(tag)),
+            8 => Ok(Self::Pin(Pin::Hours24)),
+            9 => Ok(Self::Pin(Pin::Days7)),
+            10 => Ok(Self::Pin(Pin::Days30)),
+            11 => Ok(Self::Pin(Pin::Unpin)),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Reaction(glyph) => glyph,
+            Self::Pin(PinAction::Hours24) => 8,
+            Self::Pin(PinAction::Days7) => 9,
+            Self::Pin(PinAction::Days30) => 10,
+            Self::Pin(PinAction::Unpin) => 11,
+        }
+    }
+
+    fn valid(self) -> bool {
+        !matches!(self,Self::Reaction(glyph) if glyph>7)
+    }
+}
+
+pub(crate) struct MessageActionCommand {
     pub(crate) sequence: u64,
     pub(crate) peer: Scope,
     pub(crate) route: Vec<u8>,
     pub(crate) proof: OutQuote,
-    pub(crate) glyph: u8,
-    pub(crate) group: Option<GroupReactionTarget>,
+    pub(crate) action: MessageAction,
+    pub(crate) group: Option<GroupMessageTarget>,
 }
 
-impl ReactCommand {
+impl MessageActionCommand {
     fn valid(&self) -> bool {
         self.sequence != 0
             && self.peer != [0; 32]
             && (29..=96).contains(&self.route.len())
             && self.proof.valid()
-            && self.glyph <= 7
+            && self.action.valid()
             && self
                 .group
                 .as_ref()
@@ -1146,7 +1188,7 @@ impl ReactCommand {
     fn read(input: &mut impl Read) -> io::Result<Self> {
         let sequence = u64::from_be_bytes(array(input)?);
         let peer = array(input)?;
-        let glyph = array::<1>(input)?[0];
+        let action = MessageAction::read(array::<1>(input)?[0])?;
         let mut budget = 96 + 156 + MAX_TEXT + 120;
         let kind = array::<1>(input)?[0];
         let group = match kind {
@@ -1161,7 +1203,7 @@ impl ReactCommand {
                 } else {
                     None
                 };
-                Some(GroupReactionTarget {
+                Some(GroupMessageTarget {
                     actor,
                     destination: GroupDestination { observed_subject },
                 })
@@ -1180,7 +1222,7 @@ impl ReactCommand {
             peer,
             route,
             proof,
-            glyph,
+            action,
             group,
         };
         if !command.valid() {
@@ -1192,7 +1234,7 @@ impl ReactCommand {
     fn write(&self, output: &mut impl Write) -> io::Result<()> {
         output.write_all(&self.sequence.to_be_bytes())?;
         output.write_all(&self.peer)?;
-        output.write_all(&[self.glyph])?;
+        output.write_all(&[self.action.tag()])?;
         match &self.group {
             None => output.write_all(&[0])?,
             Some(group) => {
@@ -1321,7 +1363,7 @@ pub(crate) enum Control {
     Send(SendText),
     SetChat(SetChat),
     SetMessageStar(StarCommand),
-    ReactToMessage(ReactCommand),
+    ApplyMessageAction(MessageActionCommand),
     SendReadReceipt(ReadReceiptCommand),
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
@@ -1536,7 +1578,7 @@ impl Control {
             }
             11 => Ok(Self::SetChat(SetChat::read(input)?)),
             12 => Ok(Self::SetMessageStar(StarCommand::read(input)?)),
-            13 => Ok(Self::ReactToMessage(ReactCommand::read(input)?)),
+            13 => Ok(Self::ApplyMessageAction(MessageActionCommand::read(input)?)),
             14 => Ok(Self::MutateOwnMessage(OwnCommand::read(input)?)),
             15 => Ok(Self::ReadGroupInfo(GroupInfoRequest::read(input)?)),
             17 => Ok(Self::SendReadReceipt(ReadReceiptCommand::read(input)?)),
@@ -1642,7 +1684,7 @@ impl Control {
                 output.write_all(&[14])?;
                 command.write(output)?;
             }
-            Self::ReactToMessage(command) if command.valid() => {
+            Self::ApplyMessageAction(command) if command.valid() => {
                 output.write_all(&[13])?;
                 command.write(output)?;
             }
@@ -1996,7 +2038,7 @@ pub(crate) enum Frame {
         sequence: u64,
         outcome: SettingOutcome,
     },
-    MessageReactionResult {
+    MessageActionResult {
         sequence: u64,
         outcome: SendOutcome,
     },
@@ -2229,7 +2271,7 @@ impl Frame {
                 if sequence == 0 {
                     return Err(invalid());
                 }
-                Ok(Self::MessageReactionResult {
+                Ok(Self::MessageActionResult {
                     sequence,
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
                 })
@@ -2447,7 +2489,7 @@ impl Frame {
                 }
             }
             Self::ObservedInboxIncomplete => output.write_all(&[24])?,
-            Self::MessageReactionResult { sequence, outcome } => {
+            Self::MessageActionResult { sequence, outcome } => {
                 if *sequence == 0 {
                     return Err(invalid());
                 }

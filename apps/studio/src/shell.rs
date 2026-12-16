@@ -1476,6 +1476,10 @@ impl Studio {
                                 self.whatsapp_link.begin_linked_reaction(ctx,durable,&self.model,id);
                             }
                             #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedPin(id)) if linked_react => {
+                                self.whatsapp_link.begin_linked_message_pin(ctx,durable,&self.model,id);
+                            }
+                            #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedStar(id)) if linked_star => {
                                 self.whatsapp_link.begin_linked_star_action(ctx,durable,&self.model,id);
                             }

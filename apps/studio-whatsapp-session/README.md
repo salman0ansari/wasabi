@@ -136,3 +136,12 @@ the outcome is uncertain, the saved target stays blocked even after this
 protocol store reconnects. The result reports handoff only; reaction counts
 change only on matching authenticated events, including exact own group
 echoes when they are received.
+
+
+**Pin or unpin on WhatsApp…** reviews one intact saved received message in
+its own direct or ordinary group chat. Choose 24 hours, 7 days, 30 days,
+or Unpin, then confirm separately. The normal SDK action requests a change
+for everyone in that chat; it does not copy the message body or change
+Wasabi’s local pins. An uncertain handoff remains blocked across restarts.
+Wasabi reports the typed handoff only and does not present an active pin
+or assume anyone else’s pinned list changed.
