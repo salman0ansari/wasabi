@@ -15,6 +15,7 @@ mod group_receipts;
 mod notifications;
 mod observed_inbox;
 mod own_action;
+mod own_clipboard;
 mod own_display_name;
 mod pair_phone;
 mod phone_lookup;
@@ -2149,6 +2150,7 @@ pub(crate) struct Link {
     read_receipt: read_receipt::Panel,
     delete_for_me: delete_for_me::Panel,
     own_action: own_action::Panel,
+    own_clipboard: own_clipboard::Clipboard,
     group_receipts: group_receipts::Panel,
     about: about::Panel,
     display_name: own_display_name::Panel,
@@ -2329,6 +2331,7 @@ impl Link {
         self.picker.retire_group_create();
         self.picker.retire_blocking();
         self.own_action.close();
+        self.own_clipboard.close();
         self.group_receipts.close();
         self.about.close();
         self.display_name.close();
@@ -3009,6 +3012,64 @@ impl Link {
                 .available(self.session.as_ref(), durable, chat)
     }
 
+    pub(super) fn can_copy_own(&self, durable: &DurableText, chat: u64) -> bool {
+        self.root.is_some()
+            && self.importing.is_none()
+            && !self.delete_for_me.pending()
+            && self.can_change_linked_own(durable, chat)
+            && durable.whatsapp_compose_route(chat).is_some_and(|route| {
+                !route.group
+                    && route.peer != route.account
+                    && self.session.as_ref().is_some_and(|session| {
+                        !session.private_removals_incomplete.load(Ordering::Acquire)
+                            && session.direct_timers.lock().is_ok_and(|timers| {
+                                // Positive disappearing evidence vetoes Copy. A
+                                // missing timer is not itself any permission.
+                                !timers.iter().any(|timer| {
+                                    timer.peer == route.peer
+                                        && timer.mode != wire::DirectTimerMode::Off
+                                })
+                            })
+                    })
+            })
+    }
+
+    pub(super) fn own_copy_target(&self) -> Option<u64> {
+        self.own_clipboard.target()
+    }
+
+    pub(super) fn begin_own_copy(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        id: u64,
+    ) {
+        if self.can_copy_own(durable, model.active)
+            && let Some(session) = &self.session
+        {
+            self.own_clipboard.start(ctx, durable, model, session, id);
+        }
+    }
+
+    pub(super) fn finish_own_copy(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        visible: Option<u64>,
+    ) {
+        if self.own_clipboard.target().is_none() {
+            return;
+        }
+        if let Some(id) = visible.filter(|_| self.can_copy_own(durable, model.active)) {
+            self.own_clipboard
+                .finish(ctx, durable, model, self.session.as_ref(), id);
+        } else {
+            self.own_clipboard.close();
+        }
+    }
+
     pub(super) fn begin_linked_own(
         &mut self,
         ctx: &Context,
@@ -3439,6 +3500,8 @@ impl Link {
         self.saved_unread.poll_retired(ctx);
         self.notifications.sync(ctx, durable, self.session.as_ref());
         self.poll_intake(ctx, durable, model);
+        self.own_clipboard
+            .prune(ctx, durable, model, self.session.as_ref());
         self.recent_calls.poll(ctx, durable, self.session.as_ref());
         self.shared_wallpaper
             .reconcile(ctx, model, durable, self.session.as_ref());
@@ -3703,6 +3766,8 @@ impl Link {
             self.reaction_details.close();
             ctx.request_repaint();
         }
+        self.own_clipboard
+            .cancel_changed(received.scope, &received.events);
         let lifecycle = !received.events.is_empty();
         durable.hide_changing_group_mentions(received.scope, &received.events);
         let affects_find = durable.linked_find_affected(received.scope, &received.events);

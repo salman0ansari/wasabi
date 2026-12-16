@@ -704,6 +704,28 @@ impl DurableText {
             )
     }
 
+    pub(crate) fn uses_linked_clipboard_policy(&self, chat: u64, id: u64) -> bool {
+        // The route may be absent from the native cache while a row already
+        // carries linked provenance (including a durable preview on another
+        // platform). Don't fall back to copying painted text in that gap.
+        let linked = |phase: Delivery| {
+            !matches!(
+                phase,
+                Delivery::Queued
+                    | Delivery::Leased
+                    | Delivery::RetryScheduled
+                    | Delivery::Uncertain
+                    | Delivery::Confirmed
+                    | Delivery::Rejected
+                    | Delivery::Received
+                    | Delivery::CanceledLocally
+            )
+        };
+        self.is_whatsapp_chat(chat)
+            || self.phases.get(&id).copied().is_some_and(linked)
+            || self.context_phase(id).is_some_and(linked)
+    }
+
     pub(crate) fn is_own_device_history(&self, id: u64) -> bool {
         self.displayed_delivery(id) == Some(Delivery::WhatsAppOtherDevice)
     }
@@ -755,6 +777,15 @@ impl DurableText {
             && !row.is_linked_poll()
             && !self.is_whatsapp_group(chat)
             && self.is_linked_own_text(row.id)
+    }
+
+    pub(crate) fn linked_own_copy_candidate(&self, chat: u64, row: &crate::model::Message) -> bool {
+        self.linked_intact_own_direct_text(chat, row)
+            && !row.text.is_empty()
+            && !self.is_image(row.id)
+            && !self.is_linked_attachment(row.id)
+            && !self.is_linked_location(row.id)
+            && !self.has_saved_link_preview(row.id)
     }
 
     pub(crate) fn linked_intact_own_group_text(

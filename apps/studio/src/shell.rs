@@ -1796,11 +1796,19 @@ impl Studio {
                             linked_own && self.whatsapp_link.can_forward_own(ctx, durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_own_forward = false;
+                        #[cfg(target_os = "linux")]
+                        let linked_own_copy =
+                            linked_own && self.whatsapp_link.can_copy_own(durable, chat);
+                        #[cfg(target_os = "linux")]
+                        let watch_copy_row = self.whatsapp_link.own_copy_target();
+                        #[cfg(not(target_os = "linux"))]
+                        let (linked_own_copy, watch_copy_row) = (false, None);
                         let (reaction_rows, reactions_allowed) =
                             durable.prepare_local_reaction_rows(ctx, &self.model, ordinary_visible);
                         let timeline::TimelineOutput {
                             reading,
                             intent,
+                            visible_copy_row,
                             reaction_rows,
                         } = timeline::show_reading(
                             &mut viewport,
@@ -1838,6 +1846,8 @@ impl Studio {
                                 linked_poll_vote,
                                 linked_own,
                                 linked_own_forward,
+                                linked_own_copy,
+                                watch_copy_row,
                             },
                         );
                         durable.project_local_reactions(
@@ -1846,6 +1856,16 @@ impl Studio {
                             ordinary_visible,
                             reaction_rows.as_ref(),
                         );
+                        #[cfg(target_os = "linux")]
+                        self.whatsapp_link.finish_own_copy(
+                            ctx,
+                            durable,
+                            &self.model,
+                            visible_copy_row.filter(|_| intent.is_none()),
+                        );
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = visible_copy_row;
+
                         match intent {
                             None => durable.record_reading(chat, reading),
                             Some(timeline::DurableMessageIntent::Star(star)) if !live_dialog => {
@@ -1948,6 +1968,13 @@ impl Studio {
                                     id,
                                 );
                                 return;
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedOwnCopy(id))
+                                if linked_own_copy =>
+                            {
+                                self.whatsapp_link
+                                    .begin_own_copy(ctx, durable, &self.model, id);
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedOwnForward(id))

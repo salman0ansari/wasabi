@@ -971,6 +971,8 @@ enum ActionMenu<'a> {
 // exact copied popup target outlives this draw, without a per-row allocation.
 struct DurableActionMenu {
     reply: bool,
+    local_copy: bool,
+    linked_own_copy: bool,
     forward: bool,
     queued_text_actions: bool,
     reaction_target: Option<local_reactions::Target>,
@@ -1017,6 +1019,7 @@ struct DurableMessageMenu {
     linked_delete_for_me: Option<u64>,
     linked_own: Option<(u64, (bool, bool))>,
     linked_own_forward: Option<u64>,
+    linked_own_copy: Option<u64>,
     linked_group_receipts: Option<u64>,
 }
 
@@ -1057,6 +1060,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedPollVote(u64),
     LinkedOwn(u64, bool),
     LinkedOwnForward(u64),
+    LinkedOwnCopy(u64),
     LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64, u64),
 }
@@ -1088,6 +1092,7 @@ enum Action {
     LinkedPollVote(u64),
     LinkedOwn(u64, bool),
     LinkedOwnForward(u64),
+    LinkedOwnCopy(u64),
     LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64, u64),
     Edit(u64),
@@ -1184,6 +1189,7 @@ fn actions(
             linked_delete_for_me,
             linked_own,
             linked_own_forward,
+            linked_own_copy,
             linked_group_receipts,
             ..
         }) = menu
@@ -1210,6 +1216,7 @@ fn actions(
                     linked_delete_for_me: linked_delete_for_me.then_some(m.id),
                     linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
                     linked_own_forward: linked_own_forward.then_some(m.id),
+                    linked_own_copy: linked_own_copy.then_some(m.id),
                     linked_group_receipts: linked_group_receipts.then_some(m.id),
                 },
             );
@@ -1239,6 +1246,8 @@ fn actions(
             let mut action = None;
             if let ActionMenu::Durable(&DurableActionMenu {
                 reply,
+                local_copy,
+                linked_own_copy,
                 forward,
                 queued_text_actions,
                 reaction_target,
@@ -1266,8 +1275,30 @@ fn actions(
                 if reply && menu_row(ui, "Reply", p) {
                     action = Some(Action::Reply(m.id));
                 }
-                if !m.revoked_on_whatsapp && menu_row(ui, "Copy text", p) {
+                if local_copy && !m.revoked_on_whatsapp && menu_row(ui, "Copy text", p) {
                     ui.ctx().copy_text(m.text.clone());
+                }
+                if linked_own_copy {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_own_copy == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "Copy text", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedOwnCopy(m.id));
+                        }
+                    }
                 }
                 if forward && menu_row(ui, "Forward text…", p) {
                     action = Some(Action::DurableForward(m.id));
@@ -1730,12 +1761,15 @@ pub(crate) struct TimelineOptions {
     pub(crate) linked_poll_vote: bool,
     pub(crate) linked_own: bool,
     pub(crate) linked_own_forward: bool,
+    pub(crate) linked_own_copy: bool,
+    pub(crate) watch_copy_row: Option<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct TimelineOutput {
     pub(crate) reading: ViewChange,
     pub(crate) intent: Option<DurableMessageIntent>,
+    pub(crate) visible_copy_row: Option<u64>,
     pub(crate) reaction_rows: Option<local_reactions::Visible>,
 }
 
@@ -1786,6 +1820,8 @@ fn draw_timeline(
         linked_poll_vote,
         linked_own,
         linked_own_forward,
+        linked_own_copy,
+        watch_copy_row,
     } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -1846,6 +1882,7 @@ fn draw_timeline(
         })
     });
     let mut visible = None;
+    let mut visible_copy_row = None;
     let saved_anchor = match plan {
         ViewPlan::Anchor { message, top } => Some(ViewportMessage { id: message, top }),
         _ => None,
@@ -1999,7 +2036,16 @@ fn draw_timeline(
                             .as_mut()
                             .filter(|_| !linked)
                             .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
+                        let copy_own = linked
+                            && linked_own_copy
+                            && ui.is_rect_visible(bubble)
+                            && session.linked_own_copy_candidate(chat.id, m);
+                        if copy_own && watch_copy_row == Some(m.id) {
+                            visible_copy_row = Some(m.id);
+                        }
                         DurableActionMenu {
+                            local_copy: !session.uses_linked_clipboard_policy(chat.id, m.id),
+                            linked_own_copy: copy_own,
                             reaction_target: reaction_target.filter(|_| reactions_allowed),
                             workspace_pin_target: workspace_pin_visit
                                 .filter(|_| !linked)
@@ -2263,6 +2309,9 @@ fn draw_timeline(
         Some(Action::LinkedOwn(message, delete)) => {
             intent = Some(DurableMessageIntent::LinkedOwn(message, delete))
         }
+        Some(Action::LinkedOwnCopy(message)) => {
+            intent = Some(DurableMessageIntent::LinkedOwnCopy(message))
+        }
         Some(Action::LinkedOwnForward(message)) => {
             intent = Some(DurableMessageIntent::LinkedOwnForward(message))
         }
@@ -2291,6 +2340,7 @@ fn draw_timeline(
     TimelineOutput {
         reading: ViewChange { position },
         intent,
+        visible_copy_row,
         reaction_rows,
     }
 }
