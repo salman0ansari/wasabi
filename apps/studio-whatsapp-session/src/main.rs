@@ -14,6 +14,7 @@ mod content_share;
 mod delete_for_me;
 mod device_echo;
 mod device_inventory;
+mod device_removal;
 mod direct_timer;
 mod group_add_mode;
 mod group_create;
@@ -455,14 +456,21 @@ async fn saved_link(
     store: &SelectedStore,
     client: &Client,
     phone: Option<&PhonePair>,
-) -> Result<bool, Box<dyn std::error::Error>> {
+) -> Result<Option<Jid>, Box<dyn std::error::Error>> {
     let devices = store.database.list_devices().await?;
     let own = client.pn().and_then(|jid| text::direct(&jid));
-    Ok(
-        matches!(devices.as_slice(), [saved] if saved.id == store.id && saved.linked
-        && own.is_some() && saved.pn.as_ref().and_then(text::direct) == own
-        && phone.is_none_or(|expected| own.as_ref().is_some_and(|pn| expected.matches(pn)))),
-    )
+    let [saved] = devices.as_slice() else {
+        return Ok(None);
+    };
+    if saved.id != store.id
+        || !saved.linked
+        || own.is_none()
+        || saved.pn.as_ref().and_then(text::direct) != own
+        || !phone.is_none_or(|expected| own.as_ref().is_some_and(|pn| expected.matches(pn)))
+    {
+        return Ok(None);
+    }
+    Ok(saved.pn.clone())
 }
 
 async fn run(
@@ -528,6 +536,12 @@ async fn run(
             database,
             id: backend.device_id(),
         };
+        let resumed_device = match (mode, devices.as_slice()) {
+            (LinkMode::Reconnect, [saved]) if saved.id == store.id && saved.linked => {
+                saved.pn.clone()
+            }
+            _ => None,
+        };
         let gate_for_qr = gate.clone();
         let qr_updates = updates.clone();
         let builder = Bot::builder()
@@ -577,7 +591,7 @@ async fn run(
             builder
         };
         let bot = builder.build().await?;
-        Ok::<_, Box<dyn std::error::Error>>(Ok((bot, store)))
+        Ok::<_, Box<dyn std::error::Error>>(Ok((bot, store, resumed_device)))
     };
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(deadline);
@@ -587,12 +601,15 @@ async fn run(
         _ = &mut deadline => return Ok(Frame::TimedOut.write(&mut io::stdout().lock())?),
         found = building => found?,
     };
-    let (bot, store) = match prepared {
+    let (bot, store, resumed_device) = match prepared {
         Ok(pair) => pair,
         Err(message) => return Ok(message.write(&mut io::stdout().lock())?),
     };
     held.verify_cwd()?;
     let client = bot.client();
+    let mut removal_witness = resumed_device
+        .and_then(|device| device_removal::Witness::capture(&client, &routes, store.id, device));
+    let mut removal_proof = None;
     let leave_store = held.share_group_action().ok().map(Arc::new);
     // Pairing alone can authorize the standard transition to an authenticated
     // socket. Resume has one attempt; the admission gate denies any extra dial.
@@ -896,6 +913,7 @@ async fn run(
             biased;
             _ = &mut closed => break (false, None),
             outcome = &mut worker => {
+                removal_proof = device_removal::TerminalRemoval::observed(Some(&outcome));
                 break (true, terminal_frame(&events.borrow(), linked, *endings.borrow(), Some(&outcome)));
             },
             changed = endings.changed() => {
@@ -911,6 +929,7 @@ async fn run(
                     result = &mut worker => Some(result),
                     _ = tokio::time::sleep(TERMINAL_OBSERVATION_LIMIT) => None,
                 };
+                removal_proof = device_removal::TerminalRemoval::observed(outcome.as_ref());
                 break (outcome.is_some(), terminal_frame(&events.borrow(), linked, Some(ending), outcome.as_ref()));
             },
             _ = &mut deadline, if !linked => break (false, Some(Frame::TimedOut)),
@@ -2190,7 +2209,7 @@ async fn run(
                         biased;
                         _ = &mut closed => break (false, None),
                         _ = &mut deadline => break (false, Some(Frame::TimedOut)),
-                        result = saved_link(&store, &client, phone.as_deref()) => matches!(result, Ok(true)),
+                        result = saved_link(&store, &client, phone.as_deref()) => matches!(result, Ok(Some(_))),
                     };
                     if !recorded || held.verify_cwd().is_err()
                         || routes.account_scope(&client) != Some(account)
@@ -2248,9 +2267,10 @@ async fn run(
                         biased;
                         _ = &mut closed => break (false, None),
                         _ = &mut deadline => break (false, Some(Frame::TimedOut)),
-                        result = verify => matches!(result, Ok(true)),
+                        result = verify => result.ok().flatten(),
                     };
-                    if !persisted || !client.is_logged_in() || !client.is_socket_connected() {
+                    let Some(persisted) = persisted else {break (false, Some(Frame::Failed));};
+                    if !client.is_logged_in() || !client.is_socket_connected() {
                         break (false, Some(Frame::Failed));
                     }
                     let Some(account) = routes.account_scope(&client) else {
@@ -2270,6 +2290,7 @@ async fn run(
                     }
                     account_scope = Some(account);
                     linked = true;
+                    removal_witness = device_removal::Witness::capture(&client,&routes,store.id,persisted);
                     call_ready.send_replace(call_observations::Ready::current(account));
                     wallpaper_ready.send_replace(shared_wallpaper::Ready::current(account));
                     timer_ready.send_replace(direct_timer::Ready::current(account));
@@ -2392,6 +2413,11 @@ async fn run(
     }
     if let Some((_, _, fetch)) = fetching {
         fetch.abort();
+    }
+    if let (Some(witness), Some(proof), Some(Frame::LinkEnded(wire::LinkEnd::DeviceRemoved))) =
+        (removal_witness, removal_proof, terminal.as_ref())
+    {
+        witness.record(proof, &client, &routes, &store, held).await;
     }
     if phone.is_some() && !linked && !client.is_logged_in() {
         // Drop an outstanding local approval opportunity before stopping, not

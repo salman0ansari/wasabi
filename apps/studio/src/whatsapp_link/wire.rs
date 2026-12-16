@@ -108,7 +108,7 @@ pub(crate) const MAX_DEVICE_ENTRIES: u8 = 32;
 mod wire_link_end;
 pub(crate) use wire_link_end::LinkEnd;
 
-const START: &[u8] = b"wasabi-studio-link/84\0";
+const START: &[u8] = b"wasabi-studio-link/85\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";

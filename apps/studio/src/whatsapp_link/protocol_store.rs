@@ -16,6 +16,10 @@ const MARKER: &str = ".studio-owner";
 const UNLINKED: &str = ".studio-unlink-receipt";
 const UNLINK_PENDING: &str = ".studio-unlink-pending";
 const UNLINK_STAGE: &str = ".studio-unlink-confirming";
+const REMOVAL: &str = ".studio-removal-receipt";
+const REMOVAL_STAGE: &str = ".studio-removal-recording";
+const REMOVAL_MAGIC: &[u8] = b"wasabi-studio-observed-device-removal/1\n";
+const REMOVAL_LEN: usize = REMOVAL_MAGIC.len() + Binding::LEN + 32 + 8;
 const INTENT_MAGIC: &[u8] = b"wasabi-studio-unlink-intent/1\n";
 const INTENT_LEN: usize = INTENT_MAGIC.len() + Binding::LEN + 32 + 8;
 const UNLINK_MAGIC: &[u8] = b"wasabi-studio-authenticated-unlink/1\n";
@@ -202,6 +206,8 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             && bytes != UNLINKED.as_bytes()
             && bytes != UNLINK_PENDING.as_bytes()
             && bytes != UNLINK_STAGE.as_bytes()
+            && bytes != REMOVAL.as_bytes()
+            && bytes != REMOVAL_STAGE.as_bytes()
             && !SIDECARS.contains(&bytes)
         {
             return Err(invalid());
@@ -216,6 +222,9 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
                 && !(0..=INTENT_LEN as i64).contains(&stat.st_size))
             || (bytes == UNLINK_STAGE.as_bytes()
                 && !(0..=UNLINK_LEN as i64).contains(&stat.st_size))
+            || (bytes == REMOVAL.as_bytes() && stat.st_size != REMOVAL_LEN as i64)
+            || (bytes == REMOVAL_STAGE.as_bytes()
+                && !(0..=REMOVAL_LEN as i64).contains(&stat.st_size))
         {
             return Err(invalid());
         } else if bytes == MARKER.as_bytes() {
@@ -248,16 +257,28 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
     Ok(expected)
 }
 
-/// Only a completed, held marker can authorize any rotation. The opaque
+/// Only a completed, held marker can authorize any retirement. The opaque
 /// device commitment never contains an address or credentials.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConfirmedUnlink {
+struct HeldRetirement {
     binding: Binding,
     device: Scope,
     at_ms: i64,
 }
 
-fn unlink_entry_exists(dir: &OwnedFd, leaf: &std::ffi::CStr) -> io::Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfirmedUnlink(HeldRetirement);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObservedRemoval(HeldRetirement);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retirement {
+    Unlinked(ConfirmedUnlink),
+    Removed(ObservedRemoval),
+}
+
+fn retirement_entry_exists(dir: &OwnedFd, leaf: &std::ffi::CStr) -> io::Result<bool> {
     match child(dir, leaf, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
         Ok(file) => {
             checked_file(&file)?;
@@ -269,17 +290,26 @@ fn unlink_entry_exists(dir: &OwnedFd, leaf: &std::ffi::CStr) -> io::Result<bool>
 }
 
 fn blocked_unlink(dir: &OwnedFd) -> io::Result<bool> {
-    Ok(unlink_entry_exists(dir, c".studio-unlink-pending")?
-        || unlink_entry_exists(dir, c".studio-unlink-receipt")?
-        || unlink_entry_exists(dir, c".studio-unlink-confirming")?)
+    Ok(retirement_entry_exists(dir, c".studio-unlink-pending")?
+        || retirement_entry_exists(dir, c".studio-unlink-receipt")?
+        || retirement_entry_exists(dir, c".studio-unlink-confirming")?)
 }
 
-fn read_unlink_record<const LEN: usize>(
+fn blocked_removal(dir: &OwnedFd) -> io::Result<bool> {
+    Ok(retirement_entry_exists(dir, c".studio-removal-receipt")?
+        || retirement_entry_exists(dir, c".studio-removal-recording")?)
+}
+
+fn blocked_reuse(dir: &OwnedFd) -> io::Result<bool> {
+    Ok(blocked_unlink(dir)? || blocked_removal(dir)?)
+}
+
+fn read_end_record<const LEN: usize>(
     dir: &OwnedFd,
     binding: Binding,
     leaf: &std::ffi::CStr,
     magic: &[u8],
-) -> io::Result<Option<ConfirmedUnlink>> {
+) -> io::Result<Option<HeldRetirement>> {
     let marker = match child(dir, leaf, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -314,7 +344,7 @@ fn read_unlink_record<const LEN: usize>(
     if device == [0; 32] || at_ms <= 0 || !payload.is_empty() || file.read(&mut [0])? != 0 {
         return Err(invalid());
     }
-    Ok(Some(ConfirmedUnlink {
+    Ok(Some(HeldRetirement {
         binding,
         device,
         at_ms,
@@ -323,17 +353,17 @@ fn read_unlink_record<const LEN: usize>(
 
 fn read_unlink(dir: &OwnedFd, binding: Binding) -> io::Result<Option<ConfirmedUnlink>> {
     let Some(confirmed) =
-        read_unlink_record::<UNLINK_LEN>(dir, binding, c".studio-unlink-receipt", UNLINK_MAGIC)?
+        read_end_record::<UNLINK_LEN>(dir, binding, c".studio-unlink-receipt", UNLINK_MAGIC)?
     else {
         return Ok(None);
     };
     let pending =
-        read_unlink_record::<INTENT_LEN>(dir, binding, c".studio-unlink-pending", INTENT_MAGIC)?
+        read_end_record::<INTENT_LEN>(dir, binding, c".studio-unlink-pending", INTENT_MAGIC)?
             .ok_or_else(invalid)?;
     if pending.device != confirmed.device {
         return Err(invalid());
     }
-    Ok(Some(confirmed))
+    Ok(Some(ConfirmedUnlink(confirmed)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,6 +371,48 @@ pub(crate) enum LinkStoreState {
     Ready,
     UnlinkPending,
     Unlinked(ConfirmedUnlink),
+    RemovalPending,
+    Removed(ObservedRemoval),
+}
+
+impl LinkStoreState {
+    fn from_held(dir: &OwnedFd, binding: Binding) -> io::Result<Self> {
+        if blocked_removal(dir)? {
+            // Different evidence flows must not bless each other's uncertain
+            // output or allow a marker from another slot to be substituted.
+            if blocked_unlink(dir)? {
+                return Err(invalid());
+            }
+            let removed = read_end_record::<REMOVAL_LEN>(
+                dir,
+                binding,
+                c".studio-removal-receipt",
+                REMOVAL_MAGIC,
+            )?;
+            if removed.is_some() && retirement_entry_exists(dir, c".studio-removal-recording")? {
+                return Err(invalid());
+            }
+            return Ok(match removed {
+                Some(marker) => Self::Removed(ObservedRemoval(marker)),
+                None => Self::RemovalPending,
+            });
+        }
+        if let Some(confirmed) = read_unlink(dir, binding)? {
+            Ok(Self::Unlinked(confirmed))
+        } else if blocked_unlink(dir)? {
+            Ok(Self::UnlinkPending)
+        } else {
+            Ok(Self::Ready)
+        }
+    }
+
+    pub(crate) fn retirement(self) -> Option<Retirement> {
+        match self {
+            Self::Unlinked(record) => Some(Retirement::Unlinked(record)),
+            Self::Removed(record) => Some(Retirement::Removed(record)),
+            _ => None,
+        }
+    }
 }
 
 #[allow(
@@ -357,16 +429,23 @@ pub(crate) fn retired_leaf(name: &[u8]) -> bool {
         })
 }
 
-impl ConfirmedUnlink {
-    #[allow(dead_code, reason = "only Studio displays the confirmed unlink time")]
-    pub(crate) fn confirmed_ms(self) -> i64 {
-        self.at_ms
+impl Retirement {
+    fn held(self) -> HeldRetirement {
+        match self {
+            Self::Unlinked(record) => record.0,
+            Self::Removed(record) => record.0,
+        }
+    }
+
+    #[allow(dead_code, reason = "only Studio displays the local record time")]
+    pub(crate) fn recorded_ms(self) -> i64 {
+        self.held().at_ms
     }
 
     fn retired_name(self) -> String {
         use std::fmt::Write as _;
         let mut name = String::from(RETIRED_PREFIX);
-        for byte in self.device {
+        for byte in self.held().device {
             let _ = write!(&mut name, "{byte:02x}");
         }
         name
@@ -424,21 +503,14 @@ impl WorkspaceRoot {
             }
             Err(error) => return Err(error),
         };
-        let binding = verify(&dir, self.identity)?;
-        if let Some(confirmed) = read_unlink(&dir, binding)? {
-            Ok(LinkStoreState::Unlinked(confirmed))
-        } else if blocked_unlink(&dir)? {
-            Ok(LinkStoreState::UnlinkPending)
-        } else {
-            Ok(LinkStoreState::Ready)
-        }
+        LinkStoreState::from_held(&dir, verify(&dir, self.identity)?)
     }
 
     #[allow(
         dead_code,
-        reason = "only Studio may archive a confirmed store after explicit review"
+        reason = "only Studio may archive a retired store after explicit review"
     )]
-    pub(crate) fn archive_confirmed(&self, expected: ConfirmedUnlink) -> io::Result<()> {
+    pub(crate) fn archive_retired(&self, expected: Retirement) -> io::Result<()> {
         if directory(&self.directory)? != self.identity {
             return Err(invalid());
         }
@@ -455,15 +527,15 @@ impl WorkspaceRoot {
         let old = self.named()?;
         fs::flock(&old, FlockOperation::NonBlockingLockExclusive)?;
         let bound = verify(&old, self.identity)?;
-        if bound != expected.binding
-            || read_unlink(&old, bound)? != Some(expected)
+        if bound != expected.held().binding
+            || LinkStoreState::from_held(&old, bound)?.retirement() != Some(expected)
             || directory(self.named()?)? != directory(&old)?
         {
             return Err(invalid());
         }
-        // Keep every byte of the old credentials/keys and history in place
-        // within its original inode. A no-clobber rename on the held parent
-        // only moves its active name. Never start a worker from this branch.
+        // Preserve the original inode and all its files. A no-clobber rename
+        // on the held parent only retires the active name. This doesn't touch
+        // the Workspace message database or start or create a new link.
         fs::fsync(&old)?;
         let retired = expected.retired_name();
         fs::renameat_with(
@@ -481,7 +553,10 @@ impl WorkspaceRoot {
             DIRECTORY_FLAGS,
             Mode::empty(),
         )?;
-        if directory(&saved)? != directory(&old)? || verify(&saved, self.identity)? != bound {
+        if directory(&saved)? != directory(&old)?
+            || verify(&saved, self.identity)? != bound
+            || LinkStoreState::from_held(&saved, bound)?.retirement() != Some(expected)
+        {
             return Err(invalid());
         }
         fs::fsync(&self.directory)?;
@@ -508,7 +583,7 @@ impl WorkspaceRoot {
         };
         fs::flock(&dir, FlockOperation::NonBlockingLockExclusive)?;
         let binding = verify(&dir, self.identity)?;
-        if blocked_unlink(&dir)? {
+        if blocked_reuse(&dir)? || directory(self.named()?)? != directory(&dir)? {
             return Err(invalid());
         }
         Ok(Grant {
@@ -666,13 +741,13 @@ impl WorkerStore {
         fs::flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
         let out = Self { directory, binding };
         out.verify()?;
-        if blocked_unlink(&out.directory)? {
+        if blocked_reuse(&out.directory)? {
             return Err(invalid());
         }
         Ok(out)
     }
 
-    fn write_unlink_record(
+    fn write_end_record(
         &self,
         leaf: &std::ffi::CStr,
         magic: &[u8],
@@ -703,10 +778,10 @@ impl WorkerStore {
     #[allow(dead_code, reason = "only the worker can admit the verified unlink")]
     pub(crate) fn fence_unlink(&self, device: Scope) -> io::Result<()> {
         self.verify_cwd()?;
-        if blocked_unlink(&self.directory)? {
+        if blocked_reuse(&self.directory)? {
             return Err(invalid());
         }
-        self.write_unlink_record(c".studio-unlink-pending", INTENT_MAGIC, device)?;
+        self.write_end_record(c".studio-unlink-pending", INTENT_MAGIC, device)?;
         fs::fsync(&self.directory)?;
         Ok(())
     }
@@ -719,22 +794,61 @@ impl WorkerStore {
     )]
     pub(crate) fn record_confirmed_unlink(&self, device: Scope) -> io::Result<()> {
         self.verify_cwd()?;
-        let pending = read_unlink_record::<INTENT_LEN>(
+        let pending = read_end_record::<INTENT_LEN>(
             &self.directory,
             self.binding,
             c".studio-unlink-pending",
             INTENT_MAGIC,
         )?
         .ok_or_else(invalid)?;
-        if device != pending.device || read_unlink(&self.directory, self.binding)?.is_some() {
+        if device != pending.device
+            || blocked_removal(&self.directory)?
+            || read_unlink(&self.directory, self.binding)?.is_some()
+        {
             return Err(invalid());
         }
-        self.write_unlink_record(c".studio-unlink-confirming", UNLINK_MAGIC, device)?;
+        self.write_end_record(c".studio-unlink-confirming", UNLINK_MAGIC, device)?;
         fs::renameat_with(
             &self.directory,
             UNLINK_STAGE,
             &self.directory,
             UNLINKED,
+            RenameFlags::NOREPLACE,
+        )?;
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+
+    /// Record only an exact passive result for this still-held slot. This is
+    /// not a Wasabi unlink request, a rename, or authorization to start over.
+    /// A partial stage is a reuse veto, not a completed retirement proof.
+    #[allow(
+        dead_code,
+        reason = "only the linked worker can attest a remote removal"
+    )]
+    pub(crate) fn record_observed_removal(&self, device: Scope) -> io::Result<()> {
+        self.verify_cwd()?;
+        if blocked_reuse(&self.directory)? {
+            return Err(invalid());
+        }
+        self.write_end_record(c".studio-removal-recording", REMOVAL_MAGIC, device)?;
+        fs::fsync(&self.directory)?;
+        self.verify_cwd()?;
+        let staged = read_end_record::<REMOVAL_LEN>(
+            &self.directory,
+            self.binding,
+            c".studio-removal-recording",
+            REMOVAL_MAGIC,
+        )?
+        .ok_or_else(invalid)?;
+        if staged.device != device || blocked_unlink(&self.directory)? {
+            return Err(invalid());
+        }
+        fs::renameat_with(
+            &self.directory,
+            REMOVAL_STAGE,
+            &self.directory,
+            REMOVAL,
             RenameFlags::NOREPLACE,
         )?;
         fs::fsync(&self.directory)?;

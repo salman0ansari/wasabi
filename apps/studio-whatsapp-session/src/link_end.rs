@@ -32,6 +32,14 @@ pub(crate) fn transport(reason: &DisconnectReason) -> Option<LinkEnd> {
     }
 }
 
+pub(crate) fn is_device_removal(reason: &ProtocolTerminalReason) -> bool {
+    matches!(
+        reason,
+        ProtocolTerminalReason::Conflict(ConflictKind::DeviceRemoved)
+            | ProtocolTerminalReason::StreamErrorCode(516)
+    )
+}
+
 pub(crate) fn observed(result: Option<&BotRunOutcome>, hint: Option<LinkEnd>) -> Option<LinkEnd> {
     let Some(BotRunOutcome::Completed(RunCompletionReason::AutoReconnectDisabled {
         connection,
@@ -47,8 +55,7 @@ pub(crate) fn observed(result: Option<&BotRunOutcome>, hint: Option<LinkEnd>) ->
         // and authorization branches in the pinned SDK's handle_stream_error.
         // They are not inferred from the shared LoggedOut event or close code.
         return match protocol {
-            ProtocolTerminalReason::Conflict(ConflictKind::DeviceRemoved)
-            | ProtocolTerminalReason::StreamErrorCode(516) => Some(LinkEnd::DeviceRemoved),
+            reason if is_device_removal(reason) => Some(LinkEnd::DeviceRemoved),
             ProtocolTerminalReason::Conflict(ConflictKind::Replaced)
             | ProtocolTerminalReason::StreamErrorCode(409) => Some(LinkEnd::SessionReplaced),
             ProtocolTerminalReason::StreamErrorCode(401) => Some(LinkEnd::AuthenticationRefused),

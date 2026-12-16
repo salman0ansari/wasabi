@@ -64,7 +64,7 @@ use wasabi_backend::{
 
 use crate::{durable_text::DurableText, model::Model};
 
-use protocol_store::{ConfirmedUnlink, Grant, LinkStoreState, WorkspaceRoot};
+use protocol_store::{Grant, LinkStoreState, Retirement, WorkspaceRoot};
 use wire::{
     Attempt, Control, Frame, LinkIntent, LinkMode, PhoneCode, PhonePairEnd, Scope, SendOutcome,
     SendText, Start, Text, UnlinkOutcome,
@@ -2139,7 +2139,7 @@ struct UnlinkReview {
 #[derive(Clone, Copy)]
 struct FreshReview {
     window: u64,
-    record: ConfirmedUnlink,
+    record: Retirement,
 }
 
 #[derive(Default)]
@@ -2249,6 +2249,16 @@ impl Link {
             None if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) => (
                 "Offline",
                 "WhatsApp connection: device unlink confirmed",
+                false,
+            ),
+            None if matches!(self.link_store, Some(LinkStoreState::Removed(_))) => (
+                "Link removed",
+                "WhatsApp reported removal of this saved device; review a fresh link",
+                false,
+            ),
+            None if self.link_store == Some(LinkStoreState::RemovalPending) => (
+                "Review",
+                "WhatsApp connection: incomplete device removal record",
                 false,
             ),
             None => {
@@ -3976,8 +3986,10 @@ impl Link {
         }
     }
 
-    fn review_fresh_link(&mut self, ctx: &Context, record: ConfirmedUnlink) {
-        if self.session.is_none() && self.link_store == Some(LinkStoreState::Unlinked(record)) {
+    fn review_fresh_link(&mut self, ctx: &Context, record: Retirement) {
+        if self.session.is_none()
+            && self.link_store.and_then(LinkStoreState::retirement) == Some(record)
+        {
             self.fresh_review = Some(FreshReview {
                 window: crate::shell::view_session_id(ctx),
                 record,
@@ -3992,15 +4004,21 @@ impl Link {
     fn show_fresh_review(&mut self, ctx: &Context, review: FreshReview) {
         let owned = self.session.is_none()
             && crate::shell::view_session_id(ctx) == review.window
-            && self.link_store == Some(LinkStoreState::Unlinked(review.record))
+            && self.link_store.and_then(LinkStoreState::retirement) == Some(review.record)
             && !ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
         let dialog=egui::Modal::new(Id::new(("whatsapp-fresh-link",review.window))).show(ctx,|ui|{
             ui.set_width(420.0);
             ui.heading("Prepare a fresh WhatsApp link?");
-            if let Ok(at)=jiff::Timestamp::from_millisecond(review.record.confirmed_ms()){
-                ui.weak(format!("WhatsApp unlink confirmation saved at {at} (UTC)."));
+            let recorded = match review.record {
+                Retirement::Unlinked(_) => "Wasabi saved WhatsApp’s confirmation of the requested unlink",
+                Retirement::Removed(_) => "Wasabi saved WhatsApp’s report that this exact device was removed",
+            };
+            if let Ok(at)=jiff::Timestamp::from_millisecond(review.record.recorded_ms()){
+                ui.weak(format!("{recorded} at {at} (UTC)."));
+            } else {
+                ui.weak(format!("{recorded}."));
             }
-            ui.label("The old private protocol store will be preserved under a separate local name and won’t be reused. This does not delete any saved chats, messages or drafts.");
+            ui.label("The old protocol store and all of its files will be preserved under a separate local name and won’t be reused. No saved chats, messages or drafts are deleted.");
             ui.label("The fresh link has its own protocol identity. Previous linked chats stay local and aren’t automatically attached to it.");
             ui.weak("This does not contact WhatsApp. Choose a linking method separately afterward.");
             let cancel=ui.button("Keep the existing store in place").clicked();
@@ -4019,13 +4037,21 @@ impl Link {
             let saved = self
                 .root
                 .as_ref()
-                .is_some_and(|root| root.archive_confirmed(review.record).is_ok());
+                .is_some_and(|root| root.archive_retired(review.record).is_ok());
             self.refresh_link_store();
             // This branch only changes the local store name. Pair remains a
             // separate deliberate command from the normal connection panel.
             self.fresh_prepared =
                 saved && self.link_store == Some(LinkStoreState::Ready) && !self.has_store;
             self.fresh_failed = !self.fresh_prepared;
+            if self.fresh_prepared
+                && matches!(
+                    self.last_end,
+                    Some(ConnectionEnd::Observed(wire::LinkEnd::DeviceRemoved))
+                )
+            {
+                self.last_end = None;
+            }
             ctx.request_repaint();
         }
     }
@@ -4063,7 +4089,7 @@ impl Link {
                 if let Some(LinkStoreState::Unlinked(record))=self.link_store
                     && self.session.is_none() {
                     let button=ui.add_enabled(self.armed,egui::Button::new("Review a fresh link…"));
-                    if star_action::fresh_activation(ctx,&button){fresh=Some(record);}
+                    if star_action::fresh_activation(ctx,&button){fresh=Some(Retirement::Unlinked(record));}
                 }
                 (ui.button("Done").clicked(),fresh)
             }else{
@@ -4103,6 +4129,9 @@ impl Link {
             && self.link_store == Some(LinkStoreState::Ready)
             && !self.fresh_failed
             && match self.last_end {
+                // If a report can't be tied to a completed receipt, do not
+                // reuse the old link or let the ephemeral report move it.
+                Some(ConnectionEnd::Observed(wire::LinkEnd::DeviceRemoved)) => false,
                 Some(ConnectionEnd::Observed(wire::LinkEnd::TemporaryRestriction(Some(wait)))) => {
                     // Wait has no capability to start a connection. An elapsed
                     // observed deadline only makes the normal explicit start available.
@@ -4268,7 +4297,7 @@ impl Link {
             Start(LinkIntent),
             ReviewPhone,
             ReviewUnlink(UnlinkReview),
-            ReviewFresh(ConfirmedUnlink),
+            ReviewFresh(Retirement),
             ReviewAbout,
             ReviewDisplayName,
             ReviewDeviceInventory,
@@ -4286,6 +4315,9 @@ impl Link {
                     match self.link_store {
                         Some(LinkStoreState::Unlinked(_))=>{ui.label("This device’s unlink is confirmed. Review preserving the old local protocol store before creating a fresh link.");}
                         Some(LinkStoreState::UnlinkPending)=>{ui.label("A previous unlink was not saved as confirmed. This store won’t be reused or rotated. Check WhatsApp → Linked Devices on your phone.");}
+                        Some(LinkStoreState::Removed(_))=>{ui.label("WhatsApp reported removal of this saved device. The old link won’t reconnect. Review preserving its files before starting a fresh link.");}
+                        Some(LinkStoreState::RemovalPending)=>{ui.label("The device removal record is incomplete. This store won’t be reused or moved. Check Linked Devices on your phone.");}
+                        Some(LinkStoreState::Ready) if matches!(self.last_end,Some(ConnectionEnd::Observed(wire::LinkEnd::DeviceRemoved)))=>{ui.label("A complete removal record couldn’t be verified for the saved store. Wasabi won’t reconnect it or move its files from this report.");}
                         None=>{ui.label("The local protocol store could not be verified. No link will start from it.");}
                         _=>{}
                     }
@@ -4392,7 +4424,7 @@ impl Link {
                         return Action::OpenSaved;
                     }
                 }
-                if status.is_none() && let Some(LinkStoreState::Unlinked(record))=self.link_store{
+                if status.is_none() && let Some(record)=self.link_store.and_then(LinkStoreState::retirement){
                     let review=ui.add_enabled(self.armed&&!self.fresh_failed,egui::Button::new("Review a fresh link…"));
                     if star_action::fresh_activation(ctx,&review){return Action::ReviewFresh(record);}
                 }
