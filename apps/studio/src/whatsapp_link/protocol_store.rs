@@ -35,6 +35,8 @@ const POSTING_FENCES: &std::ffi::CStr = c"group-posting-pending-v1";
 const POSTING_MAGIC: &[u8] = b"wasabi-group-posting-pending/1\n";
 const GROUP_EDITING_FENCES: &std::ffi::CStr = c"group-editing-pending-v1";
 const GROUP_EDITING_MAGIC: &[u8] = b"wasabi-group-editing-pending/1\n";
+const GROUP_MEMBER_ADD_MODE_FENCES: &std::ffi::CStr = c"group-member-add-mode-pending-v1";
+const GROUP_MEMBER_ADD_MODE_MAGIC: &[u8] = b"wasabi-group-member-add-mode-pending/1\n";
 const GROUP_NAME_FENCES: &std::ffi::CStr = c"group-name-pending-v1";
 const GROUP_NAME_MAGIC: &[u8] = b"wasabi-group-name-pending/1\n";
 const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
@@ -168,6 +170,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             ROLE_FENCES.to_bytes(),
             POSTING_FENCES.to_bytes(),
             GROUP_EDITING_FENCES.to_bytes(),
+            GROUP_MEMBER_ADD_MODE_FENCES.to_bytes(),
             GROUP_NAME_FENCES.to_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
             OWN_DIRECT_REACTION_FENCES.to_bytes(),
@@ -939,6 +942,46 @@ impl WorkerStore {
         self.group_action_record(
             GROUP_EDITING_FENCES,
             GROUP_EDITING_MAGIC,
+            scope,
+            item,
+            &witness,
+        )
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker checks pending member-add permission changes"
+    )]
+    pub(crate) fn group_member_add_mode_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(GROUP_MEMBER_ADD_MODE_FENCES) {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker admits a member-add permission change"
+    )]
+    pub(crate) fn reserve_group_member_add_mode(
+        &self,
+        scope: Scope,
+        item: Scope,
+        mode: super::wire::GroupMemberAddMode,
+        revision: Scope,
+    ) -> io::Result<GroupActionFence> {
+        if revision == [0; 32] {
+            return Err(invalid());
+        }
+        let mut witness = [0; 33];
+        witness[0] = mode as u8;
+        witness[1..].copy_from_slice(&revision);
+        self.group_action_record(
+            GROUP_MEMBER_ADD_MODE_FENCES,
+            GROUP_MEMBER_ADD_MODE_MAGIC,
             scope,
             item,
             &witness,

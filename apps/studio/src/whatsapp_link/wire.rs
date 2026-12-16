@@ -8,8 +8,9 @@ mod wire_group_info;
 pub(crate) use wire_group_info::{
     GroupEditingReview, GroupInfoData, GroupInfoRequest, GroupInviteRequest,
     GroupJoinRequestsOffer, GroupJoinRequestsOutcome, GroupJoinRequestsQuery,
-    GroupJoinRequestsReply, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberChange,
-    GroupMemberOutcome, GroupMemberRequest, GroupNameEdit, GroupPropertyChange, GroupPropertyKind,
+    GroupJoinRequestsReply, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberAddMode,
+    GroupMemberAddReview, GroupMemberAddStatus, GroupMemberChange, GroupMemberOutcome,
+    GroupMemberRequest, GroupNameEdit, GroupPropertyChange, GroupPropertyKind,
     GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
     MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MAX_JOIN_REQUESTS, RosterMember, RosterRole,
     join_requests_expiry, join_requests_remaining, member_review_live, valid_group_description,
@@ -92,7 +93,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/78\0";
+const START: &[u8] = b"wasabi-studio-link/79\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";

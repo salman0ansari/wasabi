@@ -17,7 +17,7 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    group_editing, group_join_requests, group_leave,
+    group_add_mode, group_editing, group_join_requests, group_leave,
     group_member::RosterProof,
     group_name,
     protocol_store::WorkerStore,
@@ -260,6 +260,14 @@ pub(crate) async fn load(
     let editing = leave_store.as_ref().and_then(|store| {
         group_editing::offer(&routes, store, scope, command.peer, &metadata, own)
     });
+    let member_add = group_add_mode::offer(
+        &routes,
+        leave_store.as_deref(),
+        scope,
+        command.peer,
+        &metadata,
+        own,
+    );
     let posting_pending = posting.is_some_and(|(_, _, pending)| pending);
     let posting_revision = posting
         .filter(|(_, _, pending)| !pending)
@@ -370,6 +378,7 @@ pub(crate) async fn load(
         posting_pending,
         admin_editing: metadata.is_locked,
         editing,
+        member_add,
         leave_revision,
         leave_attempted,
         member_until_ns,
@@ -578,6 +587,14 @@ pub(crate) async fn change_property(
             return match store {
                 Some(store) => {
                     group_editing::submit(&client, &routes, &store, scope, command).await
+                }
+                None => Outcome::NotStarted,
+            };
+        }
+        GroupPropertyKind::MemberAdd => {
+            return match store {
+                Some(store) => {
+                    group_add_mode::submit(&client, &routes, &store, scope, command).await
                 }
                 None => Outcome::NotStarted,
             };

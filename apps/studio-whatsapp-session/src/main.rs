@@ -13,6 +13,7 @@ mod contacts;
 mod content_share;
 mod delete_for_me;
 mod device_echo;
+mod group_add_mode;
 mod group_create;
 mod group_details;
 mod group_device_echo;
@@ -1197,7 +1198,8 @@ async fn run(
                     // that reviewed revision on this worker.
                     if sharing_content.as_ref().is_some_and(|op|op.ticket.group)
                         || reviewed_group_properties.len()>=64
-                        || (command.change.kind()==wire::GroupPropertyKind::Editing && reading_group_join_requests.is_some())
+                        || (matches!(command.change.kind(), wire::GroupPropertyKind::Editing | wire::GroupPropertyKind::MemberAdd)
+                            && reading_group_join_requests.is_some())
                         || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
                             || sending_poll.as_ref().is_some_and(|op|op.group)
                             || voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
