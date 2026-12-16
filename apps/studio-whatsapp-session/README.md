@@ -47,6 +47,14 @@ replays the request. Group Edit stays unavailable: the pin’s ordinary edit
 resolves current PN/LID rather than accepting the original group author
 namespace. Older group messages have no newly attested operation authority.
 
+In a saved WhatsApp direct chat, open the WhatsApp text composer and
+choose **Create poll…**. Review bounded text options and single or multiple
+answers separately from **Confirm send on WhatsApp**. This uses the SDK's
+regular poll creation, not local fixture ballots. The app reports handoff,
+not delivery, and does not create an optimistic sent card. It won’t resubmit
+an identical poll in the same saved direct chat from this link, even when
+the handoff response is missing.
+
 Incoming regular WhatsApp text polls open as read-only cards in linked
 direct and group chats. The card shows the saved question, options, and
 selection limit, not vote counts or a ballot. Only bounded plain poll

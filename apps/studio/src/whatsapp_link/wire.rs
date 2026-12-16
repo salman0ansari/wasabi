@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/40\0";
+const START: &[u8] = b"wasabi-studio-link/41\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -534,11 +534,11 @@ impl Mutation {
     }
 }
 
-const POLL_QUESTION: usize = 384;
-const POLL_OPTION: usize = 160;
-const POLL_OPTIONS: usize = 12;
+pub(crate) const POLL_QUESTION: usize = 384;
+pub(crate) const POLL_OPTION: usize = 160;
+pub(crate) const POLL_OPTIONS: usize = 12;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Poll {
     pub(crate) question: String,
     pub(crate) options: Vec<String>,
@@ -1709,6 +1709,41 @@ impl AboutCommand {
     }
 }
 
+pub(crate) struct DirectPollCommand {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) poll: Poll,
+}
+impl DirectPollCommand {
+    pub(crate) fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.poll.valid()
+    }
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let peer = array(input)?;
+        let mut budget = 96 + 16 + POLL_QUESTION + POLL_OPTIONS * (POLL_OPTION + 4);
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let poll = Poll::read(input, &mut budget)?.ok_or_else(invalid)?;
+        let command = Self {
+            sequence,
+            peer,
+            route,
+            poll,
+        };
+        command.valid().then_some(command).ok_or_else(invalid)
+    }
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        write_bytes(output, &self.route)?;
+        Poll::write(Some(&self.poll), output)
+    }
+}
+
 pub(crate) enum Control {
     LookupPhone(PhoneQuery),
     Unlink {
@@ -1730,6 +1765,7 @@ pub(crate) enum Control {
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
+    SendDirectPoll(DirectPollCommand),
     ChangeGroupDescription(GroupDescriptionRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
@@ -1952,6 +1988,7 @@ impl Control {
             23 => Ok(Self::ReadGroupReceipts(GroupReceiptQuery::read(input)?)),
             24 => Ok(Self::ChangeContactBlock(ContactBlockCommand::read(input)?)),
             25 => Ok(Self::ChangeOwnAbout(AboutCommand::read(input)?)),
+            26 => Ok(Self::SendDirectPoll(DirectPollCommand::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2041,6 +2078,10 @@ impl Control {
             Self::ChangeGroupDescription(request) if request.valid() => {
                 output.write_all(&[16])?;
                 request.write(output)?;
+            }
+            Self::SendDirectPoll(command) if command.valid() => {
+                output.write_all(&[26])?;
+                command.write(output)?;
             }
             Self::ChangeOwnAbout(command) if command.valid() => {
                 output.write_all(&[25])?;
@@ -2353,6 +2394,11 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    DirectPollResult {
+        sequence: u64,
+        peer: Scope,
+        outcome: SendOutcome,
+    },
     AboutResult {
         sequence: u64,
         scope: Scope,
@@ -2669,6 +2715,19 @@ impl Frame {
                 Ok(Self::MessageActionResult {
                     sequence,
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            40 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let peer = array(input)?;
+                let outcome = SendOutcome::read(array::<1>(input)?[0])?;
+                if sequence == 0 || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::DirectPollResult {
+                    sequence,
+                    peer,
+                    outcome,
                 })
             }
             39 => {
@@ -3022,6 +3081,19 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(peer)?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::DirectPollResult {
+                sequence,
+                peer,
+                outcome,
+            } => {
+                if *sequence == 0 || *peer == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[40])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(peer)?;
+                output.write_all(&[outcome.tag()])?;
             }
             Self::AboutResult {
                 sequence,

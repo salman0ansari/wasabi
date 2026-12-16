@@ -98,6 +98,7 @@ pub(super) struct Compose {
     form: Option<Form>,
     pending: Option<Pending>,
     notice: Option<(u64, &'static str)>,
+    poll_requested: bool,
 }
 
 impl Compose {
@@ -214,10 +215,15 @@ impl Compose {
 
     pub(super) fn hide(&mut self, ctx: &Context) {
         self.form = None;
+        self.poll_requested = false;
         ctx.memory_mut(|memory| memory.surrender_focus(editor()));
         // Never keep Undo/IME contents of a previous recipient in egui memory.
         egui::text_edit::TextEditState::default().store(ctx, editor());
         ctx.request_repaint();
+    }
+
+    pub(super) fn take_poll_request(&mut self) -> bool {
+        std::mem::take(&mut self.poll_requested)
     }
 
     pub(super) fn notice(&self, chat: u64) -> Option<&'static str> {
@@ -563,13 +569,25 @@ impl Compose {
                                     )
                                 })
                             })));
-                (close, send, revise)
+                let create_poll=!form.visit.group && form.quote.is_none() && !busy
+                    && crate::inbox::ordinary_all_route(ctx) && durable.context_chat(form.visit.chat).is_none()
+                    && !durable.history_pending(form.visit.chat) && !durable.archived_locally(form.visit.chat)
+                    && super::star_action::fresh_activation(ctx,
+                        &ui.add_enabled(form.armed,egui::Button::new("Create poll…")));
+                (close, send, revise,create_poll)
             })
             .inner
         });
-        let (close, send, revise) = modal.inner;
+        let (close, send, revise, create_poll) = modal.inner;
         if close || modal.should_close() {
             self.hide(ctx);
+            return;
+        }
+        if create_poll {
+            form.armed = false;
+            self.poll_requested = true;
+            ctx.memory_mut(|memory| memory.surrender_focus(editor()));
+            ctx.request_repaint();
             return;
         }
         if revise {

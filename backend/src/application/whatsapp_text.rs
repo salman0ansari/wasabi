@@ -18,7 +18,7 @@ use crate::{
     ConversationId, Store,
     whatsapp_text::{
         self, Attempt, AuthorizeText, AuthorizedText, LinkedChat, LinkedCommit, LinkedText, Scope,
-        Submission,
+        SendTarget, Submission,
     },
 };
 
@@ -35,6 +35,7 @@ pub(super) enum Request {
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
+    DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
     BlockContact(
         Scope,
         contacts::BlockContactChoice,
@@ -243,6 +244,9 @@ impl Request {
             }
             Self::GroupFacts(scope, rows, reply) => {
                 let _ = reply.send(store.update_whatsapp_groups(scope, rows));
+            }
+            Self::DirectPollRoute(scope, chat, target, reply) => {
+                let _ = reply.send(store.whatsapp_direct_poll_destination(scope, chat, target));
             }
             Self::BlockContact(scope, choice, reply) => {
                 let _ = reply.send(store.whatsapp_block_contact(scope, choice));
@@ -650,6 +654,20 @@ impl LocalApplication {
         action.validate()?;
         self.submit(|reply| {
             Command::WhatsAppText(Request::AuthorizeOwn(scope, chat, choice, action, reply))
+        })
+    }
+
+    pub fn whatsapp_direct_poll_destination(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        target: SendTarget,
+    ) -> Result<Ticket<Vec<u8>>> {
+        if !crate::whatsapp_text::polls::eligible_destination(scope, chat, &target) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::DirectPollRoute(scope, chat, target, reply))
         })
     }
 

@@ -429,6 +429,9 @@ async fn run(
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
+    let mut direct_poll_sequence = 0_u64;
+    let mut sending_poll: Option<(u64, wire::Scope, tokio::task::JoinHandle<wire::SendOutcome>)> =
+        None;
     let mut about_sequence = 0_u64;
     let mut changing_about: Option<(
         u64,
@@ -534,7 +537,7 @@ async fn run(
                     else {break(false,None);};
                     // Do not start an account operation over another admitted
                     // action or an unacknowledged local inbound commit.
-                    if sending.is_some() || prepared_text.is_some() || awaiting_store.is_some()
+                    if sending.is_some() || sending_poll.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
@@ -801,13 +804,25 @@ async fn run(
                         tokio::spawn(chat_settings::submit(client.clone(), routes.clone(), account, command)),
                     ));
                 }
+                Some(Control::SendDirectPoll(command))=>{
+                    let Some(scope)=account_scope else{break(false,None);};
+                    if !linked || sending_poll.is_some()
+                        || direct_poll_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
+                    direct_poll_sequence=command.sequence;
+                    let (sequence,peer)=(command.sequence,command.peer);
+                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none()){
+                        sending_poll=Some((sequence,peer,tokio::spawn(
+                            polls::send_direct(client.clone(),routes.clone(),scope,store,command))));
+                    }else if (Frame::DirectPollResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
                 Some(Control::Send(send)) => {
                     let Some(account)=account_scope else{break(false,None);};
                     if !linked||sending.is_some()||prepared_text.is_some()
                         ||send_sequence.checked_add(1)!=Some(send.sequence) {break(false,None);}
                     send_sequence=send.sequence;
                     let attempt=send.attempt;
-                    if changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
+                    if sending_poll.is_none() && changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
                         let frame=Frame::SendPrepared{attempt,peer:proof.peer,key:proof.key,capsule:proof.capsule.clone()};
                         if frame.write(&mut output).is_err(){break(false,None);}
                         prepared_text=Some(proof);
@@ -948,6 +963,12 @@ async fn run(
                 if (Frame::SettingResult { sequence, outcome }).write(&mut output).is_err() {
                     break (false,None);
                 }
+            },
+            done=async{(&mut sending_poll.as_mut().expect("armed direct poll").2).await},
+                if sending_poll.is_some()=>{
+                let (sequence,peer,_)=sending_poll.take().expect("completed direct poll");
+                let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
+                if (Frame::DirectPollResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut sending.as_mut().expect("armed send").1).await }, if sending.is_some() => {
                 let (attempt, _) = sending.take().expect("completed send");
@@ -1204,6 +1225,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, task)) = reading_group {
+        task.abort();
+    }
+    if let Some((_, _, task)) = sending_poll {
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {

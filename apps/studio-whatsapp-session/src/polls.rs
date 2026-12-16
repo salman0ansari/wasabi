@@ -1,8 +1,15 @@
 //! Only permanent, top-level regular text poll definitions from authenticated
 //! live ingress. Never unwrap content or export a secret/how anyone voted.
-use whatsapp_rust::prelude::{MessageExt, ProtoMessage, wa};
+use std::{sync::Arc, time::Duration};
+use whatsapp_rust::prelude::{Client, MessageExt, ProtoMessage, wa};
 
-use crate::{text::length_delimited, wire::Poll};
+use crate::{
+    group_details::connected,
+    protocol_store::WorkerStore,
+    relations::{local, message_id},
+    text::{Routes, length_delimited},
+    wire::{DirectPollCommand, Poll, Scope, SendOutcome},
+};
 
 pub(crate) fn project(message: &wa::Message) -> Option<Poll> {
     if message.is_view_once() || message.is_forwarded() {
@@ -125,4 +132,76 @@ fn ordinary_context(context: &wa::MessageContextInfo) -> Option<u32> {
     }
     // Reject sharing restrictions, add-on expiry and all other contexts.
     (context.encoded_len() == shape).then_some(shape)
+}
+
+/// Explicit ordinary direct poll creation. The SDK returns a handoff and
+/// native creation secret, not delivery. Neither that secret nor the raw
+/// stanza/creator crosses the companion boundary.
+pub(crate) async fn send_direct(
+    client: Arc<Client>,
+    routes: Arc<Routes>,
+    scope: Scope,
+    store: Arc<WorkerStore>,
+    command: DirectPollCommand,
+) -> SendOutcome {
+    let live = || connected(&client, &routes, scope);
+    if !command.valid() || !live() {
+        return SendOutcome::NotStarted;
+    }
+    let Some(chat) = routes.open_chat_route(&scope, &command.peer, false, command.route) else {
+        return SendOutcome::NotStarted;
+    };
+    if local(&client, &chat) {
+        return SendOutcome::NotStarted;
+    }
+    // The standard helper generates its own native stanza id. Bind
+    // non-replay to the exact user intent instead. This HMAC is opaque
+    // and length-framed; no poll text is stored with the hold.
+    let choice = [command.poll.selectable];
+    let mut parts: Vec<&[u8]> = vec![
+        &scope,
+        &command.peer,
+        &choice,
+        command.poll.question.as_bytes(),
+    ];
+    parts.extend(command.poll.options.iter().map(|option| option.as_bytes()));
+    let item = routes.digest(b"direct-regular-poll-intent/v1", &parts);
+    match store.direct_poll_pending(item) {
+        Ok(false) => (),
+        Ok(true) => return SendOutcome::Unknown,
+        Err(_) => return SendOutcome::NotStarted,
+    }
+    let Ok(fence) = store.reserve_direct_poll(scope, item) else {
+        return SendOutcome::NotStarted;
+    };
+    if !live() {
+        let _ = fence.release();
+        return SendOutcome::NotStarted;
+    }
+    let api = client.polls();
+    let poll = &command.poll;
+    let response = tokio::time::timeout(
+        Duration::from_secs(35),
+        api.create(
+            &chat,
+            &poll.question,
+            &poll.options,
+            u32::from(poll.selectable),
+        ),
+    )
+    .await;
+    if let Ok(Ok(created)) = response {
+        let sent = created.send_result();
+        if sent.to == chat
+            && local(&client, created.creator())
+            && message_id(sent.message_id.as_str())
+            && project(&sent.message).as_ref() == Some(poll)
+            && live()
+        {
+            // Handoff cannot safely release this exact-intent hold: this API
+            // does not supply an independently confirmed publication/echo.
+            return SendOutcome::HandedToConnection;
+        }
+    }
+    SendOutcome::Unknown
 }

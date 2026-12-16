@@ -10,6 +10,7 @@ mod notifications;
 mod observed_inbox;
 mod own_action;
 mod phone_lookup;
+mod poll_publish;
 pub(crate) mod protocol_store;
 mod reaction_action;
 mod read_receipt;
@@ -143,6 +144,8 @@ struct Session {
     contact_block_sequence: Cell<u64>,
     about_results: Receiver<(u64, Scope, wire::AboutKind, wire::AboutOutcome)>,
     about_sequence: Cell<u64>,
+    direct_poll_results: Receiver<(u64, Scope, SendOutcome)>,
+    direct_poll_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
     group_receipt_results: Receiver<(wire::GroupReceiptQuery, Option<wire::GroupReceiptCounts>)>,
@@ -230,6 +233,7 @@ impl Session {
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
+        let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_receipt_pipe, group_receipt_results) = sync_channel(1);
@@ -425,6 +429,20 @@ impl Session {
                             outcome,
                         } if ready => {
                             if group_description_pipe
+                                .try_send((sequence, peer, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::DirectPollResult {
+                            sequence,
+                            peer,
+                            outcome,
+                        } if ready && account.is_some() => {
+                            if direct_poll_pipe
                                 .try_send((sequence, peer, outcome))
                                 .is_err()
                             {
@@ -723,6 +741,8 @@ impl Session {
             contact_block_sequence: Cell::new(0),
             about_results,
             about_sequence: Cell::new(0),
+            direct_poll_results,
+            direct_poll_sequence: Cell::new(0),
             group_rows,
             group_info_results,
             group_info_sequence: Cell::new(0),
@@ -939,6 +959,32 @@ impl Session {
             return None;
         }
         self.group_description_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn send_direct_poll(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        route: Vec<u8>,
+        poll: wire::Poll,
+    ) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(),Status::Linked(owner) if owner==scope)
+        {
+            return None;
+        }
+        let sequence = self.direct_poll_sequence.get().checked_add(1)?;
+        let command = wire::DirectPollCommand {
+            sequence,
+            peer,
+            route,
+            poll,
+        };
+        if !command.valid() || !self.reply(Control::SendDirectPoll(command)) {
+            return None;
+        }
+        self.direct_poll_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1242,6 +1288,7 @@ pub(crate) struct Link {
     observing_groups: Option<(u64, u64, Ticket<Vec<LinkedChat>>)>,
     observing_receipts: Option<(u64, Ticket<Vec<i64>>)>,
     send: send_text::Compose,
+    poll_publish: poll_publish::Panel,
     picker: contacts::Picker,
     download: download::Download,
     stars: starred::Panel,
@@ -1346,6 +1393,7 @@ impl Link {
         self.own_action.close();
         self.group_receipts.close();
         self.about.close();
+        self.poll_publish.close();
         self.group_info.close();
         self.observed_inbox.close();
         if let Some(session) = &mut self.session {
@@ -1436,11 +1484,20 @@ impl Link {
     }
 
     pub(super) fn send_open(&self) -> bool {
-        self.send.is_open()
+        self.send.is_open() || self.poll_publish.is_open()
     }
 
     pub(super) fn show_send(&mut self, ctx: &Context, model: &Model, durable: &DurableText) {
+        if self.poll_publish.is_open() {
+            self.poll_publish
+                .show(ctx, model, durable, self.session.as_ref());
+            return;
+        }
         self.send.show(ctx, model, durable);
+        if self.send.take_poll_request() && !self.send.busy() {
+            self.poll_publish
+                .open(ctx, model, durable, self.session.as_ref());
+        }
     }
 
     pub(super) fn send_notice(&self, chat: u64) -> Option<&'static str> {
@@ -1448,6 +1505,7 @@ impl Link {
     }
 
     pub(super) fn revoke_send_view(&mut self, ctx: &Context) {
+        self.poll_publish.close();
         if self.send.is_open() {
             self.send.hide(ctx);
         }
@@ -1822,6 +1880,7 @@ impl Link {
         self.own_action.poll(ctx, self.session.as_ref());
         self.group_receipts.poll(ctx, self.session.as_ref());
         self.about.poll(ctx, self.session.as_ref());
+        self.poll_publish.poll(ctx, self.session.as_ref());
         self.group_info
             .poll(ctx, model, durable, self.session.as_ref());
         self.observed_inbox
@@ -2086,6 +2145,8 @@ impl Link {
             || self.picker.blocking_pending()
             || self.about.pending()
             || self.about.is_open()
+            || self.poll_publish.is_open()
+            || self.poll_publish.pending()
             || self.group_info.leave_pending()
             || self.group_info.member_action_pending()
             || ctx.input(|i| i.viewport().close_requested())

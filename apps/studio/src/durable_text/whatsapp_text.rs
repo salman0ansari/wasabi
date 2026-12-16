@@ -652,6 +652,27 @@ impl DurableText {
             .bind_whatsapp_receipt(scope, chat as i64, attempt, peer, key, capsule)
     }
 
+    pub(crate) fn whatsapp_direct_poll_destination(
+        &self,
+        chat: u64,
+        scope: Scope,
+        target: SendTarget,
+    ) -> Result<Ticket<Vec<u8>>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || !self.whatsapp_chat_route(chat).is_some_and(|route| {
+                route.account == scope && !route.group && route.peer == target.peer
+            })
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_direct_poll_destination(
+            scope,
+            i64::try_from(chat).map_err(|_| StoreError::MissingReference)?,
+            target,
+        )
+    }
+
     pub(crate) fn whatsapp_block_contact(
         &self,
         scope: Scope,
