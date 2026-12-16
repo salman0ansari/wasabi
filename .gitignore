@@ -1,11 +1,12 @@
 # Build artifacts
 /target/
-apps/desktop/target/
-benchmarks/*/target/
+/apps/*/target/
+/backend/target/
+/librust_out.rmeta
 /third_party/
 /dist/
 
-# Cargo lockfiles: root + nested workspaces commit theirs.
+# Cargo lockfiles: the root app and independent workspaces commit theirs.
 # (Cargo.lock files are tracked; do not ignore them.)
 
 # Local runtime data
