@@ -470,6 +470,7 @@ fn message_body(
     message: &Message,
     max_width: f32,
     p: &Palette,
+    linked_text: bool,
 ) -> std::sync::Arc<egui::Galley> {
     #[cfg(target_os = "linux")]
     if let Some(poll) = message
@@ -504,6 +505,11 @@ fn message_body(
         job.append(&note, 0., format(12., p.muted));
         return ui.painter().layout_job(job);
     }
+    if linked_text
+        && let Some(job) = crate::linked_format::layout(ui, &message.text, max_width, p.ink)
+    {
+        return ui.painter().layout_job(job);
+    }
     ui.painter().layout(
         message.text.clone(),
         FontId::proportional(15.),
@@ -514,6 +520,7 @@ fn message_body(
 
 struct RowDecor<'a> {
     status: Option<&'a str>,
+    linked_text: bool,
     image: bool,
     linked_location: bool,
     view_location: bool,
@@ -535,6 +542,7 @@ impl<'a> Row<'a> {
     ) -> Self {
         let RowDecor {
             status,
+            linked_text,
             image,
             linked_location,
             view_location,
@@ -573,7 +581,7 @@ impl<'a> Row<'a> {
                 max_width,
             )
         } else {
-            message_body(ui, m, max_width, p)
+            message_body(ui, m, max_width, p, linked_text)
         };
         let reactions = linked_reaction_summary(m).map(|text| {
             ui.painter()
@@ -1773,6 +1781,8 @@ fn draw_timeline(
                 }
                 let location_row = durable.is_some_and(|store| store.is_linked_location(m.id));
                 let decor = RowDecor {
+                    linked_text: durable
+                        .is_some_and(|store| store.is_linked_bubble_text(chat.id, m)),
                     linked_location: location_row,
                     view_location: linked_location
                         && location_row

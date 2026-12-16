@@ -121,6 +121,7 @@ struct Form {
     draft: Draft,
     discard_review: bool,
     focus_text: bool,
+    format_ime: bool,
     armed: bool,
     note: Option<&'static str>,
 }
@@ -147,6 +148,7 @@ impl Form {
             return;
         }
         self.body = saved.body;
+        self.format_ime = false;
         self.quote_target = requested.or(saved_quote);
         self.review_quote(durable);
         self.draft = Draft::Ready {
@@ -301,6 +303,7 @@ impl Compose {
                     .map_or(Draft::Unavailable, Draft::Loading),
                 discard_review: false,
                 focus_text: true,
+                format_ime: false,
                 armed: false,
                 note: None,
             });
@@ -727,8 +730,13 @@ impl Compose {
             if form.visit.group && form.group_review && !busy {
                 egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| { ui.label(&form.body); });
             } else if ready.is_some() || !form.body.is_empty() {
+                let editable = !busy && ready.is_some();
+                crate::linked_format::composer_shortcut(
+                    ui, editor(), &mut form.body,
+                    editable && form.armed && !form.group_review, &mut form.format_ime, wire::MAX_TEXT,
+                );
                 let editor = ui.add_enabled(
-                    !busy && ready.is_some(),
+                    editable,
                     egui::TextEdit::multiline(&mut form.body)
                         .id(editor())
                         .desired_width(415.0)
@@ -738,6 +746,9 @@ impl Compose {
                 if form.focus_text && editor.enabled() && neutral {
                     editor.request_focus();
                     form.focus_text = false;
+                }
+                if editable && !form.group_review {
+                    ui.weak("Select text: Ctrl+B bold · Ctrl+I italic · Ctrl+Shift+X strike · Ctrl+Shift+M monospace");
                 }
             }
             if let Some(note) = form.note { ui.weak(note); }

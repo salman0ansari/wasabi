@@ -9,7 +9,7 @@ mod desktop;
 mod linked_composer;
 mod view_session;
 pub use brand::{avatar, icon};
-pub(crate) use desktop::ThemeChoice;
+pub(crate) use desktop::{ThemeChoice, semibold_font};
 
 use crate::{command_palette, composer, inbox, local_store::LocalSession, model::Model, timeline};
 use eframe::egui::{

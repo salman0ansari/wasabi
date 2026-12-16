@@ -560,6 +560,25 @@ impl DurableText {
         }
     }
 
+    pub(crate) fn is_linked_bubble_text(&self, chat: u64, row: &crate::model::Message) -> bool {
+        self.is_whatsapp_chat(chat)
+            && !row.revoked_on_whatsapp
+            && !row.is_linked_poll()
+            && matches!(
+                self.displayed_delivery(row.id),
+                Some(
+                    Delivery::WhatsAppReceived
+                        | Delivery::WhatsAppGroupReceived
+                        | Delivery::WhatsAppSubmissionUnknown
+                        | Delivery::WhatsAppSubmitted
+                        | Delivery::WhatsAppNotStarted
+                        | Delivery::WhatsAppSent
+                        | Delivery::WhatsAppDelivered
+                        | Delivery::WhatsAppRead
+                )
+            )
+    }
+
     pub(crate) fn is_linked_incoming_text(&self, id: u64) -> bool {
         self.displayed_delivery(id) == Some(Delivery::WhatsAppReceived)
     }

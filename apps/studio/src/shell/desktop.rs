@@ -350,8 +350,7 @@ pub(super) fn history_button(label: &'static str, p: Palette) -> egui::Button<'s
         .min_size(vec2(0.0, 26.0))
 }
 
-pub(super) fn header(ui: &Ui, p: Palette, title: &'static str) {
-    let rect = ui.max_rect();
+pub(crate) fn semibold_font(ui: &Ui, size: f32) -> FontId {
     // set_fonts takes effect on the next egui pass, including first launch.
     let family = FontFamily::Name(SEMIBOLD.into());
     let family = if ui.fonts(|fonts| fonts.families().contains(&family)) {
@@ -359,11 +358,16 @@ pub(super) fn header(ui: &Ui, p: Palette, title: &'static str) {
     } else {
         FontFamily::Proportional
     };
+    FontId::new(size, family)
+}
+
+pub(super) fn header(ui: &Ui, p: Palette, title: &'static str) {
+    let rect = ui.max_rect();
     ui.painter().text(
         rect.left_center() + vec2(20.0, 0.0),
         Align2::LEFT_CENTER,
         title,
-        FontId::new(22.0, family),
+        semibold_font(ui, 22.0),
         p.ink,
     );
 }

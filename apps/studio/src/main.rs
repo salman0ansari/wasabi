@@ -12,6 +12,7 @@ mod inbox;
 mod link_consent;
 #[cfg(target_os = "linux")]
 mod link_workspace;
+mod linked_format;
 mod local_store;
 mod model;
 #[cfg(target_os = "linux")]
