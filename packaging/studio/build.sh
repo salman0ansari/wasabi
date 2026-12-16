@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a deterministic Linux bundle from the isolated, locked Studio crate.
+# Build a deterministic Linux bundle from the isolated, locked Studio workspace.
 set -euo pipefail
 umask 022
 
@@ -19,11 +19,11 @@ name=wasabi-studio-$version-linux-x86_64
 
 stage=$(mktemp -d -- "$out/.wasabi-studio-package.XXXXXXXX")
 trap 'find "$stage" -depth -delete' EXIT
-target=${CARGO_TARGET_DIR:-$crate/target}
+target=${CARGO_TARGET_DIR:-$repo/target}
 target=$(realpath -m -- "$target")
 
 cd -- "$repo"
-cargo build --manifest-path "$crate/Cargo.toml" --locked --offline --release \
+cargo build --manifest-path "$repo/Cargo.toml" --locked --offline --release \
     --target x86_64-unknown-linux-gnu --target-dir "$target" --bin wasabi-studio
 binary=$target/x86_64-unknown-linux-gnu/release/wasabi-studio
 mkdir -- "$stage/$name"
