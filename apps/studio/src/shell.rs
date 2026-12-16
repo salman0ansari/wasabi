@@ -270,6 +270,36 @@ impl Studio {
             return;
         };
         let closing = ctx.input(|i| i.viewport().close_requested());
+        #[cfg(target_os = "linux")]
+        {
+            let mentions = self.model.active_id().filter(|&chat| {
+                !closing
+                    && !self.starred_sidebar
+                    && (self.conversation || ctx.screen_rect().width() >= SPLIT_AT)
+                    && self.model.query.trim().is_empty()
+                    && !timeline::find_open(ctx, chat)
+                    && !durable.linked_find_open()
+                    && !durable.history_pending(chat)
+                    && durable.context_chat(chat).is_none()
+                    && durable.archive_contains(chat, false)
+                    && inbox::ordinary_linked_route(ctx, durable, chat)
+                    && durable
+                        .whatsapp_compose_route(chat)
+                        .is_some_and(|route| route.group)
+                    && self
+                        .whatsapp_link
+                        .compose_state(durable, chat)
+                        .is_some_and(|state| {
+                            !matches!(
+                                state,
+                                crate::whatsapp_link::ComposeState::OtherAccount
+                                    | crate::whatsapp_link::ComposeState::SessionChanging
+                                    | crate::whatsapp_link::ComposeState::StorageUnavailable
+                            )
+                        })
+            });
+            durable.set_group_mention_view(mentions);
+        }
         let pending_before =
             durable.submitting() || durable.image_queue_pending() || durable.reading_waiting();
         durable.update_media(ctx);
@@ -567,6 +597,7 @@ impl Studio {
                 {
                     durable.close_linked_find(ctx);
                     durable.close_linked_send_review();
+                    durable.set_group_mention_view(None);
                 }
             }
             // Retire only pending conversation input from the old instance.

@@ -19,6 +19,7 @@ mod group_editing;
 mod group_join_requests;
 mod group_leave;
 mod group_member;
+mod group_mentions;
 mod group_name;
 mod group_receipts;
 mod groups;
@@ -1770,7 +1771,7 @@ async fn run(
                 awaiting_store=Some((next,None,Vec::new(),Vec::new(),Vec::new()));
             },
             pending = intake.recv(), if awaiting_store.is_none() => {
-                let Some(text::PendingBatch { account, mut rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, durable }) = pending else {
+                let Some(text::PendingBatch { account, mut rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, mentions, durable }) = pending else {
                     break (false, Some(Frame::StoragePaused));
                 };
                 if durable.is_closed() { continue; }
@@ -1781,6 +1782,24 @@ async fn run(
                 {
                     let _ = durable.send(false);
                     break (false, Some(Frame::Failed));
+                }
+                // Only a still-current existing Group Details attestation
+                // can promote an observed mention. Losing that attestation
+                // never discards or delays the ordinary incoming text.
+                if !mentions.is_empty()
+                    && linked && account_scope==Some(account) && gate.0.load(SeqCst)==LINKED
+                    && held.verify_cwd().is_ok()
+                {
+                    for (index, proof) in mentions {
+                        if let Some(row)=rows.get_mut(index)
+                            && !leaving_group.as_ref().is_some_and(|(_,peer,_)| *peer==row.peer)
+                            && !changing_member.as_ref().is_some_and(|(_,_,peer,_,_)| *peer==row.peer)
+                            && !changing_group_property.as_ref().is_some_and(|(_,peer,_)| *peer==row.peer)
+                            && proof.current(&client,&routes,account,row)
+                        {
+                            row.mentioned_you=true;
+                        }
+                    }
                 }
                 let pending_block = blocking_contact.as_ref().and_then(|(_, peer, action, _)| {
                     matches!(action, wire::ContactBlockAction::Block).then_some(*peer)

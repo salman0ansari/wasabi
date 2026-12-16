@@ -8,6 +8,7 @@ use super::{
     Scope,
     compose_drafts::{self, Route},
     find::stream_key,
+    group_mentions,
     link_preview_text::{SUMMARY_LIMIT, TITLE_LIMIT, body_has_host, host_valid, phrase_valid},
 };
 
@@ -20,6 +21,7 @@ pub struct Preview {
 pub struct TimelinePage {
     pub rows: Vec<Message>,
     pub preview_ids: Vec<MessageId>,
+    pub mention_ids: Vec<MessageId>,
 }
 
 impl Preview {
@@ -172,6 +174,7 @@ impl Store {
         &self,
         route: Route,
         limit: usize,
+        mentions: bool,
     ) -> Result<TimelinePage> {
         route.validate()?;
         let tx = self.conn.unchecked_transaction()?;
@@ -215,8 +218,17 @@ impl Store {
             }
         }
         drop(present);
+        let mention_ids = if mentions {
+            group_mentions::page_ids(&tx, route, &rows)?
+        } else {
+            Vec::new()
+        };
         tx.commit()?;
-        Ok(TimelinePage { rows, preview_ids })
+        Ok(TimelinePage {
+            rows,
+            preview_ids,
+            mention_ids,
+        })
     }
 
     pub(crate) fn whatsapp_link_preview(

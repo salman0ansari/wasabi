@@ -15,6 +15,7 @@ pub mod find;
 pub mod group_create;
 pub mod group_details;
 mod group_device_echo;
+mod group_mentions;
 pub mod groups;
 pub mod inbox_settings;
 pub mod lifecycle;
@@ -56,6 +57,7 @@ pub struct LinkedText {
     pub route: Vec<u8>,
     pub label: String,
     pub group_author: Option<GroupAuthor>,
+    pub mentioned_you: bool,
     pub attachment: Option<media::DeclaredMedia>,
     pub poll: Option<polls::Definition>,
     pub location: Option<locations::Coordinates>,
@@ -147,6 +149,19 @@ pub(crate) fn validate(
                         .as_ref()
                         .is_some_and(|label| label.is_empty() || !label_valid(label))
             })
+            || (row.mentioned_you
+                && (row.peer == *account
+                    || row.group_author.is_none()
+                    || row.direct_echo.is_some()
+                    || row.group_echo.is_some()
+                    || row.attachment.is_some()
+                    || row.poll.is_some()
+                    || row.location.is_some()
+                    || row.link_preview.is_some()
+                    || !row
+                        .reference
+                        .as_ref()
+                        .is_some_and(|r| !r.forwarded && r.quote.is_none())))
             || row.attachment.is_some_and(|a| {
                 !a.valid(!row.body.is_empty())
                     || (matches!(
@@ -210,7 +225,7 @@ pub(crate) fn validate(
                 row.body.len()
                     + row.route.len()
                     + row.label.len()
-                    + 99
+                    + 100
                     + if row.direct_echo.is_some_and(|echo| echo.lid.is_some())
                         || row.group_echo.is_some()
                     {
@@ -471,6 +486,11 @@ impl Store {
                 } else {
                     false
                 };
+                if !revoked && row.mentioned_you {
+                    // This exact ledger receipt was just created. A replay
+                    // never supplies or rewrites a mention on an old row.
+                    group_mentions::attach(&tx, chat.conversation, message)?;
+                }
                 if !revoked && let Some(preview) = row.link_preview.as_ref() {
                     let source = row.reference.as_ref().ok_or(Error::InboundLedger)?;
                     link_previews::attach(

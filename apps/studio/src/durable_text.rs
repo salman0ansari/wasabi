@@ -178,6 +178,8 @@ fn prepare_profile(path: &Path) -> Result<bool, OpenError> {
 struct LatestPage {
     rows: Vec<Row>,
     preview_ids: Vec<i64>,
+    #[cfg(target_os = "linux")]
+    mention_ids: Vec<i64>,
 }
 
 enum LatestRead {
@@ -193,6 +195,8 @@ impl LatestRead {
                 reply.map(|rows| LatestPage {
                     rows,
                     preview_ids: Vec::new(),
+                    #[cfg(target_os = "linux")]
+                    mention_ids: Vec::new(),
                 })
             }),
             #[cfg(target_os = "linux")]
@@ -200,6 +204,7 @@ impl LatestRead {
                 reply.map(|page| LatestPage {
                     rows: page.rows,
                     preview_ids: page.preview_ids,
+                    mention_ids: page.mention_ids,
                 })
             }),
         }
@@ -285,6 +290,10 @@ pub(crate) struct DurableText {
     image_rows: HashSet<u64>,
     #[cfg(target_os = "linux")]
     link_preview_rows: HashSet<u64>,
+    #[cfg(target_os = "linux")]
+    group_mention_view: Option<u64>,
+    #[cfg(target_os = "linux")]
+    group_mention_rows: HashSet<u64>,
     media: media::Media,
     pdf_tray: pdf_tray::PdfTray,
     message_stars: message_stars::MessageStars,
@@ -434,6 +443,10 @@ impl DurableText {
             image_rows: HashSet::new(),
             #[cfg(target_os = "linux")]
             link_preview_rows: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            group_mention_view: None,
+            #[cfg(target_os = "linux")]
+            group_mention_rows: HashSet::new(),
             media: media::Media::default(),
             pdf_tray: pdf_tray::PdfTray::default(),
             message_stars: message_stars::MessageStars::default(),
@@ -561,6 +574,10 @@ impl DurableText {
     }
 
     fn replace_rows(&mut self, chat: &mut Chat, rows: Vec<Row>) {
+        #[cfg(target_os = "linux")]
+        if self.group_mention_view == Some(chat.id) {
+            self.group_mention_rows.clear();
+        }
         for old in &chat.messages {
             self.phases.remove(&old.id);
             self.image_rows.remove(&old.id);
@@ -582,8 +599,21 @@ impl DurableText {
     }
 
     fn replace_latest_page(&mut self, chat: &mut Chat, page: LatestPage) {
-        let LatestPage { rows, preview_ids } = page;
+        let LatestPage {
+            rows,
+            preview_ids,
+            #[cfg(target_os = "linux")]
+            mention_ids,
+        } = page;
         self.replace_rows(chat, rows);
+        #[cfg(target_os = "linux")]
+        if self.group_mention_view == Some(chat.id) {
+            self.group_mention_rows.extend(
+                mention_ids
+                    .into_iter()
+                    .filter_map(|id| u64::try_from(id).ok()),
+            );
+        }
         #[cfg(target_os = "linux")]
         self.link_preview_rows.extend(
             preview_ids
@@ -592,6 +622,37 @@ impl DurableText {
         );
         #[cfg(not(target_os = "linux"))]
         let _ = preview_ids;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_group_mention_view(&mut self, chat: Option<u64>) {
+        if self.group_mention_view == chat {
+            return;
+        }
+        self.group_mention_view = chat;
+        self.group_mention_rows.clear();
+        if let Some(state) = chat.and_then(|id| self.chats.get_mut(&id)) {
+            // If this chat already has an ordinary page, request the
+            // scoped presence bits only now that its timeline is open.
+            state.refresh = true;
+        }
+    }
+
+    pub(crate) fn has_saved_group_mention(&self, chat: u64, id: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.group_mention_view == Some(chat)
+                && self.group_mention_rows.contains(&id)
+                && self
+                    .whatsapp_compose_route(chat)
+                    .is_some_and(|route| route.group)
+                && self.archive_contains(chat, false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (chat, id);
+            false
+        }
     }
 
     pub(crate) fn has_saved_link_preview(&self, id: u64) -> bool {
@@ -1024,6 +1085,7 @@ impl DurableText {
                                 group: route.group,
                             },
                             PAGE_LIMIT,
+                            active == Some(id) && self.group_mention_view == Some(id),
                         )
                         .map(LatestRead::Linked)
                 } else {

@@ -192,6 +192,7 @@ impl Routes {
             route: Vec::new(), // This observation cannot create or route a chat.
             label: String::new(),
             group_author: None,
+            mentioned_you: false,
             attachment: None,
             poll: None,
             location: None,

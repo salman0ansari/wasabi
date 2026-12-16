@@ -108,6 +108,7 @@ impl DurableText {
                     label: a.label,
                     replyable: false,
                 }),
+                mentioned_you: row.mentioned_you,
                 attachment: row.attachment.map(|media| DeclaredMedia {
                     kind: match media.kind {
                         crate::whatsapp_link::wire::MediaKind::ImageJpeg => MediaKind::ImageJpeg,
@@ -1203,6 +1204,28 @@ impl DurableText {
         }
     }
 
+    pub(crate) fn hide_changing_group_mentions(&mut self, scope: Scope, events: &[wire::Mutation]) {
+        let Some(chat) = self.group_mention_view else {
+            return;
+        };
+        if self.whatsapp_chats.get(&chat).is_none_or(|route| {
+            route.account != scope
+                || !route.group
+                || !events
+                    .iter()
+                    .any(|event| event.group && !event.own && event.peer == route.peer)
+        }) {
+            return;
+        }
+        self.group_mention_rows.clear();
+        if let Some(state) = self.chats.get_mut(&chat) {
+            // Drop any older page. The existing FIFO latest read only
+            // after mutation admission can restore intact badges.
+            state.read = None;
+            state.refresh = true;
+        }
+    }
+
     pub(crate) fn project_whatsapp_lifecycle(&mut self, model: &mut Model, changes: Vec<Delta>) {
         if changes.is_empty() {
             return;
@@ -1211,6 +1234,9 @@ impl DurableText {
         for delta in &changes {
             let chat = delta.chat as u64;
             self.link_preview_rows.remove(&(delta.message as u64));
+            if self.group_mention_view == Some(chat) {
+                self.group_mention_rows.remove(&(delta.message as u64));
+            }
             chats.insert(chat);
             if let Some(current) = model.chats.iter_mut().find(|row| row.id == chat) {
                 update_linked_rows(&mut current.messages, delta);

@@ -649,6 +649,7 @@ impl Routes {
                 String::new()
             },
             group_author,
+            mentioned_you: false,
             attachment,
             poll,
             location,
@@ -1153,6 +1154,7 @@ pub(crate) struct PendingBatch {
     pub(crate) candidates: Vec<media::Capability>,
     pub(crate) voting: Vec<crate::poll_vote::Capability>,
     pub(crate) cards: Vec<crate::contact_card::Candidate>,
+    pub(crate) mentions: Vec<(usize, crate::group_mentions::Proof)>,
     pub(crate) durable: oneshot::Sender<bool>,
 }
 
@@ -1200,6 +1202,7 @@ impl InboundDurabilityHook for Intake {
             let mut direct_votes = 0;
             let mut group_votes = 0;
             let mut cards = Vec::new();
+            let mut mentions = Vec::new();
             for message in batch {
                 if let Some(event) = self.routes.mutation(&client, &account, message) {
                     charge += event.charge();
@@ -1257,6 +1260,15 @@ impl InboundDurabilityHook for Intake {
                         *count += 1;
                         voting.push(capability);
                     }
+                    if let Some(proof) = crate::group_mentions::Proof::capture(
+                        &client,
+                        &self.routes,
+                        account,
+                        &row,
+                        message,
+                    ) {
+                        mentions.push((rows.len(), proof));
+                    }
                     rows.push(row);
                 } else if cards.len() < wire::CONTACT_CARD_CAPACITY
                     && let Some(card) = crate::contact_card::Candidate::capture(
@@ -1282,6 +1294,7 @@ impl InboundDurabilityHook for Intake {
                     candidates,
                     voting,
                     cards,
+                    mentions,
                     durable,
                 })
                 .await

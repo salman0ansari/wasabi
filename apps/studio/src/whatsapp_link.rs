@@ -3397,6 +3397,7 @@ impl Link {
             ctx.request_repaint();
         }
         let lifecycle = !received.events.is_empty();
+        durable.hide_changing_group_mentions(received.scope, &received.events);
         let affects_find = durable.linked_find_affected(received.scope, &received.events);
         let affects_send_review =
             durable.outbound_review_affected(received.scope, &received.events);

@@ -532,7 +532,7 @@ impl DurableText {
         #[cfg(target_os = "linux")]
         let page = if let Some(route) = self.whatsapp_saved_route(chat) {
             self.app
-                .whatsapp_page_with_previews(route, PAGE_LIMIT)
+                .whatsapp_page_with_previews(route, PAGE_LIMIT, false)
                 .map(LatestRead::Linked)
         } else {
             self.app

@@ -60,7 +60,7 @@ pub(super) enum Request {
         Reply<link_previews::ShelfPage>,
     ),
     ReadLocation(Route, i64, Reply<Coordinates>),
-    TimelineWithPreviews(Route, usize, Reply<TimelinePage>),
+    TimelineWithPreviews(Route, usize, bool, Reply<TimelinePage>),
     ReadLinkPreview(Route, i64, Reply<LinkPreview>),
     RecentContactCard(Route, Scope, Reply<()>),
     UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
@@ -436,8 +436,8 @@ impl Request {
             Self::RecentContactCard(route, key, reply) => {
                 let _ = reply.send(store.can_view_recent_contact_card(route, key));
             }
-            Self::TimelineWithPreviews(route, limit, reply) => {
-                let _ = reply.send(store.whatsapp_page_with_previews(route, limit));
+            Self::TimelineWithPreviews(route, limit, mentions, reply) => {
+                let _ = reply.send(store.whatsapp_page_with_previews(route, limit, mentions));
             }
             Self::ReadLinkPreview(route, message, reply) => {
                 let _ = reply.send(store.whatsapp_link_preview(route, message));
@@ -642,13 +642,14 @@ impl LocalApplication {
         &self,
         route: Route,
         limit: usize,
+        mentions: bool,
     ) -> Result<Ticket<TimelinePage>> {
         route.validate()?;
         if !(1..=100).contains(&limit) {
             return Err(crate::Error::Invalid("linked timeline page limit").into());
         }
         self.submit(|reply| {
-            Command::WhatsAppText(Request::TimelineWithPreviews(route, limit, reply))
+            Command::WhatsAppText(Request::TimelineWithPreviews(route, limit, mentions, reply))
         })
     }
 

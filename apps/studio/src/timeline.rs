@@ -453,12 +453,14 @@ const IMAGE_LINE: f32 = 33.;
 const LOCATION_LINE: f32 = 33.;
 const POLL_ACTION_LINE: f32 = 33.;
 const FORWARD_LINE: f32 = 17.;
+const MENTION_LINE: f32 = 17.;
 const REACTION_LINE: f32 = 21.;
 
 struct Row<'a> {
     message: &'a Message,
     quote: Option<&'a Message>,
     show_name: bool,
+    mentioned_you: bool,
     image: bool,
     linked_location: bool,
     view_location: bool,
@@ -527,6 +529,7 @@ fn message_body(
 struct RowDecor<'a> {
     status: Option<&'a str>,
     linked_text: bool,
+    mentioned_you: bool,
     image: bool,
     linked_location: bool,
     view_location: bool,
@@ -549,6 +552,7 @@ impl<'a> Row<'a> {
         let RowDecor {
             status,
             linked_text,
+            mentioned_you,
             image,
             linked_location,
             view_location,
@@ -638,6 +642,10 @@ impl<'a> Row<'a> {
             height += POLL_ACTION_LINE;
             width = width.max(168.);
         }
+        if mentioned_you {
+            height += MENTION_LINE;
+            width = width.max(96.);
+        }
         if forwarded {
             height += FORWARD_LINE;
             width = width.max(112.);
@@ -654,6 +662,7 @@ impl<'a> Row<'a> {
             message: m,
             quote,
             show_name,
+            mentioned_you,
             image,
             linked_location,
             view_location,
@@ -688,6 +697,10 @@ impl<'a> Row<'a> {
         if self.show_name {
             caption(ui, pos, width, &m.author, 13., p.accent);
             pos.y += NAME;
+        }
+        if self.mentioned_you {
+            caption(ui, pos, width, "Mentioned you", 12., p.accent);
+            pos.y += MENTION_LINE;
         }
         if self.forwarded {
             caption(ui, pos, width, "Forwarded locally", 12., p.muted);
@@ -1819,6 +1832,9 @@ fn draw_timeline(
         scroll.id_salt(("conversation", chat.id))
     };
     let selection = crate::shell::selection_generation(ui.ctx());
+    let mention_scope = historical.is_none()
+        && durable
+            .is_some_and(|store| crate::inbox::ordinary_linked_route(ui.ctx(), store, chat.id));
     let allow_forward =
         durable.is_some_and(|session| session.may_forward_visible_text(ui.ctx(), model));
     let allow_reply = durable
@@ -1853,6 +1869,12 @@ fn draw_timeline(
                 }
                 let location_row = durable.is_some_and(|store| store.is_linked_location(m.id));
                 let decor = RowDecor {
+                    mentioned_you: mention_scope
+                        && !m.mine
+                        && !m.edited_on_whatsapp
+                        && !m.revoked_on_whatsapp
+                        && durable
+                            .is_some_and(|store| store.has_saved_group_mention(chat.id, m.id)),
                     linked_text: durable
                         .is_some_and(|store| store.is_linked_bubble_text(chat.id, m)),
                     linked_location: location_row,

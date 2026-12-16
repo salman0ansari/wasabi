@@ -135,17 +135,31 @@ impl Book {
         echo: GroupDeviceEcho,
         at_ms: i64,
     ) -> bool {
-        let (Some(now), Ok(state)) = (now_ms(), self.0.lock()) else {
-            return false;
-        };
-        state.rows.iter().any(|proof| {
-            proof.review.account == account
-                && proof.review.peer == peer
-                && proof.authority == echo.authority
-                && at_ms > proof.after
-                && at_ms <= now.saturating_add(FUTURE_MS)
-                && Instant::now() < proof.until
-        })
+        self.live_serial(account, peer, echo.authority, at_ms)
+            .is_some()
+    }
+
+    pub(crate) fn live_serial(
+        &self,
+        account: Scope,
+        peer: Scope,
+        authority: Scope,
+        at_ms: i64,
+    ) -> Option<u64> {
+        let now = now_ms()?;
+        let state = self.0.lock().ok()?;
+        state
+            .rows
+            .iter()
+            .find(|proof| {
+                proof.review.account == account
+                    && proof.review.peer == peer
+                    && proof.authority == authority
+                    && at_ms > proof.after
+                    && at_ms <= now.saturating_add(FUTURE_MS)
+                    && Instant::now() < proof.until
+            })
+            .map(|proof| proof.review.serial)
     }
 }
 
@@ -194,6 +208,31 @@ fn own_primary(client: &Client, address: &Jid, mode: Option<AddressingMode>) -> 
         return None;
     }
     Some((actor, same.clone()))
+}
+
+// Read only the held account's exact primary in the group's namespace.
+// In particular, a mention cannot ask the routing cache to resolve an alias.
+pub(crate) fn held_member(
+    client: &Client,
+    routes: &Routes,
+    account: &Scope,
+    peer: &Scope,
+    mode: AddressingMode,
+) -> Option<(Jid, Scope)> {
+    if !connected(client, routes, *account) {
+        return None;
+    }
+    let snapshot = client.persistence_manager().get_device_snapshot();
+    let address = match mode {
+        AddressingMode::Pn => snapshot.pn.as_ref()?,
+        AddressingMode::Lid => snapshot.lid.as_ref()?,
+    };
+    let (bare, held) = own_primary(client, address, Some(mode))?;
+    if &held != address || held.device == 0 || !connected(client, routes, *account) {
+        return None;
+    }
+    let authority = authority_key(routes, account, peer, &bare, &held);
+    Some((bare, authority))
 }
 
 fn own_group(client: &Client, source: &MessageSource) -> Option<(Jid, Jid)> {
@@ -296,6 +335,7 @@ impl Routes {
             route: Vec::new(),
             label: String::new(),
             group_author: None,
+            mentioned_you: false,
             attachment: None,
             poll: None,
             location: None,

@@ -87,7 +87,7 @@ pub(crate) use wire_link_preview::LinkPreview;
 mod wire_call_observation;
 pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcome};
 
-const START: &[u8] = b"wasabi-studio-link/69\0";
+const START: &[u8] = b"wasabi-studio-link/70\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -809,7 +809,7 @@ impl Location {
     }
 }
 
-const TEXT_CHARGE: usize = 99; // includes outgoing echo, location and preview tags
+const TEXT_CHARGE: usize = 100; // includes echo, location, preview and mention tags
 
 #[derive(Clone, Copy)]
 pub(crate) struct DirectEcho {
@@ -832,6 +832,7 @@ pub(crate) struct Text {
     pub(crate) route: Vec<u8>,
     pub(crate) label: String,
     pub(crate) group_author: Option<GroupAuthor>,
+    pub(crate) mentioned_you: bool,
     pub(crate) attachment: Option<DeclaredMedia>,
     pub(crate) poll: Option<Poll>,
     pub(crate) location: Option<Location>,
@@ -872,6 +873,21 @@ impl Text {
     }
 
     fn content_valid(&self) -> bool {
+        if self.mentioned_you
+            && (self.group_author.is_none()
+                || self.direct_echo.is_some()
+                || self.group_echo.is_some()
+                || self.attachment.is_some()
+                || self.poll.is_some()
+                || self.location.is_some()
+                || self.link_preview.is_some()
+                || !self
+                    .reference
+                    .as_ref()
+                    .is_some_and(|r| r.identity != [0; 32] && !r.forwarded && r.quote.is_none()))
+        {
+            return false;
+        }
         if self.direct_echo.is_some() || self.group_echo.is_some() {
             return !(self.direct_echo.is_some() && self.group_echo.is_some())
                 && self.route.is_empty()
@@ -2798,12 +2814,18 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
         };
         let link_preview = LinkPreview::read(input, &mut budget)?;
         let reference = read_reference(input, &mut budget)?;
+        let mentioned_you = match array::<1>(input)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
         let row = Text {
             peer,
             event,
             route,
             label,
             group_author,
+            mentioned_you,
             attachment,
             poll,
             location,
@@ -2936,6 +2958,7 @@ fn write_batch(
         }
         LinkPreview::write(row.link_preview.as_ref(), output)?;
         write_reference(output, row.reference.as_ref())?;
+        output.write_all(&[u8::from(row.mentioned_you)])?;
     }
     output.write_all(&(reactions.len() as u16).to_be_bytes())?;
     for reaction in reactions {

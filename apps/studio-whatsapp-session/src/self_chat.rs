@@ -190,6 +190,7 @@ impl Routes {
             route: self.seal(scope, scope, &own.pn.to_string())?,
             label: SELF_CHAT_TITLE.to_owned(),
             group_author: None,
+            mentioned_you: false,
             attachment: None,
             poll: None,
             location: None,
