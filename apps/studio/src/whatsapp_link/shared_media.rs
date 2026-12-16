@@ -1,5 +1,5 @@
-//! Browse authenticated attachment metadata already saved in this Workspace.
-//! Browsing never uses the companion or loads content of any attachment.
+//! Browse authenticated attachments and inert link previews saved in this chat.
+//! Browsing never uses the companion, opens a link or loads attachment bytes.
 
 use std::time::Duration;
 
@@ -7,20 +7,38 @@ use eframe::egui::{self, Align, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
     whatsapp_text::{
+        Scope,
         compose_drafts::Route,
+        link_previews::{ShelfCursor, ShelfPage},
         media::{MediaKind, shelf},
     },
 };
 
-use super::wire::MediaPurpose;
+use super::wire::{MediaPurpose, Mutation};
 use crate::{durable_text::DurableText, model::Model, shell};
 
-const CATEGORIES: [(shelf::Filter, &str); 4] = [
-    (shelf::Filter::All, "All"),
-    (shelf::Filter::PhotosVideos, "Photos & videos"),
-    (shelf::Filter::Audio, "Audio"),
-    (shelf::Filter::Documents, "Documents"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Media(shelf::Filter),
+    Links,
+}
+
+const CATEGORIES: [(Category, &str); 5] = [
+    (Category::Media(shelf::Filter::All), "All"),
+    (
+        Category::Media(shelf::Filter::PhotosVideos),
+        "Photos & videos",
+    ),
+    (Category::Media(shelf::Filter::Audio), "Audio"),
+    (Category::Media(shelf::Filter::Documents), "Documents"),
+    (Category::Links, "Links"),
 ];
+
+#[derive(Clone, Copy)]
+enum Cursor {
+    Media(shelf::Cursor),
+    Links(ShelfCursor),
+}
 
 #[derive(Clone, Copy)]
 struct Visit {
@@ -82,10 +100,26 @@ impl Choice {
 }
 
 enum Page {
-    Reading(Ticket<shelf::Page>),
-    Ready(shelf::Page),
+    ReadingMedia(Ticket<shelf::Page>),
+    Media(shelf::Page),
+    ReadingLinks(Ticket<ShelfPage>),
+    Links(ShelfPage),
     Changed,
     Failed,
+}
+
+impl Page {
+    fn reading(&self) -> bool {
+        matches!(self, Self::ReadingMedia(_) | Self::ReadingLinks(_))
+    }
+
+    fn next(&self) -> Option<Cursor> {
+        match self {
+            Self::Media(page) => page.next.map(Cursor::Media),
+            Self::Links(page) => page.next.map(Cursor::Links),
+            _ => None,
+        }
+    }
 }
 
 enum OriginalPage {
@@ -103,17 +137,36 @@ enum OriginalPage {
 fn request(
     durable: &DurableText,
     visit: Visit,
-    filter: shelf::Filter,
-    cursor: Option<shelf::Cursor>,
+    category: Category,
+    cursor: Option<Cursor>,
 ) -> Page {
-    durable
-        .whatsapp_shared_media(visit.route, filter, cursor)
-        .map_or(Page::Failed, Page::Reading)
+    match category {
+        Category::Media(filter) => {
+            let cursor = match cursor {
+                None => None,
+                Some(Cursor::Media(cursor)) => Some(cursor),
+                Some(Cursor::Links(_)) => return Page::Failed,
+            };
+            durable
+                .whatsapp_shared_media(visit.route, filter, cursor)
+                .map_or(Page::Failed, Page::ReadingMedia)
+        }
+        Category::Links => {
+            let cursor = match cursor {
+                None => None,
+                Some(Cursor::Links(cursor)) => Some(cursor),
+                Some(Cursor::Media(_)) => return Page::Failed,
+            };
+            durable
+                .whatsapp_shared_links(visit.route, cursor)
+                .map_or(Page::Failed, Page::ReadingLinks)
+        }
+    }
 }
 
 struct View {
     visit: Visit,
-    filter: shelf::Filter,
+    category: Category,
     page: Page,
     original: Option<OriginalPage>,
     armed: bool,
@@ -125,14 +178,14 @@ impl View {
     fn browse(
         &mut self,
         durable: &DurableText,
-        filter: shelf::Filter,
-        cursor: Option<shelf::Cursor>,
+        category: Category,
+        cursor: Option<Cursor>,
         revision: &mut u64,
     ) {
         // Dropping the previous ticket prevents an old result from being
         // adopted even if the user switches A → B → A before it finishes.
-        self.page = request(durable, self.visit, filter, cursor);
-        self.filter = filter;
+        self.page = request(durable, self.visit, category, cursor);
+        self.category = category;
         self.older = cursor.is_some();
         self.armed = false;
         *revision = (*revision).wrapping_add(1);
@@ -169,8 +222,8 @@ impl SharedMedia {
         self.list_revision = self.list_revision.wrapping_add(1);
         self.view = Some(View {
             visit,
-            filter: shelf::Filter::All,
-            page: request(durable, visit, shelf::Filter::All, None),
+            category: Category::Media(shelf::Filter::All),
+            page: request(durable, visit, Category::Media(shelf::Filter::All), None),
             original: None,
             armed: false,
             older: false,
@@ -183,12 +236,16 @@ impl SharedMedia {
         let Some(view) = self.view.as_mut().filter(|view| view.visit.chat == chat) else {
             return;
         };
-        if removed
-            && (matches!(&view.page, Page::Reading(_))
-                || matches!(&view.page, Page::Ready(page)
-                    if page.rows.iter().any(|row| row.message as u64 == message)))
-        {
-            // An older read cannot put a removed attachment back on the shelf.
+        let media_changed = removed
+            && (matches!(&view.page, Page::ReadingMedia(_))
+                || matches!(&view.page, Page::Media(page)
+                    if page.rows.iter().any(|row| row.message as u64 == message)));
+        let link_changed = matches!(&view.page, Page::ReadingLinks(_))
+            || matches!(&view.page, Page::Links(page)
+                if i64::try_from(message).is_ok_and(|id| page.contains_message(id)));
+        if media_changed || link_changed {
+            // An older result cannot restore an edited or removed preview,
+            // or put a removed attachment back on the shelf.
             view.page = Page::Changed;
             view.armed = false;
         }
@@ -199,6 +256,21 @@ impl SharedMedia {
             // This includes edits/removals of a neighboring saved message.
             // Do not auto-load the older result or quietly replace it.
             view.original = Some(OriginalPage::Unavailable);
+            view.armed = false;
+        }
+    }
+
+    pub(super) fn links_changing(&mut self, account: Scope, events: &[Mutation]) {
+        if let Some(view) = &mut self.view
+            && matches!(view.page, Page::ReadingLinks(_) | Page::Links(_))
+            && view.visit.route.account == account
+            && events.iter().any(|event| {
+                event.peer == view.visit.route.peer && event.group == view.visit.route.group
+            })
+        {
+            // Retire the old ticket/snapshot before admitting a same-route
+            // edit or removal, while the SQLite worker is still committing.
+            view.page = Page::Changed;
             view.armed = false;
         }
     }
@@ -221,6 +293,12 @@ impl SharedMedia {
             return None;
         }
         let view = self.view.as_mut()?;
+        let unarchived = durable.whatsapp_compose_route(view.visit.chat) == Some(view.visit.route);
+        let can_browse_links = unarchived && can_open_original;
+        if !can_browse_links && matches!(view.page, Page::ReadingLinks(_) | Page::Links(_)) {
+            view.page = Page::Changed;
+            view.armed = false;
+        }
         if !can_open_original
             && matches!(
                 view.original,
@@ -245,17 +323,23 @@ impl SharedMedia {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
         }
-        if let Page::Reading(ticket) = &view.page {
-            if let Some(result) = ticket.poll() {
-                view.page = match result {
-                    Ok(page) if page.filter == view.filter => Page::Ready(page),
-                    _ => Page::Failed,
-                };
-                view.armed = false;
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(40));
-            }
+        let settled = match &view.page {
+            Page::ReadingMedia(ticket) => ticket.poll().map(|result| match result {
+                Ok(page) if view.category == Category::Media(page.filter) => Page::Media(page),
+                _ => Page::Failed,
+            }),
+            Page::ReadingLinks(ticket) => ticket.poll().map(|result| match result {
+                Ok(page) if view.category == Category::Links => Page::Links(page),
+                _ => Page::Failed,
+            }),
+            _ => None,
+        };
+        if let Some(page) = settled {
+            view.page = page;
+            view.armed = false;
+            ctx.request_repaint();
+        } else if view.page.reading() {
+            ctx.request_repaint_after(Duration::from_millis(40));
         }
         let neutral = ctx.input(|i| {
             i.raw.events.is_empty()
@@ -266,9 +350,9 @@ impl SharedMedia {
         enum Action {
             None,
             Close,
-            Category(shelf::Filter),
+            Category(Category),
             Newest,
-            Older(shelf::Cursor),
+            Older(Cursor),
             OpenOriginal(i64, shelf::OriginalChoice),
             BackToShelf,
             Review(shelf::Item, MediaPurpose),
@@ -309,12 +393,18 @@ impl SharedMedia {
             if let Some(chat) = model.active_chat() {
                 ui.label(&chat.name);
             }
-            ui.weak("Browse attachment details already saved in this chat. Nothing downloads automatically.");
+            let links = view.category == Category::Links;
+            if links {
+                ui.weak("Link previews saved with messages. Wasabi hasn’t opened or verified these sites.");
+            } else {
+                ui.weak("Browse attachment details already saved in this chat. Nothing downloads automatically.");
+            }
             let mut action = Action::None;
             ui.horizontal_wrapped(|ui| {
                 for (category, label) in CATEGORIES {
-                    let selected = view.filter == category;
-                    let tab = ui.selectable_label(selected, label);
+                    let selected = view.category == category;
+                    let tab = ui.add_enabled_ui(category != Category::Links || can_browse_links,
+                        |ui| ui.selectable_label(selected, label)).inner;
                     if !selected && matches!(action, Action::None)
                         && super::star_action::fresh_activation(ctx, &tab)
                     {
@@ -322,22 +412,46 @@ impl SharedMedia {
                     }
                 }
             });
-            if view.filter == shelf::Filter::Documents {
+            if view.category == Category::Media(shelf::Filter::Documents) {
                 ui.weak("Documents currently shows PDF attachments.");
             }
-            if !can_review_copy {
+            if !links && !can_review_copy {
                 ui.weak("Saving copies is unavailable in the current connection or chat view.");
             }
-            if !can_open_original {
+            if links && !can_browse_links {
+                ui.label(if unarchived {
+                    "Saved link previews are unavailable because Wasabi may have missed a removal update."
+                } else {
+                    "Saved link previews are unavailable while this chat is archived."
+                });
+            } else if !links && !can_open_original {
                 ui.weak("The original context is unavailable because Wasabi may have missed a removal update.");
             }
             match &view.page {
-                Page::Reading(_) => { ui.label("Reading saved attachment details…"); }
-                Page::Failed => { ui.label("Couldn’t read this chat’s saved attachments."); }
-                Page::Changed => { ui.label("This chat’s saved attachments changed. Refresh to see the current list."); }
-                Page::Ready(page) => {
+                Page::ReadingMedia(_) => { ui.label("Reading saved attachment details…"); }
+                Page::ReadingLinks(_) => { ui.label("Reading saved link previews…"); }
+                Page::Failed | Page::Changed if links && !can_browse_links => {}
+                Page::Failed => { ui.label(if links {
+                    "Couldn’t read this chat’s saved link previews."
+                } else {
+                    "Couldn’t read this chat’s saved attachments."
+                }); }
+                Page::Changed => { ui.label(if links {
+                    "This chat’s saved messages changed. Refresh to see the current links."
+                } else {
+                    "This chat’s saved attachments changed. Refresh to see the current list."
+                }); }
+                Page::Links(page) => {
+                    if can_browse_links {
+                        if page.rows.is_empty() {
+                            ui.label(empty_category(view.category, view.older, page.next.is_some()));
+                        }
+                        paint_links(ui, page, view.list_revision);
+                    }
+                }
+                Page::Media(page) => {
                     if page.rows.is_empty() {
-                        ui.label(empty_category(view.filter, view.older, page.next.is_some()));
+                        ui.label(empty_category(view.category, view.older, page.next.is_some()));
                     }
                     egui::ScrollArea::vertical().id_salt(("shared-media-list", view.list_revision)).max_height(276.0).show(ui, |ui| {
                         let clock = durable.activity_clock();
@@ -384,11 +498,11 @@ impl SharedMedia {
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Close").clicked() { return Action::Close; }
-                let newest = ui.add_enabled(view.armed && !matches!(&view.page, Page::Reading(_)),
+                let newest = ui.add_enabled(view.armed && !view.page.reading() && (!links || can_browse_links),
                     egui::Button::new(if view.older { "Back to newest" } else { "Refresh" }));
                 if super::star_action::fresh_activation(ctx, &newest) { return Action::Newest; }
-                if let Page::Ready(page) = &view.page
-                    && let Some(cursor) = page.next
+                if let Some(cursor) = view.page.next()
+                    && (!links || can_browse_links)
                 {
                     let older = ui.add_enabled(view.armed, egui::Button::new("Load older"));
                     if super::star_action::fresh_activation(ctx, &older) { return Action::Older(cursor); }
@@ -408,16 +522,27 @@ impl SharedMedia {
                     ctx.request_repaint();
                 }
             }
-            Action::Category(filter) => {
-                view.browse(durable, filter, None, &mut self.list_revision);
-                ctx.request_repaint();
+            Action::Category(category) => {
+                if category != Category::Links || can_browse_links {
+                    view.browse(durable, category, None, &mut self.list_revision);
+                    ctx.request_repaint();
+                }
             }
             Action::Newest => {
-                view.browse(durable, view.filter, None, &mut self.list_revision);
+                if view.category != Category::Links || can_browse_links {
+                    view.browse(durable, view.category, None, &mut self.list_revision);
+                }
                 ctx.request_repaint();
             }
             Action::Older(cursor) => {
-                view.browse(durable, view.filter, Some(cursor), &mut self.list_revision);
+                if view.category != Category::Links || can_browse_links {
+                    view.browse(
+                        durable,
+                        view.category,
+                        Some(cursor),
+                        &mut self.list_revision,
+                    );
+                }
                 ctx.request_repaint();
             }
             Action::OpenOriginal(anchor, choice) => {
@@ -453,12 +578,13 @@ impl SharedMedia {
     }
 }
 
-fn empty_category(filter: shelf::Filter, older: bool, more: bool) -> String {
-    let noun = match filter {
-        shelf::Filter::All => "attachments",
-        shelf::Filter::PhotosVideos => "photos or videos",
-        shelf::Filter::Audio => "audio attachments or voice notes",
-        shelf::Filter::Documents => "PDF documents",
+fn empty_category(category: Category, older: bool, more: bool) -> String {
+    let noun = match category {
+        Category::Media(shelf::Filter::All) => "attachments",
+        Category::Media(shelf::Filter::PhotosVideos) => "photos or videos",
+        Category::Media(shelf::Filter::Audio) => "audio attachments or voice notes",
+        Category::Media(shelf::Filter::Documents) => "PDF documents",
+        Category::Links => "link previews",
     };
     if more {
         format!("No {noun} in this part of saved history. Load older to continue.")
@@ -467,6 +593,21 @@ fn empty_category(filter: shelf::Filter, older: bool, more: bool) -> String {
     } else {
         format!("No {noun} in this chat’s saved history.")
     }
+}
+
+fn paint_links(ui: &mut egui::Ui, page: &ShelfPage, list_revision: u64) {
+    egui::ScrollArea::vertical()
+        .id_salt(("shared-link-list", list_revision))
+        .max_height(276.0)
+        .show(ui, |ui| {
+            for row in &page.rows {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&row.title).strong()).selectable(false),
+                );
+                ui.add(egui::Label::new(row.host.as_str()).selectable(false));
+                ui.separator();
+            }
+        });
 }
 
 fn paint_original(

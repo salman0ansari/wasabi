@@ -17,7 +17,7 @@ use crate::whatsapp_text::{find, notifications, send_review, unread};
 use crate::whatsapp_text::{group_create, group_details};
 use crate::whatsapp_text::{
     lifecycle::Event,
-    link_previews::{Preview as LinkPreview, TimelinePage},
+    link_previews::{self, Preview as LinkPreview, TimelinePage},
     locations::Coordinates,
 };
 use crate::{
@@ -55,6 +55,10 @@ pub(super) enum Request {
         Reply<shelf::Page>,
     ),
     SharedMediaOriginal(Box<(Route, shelf::OriginalChoice)>, Reply<shelf::Original>),
+    SharedLinks(
+        Box<(Route, Option<link_previews::ShelfCursor>)>,
+        Reply<link_previews::ShelfPage>,
+    ),
     ReadLocation(Route, i64, Reply<Coordinates>),
     TimelineWithPreviews(Route, usize, Reply<TimelinePage>),
     ReadLinkPreview(Route, i64, Reply<LinkPreview>),
@@ -421,6 +425,10 @@ impl Request {
                 let (route, filter, cursor) = *scope;
                 let _ = reply.send(store.whatsapp_shared_media(route, filter, cursor));
             }
+            Self::SharedLinks(request, reply) => {
+                let (route, cursor) = *request;
+                let _ = reply.send(store.whatsapp_shared_links(route, cursor));
+            }
             Self::SharedMediaOriginal(request, reply) => {
                 let (route, choice) = *request;
                 let _ = reply.send(store.whatsapp_shared_media_original(route, choice));
@@ -602,6 +610,17 @@ impl LocalApplication {
                 Box::new((route, filter, cursor)),
                 reply,
             ))
+        })
+    }
+
+    pub fn whatsapp_shared_links(
+        &self,
+        route: Route,
+        cursor: Option<link_previews::ShelfCursor>,
+    ) -> Result<Ticket<link_previews::ShelfPage>> {
+        link_previews::validate_shelf(route, cursor)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::SharedLinks(Box::new((route, cursor)), reply))
         })
     }
 

@@ -3381,6 +3381,8 @@ impl Link {
             .revoke_preview_on_pending(received.scope, &received.events);
         self.link_preview
             .revoke_pending(received.scope, &received.events);
+        self.shared_media
+            .links_changing(received.scope, &received.events);
         let affect_vote = self.poll_vote.affected(received.scope, &received.events);
         let notify = self
             .notifications

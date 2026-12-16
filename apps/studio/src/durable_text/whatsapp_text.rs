@@ -4,6 +4,7 @@ use wasabi_backend::whatsapp_text::compose_drafts::{
 };
 use wasabi_backend::whatsapp_text::inbox_settings as observed_inbox;
 use wasabi_backend::whatsapp_text::lifecycle::{self, Change, Delta};
+use wasabi_backend::whatsapp_text::link_previews;
 use wasabi_backend::whatsapp_text::media::{DeclaredMedia, LinkedMediaReference, MediaKind, shelf};
 use wasabi_backend::whatsapp_text::outgoing_reactions as outgoing;
 use wasabi_backend::whatsapp_text::own_mutations as own;
@@ -514,6 +515,18 @@ impl DurableText {
             return Err(StoreError::MissingReference.into());
         }
         self.app.whatsapp_shared_media(route, filter, cursor)
+    }
+
+    pub(crate) fn whatsapp_shared_links(
+        &self,
+        route: ComposeRoute,
+        cursor: Option<link_previews::ShelfCursor>,
+    ) -> Result<Ticket<link_previews::ShelfPage>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_shared_links(route, cursor)
     }
 
     pub(crate) fn whatsapp_shared_media_original(
