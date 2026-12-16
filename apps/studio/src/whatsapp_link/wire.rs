@@ -36,7 +36,7 @@ pub(crate) use wire_contact_card::{
     ContactCardQuery, ContactCardReply, valid_card_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/51\0";
+const START: &[u8] = b"wasabi-studio-link/52\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -497,6 +497,7 @@ impl Reaction {
 pub(crate) enum MutationAction {
     Edit(String),
     Revoke,
+    RemovedForMe,
 }
 
 #[derive(Clone)]
@@ -518,7 +519,7 @@ impl Mutation {
         MUTATION_CHARGE
             + match &self.action {
                 MutationAction::Edit(body) => body.len(),
-                MutationAction::Revoke => 0,
+                MutationAction::Revoke | MutationAction::RemovedForMe => 0,
             }
     }
 
@@ -533,6 +534,9 @@ impl Mutation {
             && match &self.action {
                 MutationAction::Edit(text) => valid_text(text),
                 MutationAction::Revoke => true,
+                MutationAction::RemovedForMe => {
+                    !self.group && !self.own && self.server_ms == self.authored_ms
+                }
             }
     }
 
@@ -558,6 +562,7 @@ impl Mutation {
                 String::from_utf8(bytes(input, 1, MAX_TEXT, budget)?).map_err(|_| invalid())?,
             ),
             2 => MutationAction::Revoke,
+            3 => MutationAction::RemovedForMe,
             _ => return Err(invalid()),
         };
         let event = Self {
@@ -589,6 +594,7 @@ impl Mutation {
                 write_bytes(output, text.as_bytes())
             }
             MutationAction::Revoke => output.write_all(&[2]),
+            MutationAction::RemovedForMe => output.write_all(&[3]),
         }
     }
 }
@@ -1470,6 +1476,7 @@ impl OwnCommand {
             && match &self.action {
                 MutationAction::Edit(body) => valid_text(body),
                 MutationAction::Revoke => true,
+                MutationAction::RemovedForMe => false,
             }
     }
 
@@ -1541,6 +1548,7 @@ impl OwnCommand {
                 write_bytes(out, text.as_bytes())
             }
             MutationAction::Revoke => out.write_all(&[2]),
+            MutationAction::RemovedForMe => Err(invalid()),
         }
     }
 }
@@ -1846,6 +1854,7 @@ pub(crate) enum Control {
     SetMessageStar(StarCommand),
     ApplyMessageAction(MessageActionCommand),
     SendReadReceipt(ReadReceiptCommand),
+    RemoveDirectForMe(ReadReceiptCommand),
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
     ReadGroupInvite(GroupInviteRequest),
@@ -2100,6 +2109,7 @@ impl Control {
             27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
             28 => Ok(Self::VoteDirectPoll(PollVoteCommand::read(input)?)),
             29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
+            30 => Ok(Self::RemoveDirectForMe(ReadReceiptCommand::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2183,6 +2193,10 @@ impl Control {
                 output.write_all(&[18])?;
                 output.write_all(scope)?;
                 output.write_all(ticket)?;
+            }
+            Self::RemoveDirectForMe(request) if request.valid() => {
+                output.write_all(&[30])?;
+                request.write(output)?;
             }
             Self::SendReadReceipt(request) if request.valid() => {
                 output.write_all(&[17])?;
@@ -2644,6 +2658,11 @@ pub(crate) enum Frame {
         sequence: u64,
         outcome: SendOutcome,
     },
+    DirectRemovalResult {
+        sequence: u64,
+        outcome: SendOutcome,
+    },
+    PrivateRemovalsIncomplete,
     ReadReceiptResult {
         sequence: u64,
         outcome: SendOutcome,
@@ -2898,6 +2917,15 @@ impl Frame {
             42 => Ok(Self::PollVoteResult(PollVoteReply::read(input)?)),
             43 => Ok(Self::ContactCardNotice(ContactCardNotice::read(input)?)),
             44 => Ok(Self::ContactCardResult(ContactCardReply::read(input)?)),
+            45 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                if sequence == 0 {
+                    return Err(invalid());
+                }
+                let outcome = SendOutcome::read(array::<1>(input)?[0])?;
+                Ok(Self::DirectRemovalResult { sequence, outcome })
+            }
+            46 => Ok(Self::PrivateRemovalsIncomplete),
             40 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -3196,6 +3224,15 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(&[*outcome as u8])?;
             }
+            Self::DirectRemovalResult { sequence, outcome } => {
+                if *sequence == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[45])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(&[outcome.tag()])?;
+            }
+            Self::PrivateRemovalsIncomplete => output.write_all(&[46])?,
             Self::ReadReceiptResult { sequence, outcome } => {
                 if *sequence == 0 {
                     return Err(invalid());

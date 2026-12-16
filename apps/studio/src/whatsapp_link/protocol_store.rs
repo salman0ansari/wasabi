@@ -39,6 +39,8 @@ const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
 const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
 const MESSAGE_PIN_FENCES: &str = "message-pin-pending-v1";
 const MESSAGE_PIN_MAGIC: &[u8] = b"wasabi-message-pin-pending/1\n";
+const PRIVATE_REMOVAL_FENCES: &std::ffi::CStr = c"direct-delete-for-me-pending-v1";
+const PRIVATE_REMOVAL_MAGIC: &[u8] = b"wasabi-direct-delete-for-me-pending/1\n";
 const CONTACT_BLOCK_FENCES: &std::ffi::CStr = c"contact-block-pending-v1";
 const CONTACT_BLOCK_MAGIC: &[u8] = b"wasabi-contact-block-pending/1\n";
 const OWN_ABOUT_FENCES: &std::ffi::CStr = c"own-about-pending-v1";
@@ -148,6 +150,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             GROUP_NAME_FENCES.to_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
             MESSAGE_PIN_FENCES.as_bytes(),
+            PRIVATE_REMOVAL_FENCES.to_bytes(),
             CONTACT_BLOCK_FENCES.to_bytes(),
             OWN_ABOUT_FENCES.to_bytes(),
             DIRECT_POLL_FENCES.to_bytes(),
@@ -528,6 +531,7 @@ impl WorkspaceRoot {
 pub(crate) enum MessageFenceKind {
     GroupReaction,
     MessagePin,
+    DeleteForMe,
 }
 
 impl MessageFenceKind {
@@ -535,18 +539,21 @@ impl MessageFenceKind {
         match self {
             Self::GroupReaction => c"group-reaction-pending-v1",
             Self::MessagePin => c"message-pin-pending-v1",
+            Self::DeleteForMe => PRIVATE_REMOVAL_FENCES,
         }
     }
     fn magic(self) -> &'static [u8] {
         match self {
             Self::GroupReaction => GROUP_REACTION_MAGIC,
             Self::MessagePin => MESSAGE_PIN_MAGIC,
+            Self::DeleteForMe => PRIVATE_REMOVAL_MAGIC,
         }
     }
     fn valid(self, tag: u8) -> bool {
         match self {
             Self::GroupReaction => tag <= 7,
             Self::MessagePin => (8..=11).contains(&tag),
+            Self::DeleteForMe => tag == 0,
         }
     }
 }

@@ -4,6 +4,7 @@ mod companion;
 mod contact_block;
 mod contact_card;
 mod contacts;
+mod delete_for_me;
 mod download;
 mod group_create;
 mod group_info;
@@ -288,6 +289,9 @@ struct Session {
     message_action_sequence: Cell<u64>,
     read_receipt_results: Receiver<(u64, wire::SendOutcome)>,
     read_receipt_sequence: Cell<u64>,
+    private_removal_sequence: Cell<u64>,
+    private_removal_results: Receiver<(u64, SendOutcome)>,
+    private_removals_incomplete: Arc<AtomicBool>,
     phone_results: Receiver<(u64, Scope, wire::PhoneOutcome)>,
     phone_sequence: Cell<u64>,
     own_results: Receiver<(u64, wire::SendOutcome)>,
@@ -352,6 +356,9 @@ impl Session {
         let (star_action_pipe, star_action_results) = sync_channel(1);
         let (message_action_pipe, message_action_results) = sync_channel(1);
         let (read_receipt_pipe, read_receipt_results) = sync_channel(1);
+        let (removal_pipe, private_removal_results) = sync_channel(1);
+        let private_removals_incomplete = Arc::new(AtomicBool::new(false));
+        let removals_gap = private_removals_incomplete.clone();
         let (phone_pipe, phone_results) = sync_channel(1);
         let (own_pipe, own_results) = sync_channel(1);
         let contacts_incomplete = Arc::new(AtomicBool::new(false));
@@ -706,6 +713,18 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::DirectRemovalResult { sequence, outcome } if ready => {
+                            if removal_pipe.try_send((sequence, outcome)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::PrivateRemovalsIncomplete if ready => {
+                            removals_gap.store(true, Ordering::Release);
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::ReadReceiptResult { sequence, outcome } if ready => {
                             if read_receipt_pipe.try_send((sequence, outcome)).is_err() {
                                 break;
@@ -952,6 +971,9 @@ impl Session {
             message_action_sequence: Cell::new(0),
             read_receipt_results,
             read_receipt_sequence: Cell::new(0),
+            private_removal_sequence: Cell::new(0),
+            private_removal_results,
+            private_removals_incomplete,
             phone_results,
             phone_sequence: Cell::new(0),
             own_results,
@@ -1545,6 +1567,7 @@ pub(crate) struct Link {
     star_action: star_action::Panel,
     reaction_action: reaction_action::Panel,
     read_receipt: read_receipt::Panel,
+    delete_for_me: delete_for_me::Panel,
     own_action: own_action::Panel,
     group_receipts: group_receipts::Panel,
     about: about::Panel,
@@ -1700,6 +1723,7 @@ impl Link {
         self.star_action.close();
         self.reaction_action.close();
         self.read_receipt.close();
+        self.delete_for_me.close();
         self.picker.retire_phone();
         self.picker.retire_group_create();
         self.picker.retire_blocking();
@@ -2160,6 +2184,52 @@ impl Link {
             .show(ctx, durable, model, self.session.as_ref());
     }
 
+    pub(super) fn can_delete_for_me(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.send.busy()
+            && !self.picker.is_open()
+            && !self.download.is_open()
+            && !self.group_info.is_open()
+            && !self.read_receipt.is_open()
+            && self
+                .delete_for_me
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn private_removals_notice(&self) -> Option<&'static str> {
+        self.session.as_ref()
+            .filter(|worker|worker.private_removals_incomplete.load(Ordering::Acquire))
+            .map(|_|"Some WhatsApp removals couldn’t be recorded in this connection. Delete for me is unavailable here.")
+    }
+
+    pub(super) fn begin_delete_for_me(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if self.can_delete_for_me(durable, model.active) {
+            self.delete_for_me
+                .open(ctx, model, durable, self.session.as_ref(), message);
+        }
+    }
+
+    pub(super) fn delete_for_me_open(&self) -> bool {
+        self.delete_for_me.is_open()
+    }
+
+    pub(super) fn show_delete_for_me(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.delete_for_me
+            .show(ctx, model, durable, self.session.as_ref());
+    }
+
     pub(super) fn can_share_read_receipt(&self, durable: &DurableText, chat: u64) -> bool {
         !self.open
             && !self.send.is_open()
@@ -2392,6 +2462,7 @@ impl Link {
         self.star_action.poll(ctx, self.session.as_ref());
         self.reaction_action.poll(ctx, self.session.as_ref());
         self.read_receipt.poll(ctx, self.session.as_ref());
+        self.delete_for_me.poll(ctx, self.session.as_ref());
         self.own_action.poll(ctx, self.session.as_ref());
         self.group_receipts.poll(ctx, self.session.as_ref());
         self.about.poll(ctx, self.session.as_ref());
@@ -2553,6 +2624,7 @@ impl Link {
                     if matches!(
                         &change.change,
                         wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
+                            | wasabi_backend::whatsapp_text::lifecycle::Change::RemovedForMe
                     ) {
                         self.notifications.revoke(ctx, change.chat, change.message);
                         self.shared_media
@@ -2571,6 +2643,8 @@ impl Link {
                     self.reaction_action
                         .revoke(change.chat as u64, change.message as u64);
                     self.read_receipt
+                        .revoke(change.chat as u64, change.message as u64);
+                    self.delete_for_me
                         .revoke(change.chat as u64, change.message as u64);
                     self.own_action
                         .changed(change.chat as u64, change.message as u64);
@@ -2617,6 +2691,9 @@ impl Link {
             .group_receipts
             .affected(received.scope, &received.events);
         let affect_receipt = self.read_receipt.affected(received.scope, &received.events);
+        let affect_removal = self
+            .delete_for_me
+            .affected(received.scope, &received.events);
         self.download
             .revoke_preview_on_pending(received.scope, &received.events);
         let affect_vote = self.poll_vote.affected(received.scope, &received.events);
@@ -2652,6 +2729,9 @@ impl Link {
                 if affect_receipt {
                     self.read_receipt.close();
                 }
+                if affect_removal {
+                    self.delete_for_me.close();
+                }
                 if affect_vote {
                     self.poll_vote.close();
                 }
@@ -2686,6 +2766,8 @@ impl Link {
             || self.contact_card.is_open()
             || self.group_info.is_open()
             || self.read_receipt.is_open()
+            || self.delete_for_me.is_open()
+            || self.delete_for_me.pending()
             || self.own_action.is_open()
             || self.group_receipts.is_open()
             || self.star_action.is_open()

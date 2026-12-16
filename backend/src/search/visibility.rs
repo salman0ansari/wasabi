@@ -182,7 +182,9 @@ const WHATSAPP_SQL: &str = visible_sql!(
       ))
       AND (?8=0 OR COALESCE(p.favourite,0)=1)
       AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle life
-          WHERE life.message_id=m.id AND life.conversation_id=m.conversation_id AND life.kind=2)"
+          WHERE life.message_id=m.id AND life.conversation_id=m.conversation_id AND life.kind=2)
+      AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me h
+          WHERE h.message_id=m.id AND h.conversation_id=m.conversation_id)"
 );
 
 impl Store {

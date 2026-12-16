@@ -239,6 +239,7 @@ pub(super) fn preview(
     let body = conn
         .query_row(
             "SELECT CASE
+               WHEN h.message_id IS NOT NULL THEN 'Removed for you on WhatsApp.'
                WHEN l.kind=2 THEN 'This message was deleted on WhatsApp.'
                WHEN l.kind=1 THEN substr(l.body,1,180)
                WHEN a.content_kind=1 THEN 'JPEG image attachment'
@@ -252,6 +253,8 @@ pub(super) fn preview(
             ON a.message_id=m.id AND a.conversation_id=m.conversation_id
          LEFT JOIN whatsapp_message_lifecycle l
             ON l.message_id=m.id AND l.conversation_id=m.conversation_id
+         LEFT JOIN whatsapp_removed_for_me h
+            ON h.message_id=m.id AND h.conversation_id=m.conversation_id
          WHERE m.conversation_id=?1 AND m.id=?2",
             params![chat, target],
             |r| r.get::<_, String>(0),
@@ -416,6 +419,8 @@ pub(super) fn reviewed_in(
              AND ((r.kind=0 AND g.actor IS NULL) OR (r.kind=1 AND length(g.actor)=32))
              AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
                     WHERE l.message_id=m.id AND l.conversation_id=m.conversation_id)
+             AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me h
+                    WHERE h.message_id=m.id AND h.conversation_id=m.conversation_id)
              AND length(x.reply_capsule) BETWEEN CASE r.kind WHEN 1 THEN 31 ELSE 29 END AND 156
              AND length(CAST(m.body AS BLOB)) BETWEEN 1 AND 16384
              AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments a WHERE a.message_id=m.id)

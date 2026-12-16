@@ -80,6 +80,7 @@ pub(crate) async fn submit(
         MutationAction::Edit(_) if group => return SendOutcome::NotStarted,
         MutationAction::Edit(_) => 15 * 60 * 1000,
         MutationAction::Revoke => 48 * 60 * 60 * 1000,
+        MutationAction::RemovedForMe => return SendOutcome::NotStarted,
     };
     if remaining(command.created_ms, limit_ms).is_none() {
         return SendOutcome::NotStarted;
@@ -107,6 +108,9 @@ pub(crate) async fn submit(
                     .await
             }
             MutationAction::Revoke => client.revoke_message(&target).await,
+            MutationAction::RemovedForMe => {
+                unreachable!("private removal is not an own-row action")
+            }
         }
     };
     match tokio::time::timeout(budget, action).await {

@@ -89,6 +89,8 @@ const SQL: &str = "
         AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=w.id)
         AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
             WHERE l.conversation_id=?1 AND l.message_id=w.id AND l.kind=2)
+        AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me h
+            WHERE h.conversation_id=?1 AND h.message_id=w.id)
     ORDER BY w.id ASC";
 
 impl Store {

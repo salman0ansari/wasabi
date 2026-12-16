@@ -8,6 +8,7 @@ mod chat_settings;
 mod contact_block;
 mod contact_card;
 mod contacts;
+mod delete_for_me;
 mod group_create;
 mod group_details;
 mod group_leave;
@@ -385,6 +386,15 @@ async fn run(
         gap,
     }));
 
+    let (removals, mut private_removals) = mpsc::channel(64);
+    let (gap, mut removal_gap) = watch::channel(false);
+    let _observe_private_removals = client.subscribe_handler(Arc::new(delete_for_me::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        changes: removals,
+        gap,
+    }));
+
     let (star_changes, mut star_observations) = mpsc::channel(256);
     let (gap, mut star_gap) = watch::channel(false);
     let _observe_stars = client.subscribe_handler(Arc::new(stars::Observer {
@@ -427,6 +437,9 @@ async fn run(
     )> = None;
     let mut receipt_sequence = 0_u64;
     let mut shared_reads = std::collections::BTreeSet::new();
+    let mut private_removal_sequence = 0_u64;
+    let mut private_removal_disabled = false;
+    let mut removing_for_me: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut message_action_sequence = 0_u64;
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
@@ -565,7 +578,7 @@ async fn run(
                     if sending.is_some() || sending_poll.is_some() || voting.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
-                        || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some()
+                        || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some() || removing_for_me.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || changing_member.is_some() || blocking_contact.is_some() || changing_about.is_some()
                         || held.verify_cwd().is_err() {
@@ -597,8 +610,10 @@ async fn run(
                             break(false,None);
                         }
                     }
-                    let reply: oneshot::Sender<bool> = reply;
-                    let _ = reply.send(stored);
+                    if let Some(reply)=reply {
+                        let reply:oneshot::Sender<bool>=reply;
+                        let _=reply.send(stored);
+                    }
                     if !stored {
                         break (false, Some(Frame::StoragePaused));
                     }
@@ -788,6 +803,19 @@ async fn run(
                     mutating_own = Some((command.sequence, group, tokio::spawn(
                         own_send::submit(client.clone(), routes.clone(), account, command),
                     )));
+                }
+                Some(Control::RemoveDirectForMe(command)) => {
+                    let Some(account)=account_scope else {break(false,None);};
+                    if !linked || removing_for_me.is_some()
+                        || private_removal_sequence.checked_add(1)!=Some(command.sequence) {
+                        break(false,None);
+                    }
+                    private_removal_sequence=command.sequence;
+                    if let Some(store)=leave_store.clone().filter(|_|!private_removal_disabled && !*removal_gap.borrow()) {
+                        removing_for_me=Some((command.sequence,tokio::spawn(delete_for_me::submit(
+                            client.clone(),routes.clone(),account,command,store,removal_gap.clone()))));
+                    }else if (Frame::DirectRemovalResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
                 }
                 Some(Control::SendReadReceipt(command)) => {
                     let Some(account) = account_scope else { break(false,None); };
@@ -980,6 +1008,12 @@ async fn run(
                 let (sequence,peer,_)=leaving_group.take().expect("completed group leave");
                 let outcome=done.unwrap_or(wire::GroupLeaveOutcome::Unknown);
                 if (Frame::GroupLeaveResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
+            },
+            done=async{(&mut removing_for_me.as_mut().expect("armed private removal").1).await},
+                if removing_for_me.is_some()=>{
+                let (sequence,_)=removing_for_me.take().expect("completed private removal");
+                let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
+                if (Frame::DirectRemovalResult{sequence,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut changing_group_property.as_mut().expect("armed group property").2).await }, if changing_group_property.is_some() => {
                 let (sequence,peer,_)=changing_group_property.take().expect("completed group property");
@@ -1219,6 +1253,31 @@ async fn run(
                 }
                 if Frame::Receipts(rows).write(&mut output).is_err(){break(false,None);}
             },
+            gap=removal_gap.changed(), if linked && !private_removal_disabled=>{
+                if gap.is_err() || *removal_gap.borrow_and_update() {
+                    private_removal_disabled=true;
+                    if Frame::PrivateRemovalsIncomplete.write(&mut output).is_err(){break(false,None);}
+                }
+            },
+            observed=private_removals.recv(), if linked && awaiting_store.is_none()=>{
+                let Some(observed)=observed else {break(false,None);};
+                let Some(account)=account_scope else {break(false,None);};
+                if observed.account!=account || !group_details::connected(&client,&routes,account) {
+                    continue;
+                }
+                let mut changes=vec![observed.change];
+                while changes.len()<wire::MAX_BATCH {
+                    let Ok(observed)=private_removals.try_recv() else {break;};
+                    if observed.account==account {changes.push(observed.change);}
+                }
+                let Some(next)=batch_number.checked_add(1) else {break(false,None);};
+                batch_number=next;
+                if (Frame::Inbound{batch:next,rows:Vec::new(),reactions:Vec::new(),events:changes})
+                    .write(&mut output).is_err(){break(false,None);}
+                // The pin already applies the authenticated sync action. The
+                // separate Studio write receives no synthetic SDK-hook waiter.
+                awaiting_store=Some((next,None,Vec::new(),Vec::new(),Vec::new()));
+            },
             pending = intake.recv(), if awaiting_store.is_none() => {
                 let Some(text::PendingBatch { account, rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, durable }) = pending else {
                     break (false, Some(Frame::StoragePaused));
@@ -1285,7 +1344,7 @@ async fn run(
                 if (Frame::Inbound { batch: next, rows, reactions, events }).write(&mut output).is_err() {
                     break (false, None);
                 }
-                awaiting_store = Some((next, durable, candidates, vote_candidates, cards));
+                awaiting_store = Some((next, Some(durable), candidates, vote_candidates, cards));
             },
             event = events.changed() => {
                 if event.is_err() {
@@ -1359,6 +1418,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, _, task)) = reading_group_invite {
+        task.abort();
+    }
+    if let Some((_, task)) = removing_for_me {
         task.abort();
     }
     if let Some((_, task)) = voting {

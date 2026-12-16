@@ -169,6 +169,7 @@ impl DurableText {
                 action: match event.action {
                     wire::MutationAction::Edit(text) => lifecycle::Action::Edit(text),
                     wire::MutationAction::Revoke => lifecycle::Action::Revoke,
+                    wire::MutationAction::RemovedForMe => lifecycle::Action::RemovedForMe,
                 },
             })
             .collect();
@@ -1132,8 +1133,9 @@ pub(super) fn update_linked_rows(rows: &mut [crate::model::Message], delta: &Del
     let replacement = match &delta.change {
         Change::Edited(text) => text.as_str(),
         Change::Revoked => lifecycle::REVOKED_MESSAGE,
+        Change::RemovedForMe => lifecycle::REMOVED_FOR_ME_MESSAGE,
     };
-    let revoked = matches!(delta.change, Change::Revoked);
+    let revoked = matches!(delta.change, Change::Revoked | Change::RemovedForMe);
     let mut preview = None;
     for row in rows {
         if row.id == id {

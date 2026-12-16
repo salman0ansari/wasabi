@@ -4,6 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{Attempt, Scope, lower_hex, message_marker};
+mod removed_me;
 use crate::{ConversationId, Delivery, Error, Message, MessageId, Result};
 
 const EDIT_WINDOW: i64 = 1_200_000;
@@ -11,6 +12,7 @@ const EDIT_WINDOW: i64 = 1_200_000;
 const REVOKE_WINDOW: i64 = 259_200_000;
 const MAX_PENDING_REVOKES: usize = 1024;
 pub const REVOKED_MESSAGE: &str = "This message was deleted on WhatsApp.";
+pub const REMOVED_FOR_ME_MESSAGE: &str = "Removed for you on WhatsApp.";
 
 impl Store {
     /// A transient card is never stored. Check only its already known direct
@@ -31,6 +33,8 @@ impl Store {
               AND coalesce(p.archived,0)=0
               AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle t
                   WHERE t.conversation_id=r.conversation_id AND t.target=?4 AND t.kind=2)
+              AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me h
+                  WHERE h.conversation_id=r.conversation_id AND h.target=?4)
               AND NOT EXISTS(SELECT 1 FROM whatsapp_lifecycle_events e
                   WHERE e.account_scope=r.account_scope AND e.peer=r.peer AND e.target=?4
                     AND e.group_chat=0 AND e.kind=2 AND e.pending=1))",
@@ -48,6 +52,7 @@ impl Store {
 pub enum Action {
     Edit(String),
     Revoke,
+    RemovedForMe,
 }
 
 pub struct Event {
@@ -66,13 +71,14 @@ impl Event {
         match self.action {
             Action::Edit(_) => 1,
             Action::Revoke => 2,
+            Action::RemovedForMe => 3,
         }
     }
 
     pub(crate) fn charge(&self) -> usize {
         120 + match &self.action {
             Action::Edit(body) => body.len(),
-            Action::Revoke => 0,
+            Action::Revoke | Action::RemovedForMe => 0,
         }
     }
 
@@ -87,6 +93,9 @@ impl Event {
             && match &self.action {
                 Action::Edit(text) => crate::validate_message_text(text).is_ok(),
                 Action::Revoke => true,
+                Action::RemovedForMe => {
+                    !self.group && !self.own && self.server_ms == self.authored_ms
+                }
             }
     }
 }
@@ -96,6 +105,7 @@ impl Event {
 pub enum Change {
     Edited(String),
     Revoked,
+    RemovedForMe,
 }
 
 pub struct Delta {
@@ -235,6 +245,10 @@ fn change(
     time: Time,
     action: Action,
 ) -> Result<Option<Delta>> {
+    if removed_me::contains(tx, parent.chat, parent.message)? {
+        // Later edits cannot index or republish a body removed for us.
+        return Ok(None);
+    }
     let previous = tx
         .query_row(
             "SELECT kind, body, server_ms, authored_ms, target FROM whatsapp_message_lifecycle
@@ -272,6 +286,7 @@ fn change(
     let body = match action {
         Action::Edit(body) => Some(body),
         Action::Revoke => None,
+        Action::RemovedForMe => return Err(Error::InboundLedger),
     };
     if parent.media != Some(false) {
         let old = previous
@@ -316,6 +331,12 @@ fn change(
 pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> Result<Vec<Delta>> {
     let mut changes = Vec::new();
     for event in events {
+        if matches!(event.action, Action::RemovedForMe) {
+            if let Some(delta) = removed_me::apply(tx, scope, &event)? {
+                changes.push(delta);
+            }
+            continue;
+        }
         let revoke = matches!(event.action, Action::Revoke);
         let time = Time {
             server: event.server_ms,
@@ -382,6 +403,12 @@ pub(crate) fn on_arrival(
     group: bool,
     row: Arrival<'_>,
 ) -> Result<Option<Delta>> {
+    if !group
+        && row.media.is_none()
+        && let Some(delta) = removed_me::on_arrival(tx, scope, peer, &row)?
+    {
+        return Ok(Some(delta));
+    }
     // A second device envelope for an identity already revoked is never
     // another visible copy. The same actor/chat/id was already attested.
     let prior = tx
@@ -460,9 +487,13 @@ pub(crate) struct Arrival<'a> {
 }
 
 pub(crate) fn revoked(conn: &Connection, chat: ConversationId, id: MessageId) -> Result<bool> {
+    // Generic unavailable-body fence for search, quotes and add-ons. It does
+    // not assert why the body was removed or which other people can see it.
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle
-         WHERE conversation_id=?1 AND message_id=?2 AND kind=2)",
+         WHERE conversation_id=?1 AND message_id=?2 AND kind=2)
+         OR EXISTS(SELECT 1 FROM whatsapp_removed_for_me
+         WHERE conversation_id=?1 AND message_id=?2)",
         params![chat, id],
         |r| r.get(0),
     )?)
@@ -491,7 +522,12 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
         return Ok(());
     }
     let mut read = conn.prepare_cached(
-        "SELECT kind, body FROM whatsapp_message_lifecycle WHERE conversation_id=?1 AND message_id=?2",
+        "SELECT CASE WHEN h.message_id IS NOT NULL THEN 3 ELSE l.kind END,
+                CASE WHEN h.message_id IS NULL THEN l.body END
+         FROM messages m
+         LEFT JOIN whatsapp_message_lifecycle l ON l.conversation_id=m.conversation_id AND l.message_id=m.id
+         LEFT JOIN whatsapp_removed_for_me h ON h.conversation_id=m.conversation_id AND h.message_id=m.id
+         WHERE m.conversation_id=?1 AND m.id=?2 AND (l.message_id IS NOT NULL OR h.message_id IS NOT NULL)",
     )?;
     for row in rows.iter_mut().filter(|r| linked(r)) {
         let effect = read
@@ -505,8 +541,13 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
                 row.body = body;
                 row.edited_on_whatsapp = true;
             }
-            Some((2, None)) => {
-                row.body = REVOKED_MESSAGE.into();
+            Some((kind @ (2 | 3), None)) => {
+                row.body = if kind == 3 {
+                    REMOVED_FOR_ME_MESSAGE
+                } else {
+                    REVOKED_MESSAGE
+                }
+                .into();
                 row.revoked_on_whatsapp = true;
                 row.received_media = None;
                 row.reply_to = None;

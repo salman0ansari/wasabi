@@ -944,6 +944,7 @@ struct DurableActionMenu {
     linked_star: bool,
     linked_react: bool,
     linked_read_receipt: bool,
+    linked_delete_for_me: bool,
     linked_own: (bool, bool),
     linked_group_receipts: bool,
     reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
@@ -967,6 +968,7 @@ struct DurableMessageMenu {
     linked_star: Option<u64>,
     linked_react: Option<u64>,
     linked_read_receipt: Option<u64>,
+    linked_delete_for_me: Option<u64>,
     linked_own: Option<(u64, (bool, bool))>,
     linked_group_receipts: Option<u64>,
 }
@@ -1002,6 +1004,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedReact(u64),
     LinkedPin(u64),
     LinkedReadReceipt(u64),
+    LinkedDeleteForMe(u64),
     LinkedPollVote(u64),
     LinkedOwn(u64, bool),
     LinkedGroupReceipts(u64),
@@ -1029,6 +1032,7 @@ enum Action {
     LinkedReact(u64),
     LinkedPin(u64),
     LinkedReadReceipt(u64),
+    LinkedDeleteForMe(u64),
     LinkedPollVote(u64),
     LinkedOwn(u64, bool),
     LinkedGroupReceipts(u64),
@@ -1119,6 +1123,7 @@ fn actions(
             linked_star,
             linked_react,
             linked_read_receipt,
+            linked_delete_for_me,
             linked_own,
             linked_group_receipts,
             ..
@@ -1141,6 +1146,7 @@ fn actions(
                     linked_star: linked_star.then_some(m.id),
                     linked_react: linked_react.then_some(m.id),
                     linked_read_receipt: linked_read_receipt.then_some(m.id),
+                    linked_delete_for_me: linked_delete_for_me.then_some(m.id),
                     linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
                     linked_group_receipts: linked_group_receipts.then_some(m.id),
                 },
@@ -1182,6 +1188,7 @@ fn actions(
                 linked_star,
                 linked_react,
                 linked_read_receipt,
+                linked_delete_for_me,
                 linked_own,
                 linked_group_receipts,
                 chat,
@@ -1312,6 +1319,28 @@ fn actions(
                                 });
                                 action = Some(intent);
                             }
+                        }
+                    }
+                }
+                if linked_delete_for_me {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_delete_for_me == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "Delete for me on WhatsApp…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedDeleteForMe(m.id));
                         }
                     }
                 }
@@ -1564,6 +1593,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) linked_star: bool,
     pub(crate) linked_react: bool,
     pub(crate) linked_read_receipt: bool,
+    pub(crate) linked_delete_for_me: bool,
     pub(crate) linked_poll_vote: bool,
     pub(crate) linked_own: bool,
 }
@@ -1616,6 +1646,7 @@ fn draw_timeline(
         linked_star,
         linked_react,
         linked_read_receipt,
+        linked_delete_for_me,
         linked_poll_vote,
         linked_own,
     } = options;
@@ -1852,6 +1883,13 @@ fn draw_timeline(
                                 && linked_react
                                 && session.can_linked_reply(m)
                                 && ui.is_rect_visible(bubble),
+                            linked_delete_for_me: linked
+                                && linked_delete_for_me
+                                && !m.mine
+                                && !m.revoked_on_whatsapp
+                                && !m.edited_on_whatsapp
+                                && session.is_linked_incoming_text(m.id)
+                                && ui.is_rect_visible(bubble),
                             linked_read_receipt: linked
                                 && !m.revoked_on_whatsapp
                                 && !m.edited_on_whatsapp
@@ -2044,6 +2082,9 @@ fn draw_timeline(
         Some(Action::LinkedPin(message)) => intent = Some(DurableMessageIntent::LinkedPin(message)),
         Some(Action::LinkedPollVote(message)) => {
             intent = Some(DurableMessageIntent::LinkedPollVote(message))
+        }
+        Some(Action::LinkedDeleteForMe(message)) => {
+            intent = Some(DurableMessageIntent::LinkedDeleteForMe(message))
         }
         Some(Action::LinkedReadReceipt(message)) => {
             intent = Some(DurableMessageIntent::LinkedReadReceipt(message))

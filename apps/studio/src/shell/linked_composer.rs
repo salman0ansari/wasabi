@@ -194,6 +194,9 @@ impl Dock {
         if let Some(note) = link.send_notice(chat) {
             ui.weak(note);
         }
+        if !group && let Some(note) = link.private_removals_notice() {
+            ui.weak(note);
+        }
         action
     }
 }
