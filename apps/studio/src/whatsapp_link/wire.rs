@@ -2275,7 +2275,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
         };
         let attachment = match array::<1>(input)?[0] {
             0 => None,
-            tag @ 1..=5 => {
+            tag => {
                 let kind = MediaKind::read(tag)?;
                 let n = u64::from_be_bytes(array(input)?);
                 let seconds = u32::from_be_bytes(array(input)?);
@@ -2289,7 +2289,6 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
                 }
                 Some(media)
             }
-            _ => return Err(invalid()),
         };
         let poll = Poll::read(input, &mut budget)?;
         let reference = read_reference(input, &mut budget)?;
