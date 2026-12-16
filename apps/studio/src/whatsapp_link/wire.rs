@@ -6,9 +6,9 @@ use std::io::{self, Read, Write};
 mod wire_group_info;
 pub(crate) use wire_group_info::{
     GroupDescriptionChange, GroupDescriptionOutcome, GroupDescriptionRequest, GroupInfoData,
-    GroupInfoRequest, GroupLeaveOutcome, GroupLeaveRequest, GroupRemoveOutcome, GroupRemoveRequest,
-    MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole, removal_review_live,
-    valid_group_description,
+    GroupInfoRequest, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberChange, GroupMemberOutcome,
+    GroupMemberRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole,
+    member_review_live, valid_group_description,
 };
 
 #[path = "wire_phone_lookup.rs"]
@@ -22,9 +22,9 @@ pub(crate) use wire_group_create::{
     new_group_name_valid,
 };
 
-pub(crate) use wire_group_info::REMOVAL_REVIEW_NS;
+pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/31\0";
+const START: &[u8] = b"wasabi-studio-link/32\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1281,7 +1281,7 @@ pub(crate) enum Control {
     ChangeGroupDescription(GroupDescriptionRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
-    RemoveGroupMember(GroupRemoveRequest),
+    ChangeGroupMember(GroupMemberRequest),
     Dispatch {
         attempt: Attempt,
         key: Scope,
@@ -1489,7 +1489,7 @@ impl Control {
             19 => Ok(Self::LookupPhone(PhoneQuery::read(input)?)),
             20 => Ok(Self::LeaveGroup(GroupLeaveRequest::read(input)?)),
             21 => Ok(Self::CreateGroup(CreateGroupRequest::read(input)?)),
-            22 => Ok(Self::RemoveGroupMember(GroupRemoveRequest::read(input)?)),
+            22 => Ok(Self::ChangeGroupMember(GroupMemberRequest::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1564,7 +1564,7 @@ impl Control {
                 output.write_all(&[17])?;
                 request.write(output)?;
             }
-            Self::RemoveGroupMember(request) if request.valid() => {
+            Self::ChangeGroupMember(request) if request.valid() => {
                 output.write_all(&[22])?;
                 request.write(output)?;
             }
@@ -1870,11 +1870,12 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
-    GroupRemoveResult {
+    GroupMemberResult {
         sequence: u64,
         scope: Scope,
         peer: Scope,
-        outcome: GroupRemoveOutcome,
+        change: GroupMemberChange,
+        outcome: GroupMemberOutcome,
     },
     GroupCreateResult {
         sequence: u64,
@@ -2181,11 +2182,18 @@ impl Frame {
                 if sequence == 0 || scope == [0; 32] || peer == [0; 32] {
                     return Err(invalid());
                 }
-                Ok(Self::GroupRemoveResult {
+                let [change, outcome] = array::<2>(input)?;
+                let change = GroupMemberChange::read(change)?;
+                let outcome = GroupMemberOutcome::read(outcome)?;
+                if !outcome.valid_for(change) {
+                    return Err(invalid());
+                }
+                Ok(Self::GroupMemberResult {
                     sequence,
                     scope,
                     peer,
-                    outcome: GroupRemoveOutcome::read(array::<1>(input)?[0])?,
+                    change,
+                    outcome,
                 })
             }
             35 => {
@@ -2412,20 +2420,25 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(&[*outcome as u8])?;
             }
-            Self::GroupRemoveResult {
+            Self::GroupMemberResult {
                 sequence,
                 scope,
                 peer,
+                change,
                 outcome,
             } => {
-                if *sequence == 0 || *scope == [0; 32] || *peer == [0; 32] {
+                if *sequence == 0
+                    || *scope == [0; 32]
+                    || *peer == [0; 32]
+                    || !outcome.valid_for(*change)
+                {
                     return Err(invalid());
                 }
                 output.write_all(&[36])?;
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(scope)?;
                 output.write_all(peer)?;
-                output.write_all(&[*outcome as u8])?;
+                output.write_all(&[*change as u8, *outcome as u8])?;
             }
             Self::GroupCreateResult {
                 sequence,

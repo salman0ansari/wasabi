@@ -117,12 +117,12 @@ pub(super) enum Request {
         Vec<Option<Scope>>,
         Reply<group_details::KnownRoster>,
     ),
-    AuthorizeMemberRemoval(
+    AuthorizeGroupMember(
         Scope,
         ConversationId,
         Scope,
         group_details::SavedMember,
-        Reply<group_details::RemoveTarget>,
+        Reply<group_details::MemberTarget>,
     ),
     ContactChanges(Scope, Vec<ContactChange>, Reply<()>),
     ContactGap(Scope, Reply<()>),
@@ -223,9 +223,9 @@ impl Request {
             Self::GroupDetailsNames(scope, chat, peer, rows, reply) => {
                 let _ = reply.send(store.whatsapp_group_details_names(scope, chat, peer, rows));
             }
-            Self::AuthorizeMemberRemoval(scope, chat, peer, member, reply) => {
+            Self::AuthorizeGroupMember(scope, chat, peer, member, reply) => {
                 let _ =
-                    reply.send(store.authorize_whatsapp_member_removal(scope, chat, peer, member));
+                    reply.send(store.authorize_whatsapp_group_member(scope, chat, peer, member));
             }
             Self::GroupFacts(scope, rows, reply) => {
                 let _ = reply.send(store.update_whatsapp_groups(scope, rows));
@@ -558,18 +558,18 @@ impl LocalApplication {
         })
     }
 
-    pub fn authorize_whatsapp_member_removal(
+    pub fn authorize_whatsapp_group_member(
         &self,
         scope: Scope,
         chat: ConversationId,
         peer: Scope,
         member: group_details::SavedMember,
-    ) -> Result<Ticket<group_details::RemoveTarget>> {
+    ) -> Result<Ticket<group_details::MemberTarget>> {
         if !member.valid(scope) {
             return Err(crate::Error::MissingReference.into());
         }
         self.submit(|reply| {
-            Command::WhatsAppText(Request::AuthorizeMemberRemoval(
+            Command::WhatsAppText(Request::AuthorizeGroupMember(
                 scope, chat, peer, member, reply,
             ))
         })

@@ -1,5 +1,5 @@
-//! One explicitly reviewed ordinary group member. The SDK's exact roster
-//! address and any typed companion address stay inside this worker.
+//! One explicitly reviewed ordinary group membership change. Exact roster
+//! addresses, typed aliases and invite tokens stay inside this worker.
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
@@ -16,8 +16,8 @@ use crate::{
     relations::local,
     text::{Routes, direct, display_name},
     wire::{
-        GroupRemoveOutcome, GroupRemoveRequest, MAX_GROUP_ROSTER, RosterRole, Scope,
-        removal_review_live,
+        GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, MAX_GROUP_ROSTER, RosterRole,
+        Scope, member_review_live,
     },
 };
 
@@ -94,7 +94,7 @@ impl RosterProof {
             || meta.is_incognito
             || meta.is_support_group
             || meta.has_missing_participant_identification
-            || !(2..=MAX_GROUP_ROSTER).contains(&meta.participants.len())
+            || !(1..=MAX_GROUP_ROSTER).contains(&meta.participants.len())
             || meta
                 .participant_count
                 .is_some_and(|total| total as usize != meta.participants.len())
@@ -123,6 +123,19 @@ impl RosterProof {
         let mut members = Vec::with_capacity(meta.participants.len());
         for (index, row) in meta.participants.iter().enumerate() {
             let mut member = identity(row)?;
+            if index == own {
+                // The primary row was already matched to the logged-in
+                // account. Use only its locally authenticated own PN.
+                let own_phone = direct(&client.pn()?).filter(Jid::is_pn)?;
+                if member
+                    .phone
+                    .as_ref()
+                    .is_some_and(|phone| phone != &own_phone)
+                {
+                    return None;
+                }
+                member.phone = Some(own_phone);
+            }
             let identities = || member.phone.iter().chain(member.lid.iter());
             if identities().any(|jid| !unique.insert(jid.clone()))
                 || (index == own) != identities().any(|jid| local(client, jid))
@@ -185,7 +198,7 @@ impl RosterProof {
         let member = self.members.get(index)?;
         let contact = self.contact_peer(routes, index)?;
         let proof = self.proof(routes, member, contact, until_ns)?;
-        let intent = self.intent(routes, contact);
+        let intent = self.intent(routes, contact, GroupMemberChange::Remove);
         matches!(store.group_removal_attempted(intent), Ok(false)).then_some(proof)
     }
 
@@ -209,11 +222,31 @@ impl RosterProof {
         })
     }
 
-    fn intent(&self, routes: &Routes, contact: Scope) -> Scope {
+    pub(crate) fn add_offer(&self, routes: &Routes, until_ns: u64) -> Option<Scope> {
+        // Absence is only actionable if every roster row has a proven PN.
+        // No LID discovery or cross-group cache alias is consulted.
+        let mut numbers: Vec<_> = self
+            .members
+            .iter()
+            .map(|member| member.phone.as_ref().map(ToString::to_string))
+            .collect::<Option<_>>()?;
+        numbers.sort_unstable();
+        let aliases = numbers.join("\n");
+        Some(routes.digest(
+            b"reviewed-group-member-add/v1",
+            &[&self.revision, aliases.as_bytes(), &until_ns.to_be_bytes()],
+        ))
+    }
+
+    fn intent(&self, routes: &Routes, contact: Scope, change: GroupMemberChange) -> Scope {
         // Stable across fresh reviews, role/title changes and reconnection.
         // A newer roster must not make an uncertain removal replayable.
+        let domain: &[u8] = match change {
+            GroupMemberChange::Remove => b"single-group-member-removal/v1",
+            GroupMemberChange::Add => b"single-group-member-add/v1",
+        };
         routes.digest(
-            b"single-group-member-removal/v1",
+            domain,
             &[
                 &self.scope,
                 &self.peer,
@@ -228,13 +261,13 @@ pub(crate) async fn submit(
     client: Arc<Client>,
     routes: Arc<Routes>,
     scope: Scope,
-    request: GroupRemoveRequest,
+    request: GroupMemberRequest,
     store: Arc<WorkerStore>,
     contacts_gap: watch::Receiver<bool>,
-) -> GroupRemoveOutcome {
-    use GroupRemoveOutcome as Outcome;
+) -> GroupMemberOutcome {
+    use GroupMemberOutcome as Outcome;
     if *contacts_gap.borrow()
-        || !removal_review_live(request.until_ns)
+        || !member_review_live(request.until_ns)
         || !connected(&client, &routes, scope)
     {
         return Outcome::NotStarted;
@@ -247,8 +280,9 @@ pub(crate) async fn submit(
         return Outcome::NotStarted;
     }
     let peer = request.target.peer;
-    // The one explicit confirmation authorizes this live pre-write read. The
-    // pin's Remove has no server-side roster CAS; the server is final authority.
+    // The one explicit confirmation authorizes this live pre-write read.
+    // Neither SDK membership action has a server-side roster CAS; the server
+    // remains the final authority.
     let Some((chat, meta, own)) =
         current(&client, &routes, scope, peer, request.target.route).await
     else {
@@ -257,59 +291,106 @@ pub(crate) async fn submit(
     let Some(roster) = RosterProof::new(&client, &routes, scope, peer, &meta, own) else {
         return Outcome::NotStarted;
     };
-    let Some(member) = roster
+    let found = roster
         .members
         .iter()
-        .find(|row| row.phone.as_ref() == Some(&phone))
-    else {
-        return Outcome::NotStarted;
+        .find(|row| row.phone.as_ref() == Some(&phone));
+    let (address, fresh_proof) = match request.change {
+        GroupMemberChange::Remove => {
+            let Some(member) = found else {
+                return Outcome::NotStarted;
+            };
+            (
+                &member.address,
+                roster.proof(&routes, member, request.member, request.until_ns),
+            )
+        }
+        GroupMemberChange::Add => {
+            let proof = roster.add_offer(&routes, request.until_ns);
+            if proof == Some(request.proof)
+                && found.is_some()
+                && member_review_live(request.until_ns)
+            {
+                return Outcome::AlreadyPresent;
+            }
+            (&phone, proof)
+        }
     };
-    if roster.proof(&routes, member, request.member, request.until_ns) != Some(request.proof)
-        || !removal_review_live(request.until_ns)
-    {
+    if fresh_proof != Some(request.proof) || !member_review_live(request.until_ns) {
         return Outcome::NotStarted;
     }
-    let intent = roster.intent(&routes, request.member);
-    match store.group_removal_attempted(intent) {
+    let intent = roster.intent(&routes, request.member, request.change);
+    let attempted = match request.change {
+        GroupMemberChange::Remove => store.group_removal_attempted(intent),
+        GroupMemberChange::Add => store.group_add_attempted(intent),
+    };
+    match attempted {
         Ok(false) => (),
         Ok(true) => return Outcome::PreviouslyAttempted,
         Err(_) => return Outcome::NotStarted,
     }
-    if *contacts_gap.borrow()
-        || !connected(&client, &routes, scope)
-        || store
-            .reserve_group_removal(scope, intent, request.proof)
-            .is_err()
-        || !removal_review_live(request.until_ns)
+    if *contacts_gap.borrow() || !connected(&client, &routes, scope) {
+        return Outcome::NotStarted;
+    }
+    let reserved = match request.change {
+        GroupMemberChange::Remove => store.reserve_group_removal(scope, intent, request.proof),
+        GroupMemberChange::Add => store.reserve_group_add(scope, intent, request.proof),
+    };
+    if reserved.is_err()
+        || !member_review_live(request.until_ns)
         || *contacts_gap.borrow()
         || !connected(&client, &routes, scope)
     {
         return Outcome::NotStarted;
     }
     let groups = client.groups();
-    let Ok(Ok(results)) = tokio::time::timeout(
-        Duration::from_secs(12),
-        groups.remove_participants(chat, std::slice::from_ref(&member.address)),
-    )
-    .await
-    else {
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        let exact = std::slice::from_ref(address);
+        match request.change {
+            GroupMemberChange::Remove => groups.remove_participants(chat, exact).await,
+            // This pin's normal Add uses only cached privacy information and
+            // makes one typed request. Never call its invite or history APIs.
+            GroupMemberChange::Add => groups.add_participants(chat, exact).await,
+        }
+    })
+    .await;
+    let Ok(Ok(results)) = result else {
         return Outcome::Unknown;
     };
     let [item] = results.as_slice() else {
         return Outcome::Unknown;
     };
-    // One exactly correlated typed row only. No alias or partial response
-    // guesses, optimistic roster change, fallback, or local history mutation.
     if !connected(&client, &routes, scope)
-        || item.jid != member.address
         || item.phone_number.as_ref().is_some_and(|pn| pn != &phone)
-        || item.add_request.is_some()
     {
         return Outcome::Unknown;
     }
-    if item.is_ok() {
-        Outcome::Removed
-    } else {
-        Outcome::Rejected
+    match request.change {
+        GroupMemberChange::Remove => {
+            if &item.jid != address || item.add_request.is_some() {
+                Outcome::Unknown
+            } else if item.is_ok() {
+                Outcome::Removed
+            } else {
+                Outcome::Rejected
+            }
+        }
+        GroupMemberChange::Add => {
+            // An LID result speaks for this exact PN only if this same
+            // typed result explicitly supplies the reviewed PN. A code or
+            // an unmatched participant row doesn't identify the target.
+            let exact = item.jid == phone
+                || (item.phone_number.as_ref() == Some(&phone)
+                    && bare(&item.jid).is_some_and(|jid| jid.is_lid() && !local(&client, &jid)));
+            if !exact {
+                return Outcome::Unknown;
+            }
+            match (item.error.as_deref(), item.add_request.is_some()) {
+                (None, false) => Outcome::Added,
+                (Some("403"), true) => Outcome::InviteRequired,
+                (Some(_), false) => Outcome::Rejected,
+                _ => Outcome::Unknown,
+            }
+        }
     }
 }

@@ -39,7 +39,7 @@ impl SavedMember {
 
 pub type KnownRoster = Vec<Option<SavedMember>>;
 
-pub struct RemoveTarget {
+pub struct MemberTarget {
     pub group: Target,
     pub member: MemberRoute,
 }
@@ -127,13 +127,13 @@ impl Store {
 
     // The group route and exact saved contact must still match in one
     // snapshot before the private worker can re-check current remote authority.
-    pub(crate) fn authorize_whatsapp_member_removal(
+    pub(crate) fn authorize_whatsapp_group_member(
         &self,
         scope: Scope,
         chat: ConversationId,
         peer: Scope,
         member: SavedMember,
-    ) -> Result<RemoveTarget> {
+    ) -> Result<MemberTarget> {
         if !member.valid(scope) || member.choice.profile != self.profile {
             return Err(Error::MissingReference);
         }
@@ -160,7 +160,7 @@ impl Store {
             .optional()?
             .ok_or(Error::Conflict)?;
         tx.commit()?;
-        Ok(RemoveTarget {
+        Ok(MemberTarget {
             group,
             member: MemberRoute {
                 peer: expected.peer,

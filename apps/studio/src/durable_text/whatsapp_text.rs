@@ -525,13 +525,13 @@ impl DurableText {
             .whatsapp_group_details_names(scope, chat, peer, keys)
     }
 
-    pub(crate) fn authorize_whatsapp_member_removal(
+    pub(crate) fn authorize_whatsapp_group_member(
         &self,
         chat: u64,
         scope: Scope,
         peer: Scope,
         member: wasabi_backend::whatsapp_text::group_details::SavedMember,
-    ) -> Result<Ticket<wasabi_backend::whatsapp_text::group_details::RemoveTarget>, Error> {
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::group_details::MemberTarget>, Error> {
         if !self.is_workspace()
             || self.broken
             || self.archived_locally(chat)
@@ -546,7 +546,7 @@ impl DurableText {
         }
         let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
         self.app
-            .authorize_whatsapp_member_removal(scope, chat, peer, member)
+            .authorize_whatsapp_group_member(scope, chat, peer, member)
     }
 
     pub(crate) fn whatsapp_chat_scope(&self, chat: u64) -> Option<Scope> {

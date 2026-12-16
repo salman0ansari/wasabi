@@ -8,10 +8,10 @@ pub(crate) const MAX_GROUP_ROSTER: usize = 64;
 pub(crate) const MAX_GROUP_DESCRIPTION: usize = 1024;
 pub(crate) const MAX_GROUP_SUBJECT: usize = 120;
 const DESC_BUDGET: usize = MAX_GROUP_DESCRIPTION + MAX_GROUP_SUBJECT;
-pub(crate) const REMOVAL_REVIEW_NS: u64 = 120_000_000_000;
+pub(crate) const MEMBER_REVIEW_NS: u64 = 120_000_000_000;
 
-pub(crate) fn removal_review_live(until_ns: u64) -> bool {
-    boot_ns().is_some_and(|now| now < until_ns && until_ns - now <= REMOVAL_REVIEW_NS)
+pub(crate) fn member_review_live(until_ns: u64) -> bool {
+    boot_ns().is_some_and(|now| now < until_ns && until_ns - now <= MEMBER_REVIEW_NS)
 }
 
 pub(crate) struct GroupInfoRequest {
@@ -81,7 +81,8 @@ pub(crate) struct GroupInfoData {
     pub(crate) description_revision: Option<Scope>,
     pub(crate) leave_revision: Option<Scope>,
     pub(crate) leave_attempted: bool,
-    pub(crate) removal_until_ns: Option<u64>,
+    pub(crate) member_until_ns: Option<u64>,
+    pub(crate) add_proof: Option<Scope>,
     pub(crate) excerpt: bool,
     pub(crate) admin_posting: bool,
     pub(crate) disappearing_seconds: Option<u32>,
@@ -159,9 +160,11 @@ impl GroupInfoData {
                             && row.role == RosterRole::Member
                     })
             })
-            && self.removal_until_ns.is_some()
-                == self.roster.iter().any(|row| row.remove_proof.is_some())
-            && self.removal_until_ns.is_none_or(|until| {
+            && self.add_proof != Some([0; 32])
+            && self.member_until_ns.is_some()
+                == (self.add_proof.is_some()
+                    || self.roster.iter().any(|row| row.remove_proof.is_some()))
+            && self.member_until_ns.is_none_or(|until| {
                 until != 0
                     && self.subject.is_some()
                     && self.roster.len() == usize::from(self.returned)
@@ -184,7 +187,8 @@ impl GroupInfoData {
         let version = i64::from_be_bytes(array(input)?);
         let description_revision: Scope = array(input)?;
         let leave_revision: Scope = array(input)?;
-        let removal_until_ns = u64::from_be_bytes(array(input)?);
+        let member_until_ns = u64::from_be_bytes(array(input)?);
+        let add_proof: Scope = array(input)?;
         let mut budget = DESC_BUDGET;
         let subject = optional_text(input, MAX_GROUP_SUBJECT, &mut budget)?;
         let description = optional_text(input, MAX_GROUP_DESCRIPTION, &mut budget)?;
@@ -218,7 +222,8 @@ impl GroupInfoData {
             description_revision: (description_revision != [0; 32]).then_some(description_revision),
             leave_revision: (leave_revision != [0; 32]).then_some(leave_revision),
             leave_attempted: flags & 4 != 0,
-            removal_until_ns: (removal_until_ns != 0).then_some(removal_until_ns),
+            member_until_ns: (member_until_ns != 0).then_some(member_until_ns),
+            add_proof: (add_proof != [0; 32]).then_some(add_proof),
             excerpt: flags & 2 != 0,
             admin_posting: flags & 1 != 0,
             disappearing_seconds: (expiration != u32::MAX).then_some(expiration),
@@ -243,7 +248,8 @@ impl GroupInfoData {
         out.write_all(&self.subject_version_ms.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.description_revision.unwrap_or([0; 32]))?;
         out.write_all(&self.leave_revision.unwrap_or([0; 32]))?;
-        out.write_all(&self.removal_until_ns.unwrap_or(0).to_be_bytes())?;
+        out.write_all(&self.member_until_ns.unwrap_or(0).to_be_bytes())?;
+        out.write_all(&self.add_proof.unwrap_or([0; 32]))?;
         write_bytes(out, self.subject.as_deref().unwrap_or("").as_bytes())?;
         write_bytes(out, self.description.as_deref().unwrap_or("").as_bytes())?;
         out.write_all(&[self.roster.len() as u8])?;
@@ -406,15 +412,33 @@ impl GroupLeaveOutcome {
     }
 }
 
-pub(crate) struct GroupRemoveRequest {
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum GroupMemberChange {
+    Remove = 1,
+    Add = 2,
+}
+
+impl GroupMemberChange {
+    pub(super) fn read(value: u8) -> io::Result<Self> {
+        match value {
+            1 => Ok(Self::Remove),
+            2 => Ok(Self::Add),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) struct GroupMemberRequest {
     pub(crate) target: GroupInfoRequest,
+    pub(crate) change: GroupMemberChange,
     pub(crate) member: Scope,
     pub(crate) member_route: Vec<u8>,
     pub(crate) proof: Scope,
     pub(crate) until_ns: u64,
 }
 
-impl GroupRemoveRequest {
+impl GroupMemberRequest {
     pub(super) fn valid(&self) -> bool {
         self.target.valid()
             && self.member != [0; 32]
@@ -426,6 +450,7 @@ impl GroupRemoveRequest {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         let request = Self {
             target: GroupInfoRequest::read(input)?,
+            change: GroupMemberChange::read(array::<1>(input)?[0])?,
             member: array(input)?,
             member_route: bytes(input, 29, 96, &mut 96)?,
             proof: array(input)?,
@@ -436,6 +461,7 @@ impl GroupRemoveRequest {
 
     pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
         self.target.write(out)?;
+        out.write_all(&[self.change as u8])?;
         out.write_all(&self.member)?;
         write_bytes(out, &self.member_route)?;
         out.write_all(&self.proof)?;
@@ -445,15 +471,27 @@ impl GroupRemoveRequest {
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub(crate) enum GroupRemoveOutcome {
+pub(crate) enum GroupMemberOutcome {
     NotStarted = 1,
     Removed = 2,
     Rejected = 3,
     PreviouslyAttempted = 4,
     Unknown = 5,
+    Added = 6,
+    InviteRequired = 7,
+    AlreadyPresent = 8,
 }
 
-impl GroupRemoveOutcome {
+impl GroupMemberOutcome {
+    pub(super) fn valid_for(self, change: GroupMemberChange) -> bool {
+        !matches!(
+            (change, self),
+            (
+                GroupMemberChange::Remove,
+                Self::Added | Self::InviteRequired | Self::AlreadyPresent
+            ) | (GroupMemberChange::Add, Self::Removed)
+        )
+    }
     pub(super) fn read(tag: u8) -> io::Result<Self> {
         match tag {
             1 => Ok(Self::NotStarted),
@@ -461,6 +499,9 @@ impl GroupRemoveOutcome {
             3 => Ok(Self::Rejected),
             4 => Ok(Self::PreviouslyAttempted),
             5 => Ok(Self::Unknown),
+            6 => Ok(Self::Added),
+            7 => Ok(Self::InviteRequired),
+            8 => Ok(Self::AlreadyPresent),
             _ => Err(invalid()),
         }
     }

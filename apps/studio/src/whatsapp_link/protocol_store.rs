@@ -27,6 +27,8 @@ const LEAVE_FENCES: &str = "group-leave-intents-v1";
 const CREATE_FENCES: &str = "group-create-intents-v1";
 const REMOVE_FENCES: &str = "group-remove-intents-v1";
 const REMOVE_MAGIC: &[u8] = b"wasabi-review-group-remove/1\n";
+const ADD_FENCES: &str = "group-add-intents-v1";
+const ADD_MAGIC: &[u8] = b"wasabi-review-group-add/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
 const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
 const MAX_GROUP_ACTION_FENCES: usize = 256;
@@ -124,6 +126,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             LEAVE_FENCES.as_bytes(),
             CREATE_FENCES.as_bytes(),
             REMOVE_FENCES.as_bytes(),
+            ADD_FENCES.as_bytes(),
         ]
         .contains(&bytes)
         {
@@ -704,6 +707,30 @@ impl WorkerStore {
             intent,
             &proof,
         )
+    }
+
+    #[allow(dead_code, reason = "only the worker consults admitted group adds")]
+    pub(crate) fn group_add_attempted(&self, intent: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(intent)?;
+        match self.group_action_directory(c"group-add-intents-v1") {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(dead_code, reason = "only the worker may reserve a reviewed group add")]
+    pub(crate) fn reserve_group_add(
+        &self,
+        scope: Scope,
+        intent: Scope,
+        proof: Scope,
+    ) -> io::Result<()> {
+        if proof == [0; 32] {
+            return Err(invalid());
+        }
+        self.reserve_group_action(c"group-add-intents-v1", ADD_MAGIC, scope, intent, &proof)
     }
 
     fn reserve_group_action(

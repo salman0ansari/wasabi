@@ -41,6 +41,13 @@ pub struct GroupMemberChoice {
     pub(super) revision: i64,
 }
 
+impl GroupMemberChoice {
+    // Opaque match only; never expose an address from the local contact ledger.
+    pub fn matches_directory_peer(&self, peer: Scope) -> bool {
+        self.peer == peer
+    }
+}
+
 pub struct ContactRow {
     pub choice: ContactChoice,
     pub caption: String,

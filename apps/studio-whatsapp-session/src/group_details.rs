@@ -16,13 +16,13 @@ use whatsapp_rust::{
 
 use crate::{
     group_leave,
-    group_remove::RosterProof,
+    group_member::RosterProof,
     protocol_store::WorkerStore,
     relations::local,
     text::{Routes, direct, display_name, group_jid},
     wire::{
         GroupDescriptionChange, GroupDescriptionOutcome, GroupDescriptionRequest, GroupInfoData,
-        GroupInfoRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, REMOVAL_REVIEW_NS, RosterMember,
+        GroupInfoRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS, RosterMember,
         RosterRole, Scope, boot_ns, valid_group_description,
     },
 };
@@ -142,9 +142,9 @@ pub(crate) async fn load(
         .and_then(|ms| i64::try_from(ms).ok())
         .filter(|ms| *ms > 0);
     let (description, excerpt) = excerpt(metadata.description.as_deref());
-    let removal = leave_store.as_ref().and_then(|store| {
+    let membership = leave_store.as_ref().and_then(|store| {
         RosterProof::new(&client, &routes, scope, command.peer, &metadata, own)
-            .zip(boot_ns().and_then(|now| now.checked_add(REMOVAL_REVIEW_NS)))
+            .zip(boot_ns().and_then(|now| now.checked_add(MEMBER_REVIEW_NS)))
             .map(|(proof, until)| (proof, until, store))
     });
     let mut roster = vec![RosterMember {
@@ -164,13 +164,13 @@ pub(crate) async fn load(
         if !peers.insert(actor.clone()) {
             continue;
         }
-        let directory_peer = removal
+        let directory_peer = membership
             .as_ref()
             .and_then(|(proof, _, _)| proof.contact_peer(&routes, index))
             .unwrap_or_else(|| routes.peer(&scope, &actor.to_string()));
         roster.push(RosterMember {
             directory_peer: Some(directory_peer),
-            remove_proof: removal
+            remove_proof: membership
                 .as_ref()
                 .and_then(|(proof, until, store)| proof.offer(&routes, store, index, *until)),
             mine: false,
@@ -180,8 +180,11 @@ pub(crate) async fn load(
             break;
         }
     }
-    let removal_until_ns = removal
-        .filter(|_| roster.iter().any(|row| row.remove_proof.is_some()))
+    let add_proof = membership
+        .as_ref()
+        .and_then(|(proof, until, _)| proof.add_offer(&routes, *until));
+    let member_until_ns = membership
+        .filter(|_| add_proof.is_some() || roster.iter().any(|row| row.remove_proof.is_some()))
         .map(|(_, until, _)| until);
     Some(GroupInfoData {
         fetched_ms,
@@ -191,7 +194,8 @@ pub(crate) async fn load(
         description_revision,
         leave_revision,
         leave_attempted,
-        removal_until_ns,
+        member_until_ns,
+        add_proof,
         excerpt,
         admin_posting: metadata.is_announcement,
         disappearing_seconds: metadata

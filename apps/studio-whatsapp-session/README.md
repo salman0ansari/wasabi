@@ -100,7 +100,6 @@ one create request. Wasabi opens only the group returned by WhatsApp; it
 doesn’t assume that every contact joined or send fallback invitations. An
 uncertain request isn’t repeated for that same title and member set.
 
-
 Current admins can use **WhatsApp group info → Load group info → Remove member…**
 next to a saved regular member, then review the group and the contact’s masked
 phone ending before separately confirming. This requires a fresh, unambiguous,
@@ -109,3 +108,12 @@ and role before one SDK call, and reports only the exact typed response. The
 same protocol store won’t repeat an attempted removal for that group and saved
 contact. The roster is not changed optimistically and local messages and drafts
 are left intact.
+
+
+**WhatsApp group info → Add member…** picks one already-saved contact and
+requires a separate confirmation. It requires an exact current admin and a
+roster whose saved phone identities can be compared without any discovery.
+Wasabi reports an exact accepted, refused, or invitation-required reply. It
+never sends that invitation, fills in missing identities, changes the local
+roster optimistically, or repeats an admitted add for the same group/contact
+in that protocol store.
