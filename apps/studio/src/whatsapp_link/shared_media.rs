@@ -12,6 +12,7 @@ use wasabi_backend::{
     },
 };
 
+use super::wire::MediaPurpose;
 use crate::{durable_text::DurableText, model::Model, shell};
 
 #[derive(Clone, Copy)]
@@ -52,6 +53,7 @@ impl Visit {
 pub(super) struct Choice {
     visit: Visit,
     row: shelf::Item,
+    purpose: MediaPurpose,
 }
 
 impl Choice {
@@ -60,14 +62,15 @@ impl Choice {
         ctx: &Context,
         model: &Model,
         durable: &DurableText,
-    ) -> Option<(u64, (MediaKind, u64))> {
+    ) -> Option<(u64, (MediaKind, u64), MediaPurpose)> {
         if !self.visit.current(ctx, model, durable) {
             return None;
         }
-        Some((
-            u64::try_from(self.row.message).ok()?,
-            self.row.copy_candidate()?,
-        ))
+        let media = self.row.copy_candidate()?;
+        if self.purpose == MediaPurpose::ViewPng && media.0 != MediaKind::ImagePng {
+            return None;
+        }
+        Some((u64::try_from(self.row.message).ok()?, media, self.purpose))
     }
 }
 
@@ -145,6 +148,7 @@ impl SharedMedia {
         durable: &DurableText,
         model: &Model,
         can_review_copy: bool,
+        can_view_photo: bool,
     ) -> Option<Choice> {
         if self
             .view
@@ -175,7 +179,7 @@ impl SharedMedia {
             Close,
             Newest,
             Older(shelf::Cursor),
-            Review(shelf::Item),
+            Review(shelf::Item, MediaPurpose),
         }
         let modal = egui::Modal::new(Id::new(("shared-whatsapp-media", view.visit.window, view.visit.selection))).show(ctx, |ui| {
             ui.set_width(425.0);
@@ -183,7 +187,7 @@ impl SharedMedia {
             if let Some(chat) = model.active_chat() {
                 ui.label(&chat.name);
             }
-            ui.weak("Only attachment details already saved in this chat. No preview or automatic download.");
+            ui.weak("Only attachments already saved in this chat. Viewing and saving are separate; nothing downloads automatically.");
             if !can_review_copy {
                 ui.weak("Saving copies is unavailable in the current connection or chat view.");
             }
@@ -211,11 +215,21 @@ impl SharedMedia {
                                 if let Some(seconds) = row.declared.duration_seconds {
                                     ui.weak(format!("Reported duration: {}:{:02}", seconds / 60, seconds % 60));
                                 }
-                                if can_review_copy && row.copy_candidate().is_some() {
-                                    let button = ui.add_enabled(view.armed, egui::Button::new("Check save availability…"));
-                                    if matches!(action, Action::None) && super::star_action::fresh_activation(ctx, &button) {
-                                        action = Action::Review(*row);
-                                    }
+                                if let Some((kind, _)) = row.copy_candidate() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if can_view_photo && kind==MediaKind::ImagePng {
+                                            let view=ui.add_enabled(view.armed,egui::Button::new("View PNG…"));
+                                            if matches!(action,Action::None) && super::star_action::fresh_activation(ctx,&view) {
+                                                action=Action::Review(*row,MediaPurpose::ViewPng);
+                                            }
+                                        }
+                                        if can_review_copy {
+                                            let save=ui.add_enabled(view.armed,egui::Button::new("Check save availability…"));
+                                            if matches!(action,Action::None) && super::star_action::fresh_activation(ctx,&save) {
+                                                action=Action::Review(*row,MediaPurpose::Save);
+                                            }
+                                        }
+                                    });
                                 }
                                 ui.separator();
                             });
@@ -264,12 +278,13 @@ impl SharedMedia {
                 view.armed = false;
                 ctx.request_repaint();
             }
-            Action::Review(row) => {
+            Action::Review(row, purpose) => {
                 view.armed = false;
                 ctx.request_repaint();
                 return Some(Choice {
                     visit: view.visit,
                     row,
+                    purpose,
                 });
             }
         }

@@ -18,18 +18,44 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    text::{Routes, ordinary_video, static_sticker},
-    wire::{MediaKey, MediaKind, MediaLookup, Scope},
+    text::{Routes, ordinary_video, ordinary_viewable_png, static_sticker},
+    wire::{MediaKey, MediaKind, MediaLookup, MediaPurpose, Mutation, MutationAction, Scope, Text},
 };
 
 pub(crate) const CAPACITY: usize = 32;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 
+#[derive(Clone, Copy)]
+pub(crate) struct PhotoScope {
+    account: Scope,
+    peer: Scope,
+    group: bool,
+    reference: Scope,
+}
+
+impl PhotoScope {
+    pub(crate) fn revoked(self, account: Scope, events: &[Mutation]) -> bool {
+        self.account == account
+            && events.iter().any(|event| {
+                !event.own
+                    && event.peer == self.peer
+                    && event.group == self.group
+                    && event.target == self.reference
+                    && matches!(&event.action, MutationAction::Revoke)
+            })
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Capability {
     scope: Scope,
     lookup: MediaLookup,
     expires: Instant,
-    params: DownloadParams,
+    // The two deliberate actions may each use their own single budget.
+    // Neither a fetch result nor private content is retained here.
+    params: Arc<DownloadParams>,
+    may_save: bool,
+    preview: Option<PhotoScope>,
 }
 
 fn cdn_path(path: &str) -> bool {
@@ -54,6 +80,7 @@ impl Capability {
     pub(crate) fn capture(
         scope: Scope,
         lookup: MediaLookup,
+        row: &Text,
         message: &wa::Message,
     ) -> Option<Self> {
         if !lookup.kind.supports_copy(lookup.bytes) {
@@ -92,12 +119,46 @@ impl Capability {
             ty,
         )
         .ok()?;
+        let preview = row
+            .reference
+            .as_ref()
+            .filter(|key| {
+                lookup.kind == MediaKind::ImagePng
+                    && !key.forwarded
+                    && key.quote.is_none()
+                    && key.reply_capsule.is_none()
+                    && key.identity != [0; 32]
+                    && ordinary_viewable_png(message, lookup.bytes)
+            })
+            .map(|key| PhotoScope {
+                account: scope,
+                peer: lookup.key.0,
+                group: row.group_author.is_some(),
+                reference: key.identity,
+            });
         Some(Self {
             scope,
             lookup,
             expires: Instant::now() + LIFETIME,
-            params,
+            params: Arc::new(params),
+            may_save: true,
+            preview,
         })
+    }
+
+    fn supports(&self, purpose: MediaPurpose) -> bool {
+        match purpose {
+            MediaPurpose::Save => self.may_save,
+            MediaPurpose::ViewPng => self.preview.is_some(),
+        }
+    }
+
+    pub(crate) fn preview_scope(&self, purpose: MediaPurpose) -> Option<PhotoScope> {
+        if purpose == MediaPurpose::ViewPng {
+            self.preview
+        } else {
+            None
+        }
     }
 
     pub(crate) async fn fetch(self, client: Arc<Client>, routes: Arc<Routes>) -> Option<Vec<u8>> {
@@ -136,7 +197,7 @@ impl Capability {
         staged.try_reserve_exact(self.lookup.bytes as usize).ok()?;
         let result = downloader
             .download_to_writer(
-                &self.params,
+                self.params.as_ref(),
                 Cursor::new(staged),
                 DownloadLimits::new(wire, self.lookup.bytes),
             )
@@ -174,19 +235,45 @@ impl Cache {
         }
     }
 
-    pub(crate) fn has(&mut self, scope: Scope, lookup: MediaLookup) -> bool {
+    pub(crate) fn has(&mut self, scope: Scope, lookup: MediaLookup, purpose: MediaPurpose) -> bool {
         self.prune();
         self.0
             .iter()
-            .any(|entry| entry.scope == scope && entry.lookup == lookup)
+            .any(|entry| entry.scope == scope && entry.lookup == lookup && entry.supports(purpose))
     }
 
-    pub(crate) fn take(&mut self, scope: Scope, lookup: MediaLookup) -> Option<Capability> {
+    pub(crate) fn revoke_previews(&mut self, account: Scope, events: &[Mutation]) {
+        for entry in &mut self.0 {
+            if entry
+                .preview
+                .is_some_and(|scope| scope.revoked(account, events))
+            {
+                entry.preview = None;
+            }
+        }
+        self.0
+            .retain(|entry| entry.preview.is_some() || entry.may_save);
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        scope: Scope,
+        lookup: MediaLookup,
+        purpose: MediaPurpose,
+    ) -> Option<Capability> {
         self.prune();
-        let position = self
-            .0
-            .iter()
-            .position(|entry| entry.scope == scope && entry.lookup == lookup)?;
-        self.0.remove(position)
+        let position = self.0.iter().position(|entry| {
+            entry.scope == scope && entry.lookup == lookup && entry.supports(purpose)
+        })?;
+        let entry = self.0.get_mut(position)?;
+        let grant = entry.clone();
+        match purpose {
+            MediaPurpose::Save => entry.may_save = false,
+            MediaPurpose::ViewPng => entry.preview = None,
+        }
+        if !entry.may_save && entry.preview.is_none() {
+            self.0.remove(position);
+        }
+        Some(grant)
     }
 }

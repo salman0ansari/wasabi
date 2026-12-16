@@ -518,7 +518,12 @@ async fn run(
     media_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_request = 0_u64;
     let mut reviewed_media = None;
-    let mut fetching: Option<(u64, tokio::task::JoinHandle<Option<Vec<u8>>>)> = None;
+    type MediaJob = (
+        u64,
+        Option<media::PhotoScope>,
+        tokio::task::JoinHandle<Option<Vec<u8>>>,
+    );
+    let mut fetching: Option<MediaJob> = None;
     let output = io::stdout();
     let mut output = BufWriter::new(output);
     let (finished, terminal) = loop {
@@ -907,7 +912,7 @@ async fn run(
                         prepared_text=None;
                     }
                 }
-                Some(Control::ReviewMedia {request, media}) => {
+                Some(Control::ReviewMedia {request, media, purpose}) => {
                     let Some(account) = account_scope else { break (false,None); };
                     if !linked || media_request.checked_add(1) != Some(request) {
                         break (false,None);
@@ -915,21 +920,24 @@ async fn run(
                     media_request = request;
                     let available = fetching.is_none() && client.is_logged_in()
                         && client.is_socket_connected() && routes.account_scope(&client) == Some(account)
-                        && media_cache.has(account, media);
-                    reviewed_media = available.then_some((request, account, media));
+                        && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
+                        && media_cache.has(account, media, purpose);
+                    reviewed_media = available.then_some((request, account, media, purpose));
                     if (Frame::MediaReady{request,available}).write(&mut output).is_err() {
                         break (false,None);
                     }
                 }
                 Some(Control::FetchMedia {request}) => {
-                    let Some((expected, account, media)) = reviewed_media.take() else {
+                    let Some((expected, account, media, purpose)) = reviewed_media.take() else {
                         break (false,None);
                     };
                     if !linked || request != expected || fetching.is_some() {
                         break (false,None);
                     }
-                    if let Some(capability) = media_cache.take(account, media) {
-                        fetching = Some((request, tokio::spawn(capability.fetch(client.clone(), routes.clone()))));
+                    if (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
+                        && let Some(capability)=media_cache.take(account,media,purpose) {
+                        let preview=capability.preview_scope(purpose);
+                        fetching=Some((request,preview,tokio::spawn(capability.fetch(client.clone(),routes.clone()))));
                     } else if (Frame::MediaData{request,data:None}).write(&mut output).is_err() {
                         break (false,None);
                     }
@@ -1046,8 +1054,8 @@ async fn run(
                     break (false, None);
                 }
             },
-            done = async { (&mut fetching.as_mut().expect("armed download").1).await }, if fetching.is_some() => {
-                let (request, _) = fetching.take().expect("completed download");
+            done = async { (&mut fetching.as_mut().expect("armed download").2).await }, if fetching.is_some() => {
+                let (request, _, _) = fetching.take().expect("completed download");
                 let data = done.ok().flatten();
                 if (Frame::MediaData{request,data}).write(&mut output).is_err() {
                     break (false,None);
@@ -1231,6 +1239,10 @@ async fn run(
                 batch_number = next;
                 let revoked = |target| poll_vote::invalidated(target, account, &events);
                 vote_cache.revoke(&revoked);
+                media_cache.revoke_previews(account, &events);
+                if let Some((_,Some(preview),task))=fetching.as_ref() && preview.revoked(account,&events) {
+                    task.abort();
+                }
                 vote_candidates.retain(|item| !revoked(item.target()));
                 if reviewed_vote.is_some_and(&revoked) {
                     reviewed_vote = None;
@@ -1341,7 +1353,7 @@ async fn run(
     if let Some((_, task)) = outbound_message_action {
         task.abort();
     }
-    if let Some((_, fetch)) = fetching {
+    if let Some((_, _, fetch)) = fetching {
         fetch.abort();
     }
     if finished {

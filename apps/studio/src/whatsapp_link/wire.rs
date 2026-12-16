@@ -29,7 +29,7 @@ pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 mod wire_poll_vote;
 pub(crate) use wire_poll_vote::{PollVoteCommand, PollVoteOutcome, PollVoteReply, PollVoteTarget};
 
-const START: &[u8] = b"wasabi-studio-link/49\0";
+const START: &[u8] = b"wasabi-studio-link/50\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -157,6 +157,27 @@ impl MediaKind {
             7 => Ok(Self::VideoMp4),
             _ => Err(invalid()),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum MediaPurpose {
+    Save = 0,
+    ViewPng = 1,
+}
+
+impl MediaPurpose {
+    fn read(value: u8) -> io::Result<Self> {
+        match value {
+            0 => Ok(Self::Save),
+            1 => Ok(Self::ViewPng),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn allows(self, lookup: MediaLookup) -> bool {
+        lookup.valid() && (self == Self::Save || lookup.kind == MediaKind::ImagePng)
     }
 }
 
@@ -1856,6 +1877,7 @@ pub(crate) enum Control {
     ReviewMedia {
         request: u64,
         media: MediaLookup,
+        purpose: MediaPurpose,
     },
     FetchMedia {
         request: u64,
@@ -2014,10 +2036,15 @@ impl Control {
                     kind: MediaKind::read(array::<1>(input)?[0])?,
                     bytes: u64::from_be_bytes(array(input)?),
                 };
-                if request == 0 || !media.valid() {
+                let purpose = MediaPurpose::read(array::<1>(input)?[0])?;
+                if request == 0 || !purpose.allows(media) {
                     return Err(invalid());
                 }
-                Ok(Self::ReviewMedia { request, media })
+                Ok(Self::ReviewMedia {
+                    request,
+                    media,
+                    purpose,
+                })
             }
             8 => {
                 let request = u64::from_be_bytes(array(input)?);
@@ -2108,13 +2135,18 @@ impl Control {
                     output.write_all(event)?;
                 }
             }
-            Self::ReviewMedia { request, media } if *request != 0 && media.valid() => {
+            Self::ReviewMedia {
+                request,
+                media,
+                purpose,
+            } if *request != 0 && purpose.allows(*media) => {
                 output.write_all(&[7])?;
                 output.write_all(&request.to_be_bytes())?;
                 output.write_all(&media.key.0)?;
                 output.write_all(&media.key.1)?;
                 output.write_all(&[media.kind as u8])?;
                 output.write_all(&media.bytes.to_be_bytes())?;
+                output.write_all(&[*purpose as u8])?;
             }
             Self::FetchMedia { request } if *request != 0 => {
                 output.write_all(&[8])?;

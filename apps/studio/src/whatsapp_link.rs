@@ -1755,14 +1755,32 @@ impl Link {
         let can_review = model
             .active_id()
             .is_some_and(|chat| self.can_download(durable, chat));
-        if let Some(choice) = self.shared_media.show(ctx, durable, model, can_review) {
+        let can_view = model.active_id().is_some_and(|chat| {
+            self.download.can_open(
+                self.session.as_ref(),
+                durable,
+                chat,
+                wire::MediaPurpose::ViewPng,
+            ) && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+                && durable.context_chat(chat).is_none()
+                && !durable.history_pending(chat)
+        });
+        if let Some(choice) = self
+            .shared_media
+            .show(ctx, durable, model, can_review, can_view)
+        {
             self.download
                 .open_saved(ctx, model, durable, self.session.as_ref(), choice);
         }
     }
 
     pub(super) fn can_download(&self, durable: &DurableText, chat: u64) -> bool {
-        self.download.can_open(self.session.as_ref(), durable, chat)
+        self.download.can_open(
+            self.session.as_ref(),
+            durable,
+            chat,
+            wire::MediaPurpose::Save,
+        )
     }
 
     pub(super) fn begin_download(
@@ -2503,6 +2521,8 @@ impl Link {
             .group_receipts
             .affected(received.scope, &received.events);
         let affect_receipt = self.read_receipt.affected(received.scope, &received.events);
+        self.download
+            .revoke_preview_on_pending(received.scope, &received.events);
         let affect_vote = self.poll_vote.affected(received.scope, &received.events);
         let notify = self
             .notifications

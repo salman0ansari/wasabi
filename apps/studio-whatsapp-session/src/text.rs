@@ -890,6 +890,36 @@ fn static_location(message: &wa::Message) -> Option<wire::Location> {
     })
 }
 
+/// Narrower than saving: recognize an ordinary unwrapped PNG with no
+/// forwarding, ephemeral leaf context, unknown privacy fields or wrappers.
+pub(crate) fn ordinary_viewable_png(message: &wa::Message, bytes: u64) -> bool {
+    let Some(image) = message.image_message.as_option() else {
+        return false;
+    };
+    if image.mimetype.as_deref() != Some("image/png")
+        || image.file_length != Some(bytes)
+        || image.view_once == Some(true)
+        || message.is_view_once()
+        || message.is_forwarded()
+        || image
+            .context_info
+            .as_option()
+            .is_some_and(|info| info.encoded_len() != 0)
+    {
+        return false;
+    }
+    let meta = match message.message_context_info.as_option() {
+        None => 0,
+        Some(context) => {
+            let Some(size) = crate::polls::ordinary_context(context) else {
+                return false;
+            };
+            length_delimited(35, size)
+        }
+    };
+    message.encoded_len() == length_delimited(3, image.encoded_len()) + meta
+}
+
 fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> {
     use wire::MediaKind;
     if message.sticker_message.is_set() {
@@ -1119,6 +1149,7 @@ impl InboundDurabilityHook for Intake {
                                 kind: media.kind,
                                 bytes,
                             },
+                            &row,
                             &message.message,
                         )
                     {

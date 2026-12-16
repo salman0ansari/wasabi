@@ -1,4 +1,4 @@
-//! Bounded still previews of verified local PNG attachments, not files
+//! Bounded still previews of verified PNG bytes, not arbitrary files
 //! or URLs. This is synchronous worker-thread work, never an in-frame decode.
 //!
 //! Only a tightly sized straight-alpha RGBA8 raster and orientation status
@@ -185,6 +185,13 @@ pub(crate) fn preview_exact_size(
     let decoded = decode_png(&encoded, preset)?;
     // The compressed buffer and decoder are gone before output allocation.
     // Peak explicit raster buffers in the render stage: 32+6.25 MiB.
+    drop(encoded);
+    decoded.expanded()
+}
+
+/// Use the same bounded still-PNG path without staging encoded bytes on disk.
+pub(crate) fn preview_linked_png(encoded: Vec<u8>) -> Result<ImagePreview> {
+    let decoded = decode_png(&encoded, PreviewSize::Expanded)?;
     drop(encoded);
     decoded.expanded()
 }

@@ -199,6 +199,19 @@ pub struct LinkedMediaReference {
 }
 
 impl LinkedMediaReference {
+    /// For the private companion's integrity-checked result only. The exact
+    /// saved PNG reference must be re-authorized in the UI before display.
+    /// No paths, cache, export, filenames or encoded bytes are returned.
+    pub fn view_verified_png(self, bytes: Vec<u8>) -> Option<crate::image_preview::ImagePreview> {
+        if self.kind != MediaKind::ImagePng
+            || !self.kind.supported_copy(self.bytes)
+            || bytes.len() as u64 != self.bytes
+        {
+            return None;
+        }
+        crate::image_preview::preview_linked_png(bytes).ok()
+    }
+
     /// Takes already authenticated bytes from the private worker pipe only.
     /// No arbitrary names or profiles are accepted. A format signature is
     /// merely a basic type check, never a claim that this file is safe to open.
