@@ -1,27 +1,22 @@
-# Contributing to wasabi
+# Contributing to Wasabi
 
-wasabi welcomes focused, well-tested contributions to the native Linux client.
+Use the repository-pinned toolchain. Check the root Studio workspace and the independently locked backend separately:
 
-## Before changing code
-
-- Check the current `Unreleased` changelog and open work before starting a large feature.
-- Keep protocol, database, and transport types behind product-facing boundaries.
-- Do not add placeholder destinations or controls that cannot complete their advertised workflow.
-- Never add real account databases, QR payloads, pairing codes, message content, media keys, or phone numbers to fixtures or logs.
-
-## Quality bar
-
-Run the root and isolated desktop checks from the README. Add deterministic tests for state and data changes. UI work should cover light and dark appearances, keyboard focus, narrow-window behavior, loading/empty/failure states, and screenshots when the visible product changes.
-
-For deterministic visual inspection of received-media cards in a debug build:
-
-```bash
-WASABI_UI_PREVIEW=media cargo run --manifest-path apps/desktop/Cargo.toml
+```sh
+cargo fmt --all -- --check
+cargo fmt --manifest-path backend/Cargo.toml --all -- --check
+cargo test --locked --all-targets
+cargo test --locked --manifest-path backend/Cargo.toml --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 ```
 
-The preview is compiled out of release builds, uses fictitious identities and
-metadata, does not hydrate account data, and performs no backend mutations.
+Use deterministic fixtures for tests. Never add actual account databases,
+pairing codes, phone numbers, message contents, or media keys to test data or
+logs. Keep upstream types and connection details out of the UI and storage
+contracts. Visible workflows should show truthful loading, empty, and error
+states and work with keyboard focus.
 
-Use Conventional Commit-style subjects where practical (`feat:`, `fix:`, `perf:`, `docs:`, `test:`, `refactor:`, `build:`). Commit each coherent change after its own verification instead of waiting to bundle unrelated work. User-visible changes belong in `CHANGELOG.md` under `Unreleased`.
-
-By contributing, you agree that your contribution is provided under the repository's MIT license.
+Use focused conventional commits. Note user-visible changes under
+**Unreleased** in [CHANGELOG.md](CHANGELOG.md). Contributions use the
+repository’s [MIT license](LICENSE).
