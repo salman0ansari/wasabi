@@ -261,8 +261,8 @@ struct Session {
     group_create_results: Receiver<(u64, Scope, wire::GroupCreateOutcome)>,
     group_create_sequence: Cell<u64>,
     group_info_sequence: Cell<u64>,
-    group_description_results: Receiver<(u64, Scope, wire::GroupDescriptionOutcome)>,
-    group_description_sequence: Cell<u64>,
+    group_property_results: Receiver<(u64, Scope, wire::GroupPropertyOutcome)>,
+    group_property_sequence: Cell<u64>,
     group_leave_results: Receiver<(u64, Scope, wire::GroupLeaveOutcome)>,
     group_leave_sequence: Cell<u64>,
     group_member_results: Receiver<GroupMemberReply>,
@@ -324,7 +324,7 @@ impl Session {
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_receipt_pipe, group_receipt_results) = sync_channel(1);
         let (group_create_pipe, group_create_results) = sync_channel(1);
-        let (group_description_pipe, group_description_results) = sync_channel(1);
+        let (group_property_pipe, group_property_results) = sync_channel(1);
         let (group_leave_pipe, group_leave_results) = sync_channel(1);
         let (group_member_pipe, group_member_results) = sync_channel(1);
         let (star_pipe, star_rows) = sync_channel(1);
@@ -511,12 +511,12 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::GroupDescriptionResult {
+                        Frame::GroupPropertyResult {
                             sequence,
                             peer,
                             outcome,
                         } if ready => {
-                            if group_description_pipe
+                            if group_property_pipe
                                 .try_send((sequence, peer, outcome))
                                 .is_err()
                             {
@@ -841,8 +841,8 @@ impl Session {
             group_receipt_sequence: Cell::new(0),
             group_create_results,
             group_create_sequence: Cell::new(0),
-            group_description_results,
-            group_description_sequence: Cell::new(0),
+            group_property_results,
+            group_property_sequence: Cell::new(0),
             group_leave_results,
             group_leave_sequence: Cell::new(0),
             group_member_results,
@@ -1029,27 +1029,25 @@ impl Session {
         Some(sequence)
     }
 
-    fn change_group_description(
+    fn change_group_property(
         &self,
         target: wasabi_backend::whatsapp_text::group_details::Target,
         revision: Scope,
-        change: wire::GroupDescriptionChange,
+        change: wire::GroupPropertyChange,
     ) -> Option<u64> {
-        let sequence = self.group_description_sequence.get().checked_add(1)?;
-        if !self.reply(Control::ChangeGroupDescription(
-            wire::GroupDescriptionRequest {
-                target: wire::GroupInfoRequest {
-                    sequence,
-                    peer: target.peer,
-                    route: target.route,
-                },
-                revision,
-                change,
+        let sequence = self.group_property_sequence.get().checked_add(1)?;
+        if !self.reply(Control::ChangeGroupProperty(wire::GroupPropertyRequest {
+            target: wire::GroupInfoRequest {
+                sequence,
+                peer: target.peer,
+                route: target.route,
             },
-        )) {
+            revision,
+            change,
+        })) {
             return None;
         }
-        self.group_description_sequence.set(sequence);
+        self.group_property_sequence.set(sequence);
         Some(sequence)
     }
 

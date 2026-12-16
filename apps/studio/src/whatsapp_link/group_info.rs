@@ -18,9 +18,9 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        GroupDescriptionChange, GroupDescriptionOutcome, GroupInfoData, GroupLeaveOutcome,
-        GroupMemberChange, GroupMemberOutcome, MAX_GROUP_DESCRIPTION, MEMBER_REVIEW_NS, RosterRole,
-        Scope, boot_ns, member_review_live, valid_group_description,
+        GroupInfoData, GroupLeaveOutcome, GroupMemberChange, GroupMemberOutcome,
+        GroupPropertyChange, GroupPropertyOutcome, MAX_GROUP_DESCRIPTION, MEMBER_REVIEW_NS,
+        RosterRole, Scope, boot_ns, member_review_live, valid_group_description,
     },
 };
 
@@ -92,10 +92,10 @@ enum Stage {
     Names(GroupInfoData, Ticket<KnownRoster>),
     Show(Loaded),
     Edit(Loaded, String),
-    Confirm(Loaded, GroupDescriptionChange),
-    AuthorizeDescription(Scope, GroupDescriptionChange, Ticket<Target>),
-    WaitingDescription,
-    DescriptionResult(GroupDescriptionOutcome),
+    Confirm(Loaded, GroupPropertyChange),
+    AuthorizeProperty(Scope, GroupPropertyChange, Ticket<Target>),
+    WaitingProperty,
+    PropertyResult(GroupPropertyOutcome, bool),
     ReviewLeave(Loaded),
     AuthorizeLeave(Scope, Ticket<Target>),
     WaitingLeave,
@@ -196,6 +196,7 @@ enum Action {
     Review,
     Confirm,
     ReviewLeave,
+    ReviewPosting,
     ConfirmLeave,
     PickMember(usize, GroupMemberChange),
     ConfirmMember,
@@ -216,7 +217,7 @@ struct View {
 pub(super) struct Panel {
     view: Option<View>,
     pending: Option<(Visit, u64)>,
-    pending_description: Option<(Visit, u64)>,
+    pending_property: Option<(Visit, u64, bool)>,
     pending_leave: Option<(Visit, u64)>,
     pending_member_action: Option<(Visit, u64, GroupMemberChange)>,
     used_revisions: BTreeSet<(Scope, Scope)>,
@@ -224,7 +225,7 @@ pub(super) struct Panel {
     epoch: Option<u64>,
 }
 
-const MAX_DESCRIPTION_ATTEMPTS: usize = 64;
+const MAX_PROPERTY_ATTEMPTS: usize = 64;
 
 fn closing(ctx: &Context) -> bool {
     ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
@@ -292,7 +293,7 @@ impl Panel {
 
     fn idle(&self) -> bool {
         self.pending.is_none()
-            && self.pending_description.is_none()
+            && self.pending_property.is_none()
             && self.pending_leave.is_none()
             && self.pending_member_action.is_none()
     }
@@ -309,7 +310,7 @@ impl Panel {
             self.epoch = epoch;
             self.close();
             self.pending = None;
-            self.pending_description = None;
+            self.pending_property = None;
             self.pending_leave = None;
             self.pending_member_action = None;
             self.used_revisions.clear();
@@ -363,23 +364,23 @@ impl Panel {
                 ctx.request_repaint();
             }
         }
-        if let Some((visit, sequence)) = self.pending_description {
-            let response = match worker.group_description_results.try_recv() {
+        if let Some((visit, sequence, posting)) = self.pending_property {
+            let response = match worker.group_property_results.try_recv() {
                 Ok((got, peer, outcome)) if sequence == got && peer == visit.peer => Some(outcome),
                 Err(std::sync::mpsc::TryRecvError::Empty)
                     if worker.live.load(Ordering::Acquire) =>
                 {
                     None
                 }
-                _ => Some(GroupDescriptionOutcome::Unknown),
+                _ => Some(GroupPropertyOutcome::Unknown),
             };
             if let Some(outcome) = response {
-                self.pending_description = None;
+                self.pending_property = None;
                 if let Some(view) = self.view.as_mut()
                     && view.visit == visit
-                    && matches!(view.stage, Stage::WaitingDescription)
+                    && matches!(view.stage, Stage::WaitingProperty)
                 {
-                    view.stage = Stage::DescriptionResult(outcome);
+                    view.stage = Stage::PropertyResult(outcome, posting);
                 }
                 ctx.request_repaint();
             }
@@ -440,12 +441,22 @@ impl Panel {
         }
     }
 
-    fn can_change(&self, peer: Scope, snapshot: &GroupInfoData) -> bool {
+    fn can_change(&self, peer: Scope, revision: Option<Scope>) -> bool {
         self.idle()
-            && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
-            && snapshot
-                .description_revision
-                .is_some_and(|revision| !self.used_revisions.contains(&(peer, revision)))
+            && self.used_revisions.len() < MAX_PROPERTY_ATTEMPTS
+            && revision.is_some_and(|revision| !self.used_revisions.contains(&(peer, revision)))
+    }
+
+    fn can_change_posting(&self, ctx: &Context, peer: Scope, snapshot: &GroupInfoData) -> bool {
+        let Some(remaining) = snapshot
+            .posting_until_ns
+            .and_then(|until| until.checked_sub(boot_ns()?))
+            .filter(|remaining| (1..=MEMBER_REVIEW_NS).contains(remaining))
+        else {
+            return false;
+        };
+        ctx.request_repaint_after(Duration::from_nanos(remaining));
+        self.can_change(peer, snapshot.posting_revision)
     }
 
     fn authorize_member(
@@ -514,7 +525,7 @@ impl Panel {
                     if fresh_activation(ctx,&button) {action=Action::Load;}
                 }
                 Stage::Authorize(_)|Stage::Waiting|Stage::Names(..)|
-                Stage::AuthorizeDescription(..)|Stage::WaitingDescription|Stage::AuthorizeLeave(..)|Stage::WaitingLeave|
+                Stage::AuthorizeProperty(..)|Stage::WaitingProperty|Stage::AuthorizeLeave(..)|Stage::WaitingLeave|
                 Stage::AddDirectory(..)|Stage::AuthorizeMember(..)|Stage::WaitingMember=>{
                     ui.spinner();
                     ctx.request_repaint_after(Duration::from_millis(60));
@@ -535,7 +546,13 @@ impl Panel {
                             egui::Button::new("Leave group on WhatsApp…"));
                         if fresh_activation(ctx,&review){action=Action::ReviewLeave;}
                     }
-                    if self.can_change(visit.peer,&loaded.snapshot) {
+                    if loaded.snapshot.posting_pending {
+                        ui.weak("A posting change is unconfirmed. Check who can post in WhatsApp; Wasabi won’t repeat or reverse it.");
+                    } else if self.can_change_posting(ctx,visit.peer,&loaded.snapshot) {
+                        let posting=ui.add_enabled(view.armed,egui::Button::new("Change who can post…"));
+                        if fresh_activation(ctx,&posting) {action=Action::ReviewPosting;}
+                    }
+                    if self.can_change(visit.peer,loaded.snapshot.description_revision) {
                         ui.horizontal_wrapped(|ui|{
                             let edit=ui.add_enabled(view.armed,egui::Button::new("Edit group description…"));
                             if fresh_activation(ctx,&edit) {action=Action::Edit;}
@@ -561,22 +578,36 @@ impl Panel {
                     if ui.button("Cancel edit").clicked(){action=Action::Cancel;}
                 }
                 Stage::Confirm(loaded,change)=>{
-                    ui.strong(if matches!(change,GroupDescriptionChange::Clear) {"Remove description on WhatsApp?"}
-                        else {"Change description on WhatsApp?"});
-                    ui.weak("WhatsApp must still report the reviewed description and verify your permission. This changes the group for its members.");
-                    egui::ScrollArea::vertical().id_salt("linked-description-review").max_height(210.0).show(ui,|ui|{
-                        ui.label("Previously loaded");
-                        ui.label(loaded.snapshot.description.as_deref().unwrap_or("(No description)"));
-                        ui.separator();
-                        ui.label("Proposed");
-                        match change {
-                            GroupDescriptionChange::Set(text)=>{ui.label(text.as_str());}
-                            GroupDescriptionChange::Clear=>{ui.label("(No description)");}
-                        }
-                    });
-                    let label=if matches!(change,GroupDescriptionChange::Clear) {"Confirm removal on WhatsApp"}
-                        else {"Confirm change on WhatsApp"};
-                    let control=ui.add_enabled(view.armed&&self.can_change(visit.peer,&loaded.snapshot),egui::Button::new(label));
+                    let (label, allowed) = if let GroupPropertyChange::SetPosting { admins_only, .. } = change {
+                        ui.strong("Change who can post in this WhatsApp group?");
+                        if let Some(subject)=&loaded.snapshot.subject { ui.label(subject); }
+                        ui.label(if loaded.snapshot.admin_posting { "Last loaded: Only admins can post" }
+                            else { "Last loaded: All members can post" });
+                        ui.strong(if *admins_only { "Requested: Only admins can post" }
+                            else { "Requested: All members can post" });
+                        ui.weak("This affects posting for the whole group. Your current admin access and the saved review are checked before one request.");
+                        let current=self.can_change_posting(ctx,visit.peer,&loaded.snapshot);
+                        if !current { ui.weak("This review is no longer current. Close and load group info again."); }
+                        (if *admins_only { "Confirm admins only" } else { "Confirm all members" }, current)
+                    } else {
+                        ui.strong(if matches!(change,GroupPropertyChange::ClearDescription) {"Remove description on WhatsApp?"}
+                            else {"Change description on WhatsApp?"});
+                        ui.weak("WhatsApp must still report the reviewed description and verify your permission. This changes the group for its members.");
+                        egui::ScrollArea::vertical().id_salt("linked-description-review").max_height(210.0).show(ui,|ui|{
+                            ui.label("Previously loaded");
+                            ui.label(loaded.snapshot.description.as_deref().unwrap_or("(No description)"));
+                            ui.separator();
+                            ui.label("Proposed");
+                            match change {
+                                GroupPropertyChange::SetDescription(text)=>{ui.label(text.as_str());}
+                                GroupPropertyChange::ClearDescription=>{ui.label("(No description)");}
+                                GroupPropertyChange::SetPosting { .. }=>{}
+                            }
+                        });
+                        (if matches!(change,GroupPropertyChange::ClearDescription) {"Confirm removal on WhatsApp"}
+                            else {"Confirm change on WhatsApp"}, self.can_change(visit.peer,loaded.snapshot.description_revision))
+                    };
+                    let control=ui.add_enabled(view.armed && allowed,egui::Button::new(label));
                     if fresh_activation(ctx,&control){action=Action::Confirm;}
                     if ui.button("Cancel change").clicked(){action=Action::Cancel;}
                 }
@@ -682,13 +713,18 @@ impl Panel {
                     }
                     ui.weak("Saved messages and drafts were not deleted.");
                 }
-                Stage::DescriptionResult(outcome)=>{
-                    ui.label(match outcome {
-                        GroupDescriptionOutcome::NotStarted=>"The change wasn’t sent because the group, permission, or connection couldn’t be verified.",
-                        GroupDescriptionOutcome::Acknowledged=>"WhatsApp acknowledged the request. To see the current description, close and load group info again.",
-                        GroupDescriptionOutcome::ChangedElsewhere=>"The description changed after your review. Nothing was reapplied. Load group info again before editing.",
-                        GroupDescriptionOutcome::Unknown=>"Couldn’t confirm whether WhatsApp changed the description. Nothing will be retried. Close and check group info before deciding what to do.",
-                    });
+                Stage::PropertyResult(outcome,posting)=>{
+                    ui.label(if *posting { match outcome {
+                        GroupPropertyOutcome::NotStarted=>"The posting request wasn’t sent. The reviewed group or your current permission could not be verified.",
+                        GroupPropertyOutcome::Acknowledged=>"WhatsApp acknowledged the posting request. Close and load group info again to see who can post now.",
+                        GroupPropertyOutcome::ChangedElsewhere=>"The posting settings or group authority changed after review. Nothing was applied.",
+                        GroupPropertyOutcome::Unknown=>"Couldn’t confirm who can post. Wasabi won’t retry. Check this group in WhatsApp.",
+                    } } else { match outcome {
+                        GroupPropertyOutcome::NotStarted=>"The change wasn’t sent because the group, permission, or connection couldn’t be verified.",
+                        GroupPropertyOutcome::Acknowledged=>"WhatsApp acknowledged the request. To see the current description, close and load group info again.",
+                        GroupPropertyOutcome::ChangedElsewhere=>"The description changed after your review. Nothing was reapplied. Load group info again before editing.",
+                        GroupPropertyOutcome::Unknown=>"Couldn’t confirm whether WhatsApp changed the description. Nothing will be retried. Close and check group info before deciding what to do.",
+                    } });
                 }
                 Stage::Unavailable=>{ui.label("Couldn’t verify current membership or load details for this exact group.");}
             }
@@ -738,7 +774,23 @@ impl Panel {
                 Stage::Edit(loaded, text)
             }
             (Action::Remove, Stage::Show(loaded)) => {
-                Stage::Confirm(loaded, GroupDescriptionChange::Clear)
+                Stage::Confirm(loaded, GroupPropertyChange::ClearDescription)
+            }
+            (Action::ReviewPosting, Stage::Show(loaded)) => {
+                if let Some(until_ns) = loaded.snapshot.posting_until_ns
+                    && self.can_change_posting(ctx, visit.peer, &loaded.snapshot)
+                {
+                    let admins_only = !loaded.snapshot.admin_posting;
+                    Stage::Confirm(
+                        loaded,
+                        GroupPropertyChange::SetPosting {
+                            admins_only,
+                            until_ns,
+                        },
+                    )
+                } else {
+                    Stage::Show(loaded)
+                }
             }
             (
                 Action::Cancel,
@@ -850,42 +902,55 @@ impl Panel {
             },
             (Action::Review, Stage::Edit(loaded, body)) => {
                 self.clear_editor();
-                Stage::Confirm(loaded, GroupDescriptionChange::Set(body.trim().to_owned()))
+                Stage::Confirm(
+                    loaded,
+                    GroupPropertyChange::SetDescription(body.trim().to_owned()),
+                )
             }
             (Action::Confirm, Stage::Confirm(loaded, change)) => {
-                let revision = loaded.snapshot.description_revision;
+                let posting = change.posting();
+                let revision = if posting {
+                    if self.can_change_posting(ctx, visit.peer, &loaded.snapshot) {
+                        loaded.snapshot.posting_revision
+                    } else {
+                        None
+                    }
+                } else {
+                    loaded
+                        .snapshot
+                        .description_revision
+                        .filter(|revision| self.can_change(visit.peer, Some(*revision)))
+                };
                 match revision.and_then(|revision| {
                     durable
                         .reviewed_group_route(visit.chat, visit.account, visit.peer)
                         .ok()
                         .map(|ticket| (revision, ticket))
                 }) {
-                    Some((revision, ticket)) => {
-                        Stage::AuthorizeDescription(revision, change, ticket)
-                    }
-                    None => Stage::DescriptionResult(GroupDescriptionOutcome::NotStarted),
+                    Some((revision, ticket)) => Stage::AuthorizeProperty(revision, change, ticket),
+                    None => Stage::PropertyResult(GroupPropertyOutcome::NotStarted, posting),
                 }
             }
-            (_, Stage::AuthorizeDescription(revision, change, ticket)) => match ticket.poll() {
-                None => Stage::AuthorizeDescription(revision, change, ticket),
+            (_, Stage::AuthorizeProperty(revision, change, ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeProperty(revision, change, ticket),
                 Some(Ok(target))
                     if target.peer == visit.peer
                         && self.idle()
-                        && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
+                        && self.used_revisions.len() < MAX_PROPERTY_ATTEMPTS
                         && !self.used_revisions.contains(&(visit.peer, revision))
+                        && !matches!(&change, GroupPropertyChange::SetPosting { until_ns, .. } if !member_review_live(*until_ns))
                         && visit.current(ctx, model, durable, worker) =>
                 {
-                    if let Some(sequence) =
-                        worker.change_group_description(target, revision, change)
-                    {
+                    let posting = change.posting();
+                    if let Some(sequence) = worker.change_group_property(target, revision, change) {
                         self.used_revisions.insert((visit.peer, revision));
-                        self.pending_description = Some((visit, sequence));
-                        Stage::WaitingDescription
+                        self.pending_property = Some((visit, sequence, posting));
+                        Stage::WaitingProperty
                     } else {
-                        Stage::DescriptionResult(GroupDescriptionOutcome::NotStarted)
+                        Stage::PropertyResult(GroupPropertyOutcome::NotStarted, posting)
                     }
                 }
-                _ => Stage::DescriptionResult(GroupDescriptionOutcome::NotStarted),
+                _ => Stage::PropertyResult(GroupPropertyOutcome::NotStarted, change.posting()),
             },
             (_, stage) => stage,
         };

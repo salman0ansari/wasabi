@@ -80,6 +80,9 @@ pub(crate) struct GroupInfoData {
     pub(crate) subject_version_ms: Option<i64>,
     pub(crate) description: Option<String>,
     pub(crate) description_revision: Option<Scope>,
+    pub(crate) posting_revision: Option<Scope>,
+    pub(crate) posting_until_ns: Option<u64>,
+    pub(crate) posting_pending: bool,
     pub(crate) leave_revision: Option<Scope>,
     pub(crate) leave_attempted: bool,
     pub(crate) member_until_ns: Option<u64>,
@@ -137,6 +140,17 @@ impl GroupInfoData {
                         .iter()
                         .any(|row| row.mine && row.role.can_edit_group())
             })
+            && self.posting_revision.is_some() == self.posting_until_ns.is_some()
+            && self.posting_revision.is_none_or(|revision| {
+                revision != [0; 32]
+                    && !self.posting_pending
+                    && self.subject.is_some()
+                    && self.posting_until_ns.is_some_and(|until| until != 0)
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.mine && row.role.can_edit_group())
+            })
             && self.leave_revision.is_none_or(|revision| {
                 revision != [0; 32] && self.subject.is_some() && !self.leave_attempted
             })
@@ -188,7 +202,7 @@ impl GroupInfoData {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         let fetched_ms = i64::from_be_bytes(array(input)?);
         let flags = array::<1>(input)?[0];
-        if flags > 7 {
+        if flags > 15 {
             return Err(invalid());
         }
         let expiration = u32::from_be_bytes(array(input)?);
@@ -196,6 +210,8 @@ impl GroupInfoData {
         let total = u32::from_be_bytes(array(input)?);
         let version = i64::from_be_bytes(array(input)?);
         let description_revision: Scope = array(input)?;
+        let posting_revision: Scope = array(input)?;
+        let posting_until_ns = u64::from_be_bytes(array(input)?);
         let leave_revision: Scope = array(input)?;
         let member_until_ns = u64::from_be_bytes(array(input)?);
         let add_proof: Scope = array(input)?;
@@ -239,7 +255,10 @@ impl GroupInfoData {
             description,
             description_revision: (description_revision != [0; 32]).then_some(description_revision),
             leave_revision: (leave_revision != [0; 32]).then_some(leave_revision),
+            posting_revision: (posting_revision != [0; 32]).then_some(posting_revision),
+            posting_until_ns: (posting_until_ns != 0).then_some(posting_until_ns),
             leave_attempted: flags & 4 != 0,
+            posting_pending: flags & 8 != 0,
             member_until_ns: (member_until_ns != 0).then_some(member_until_ns),
             add_proof: (add_proof != [0; 32]).then_some(add_proof),
             excerpt: flags & 2 != 0,
@@ -259,12 +278,15 @@ impl GroupInfoData {
         out.write_all(&self.fetched_ms.to_be_bytes())?;
         out.write_all(&[u8::from(self.admin_posting)
             | (u8::from(self.excerpt) << 1)
-            | (u8::from(self.leave_attempted) << 2)])?;
+            | (u8::from(self.leave_attempted) << 2)
+            | (u8::from(self.posting_pending) << 3)])?;
         out.write_all(&self.disappearing_seconds.unwrap_or(u32::MAX).to_be_bytes())?;
         out.write_all(&self.returned.to_be_bytes())?;
         out.write_all(&self.reported.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.subject_version_ms.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.description_revision.unwrap_or([0; 32]))?;
+        out.write_all(&self.posting_revision.unwrap_or([0; 32]))?;
+        out.write_all(&self.posting_until_ns.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.leave_revision.unwrap_or([0; 32]))?;
         out.write_all(&self.member_until_ns.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.add_proof.unwrap_or([0; 32]))?;
@@ -298,24 +320,32 @@ impl GroupInfoData {
     }
 }
 
-pub(crate) enum GroupDescriptionChange {
-    Set(String),
-    Clear,
+pub(crate) enum GroupPropertyChange {
+    SetDescription(String),
+    ClearDescription,
+    SetPosting { admins_only: bool, until_ns: u64 },
 }
 
-pub(crate) struct GroupDescriptionRequest {
+impl GroupPropertyChange {
+    pub(crate) const fn posting(&self) -> bool {
+        matches!(self, Self::SetPosting { .. })
+    }
+}
+
+pub(crate) struct GroupPropertyRequest {
     pub(crate) target: GroupInfoRequest,
     pub(crate) revision: Scope,
-    pub(crate) change: GroupDescriptionChange,
+    pub(crate) change: GroupPropertyChange,
 }
 
-impl GroupDescriptionRequest {
+impl GroupPropertyRequest {
     pub(super) fn valid(&self) -> bool {
         self.target.valid()
             && self.revision != [0; 32]
             && match &self.change {
-                GroupDescriptionChange::Set(text) => valid_group_description(text),
-                GroupDescriptionChange::Clear => true,
+                GroupPropertyChange::SetDescription(text) => valid_group_description(text),
+                GroupPropertyChange::ClearDescription => true,
+                GroupPropertyChange::SetPosting { until_ns, .. } => *until_ns != 0,
             }
     }
 
@@ -324,11 +354,22 @@ impl GroupDescriptionRequest {
         let revision = array(input)?;
         let mut budget = MAX_GROUP_DESCRIPTION;
         let change = match array::<1>(input)?[0] {
-            1 => GroupDescriptionChange::Set(
+            1 => GroupPropertyChange::SetDescription(
                 String::from_utf8(bytes(input, 1, MAX_GROUP_DESCRIPTION, &mut budget)?)
                     .map_err(|_| invalid())?,
             ),
-            2 => GroupDescriptionChange::Clear,
+            2 => GroupPropertyChange::ClearDescription,
+            3 => {
+                let admins_only = match array::<1>(input)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid()),
+                };
+                GroupPropertyChange::SetPosting {
+                    admins_only,
+                    until_ns: u64::from_be_bytes(array(input)?),
+                }
+            }
             _ => return Err(invalid()),
         };
         let command = Self {
@@ -343,25 +384,32 @@ impl GroupDescriptionRequest {
         self.target.write(out)?;
         out.write_all(&self.revision)?;
         match &self.change {
-            GroupDescriptionChange::Set(text) => {
+            GroupPropertyChange::SetDescription(text) => {
                 out.write_all(&[1])?;
                 write_bytes(out, text.as_bytes())
             }
-            GroupDescriptionChange::Clear => out.write_all(&[2]),
+            GroupPropertyChange::ClearDescription => out.write_all(&[2]),
+            GroupPropertyChange::SetPosting {
+                admins_only,
+                until_ns,
+            } => {
+                out.write_all(&[3, u8::from(*admins_only)])?;
+                out.write_all(&until_ns.to_be_bytes())
+            }
         }
     }
 }
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub(crate) enum GroupDescriptionOutcome {
+pub(crate) enum GroupPropertyOutcome {
     NotStarted = 1,
     Acknowledged = 2,
     ChangedElsewhere = 3,
     Unknown = 4,
 }
 
-impl GroupDescriptionOutcome {
+impl GroupPropertyOutcome {
     pub(super) fn read(tag: u8) -> io::Result<Self> {
         match tag {
             1 => Ok(Self::NotStarted),

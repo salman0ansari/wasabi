@@ -5,9 +5,9 @@ use std::io::{self, Read, Write};
 #[path = "wire_group_info.rs"]
 mod wire_group_info;
 pub(crate) use wire_group_info::{
-    GroupDescriptionChange, GroupDescriptionOutcome, GroupDescriptionRequest, GroupInfoData,
-    GroupInfoRequest, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberChange, GroupMemberOutcome,
-    GroupMemberRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole,
+    GroupInfoData, GroupInfoRequest, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberChange,
+    GroupMemberOutcome, GroupMemberRequest, GroupPropertyChange, GroupPropertyOutcome,
+    GroupPropertyRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole,
     member_review_live, valid_group_description,
 };
 
@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/43\0";
+const START: &[u8] = b"wasabi-studio-link/44\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1780,7 +1780,7 @@ pub(crate) enum Control {
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
     SendDirectPoll(DirectPollCommand),
-    ChangeGroupDescription(GroupDescriptionRequest),
+    ChangeGroupProperty(GroupPropertyRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
     ChangeGroupMember(GroupMemberRequest),
@@ -2011,7 +2011,7 @@ impl Control {
                 }
                 Ok(Self::Unlink { scope, ticket })
             }
-            16 => Ok(Self::ChangeGroupDescription(GroupDescriptionRequest::read(
+            16 => Ok(Self::ChangeGroupProperty(GroupPropertyRequest::read(
                 input,
             )?)),
             _ => Err(invalid()),
@@ -2089,7 +2089,7 @@ impl Control {
                 output.write_all(&[20])?;
                 request.write(output)?;
             }
-            Self::ChangeGroupDescription(request) if request.valid() => {
+            Self::ChangeGroupProperty(request) if request.valid() => {
                 output.write_all(&[16])?;
                 request.write(output)?;
             }
@@ -2514,10 +2514,10 @@ pub(crate) enum Frame {
         peer: Scope,
         outcome: GroupLeaveOutcome,
     },
-    GroupDescriptionResult {
+    GroupPropertyResult {
         sequence: u64,
         peer: Scope,
-        outcome: GroupDescriptionOutcome,
+        outcome: GroupPropertyOutcome,
     },
     OwnMutationResult {
         sequence: u64,
@@ -2875,10 +2875,10 @@ impl Frame {
                 if sequence == 0 || peer == [0; 32] {
                     return Err(invalid());
                 }
-                Ok(Self::GroupDescriptionResult {
+                Ok(Self::GroupPropertyResult {
                     sequence,
                     peer,
-                    outcome: GroupDescriptionOutcome::read(array::<1>(input)?[0])?,
+                    outcome: GroupPropertyOutcome::read(array::<1>(input)?[0])?,
                 })
             }
             29 => {
@@ -3083,7 +3083,7 @@ impl Frame {
                 output.write_all(peer)?;
                 outcome.write(output)?;
             }
-            Self::GroupDescriptionResult {
+            Self::GroupPropertyResult {
                 sequence,
                 peer,
                 outcome,

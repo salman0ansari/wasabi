@@ -472,12 +472,12 @@ async fn run(
         wire::Scope,
         tokio::task::JoinHandle<Option<wire::GroupInfoData>>,
     )> = None;
-    let mut group_description_sequence = 0_u64;
-    let mut described_revisions = std::collections::BTreeSet::new();
-    let mut describing_group: Option<(
+    let mut group_property_sequence = 0_u64;
+    let mut reviewed_group_properties = std::collections::BTreeSet::new();
+    let mut changing_group_property: Option<(
         u64,
         wire::Scope,
-        tokio::task::JoinHandle<wire::GroupDescriptionOutcome>,
+        tokio::task::JoinHandle<wire::GroupPropertyOutcome>,
     )> = None;
     let mut own_sequence = 0_u64;
     let mut mutating_own: Option<(u64, bool, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
@@ -540,7 +540,7 @@ async fn run(
                     if sending.is_some() || sending_poll.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
-                        || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
+                        || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || changing_member.is_some() || blocking_contact.is_some() || changing_about.is_some()
                         || held.verify_cwd().is_err() {
@@ -620,7 +620,7 @@ async fn run(
                     group_member_sequence=request.target.sequence;
                     let (sequence,peer,change)=(request.target.sequence,request.target.peer,request.change);
                     if let Some(store)=leave_store.clone().filter(|_| reading_group.is_none()
-                        && describing_group.is_none() && leaving_group.is_none() && creating_group.is_none()
+                        && changing_group_property.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
                         && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
@@ -664,7 +664,7 @@ async fn run(
                 }
                 Some(Control::ReadGroupInfo(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
-                    if !linked || reading_group.is_some() || describing_group.is_some() || leaving_group.is_some()
+                    if !linked || reading_group.is_some() || changing_group_property.is_some() || leaving_group.is_some()
                         || changing_member.is_some() || group_info_sequence.checked_add(1)!=Some(command.sequence) {
                         break(false,None);
                     }
@@ -680,7 +680,7 @@ async fn run(
                     group_create_sequence=request.sequence;
                     let (sequence,scope)=(request.sequence,request.scope);
                     if let Some(store)=leave_store.clone().filter(|_| leaving_group.is_none()
-                        && describing_group.is_none() && changing_member.is_none()
+                        && changing_group_property.is_none() && changing_member.is_none()
                         && sending.is_none() && prepared_text.is_none()){
                         creating_group=Some((sequence,scope,tokio::spawn(group_create::submit(
                             client.clone(),routes.clone(),store,request))));
@@ -689,7 +689,7 @@ async fn run(
                 }
                 Some(Control::LeaveGroup(command))=>{
                     let Some(account)=account_scope else{break(false,None);};
-                    if !linked || reading_group.is_some() || describing_group.is_some()
+                    if !linked || reading_group.is_some() || changing_group_property.is_some()
                         || leaving_group.is_some() || group_leave_sequence.checked_add(1)!=Some(command.target.sequence) {
                         break(false,None);
                     }
@@ -705,25 +705,28 @@ async fn run(
                         break(false,None);
                     }
                 }
-                Some(Control::ChangeGroupDescription(command)) => {
+                Some(Control::ChangeGroupProperty(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
-                    if !linked || describing_group.is_some() || reading_group.is_some() || leaving_group.is_some()
-                        || changing_member.is_some() || group_description_sequence.checked_add(1)!=Some(command.target.sequence) {
+                    if !linked || changing_group_property.is_some() || reading_group.is_some() || leaving_group.is_some()
+                        || changing_member.is_some() || group_property_sequence.checked_add(1)!=Some(command.target.sequence) {
                         break(false,None);
                     }
-                    group_description_sequence=command.target.sequence;
+                    group_property_sequence=command.target.sequence;
                     // A transport-unknown request never opens a retry path for
                     // that reviewed revision on this worker.
-                    if described_revisions.len()>=64
-                        || !described_revisions.insert((command.target.peer,command.revision)) {
-                        if (Frame::GroupDescriptionResult{
+                    if reviewed_group_properties.len()>=64
+                        || (command.change.posting() && (sending.is_some() || prepared_text.is_some()
+                            || creating_group.is_some() || outbound_message_action.is_some()
+                            || mutating_own.as_ref().is_some_and(|(_, group, _)| *group)))
+                        || !reviewed_group_properties.insert((command.target.peer,command.revision)) {
+                        if (Frame::GroupPropertyResult{
                             sequence:command.target.sequence,peer:command.target.peer,
-                            outcome:wire::GroupDescriptionOutcome::NotStarted
+                            outcome:wire::GroupPropertyOutcome::NotStarted
                         }).write(&mut output).is_err(){break(false,None);}
                         continue;
                     }
-                    describing_group=Some((command.target.sequence,command.target.peer,
-                        tokio::spawn(group_details::change_description(client.clone(),routes.clone(),account,command))));
+                    changing_group_property=Some((command.target.sequence,command.target.peer,
+                        tokio::spawn(group_details::change_property(client.clone(),routes.clone(),account,command,leave_store.clone()))));
                 }
                 Some(Control::MutateOwnMessage(command)) => {
                     let Some(account) = account_scope else { break (false,None); };
@@ -892,10 +895,10 @@ async fn run(
                 let outcome=done.unwrap_or(wire::GroupLeaveOutcome::Unknown);
                 if (Frame::GroupLeaveResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
-            done = async { (&mut describing_group.as_mut().expect("armed group description").2).await }, if describing_group.is_some() => {
-                let (sequence,peer,_)=describing_group.take().expect("completed group description");
-                let outcome=done.unwrap_or(wire::GroupDescriptionOutcome::Unknown);
-                if (Frame::GroupDescriptionResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
+            done = async { (&mut changing_group_property.as_mut().expect("armed group property").2).await }, if changing_group_property.is_some() => {
+                let (sequence,peer,_)=changing_group_property.take().expect("completed group property");
+                let outcome=done.unwrap_or(wire::GroupPropertyOutcome::Unknown);
+                if (Frame::GroupPropertyResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut reading_group.as_mut().expect("armed group detail").2).await }, if reading_group.is_some() => {
                 let (sequence,peer,_)=reading_group.take().expect("completed group detail");
@@ -1221,7 +1224,7 @@ async fn run(
     if let Some((_, _, task)) = leaving_group {
         task.abort();
     }
-    if let Some((_, _, task)) = describing_group {
+    if let Some((_, _, task)) = changing_group_property {
         task.abort();
     }
     if let Some((_, _, task)) = reading_group {

@@ -21,9 +21,9 @@ use crate::{
     relations::local,
     text::{Routes, direct, display_name, group_jid},
     wire::{
-        GroupDescriptionChange, GroupDescriptionOutcome, GroupDescriptionRequest, GroupInfoData,
-        GroupInfoRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS, RosterMember,
-        RosterRole, Scope, boot_ns, valid_group_description,
+        GroupInfoData, GroupInfoRequest, GroupPropertyChange, GroupPropertyOutcome,
+        GroupPropertyRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS,
+        RosterMember, RosterRole, Scope, boot_ns, member_review_live, valid_group_description,
     },
 };
 
@@ -114,6 +114,21 @@ pub(crate) async fn load(
 ) -> Option<GroupInfoData> {
     let (_, metadata, own) = current(&client, &routes, scope, command.peer, command.route).await?;
     let description_revision = description_revision(&routes, &scope, &command.peer, &metadata, own);
+    let posting = leave_store.as_ref().and_then(|store| {
+        let until = boot_ns()?.checked_add(MEMBER_REVIEW_NS)?;
+        let authority = posting_authority(&routes, &scope, &command.peer, &metadata, own, until)?;
+        match store.group_posting_pending(authority.item) {
+            Ok(pending) => Some((authority.revision, until, pending)),
+            Err(_) => None,
+        }
+    });
+    let posting_pending = posting.is_some_and(|(_, _, pending)| pending);
+    let posting_revision = posting
+        .filter(|(_, _, pending)| !pending)
+        .map(|(revision, _, _)| revision);
+    let posting_until_ns = posting
+        .filter(|(_, _, pending)| !pending)
+        .map(|(_, until, _)| until);
     let leave_state = leave_store
         .as_ref()
         .map(|store| store.group_leave_attempted(command.peer));
@@ -201,6 +216,9 @@ pub(crate) async fn load(
         subject_version_ms,
         description,
         description_revision,
+        posting_revision,
+        posting_until_ns,
+        posting_pending,
         leave_revision,
         leave_attempted,
         member_until_ns,
@@ -258,14 +276,152 @@ fn description_revision(
     ))
 }
 
-pub(crate) async fn change_description(
+struct PostingAuthority {
+    item: Scope,
+    revision: Scope,
+}
+
+fn posting_authority(
+    routes: &Routes,
+    scope: &Scope,
+    peer: &Scope,
+    meta: &GroupMetadata,
+    own: usize,
+    until_ns: u64,
+) -> Option<PostingAuthority> {
+    let member = meta.participants.get(own)?;
+    let own_role = role(member);
+    if !own_role.can_edit_group()
+        || meta.is_parent_group
+        || meta.parent_group_jid.is_some()
+        || meta.is_default_sub_group
+        || meta.is_general_chat
+        || meta.is_suspended
+        || meta.is_hidden_group
+        || meta.is_incognito
+        || meta.is_support_group
+        || meta.has_missing_participant_identification
+        || meta
+            .participant_count
+            .is_some_and(|reported| reported as usize != meta.participants.len())
+    {
+        return None;
+    }
+    let created = meta.creation_time.filter(|time| *time > 0)?.to_be_bytes();
+    let subject = display_name(meta.subject.as_deref()?);
+    if subject.is_empty() {
+        return None;
+    }
+    let version = |value: &str| {
+        (1..=128).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic())
+    };
+    let admin = meta
+        .admin_version_id
+        .as_deref()
+        .filter(|value| version(value))?;
+    let members = meta
+        .participant_version_id
+        .as_deref()
+        .filter(|value| version(value))?;
+    let actor = direct(&member.jid)?.to_string();
+    let item = routes.digest(
+        b"ordinary-group-posting-in-flight/v1",
+        &[scope, peer, &created],
+    );
+    let revision = routes.digest(
+        b"ordinary-group-posting-review/v1",
+        &[
+            &item,
+            subject.as_bytes(),
+            &meta.subject_time.unwrap_or(0).to_be_bytes(),
+            actor.as_bytes(),
+            &[own_role as u8, u8::from(meta.is_announcement)],
+            admin.as_bytes(),
+            members.as_bytes(),
+            &until_ns.to_be_bytes(),
+        ],
+    );
+    Some(PostingAuthority { item, revision })
+}
+
+async fn change_posting(
+    client: &Client,
+    routes: &Routes,
+    store: &WorkerStore,
+    scope: Scope,
+    command: GroupPropertyRequest,
+) -> GroupPropertyOutcome {
+    use GroupPropertyOutcome as Outcome;
+    let GroupPropertyChange::SetPosting {
+        admins_only,
+        until_ns,
+    } = command.change
+    else {
+        return Outcome::NotStarted;
+    };
+    if !member_review_live(until_ns) {
+        return Outcome::NotStarted;
+    }
+    // Confirm permits one fresh current-group read. This SDK operation
+    // does not expose a server-side CAS; WhatsApp remains the authority.
+    let peer = command.target.peer;
+    let Some((chat, metadata, own)) =
+        current(client, routes, scope, peer, command.target.route).await
+    else {
+        return Outcome::NotStarted;
+    };
+    let Some(review) = posting_authority(routes, &scope, &peer, &metadata, own, until_ns) else {
+        return Outcome::NotStarted;
+    };
+    if review.revision != command.revision || metadata.is_announcement == admins_only {
+        return Outcome::ChangedElsewhere;
+    }
+    if !connected(client, routes, scope) || !member_review_live(until_ns) {
+        return Outcome::NotStarted;
+    }
+    match store.group_posting_pending(review.item) {
+        Ok(false) => (),
+        Ok(true) => return Outcome::Unknown,
+        Err(_) => return Outcome::NotStarted,
+    }
+    let Ok(fence) = store.reserve_group_posting(scope, review.item, admins_only, command.revision)
+    else {
+        return Outcome::NotStarted;
+    };
+    if !connected(client, routes, scope) || !member_review_live(until_ns) {
+        let _ = fence.release();
+        return Outcome::NotStarted;
+    }
+    let groups = client.groups();
+    match tokio::time::timeout(
+        Duration::from_secs(12),
+        groups.set_announce(chat, admins_only),
+    )
+    .await
+    {
+        Ok(Ok(())) if connected(client, routes, scope) => {
+            let _ = fence.release();
+            Outcome::Acknowledged
+        }
+        _ => Outcome::Unknown,
+    }
+}
+
+pub(crate) async fn change_property(
     client: Arc<Client>,
     routes: Arc<Routes>,
     scope: Scope,
-    command: GroupDescriptionRequest,
-) -> GroupDescriptionOutcome {
-    use GroupDescriptionOutcome as Outcome;
-    let GroupDescriptionRequest {
+    command: GroupPropertyRequest,
+    store: Option<Arc<WorkerStore>>,
+) -> GroupPropertyOutcome {
+    use GroupPropertyOutcome as Outcome;
+    if command.change.posting() {
+        return match store {
+            Some(store) => change_posting(&client, &routes, &store, scope, command).await,
+            None => Outcome::NotStarted,
+        };
+    }
+    let GroupPropertyRequest {
         target,
         revision,
         change,
@@ -286,7 +442,7 @@ pub(crate) async fn change_description(
         return Outcome::ChangedElsewhere;
     }
     let description = match change {
-        GroupDescriptionChange::Set(body)
+        GroupPropertyChange::SetDescription(body)
             if valid_group_description(&body) && metadata.description.as_ref() != Some(&body) =>
         {
             match GroupDescription::new(body) {
@@ -294,7 +450,7 @@ pub(crate) async fn change_description(
                 Err(_) => return Outcome::NotStarted,
             }
         }
-        GroupDescriptionChange::Clear if metadata.description.is_some() => None,
+        GroupPropertyChange::ClearDescription if metadata.description.is_some() => None,
         _ => return Outcome::NotStarted,
     };
     if !connected(&client, &routes, scope) {
