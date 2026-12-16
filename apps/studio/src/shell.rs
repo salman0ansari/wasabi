@@ -564,7 +564,10 @@ impl Studio {
                 durable.prune_forward_batch(ctx, &self.model, false);
                 durable.revoke_pdf_tray(ctx);
                 #[cfg(target_os = "linux")]
-                durable.close_linked_find();
+                {
+                    durable.close_linked_find();
+                    durable.close_linked_send_review();
+                }
             }
             // Retire only pending conversation input from the old instance.
             ctx.data_mut(|data| data.remove::<u64>(Id::new("open-chat")));
@@ -581,6 +584,7 @@ impl Studio {
                 self.whatsapp_link.close();
                 if let Some(durable) = &mut self.durable {
                     durable.close_linked_find();
+                    durable.close_linked_send_review();
                 }
             } else {
                 if let Some(durable) = &mut self.durable {
@@ -593,6 +597,14 @@ impl Studio {
                         return;
                     }
                     durable.retire_linked_find();
+                    if durable.linked_send_review_open() {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                            .show(ctx, |_| {});
+                        durable.linked_send_review_cover(ctx, &self.model);
+                        return;
+                    }
+                    durable.retire_linked_send_review();
                     if self.whatsapp_link.download_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
@@ -1314,11 +1326,9 @@ impl Studio {
                         activity,
                     );
                     #[cfg(target_os = "linux")]
-                    if self
-                        .durable
-                        .as_ref()
-                        .is_some_and(|durable| durable.linked_find_open())
-                    {
+                    if self.durable.as_ref().is_some_and(|durable| {
+                        durable.linked_find_open() || durable.linked_send_review_open()
+                    }) {
                         return;
                     }
                     if self

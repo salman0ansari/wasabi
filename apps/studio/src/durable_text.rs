@@ -15,6 +15,8 @@ mod gallery;
 mod groups;
 #[cfg(target_os = "linux")]
 mod linked_find;
+#[cfg(target_os = "linux")]
+mod linked_send_review;
 mod local_chat_rename;
 pub(crate) mod local_reactions;
 pub(crate) mod media;
@@ -263,6 +265,8 @@ pub(crate) struct DurableText {
     navigation: search::Navigation,
     #[cfg(target_os = "linux")]
     linked_find: linked_find::FindPanel,
+    #[cfg(target_os = "linux")]
+    linked_send_review: linked_send_review::Panel,
 }
 
 impl DurableText {
@@ -406,6 +410,8 @@ impl DurableText {
             navigation: search::Navigation::default(),
             #[cfg(target_os = "linux")]
             linked_find: linked_find::FindPanel::default(),
+            #[cfg(target_os = "linux")]
+            linked_send_review: linked_send_review::Panel::default(),
         };
         if !workspace {
             for (index, chat) in model.chats.iter_mut().enumerate() {
@@ -783,6 +789,8 @@ impl DurableText {
             gallery: self.can_open_media_dialog(ui.ctx()),
             rename: self.may_rename_chat(ui.ctx(), model, ordinary_visible),
             saved_pdfs: self.may_open_pdf_tray(ui.ctx(), model, ordinary_visible),
+            #[cfg(target_os = "linux")]
+            saved_send_status: self.can_review_saved_sends(ui.ctx(), model, ordinary_visible),
         };
         match self
             .controls
@@ -796,6 +804,10 @@ impl DurableText {
             }
             Some(chat_controls::ChatMenu::SavedPdfs) => {
                 self.begin_pdf_tray(ui.ctx(), model, ordinary_visible);
+            }
+            #[cfg(target_os = "linux")]
+            Some(chat_controls::ChatMenu::SavedSendStatus) => {
+                self.begin_saved_send_review(ui.ctx(), model, ordinary_visible);
             }
             None => {}
         }

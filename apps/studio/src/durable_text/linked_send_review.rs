@@ -1,0 +1,358 @@
+//! Read-only native view over saved linked text attempts. It never accesses
+//! a session worker, an SDK request, or the composer and its draft.
+use std::time::Duration;
+
+use eframe::egui::{self, Context, Id, Key};
+use wasabi_backend::{
+    application::Ticket,
+    whatsapp_text::{
+        compose_drafts::Route,
+        send_review::{self, Cursor, Filter, Status},
+    },
+};
+
+use crate::{
+    model::Model,
+    shell,
+    whatsapp_link::{fresh_link_activation, wire},
+};
+
+use super::DurableText;
+
+pub(super) const ACTION: &str = "Saved send status…";
+const WAIT: Duration = Duration::from_millis(45);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Visit {
+    window: u64,
+    actor: u128,
+    selection: u64,
+    chat: u64,
+    route: Route,
+}
+
+impl Visit {
+    fn at(ctx: &Context, app: &DurableText, model: &Model) -> Option<Self> {
+        let chat = model.active_id()?;
+        if !crate::inbox::inbox_scope_allows(ctx, app, chat)
+            || !model.query.trim().is_empty()
+            || crate::timeline::find_open(ctx, chat)
+        {
+            return None;
+        }
+        Some(Self {
+            window: shell::view_session_id(ctx),
+            actor: app.reading_scope_nonce(),
+            selection: shell::selection_generation(ctx),
+            chat,
+            route: app.whatsapp_saved_route(chat)?,
+        })
+    }
+}
+
+struct View {
+    visit: Visit,
+    serial: u64,
+    revision: u64,
+    scroll: u64,
+    filter: Filter,
+    before: Option<Cursor>,
+    screen: Screen,
+    armed: bool,
+}
+
+impl View {
+    fn reread(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.screen = Screen::Queued;
+        self.armed = false;
+    }
+}
+
+enum Screen {
+    Queued,
+    Loading,
+    Ready(send_review::Page),
+    Failed,
+}
+
+struct Read {
+    serial: u64,
+    revision: u64,
+    ticket: Ticket<send_review::Page>,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Close,
+    Filter(Filter),
+    Older(Cursor),
+    Newest,
+    Stay,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    view: Option<View>,
+    pending: Option<Read>,
+    serial: u64,
+}
+
+impl Panel {
+    fn retire(&mut self) {
+        if let Some(read) = &self.pending
+            && read.ticket.poll().is_some()
+        {
+            self.pending = None;
+        }
+    }
+
+    fn show(&mut self, ctx: &Context, app: &DurableText, model: &Model) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        if closing(ctx) || Visit::at(ctx, app, model) != Some(view.visit) {
+            self.view = None;
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(read) = &self.pending {
+            if let Some(outcome) = read.ticket.poll() {
+                if (read.serial, read.revision) == (view.serial, view.revision) {
+                    view.screen = outcome.map_or(Screen::Failed, Screen::Ready);
+                }
+                self.pending = None;
+            } else {
+                ctx.request_repaint_after(WAIT);
+            }
+        }
+
+        let ready = view.armed
+            && self.pending.is_none()
+            && !matches!(&view.screen, Screen::Loading | Screen::Queued);
+        let modal = egui::Modal::new(Id::new(("linked-send-review", view.visit.window, view.serial)))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.screen_rect().width() - 32.0).clamp(180.0, 480.0));
+                ui.heading("Saved WhatsApp send status");
+                ui.add(egui::Label::new(&model.selected().name).truncate());
+                ui.weak("Saved text attempts from this Workspace. Reviewing them doesn’t send, retry, restore drafts, or ask WhatsApp for receipts.");
+                if view.visit.route.group {
+                    ui.weak("A group acknowledgement does not confirm delivery to any participant.");
+                }
+                let picked = ui.horizontal_wrapped(|ui| {
+                    for (value, label) in [(Filter::Unconfirmed, "Unconfirmed"), (Filter::All, "All saved sends")] {
+                        let tab = ui.add_enabled_ui(view.armed && view.filter != value, |ui| {
+                            ui.selectable_label(view.filter == value, label)
+                        }).inner;
+                        if fresh_link_activation(ctx, &tab) {
+                            return Some(value);
+                        }
+                    }
+                    None
+                }).inner;
+                if picked.is_some() {
+                    ui.label("Opening the selected saved view…");
+                } else {
+                    match &view.screen {
+                        Screen::Queued | Screen::Loading => { ui.label("Reading saved send records…"); }
+                        Screen::Failed => { ui.label("Couldn’t verify these saved records."); }
+                        Screen::Ready(page) => {
+                            if page.rows.is_empty() {
+                                ui.label(if page.next.is_some() {
+                                    "No matching saved sends in this window. Older history may have more."
+                                } else if view.filter == Filter::Unconfirmed {
+                                    "No more saved sends with an unconfirmed handoff or receipt."
+                                } else { "No more saved text sends." });
+                            }
+                            egui::ScrollArea::vertical().id_salt(("send-status-page", view.scroll))
+                                .max_height((ctx.screen_rect().height() - 194.0).clamp(80.0, 405.0))
+                                .show(ui, |ui| {
+                                    let clock = app.activity_clock();
+                                    for row in &page.rows {
+                                        ui.separator();
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.strong(label(row.status));
+                                            let time = clock.format(row.saved_ms);
+                                            let date = ui.weak(time.label);
+                                            if let Some(exact) = time.exact_utc { date.on_hover_text(format!("Saved at {exact}")); }
+                                        });
+                                        if row.revoked {
+                                            ui.weak("Message removed on WhatsApp. Its text isn’t shown.");
+                                        } else if let Some(preview) = &row.preview {
+                                            ui.label(preview);
+                                            if row.edited { ui.weak("Shows the saved WhatsApp edit."); }
+                                        }
+                                        match row.status {
+                                            Status::HandoffUnknown => { ui.weak("No handoff or matching receipt is recorded. It may still have been sent."); }
+                                            Status::HandedOff => { ui.weak("No matching WhatsApp receipt is recorded."); }
+                                            _ => {}
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Close").clicked() { return Action::Close; }
+                    if let Some(filter) = picked { return Action::Filter(filter); }
+                    let top = ui.add_enabled(ready, egui::Button::new(if view.before.is_some() {
+                        "Back to newest" } else { "Refresh saved view" }));
+                    if fresh_link_activation(ctx, &top) { return Action::Newest; }
+                    if let Screen::Ready(page) = &view.screen && let Some(next) = page.next {
+                        let older = ui.add_enabled(ready, egui::Button::new("Look farther back"));
+                        if fresh_link_activation(ctx, &older) { return Action::Older(next); }
+                    }
+                    Action::Stay
+                }).inner
+            });
+        if modal.should_close() || matches!(modal.inner, Action::Close) || closing(ctx) {
+            self.view = None;
+            ctx.request_repaint();
+            return;
+        }
+        match modal.inner {
+            Action::Close | Action::Stay => {
+                if !view.armed
+                    && ctx.input(|input| {
+                        !input.pointer.any_down()
+                            && !input.key_down(Key::Enter)
+                            && !input.key_down(Key::Space)
+                    })
+                {
+                    view.armed = true;
+                    ctx.request_repaint();
+                }
+            }
+            Action::Filter(value) => {
+                view.filter = value;
+                view.before = None;
+                view.scroll = view.scroll.wrapping_add(1);
+                view.reread();
+            }
+            Action::Newest | Action::Older(_) => {
+                view.before = match modal.inner {
+                    Action::Older(cursor) => Some(cursor),
+                    _ => None,
+                };
+                view.scroll = view.scroll.wrapping_add(1);
+                view.reread();
+            }
+        }
+        if matches!(view.screen, Screen::Queued) && self.pending.is_none() {
+            view.screen =
+                match app
+                    .app
+                    .whatsapp_send_review(view.visit.route, view.filter, view.before)
+                {
+                    Ok(ticket) => {
+                        self.pending = Some(Read {
+                            serial: view.serial,
+                            revision: view.revision,
+                            ticket,
+                        });
+                        Screen::Loading
+                    }
+                    Err(_) => Screen::Failed,
+                };
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn closing(ctx: &Context) -> bool {
+    ctx.input(|input| input.viewport().close_requested() || input.key_pressed(Key::Escape))
+}
+
+fn label(status: Status) -> &'static str {
+    match status {
+        Status::HandoffUnknown => "Handoff unconfirmed",
+        Status::HandedOff => "Handed to the WhatsApp connection",
+        Status::NotStarted => "Not submitted to WhatsApp",
+        Status::Sent => "Sent, acknowledged by WhatsApp",
+        Status::Delivered => "Delivery reported by WhatsApp",
+        Status::Read => "Read reported by WhatsApp",
+        Status::GroupAcknowledged => "Group send acknowledged by WhatsApp",
+    }
+}
+
+impl DurableText {
+    pub(super) fn can_review_saved_sends(
+        &self,
+        ctx: &Context,
+        model: &Model,
+        ordinary: bool,
+    ) -> bool {
+        ordinary && self.linked_send_review.view.is_none() && Visit::at(ctx, self, model).is_some()
+    }
+
+    pub(super) fn begin_saved_send_review(&mut self, ctx: &Context, model: &Model, ordinary: bool) {
+        if closing(ctx) || !self.can_review_saved_sends(ctx, model, ordinary) {
+            return;
+        }
+        let Some(visit) = Visit::at(ctx, self, model) else {
+            return;
+        };
+        let Some(serial) = self.linked_send_review.serial.checked_add(1) else {
+            return;
+        };
+        self.linked_send_review.serial = serial;
+        self.linked_send_review.view = Some(View {
+            visit,
+            serial,
+            revision: 0,
+            scroll: 0,
+            filter: Filter::Unconfirmed,
+            before: None,
+            screen: Screen::Queued,
+            armed: false,
+        });
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn linked_send_review_open(&self) -> bool {
+        self.linked_send_review.view.is_some()
+    }
+
+    pub(crate) fn close_linked_send_review(&mut self) {
+        self.linked_send_review.view = None;
+    }
+
+    pub(crate) fn retire_linked_send_review(&mut self) {
+        self.linked_send_review.retire();
+    }
+
+    pub(crate) fn linked_send_review_cover(&mut self, ctx: &Context, model: &Model) {
+        let mut panel = std::mem::take(&mut self.linked_send_review);
+        panel.show(ctx, self, model);
+        self.linked_send_review = panel;
+    }
+
+    pub(crate) fn outbound_review_affected(
+        &self,
+        account: wire::Scope,
+        events: &[wire::Mutation],
+    ) -> bool {
+        self.linked_send_review.view.as_ref().is_some_and(|view| {
+            let route = view.visit.route;
+            route.account == account
+                && events
+                    .iter()
+                    .any(|event| event.peer == route.peer && event.group == route.group)
+        })
+    }
+
+    pub(crate) fn outbound_review_changed(&mut self, chat: u64) {
+        if let Some(view) = &mut self.linked_send_review.view
+            && view.visit.chat == chat
+        {
+            view.reread();
+        }
+    }
+
+    pub(crate) fn invalidate_outbound_review(&mut self) {
+        if let Some(view) = &mut self.linked_send_review.view {
+            view.reread();
+        }
+    }
+}

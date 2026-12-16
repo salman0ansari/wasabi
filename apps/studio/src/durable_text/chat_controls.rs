@@ -45,6 +45,8 @@ pub(super) enum ChatMenu {
     Gallery,
     Rename,
     SavedPdfs,
+    #[cfg(target_os = "linux")]
+    SavedSendStatus,
 }
 
 pub(super) struct MenuAvailability {
@@ -52,6 +54,8 @@ pub(super) struct MenuAvailability {
     pub(super) gallery: bool,
     pub(super) rename: bool,
     pub(super) saved_pdfs: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) saved_send_status: bool,
 }
 
 impl ChatControls {
@@ -390,6 +394,13 @@ impl ChatControls {
                     && ui
                         .add_enabled(can_change, egui::Button::new(super::pdf_tray::ACTION))
                         .clicked();
+                #[cfg(target_os = "linux")]
+                if availability.saved_send_status && !availability.disabled {
+                    let review = ui.button(super::linked_send_review::ACTION);
+                    if crate::whatsapp_link::fresh_link_activation(ui.ctx(), &review) {
+                        return Some(MenuAction::Open(ChatMenu::SavedSendStatus));
+                    }
+                }
                 ui.separator();
                 ui.weak("Local preference only");
                 ui.small("Doesn't change device notifications.");
@@ -420,7 +431,11 @@ impl ChatControls {
                 None
             }
             Some(MenuAction::Open(menu)) => {
-                ui.memory_mut(|memory| memory.close_popup());
+                ui.memory_mut(|memory| {
+                    if memory.is_popup_open(popup) {
+                        memory.close_popup();
+                    }
+                });
                 Some(menu)
             }
             None => None,

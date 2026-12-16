@@ -2164,6 +2164,7 @@ impl Link {
                 }
                 for chat in chats {
                     durable.refresh_whatsapp_history(chat as u64);
+                    durable.outbound_review_changed(chat as u64);
                 }
                 ctx.request_repaint();
             }
@@ -2283,6 +2284,7 @@ impl Link {
                 for change in &committed.lifecycle {
                     self.saved_unread.changed_chat(change.chat);
                     durable.linked_find_changed_chat(change.chat);
+                    durable.outbound_review_changed(change.chat as u64);
                     if matches!(
                         &change.change,
                         wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
@@ -2331,6 +2333,8 @@ impl Link {
         }
         let lifecycle = !received.events.is_empty();
         let affects_find = durable.linked_find_affected(received.scope, &received.events);
+        let affects_send_review =
+            durable.outbound_review_affected(received.scope, &received.events);
         let affects_unread = self.saved_unread.affected(received.scope, &received.events);
         let affects_star = self
             .star_action
@@ -2368,6 +2372,9 @@ impl Link {
                 }
                 if affects_find {
                     durable.invalidate_linked_find();
+                }
+                if affects_send_review {
+                    durable.invalidate_outbound_review();
                 }
                 if affect_receipt {
                     self.read_receipt.close();

@@ -435,6 +435,7 @@ impl Compose {
                             && plan.group == visit.group =>
                     {
                         durable.refresh_whatsapp_history(visit.chat);
+                        durable.outbound_review_changed(visit.chat);
                         let current = self.current(ctx, model, durable, visit);
                         if current
                             && session
@@ -541,6 +542,7 @@ impl Compose {
                 Some(result) => {
                     if result.is_ok() {
                         durable.refresh_whatsapp_history(visit.chat);
+                        durable.outbound_review_changed(visit.chat);
                     } else {
                         self.notice = Some((
                             visit.chat,
@@ -580,7 +582,7 @@ impl Compose {
     ) -> Option<Pending> {
         let (stored, note) = match outcome {
             SendOutcome::Unknown => {
-                self.finish(ctx, visit, "Local handoff unconfirmed. Check this chat’s receipt status; Wasabi won’t resend it.");
+                self.finish(ctx, visit, "Local handoff unconfirmed. Use Chat preferences → Saved send status to review it. Wasabi won’t resend it.");
                 return None;
             }
             SendOutcome::HandedToConnection => (

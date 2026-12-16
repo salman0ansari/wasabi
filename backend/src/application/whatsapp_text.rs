@@ -13,7 +13,7 @@ use crate::whatsapp_text::read_receipt as read;
 use crate::whatsapp_text::receipts::{self, GroupReceiptTarget, Receipt};
 use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
-use crate::whatsapp_text::{find, notifications, unread};
+use crate::whatsapp_text::{find, notifications, send_review, unread};
 use crate::whatsapp_text::{group_create, group_details};
 use crate::{
     ConversationId, Store,
@@ -46,6 +46,10 @@ pub(super) enum Request {
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
     UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
+    SendReview(
+        Box<(Route, send_review::Filter, Option<send_review::Cursor>)>,
+        Reply<send_review::Page>,
+    ),
     FindPage(
         Box<(Route, String, Option<find::Cursor>)>,
         Reply<find::Page>,
@@ -312,6 +316,10 @@ impl Request {
                 let (route, query, message) = *request;
                 let _ = reply.send(store.whatsapp_find_context(route, &query, message));
             }
+            Self::SendReview(query, reply) => {
+                let (route, filter, cursor) = *query;
+                let _ = reply.send(store.whatsapp_send_review(route, filter, cursor));
+            }
             Self::UnreadPage(query, reply) => {
                 let (route, cursor) = *query;
                 let _ = reply.send(store.whatsapp_unread_page(route, cursor));
@@ -387,6 +395,21 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::FindContext(
                 Box::new((route, query.into(), message)),
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_send_review(
+        &self,
+        route: Route,
+        filter: send_review::Filter,
+        cursor: Option<send_review::Cursor>,
+    ) -> Result<Ticket<send_review::Page>> {
+        send_review::validate(route, filter, cursor)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::SendReview(
+                Box::new((route, filter, cursor)),
                 reply,
             ))
         })

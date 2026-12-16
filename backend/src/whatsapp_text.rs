@@ -24,6 +24,7 @@ pub mod polls;
 pub mod read_receipt;
 pub mod receipts;
 pub mod relations;
+pub mod send_review;
 pub mod stars;
 pub mod unread;
 
