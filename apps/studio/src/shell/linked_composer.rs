@@ -1,0 +1,173 @@
+//! Native controls for the exact linked chat. Only explicit review or the
+//! local connection panel can be opened from this pane.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Context, Key, Ui};
+
+use crate::{
+    durable_text::DurableText,
+    model::Model,
+    whatsapp_link::{ComposeState, Link},
+};
+
+pub(super) const HEIGHT: f32 = 90.0;
+
+pub(super) enum Action {
+    None,
+    Write,
+    Connection,
+    GroupInfo,
+    Stars,
+}
+
+struct Focus {
+    view: u64,
+    selection: u64,
+    chat: u64,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Dock {
+    focus: Option<Focus>,
+}
+
+impl Dock {
+    pub(super) fn focus_chat(&mut self, ctx: &Context, chat: u64) {
+        self.focus = Some(Focus {
+            view: super::view_session_id(ctx),
+            selection: super::selection_generation(ctx),
+            chat,
+            expires: Instant::now() + Duration::from_secs(1),
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn clear_focus(&mut self) {
+        self.focus = None;
+    }
+
+    fn ready_focus(&mut self, ctx: &Context, chat: u64, rendered: bool) -> bool {
+        let Some(focus) = &self.focus else {
+            return false;
+        };
+        if focus.view != super::view_session_id(ctx)
+            || focus.selection != super::selection_generation(ctx)
+            || focus.chat != chat
+            || focus.expires <= Instant::now()
+            || ctx.input(|input| {
+                input.viewport().close_requested()
+                    || input.raw.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            } | egui::Event::PointerButton { pressed: true, .. }
+                                | egui::Event::Text(_)
+                                | egui::Event::Paste(_)
+                        )
+                    })
+            })
+        {
+            self.clear_focus();
+        } else if rendered
+            && ctx.input(|input| {
+                !input.pointer.any_down()
+                    && !input.key_down(Key::Enter)
+                    && !input.key_down(Key::Space)
+            })
+        {
+            self.clear_focus();
+            return true;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+        false
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        model: &Model,
+        durable: &DurableText,
+        link: &Link,
+        ordinary: bool,
+    ) -> Action {
+        let chat = model.active;
+        let Some(state) = link.compose_state(durable, chat) else {
+            self.clear_focus();
+            return Action::None;
+        };
+        let ctx = ui.ctx().clone();
+        let group = durable.is_whatsapp_group(chat);
+        let group_view = !group
+            || (crate::inbox::ordinary_all_route(&ctx)
+                && durable.context_chat(chat).is_none()
+                && !durable.history_pending(chat));
+        let write = ordinary && group_view && state == ComposeState::Ready;
+        let settings = ordinary && state.can_open_link() && link.connection_caption().is_some();
+        let focus = self.ready_focus(&ctx, chat, write || settings);
+        let mut action = Action::None;
+        ui.push_id(
+            (
+                "linked-dock",
+                super::view_session_id(&ctx),
+                super::selection_generation(&ctx),
+                chat,
+            ),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if write || settings {
+                        let (label, next) = if write {
+                            (
+                                if group {
+                                    "Write WhatsApp group text…"
+                                } else {
+                                    "Write WhatsApp text…"
+                                },
+                                Action::Write,
+                            )
+                        } else {
+                            ("WhatsApp connection…", Action::Connection)
+                        };
+                        let button = ui.push_id(("primary", write), |ui| ui.button(label)).inner;
+                        if focus {
+                            button.request_focus();
+                        } else if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = next;
+                            return;
+                        }
+                    }
+                    if group && ordinary && link.can_open_group_info(durable, chat) {
+                        let button = ui.button("WhatsApp group info…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::GroupInfo;
+                            return;
+                        }
+                    }
+                    if ordinary && link.can_open_linked_stars(durable, chat) {
+                        let button = ui.button("Stars observed in WhatsApp…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::Stars;
+                        }
+                    }
+                });
+            },
+        );
+
+        if state == ComposeState::Ready && !ordinary {
+            ui.weak("Return to the active chat view to write.");
+        } else if state == ComposeState::Ready && !group_view {
+            ui.weak("Open Inbox → All and return to the latest group messages before writing.");
+        } else if let Some(hint) = state.hint() {
+            ui.weak(hint);
+        }
+        if let Some(note) = link.send_notice(chat) {
+            ui.weak(note);
+        }
+        action
+    }
+}

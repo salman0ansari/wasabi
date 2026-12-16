@@ -604,7 +604,7 @@ impl DurableText {
             .review_whatsapp_quote(account, chat, message, route.group)
     }
 
-    fn whatsapp_compose_route(&self, chat: u64) -> Option<ComposeRoute> {
+    pub(crate) fn whatsapp_compose_route(&self, chat: u64) -> Option<ComposeRoute> {
         if !self.is_workspace() || self.broken || self.archived_locally(chat) {
             return None;
         }

@@ -128,6 +128,62 @@ pub(crate) struct ConnectionCaption {
     pub(crate) connected: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposeState {
+    Ready,
+    Offline,
+    SessionChanging,
+    OtherAccount,
+    Busy,
+    Archived,
+    StorageUnavailable,
+}
+
+impl ComposeState {
+    pub(super) fn caption(self) -> &'static str {
+        match self {
+            Self::Ready => "WhatsApp · Connected",
+            Self::Offline => "WhatsApp · Offline",
+            Self::SessionChanging => "WhatsApp · Connection changing",
+            Self::OtherAccount => "WhatsApp · Different account connected",
+            Self::Busy => "WhatsApp · Waiting for an existing action",
+            Self::Archived => "WhatsApp · Archived locally",
+            Self::StorageUnavailable => "WhatsApp · Local storage unavailable",
+        }
+    }
+
+    pub(super) fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::Offline => Some(
+                "Saved history stays available. Open the connection panel to reconnect explicitly.",
+            ),
+            Self::SessionChanging => {
+                Some("You can review connection status without sending a message.")
+            }
+            Self::OtherAccount => Some("Writing requires the account that owns this saved chat."),
+            Self::Busy => {
+                Some("Wait for the existing action to finish. Nothing will be queued locally.")
+            }
+            Self::Archived => Some("Restore this chat from the local archive before writing."),
+            Self::StorageUnavailable => {
+                Some("Writing is unavailable until this workspace can be reopened safely.")
+            }
+        }
+    }
+
+    pub(super) fn can_open_link(self) -> bool {
+        matches!(
+            self,
+            Self::Offline | Self::OtherAccount | Self::SessionChanging
+        )
+    }
+}
+
+pub(super) fn fresh_link_activation(ctx: &Context, response: &egui::Response) -> bool {
+    star_action::fresh_activation(ctx, response)
+}
+
 struct Reap(Child);
 
 impl Drop for Reap {
@@ -1559,13 +1615,46 @@ impl Link {
             .poll(ctx, model, durable, self.session.as_mut());
     }
 
+    pub(super) fn compose_state(&self, durable: &DurableText, chat: u64) -> Option<ComposeState> {
+        let scope = durable.whatsapp_chat_scope(chat)?;
+        if durable.archived_locally(chat) {
+            return Some(ComposeState::Archived);
+        }
+        if durable.whatsapp_compose_route(chat).is_none() {
+            return Some(ComposeState::StorageUnavailable);
+        }
+        let status = self.session.as_ref().map(Session::status);
+        Some(match status {
+            Some(Status::Linked(account)) if account != scope => ComposeState::OtherAccount,
+            Some(Status::Linked(_))
+                if self.send.busy() || self.group_info.member_action_pending() =>
+            {
+                ComposeState::Busy
+            }
+            Some(Status::Linked(_)) if self.send.can_open(self.session.as_ref(), durable, chat) => {
+                ComposeState::Ready
+            }
+            Some(
+                Status::Starting
+                | Status::Qr { .. }
+                | Status::Authenticating
+                | Status::Capturing(_)
+                | Status::Stopping
+                | Status::Unlinking,
+            ) => ComposeState::SessionChanging,
+            _ => ComposeState::Offline,
+        })
+    }
+
     pub(super) fn can_send(&self, durable: &DurableText, chat: u64) -> bool {
-        !self.group_info.member_action_pending()
-            && self.send.can_open(self.session.as_ref(), durable, chat)
+        self.compose_state(durable, chat) == Some(ComposeState::Ready)
     }
 
     pub(super) fn begin_send(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
-        if !self.group_info.member_action_pending() {
+        if model
+            .active_id()
+            .is_some_and(|chat| self.can_send(durable, chat))
+        {
             self.send.open(ctx, model, durable, self.session.as_ref());
         }
     }
@@ -1577,7 +1666,10 @@ impl Link {
         model: &Model,
         message: u64,
     ) {
-        if !self.group_info.member_action_pending() {
+        if model
+            .active_id()
+            .is_some_and(|chat| self.can_send(durable, chat))
+        {
             self.send
                 .open_reply(ctx, model, durable, self.session.as_ref(), message);
         }

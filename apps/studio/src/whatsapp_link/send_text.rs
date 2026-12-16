@@ -120,6 +120,7 @@ struct Form {
     body: String,
     draft: Draft,
     discard_review: bool,
+    focus_text: bool,
     armed: bool,
     note: Option<&'static str>,
 }
@@ -256,7 +257,7 @@ impl Compose {
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        self.pending.is_none() && !durable.archived_locally(chat) && session.is_some_and(|worker| {
+        self.pending.is_none() && durable.whatsapp_compose_route(chat).is_some() && session.is_some_and(|worker| {
             worker.live.load(Ordering::Acquire)
                 && matches!(
                     worker.status(),
@@ -299,6 +300,7 @@ impl Compose {
                     .read_whatsapp_compose(visit.route())
                     .map_or(Draft::Unavailable, Draft::Loading),
                 discard_review: false,
+                focus_text: true,
                 armed: false,
                 note: None,
             });
@@ -631,6 +633,22 @@ impl Compose {
             return;
         }
         let busy = self.pending.is_some();
+        if form.focus_text
+            && ctx.input(|input| {
+                input.raw.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Tab | Key::ArrowUp | Key::ArrowDown,
+                            pressed: true,
+                            ..
+                        } | egui::Event::PointerButton { pressed: true, .. }
+                    )
+                })
+            })
+        {
+            form.focus_text = false;
+        }
         let neutral = ctx.input(|input| {
             input.raw.events.is_empty()
                 && !input.key_down(Key::Enter)
@@ -707,7 +725,7 @@ impl Compose {
             if form.visit.group && form.group_review && !busy {
                 egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| { ui.label(&form.body); });
             } else if ready.is_some() || !form.body.is_empty() {
-                ui.add_enabled(
+                let editor = ui.add_enabled(
                     !busy && ready.is_some(),
                     egui::TextEdit::multiline(&mut form.body)
                         .id(editor())
@@ -715,6 +733,10 @@ impl Compose {
                         .desired_rows(4)
                         .char_limit(wire::MAX_TEXT),
                 );
+                if form.focus_text && editor.enabled() && neutral {
+                    editor.request_focus();
+                    form.focus_text = false;
+                }
             }
             if let Some(note) = form.note { ui.weak(note); }
             if !busy && form.body.len() > wire::MAX_TEXT { ui.weak("The text is too long to save or send."); }
@@ -776,6 +798,7 @@ impl Compose {
                     std::mem::replace(&mut form.draft, Draft::Unavailable)
                 {
                     form.load_draft(durable, saved, None);
+                    form.focus_text = true;
                 }
                 form.armed = false;
                 ctx.request_repaint();

@@ -5,6 +5,8 @@ mod brand;
 #[cfg(target_os = "linux")]
 pub(crate) mod closed_inbound_check;
 mod desktop;
+#[cfg(target_os = "linux")]
+mod linked_composer;
 mod view_session;
 pub use brand::{avatar, icon};
 pub(crate) use desktop::ThemeChoice;
@@ -122,6 +124,8 @@ pub struct Studio {
     starred_sidebar: bool,
     #[cfg(target_os = "linux")]
     whatsapp_link: crate::whatsapp_link::Link,
+    #[cfg(target_os = "linux")]
+    linked_dock: linked_composer::Dock,
     close_blocked: bool,
     discard_on_close: bool,
 }
@@ -312,6 +316,13 @@ impl Studio {
             }
         }
         let chat = self.model.active_id();
+        let linked = chat.is_some_and(|chat| durable.is_whatsapp_chat(chat));
+        #[cfg(target_os = "linux")]
+        let linked_status = chat.and_then(|chat| self.whatsapp_link.compose_state(durable, chat));
+        #[cfg(target_os = "linux")]
+        let linked_status = linked_status.map(crate::whatsapp_link::ComposeState::caption);
+        #[cfg(not(target_os = "linux"))]
+        let linked_status: Option<&str> = None;
         egui::TopBottomPanel::bottom("studio-text-preview-notice")
             .frame(
                 egui::Frame::new()
@@ -322,13 +333,13 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.;
-                    let headline = if durable.is_workspace() {
-                        "Offline workspace · Delivery off"
+                    let headline = linked_status.unwrap_or(if durable.is_workspace() {
+                        "Workspace · Local chats stay on this device"
                     } else {
-                        "SQLite preview · Delivery off"
-                    };
+                        "SQLite preview · No delivery"
+                    });
                     ui.label(egui::RichText::new(headline).size(12.5).color(p.muted));
-                    if chat.is_some() {
+                    if chat.is_some() && !linked {
                         ui.label(
                             egui::RichText::new(durable.drop_hint())
                                 .size(12.)
@@ -530,6 +541,7 @@ impl Studio {
         if self.view_session.enter(ctx) {
             #[cfg(target_os = "linux")]
             {
+                self.linked_dock.clear_focus();
                 self.whatsapp_link.revoke_send_view(ctx);
                 self.whatsapp_link.revoke_directory(ctx);
                 self.whatsapp_link.reset_linked_notifications(ctx);
@@ -557,6 +569,7 @@ impl Studio {
         #[cfg(target_os = "linux")]
         {
             if ctx.input(|input| input.viewport().close_requested()) {
+                self.linked_dock.clear_focus();
                 self.whatsapp_link.revoke_send_view(ctx);
                 self.whatsapp_link.revoke_directory(ctx);
                 self.whatsapp_link.reset_linked_notifications(ctx);
@@ -684,7 +697,8 @@ impl Studio {
                                 open_saved_chat(ui, &mut self.model, chat);
                                 inbox::reveal_local_chat(ctx, chat);
                                 self.conversation = true;
-                                self.whatsapp_link.begin_send(ctx, durable, &self.model);
+                                // Open the known chat; choosing to write
+                                // is a distinct action in its linked dock.
                                 ctx.request_repaint();
                             }
                         });
@@ -898,7 +912,13 @@ impl Studio {
                         }
                         open_saved_chat(ui, &mut self.model, chat);
                         if self.model.active_id() == Some(chat) {
-                            command_palette::focus_after_layout(ctx, Id::new(("draft", chat)));
+                            if !self
+                                .durable
+                                .as_ref()
+                                .is_some_and(|store| store.is_whatsapp_chat(chat))
+                            {
+                                command_palette::focus_after_layout(ctx, Id::new(("draft", chat)));
+                            }
                             self.conversation = true;
                         }
                     }
@@ -987,17 +1007,27 @@ impl Studio {
                     #[cfg(target_os = "linux")]
                     if let Some(caption) = self.whatsapp_link.connection_caption() {
                         let target = Rect::from_center_size(
-                            pos2(rail.center().x, rail.bottom() - 84.0), vec2(44.0, 28.0),
+                            pos2(rail.center().x, rail.bottom() - 84.0),
+                            vec2(44.0, 28.0),
                         );
-                        let response = ui.add_enabled_ui(!input_owned, |ui| {
-                            ui.put(target, desktop::history_button("Link", p))
-                        }).inner.on_hover_text(caption.description);
-                        response.widget_info(|| egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button, !input_owned, caption.description,
-                        ));
+                        let response = ui
+                            .add_enabled_ui(!input_owned, |ui| {
+                                ui.put(target, desktop::history_button("Link", p))
+                            })
+                            .inner
+                            .on_hover_text(caption.description);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                !input_owned,
+                                caption.description,
+                            )
+                        });
                         ui.painter().text(
-                            pos2(target.center().x, target.bottom() + 3.0), egui::Align2::CENTER_TOP,
-                            caption.short, FontId::proportional(9.0),
+                            pos2(target.center().x, target.bottom() + 3.0),
+                            egui::Align2::CENTER_TOP,
+                            caption.short,
+                            FontId::proportional(9.0),
                             if caption.connected { p.accent } else { p.muted },
                         );
                         if response.clicked() {
@@ -1008,14 +1038,22 @@ impl Studio {
                     #[cfg(target_os = "linux")]
                     if self.whatsapp_link.directory_available() {
                         let target = Rect::from_center_size(
-                            pos2(rail.center().x, rail.bottom() - 120.0), vec2(42.0,30.0),
+                            pos2(rail.center().x, rail.bottom() - 120.0),
+                            vec2(42.0, 30.0),
                         );
-                        let new = ui.add_enabled_ui(!input_owned, |ui| {
-                            ui.put(target, desktop::history_button("New",p))
-                        }).inner.on_hover_text("New WhatsApp chat");
-                        new.widget_info(|| egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,!input_owned,"New WhatsApp chat",
-                        ));
+                        let new = ui
+                            .add_enabled_ui(!input_owned, |ui| {
+                                ui.put(target, desktop::history_button("New", p))
+                            })
+                            .inner
+                            .on_hover_text("New WhatsApp chat");
+                        new.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                !input_owned,
+                                "New WhatsApp chat",
+                            )
+                        });
                         if new.clicked() {
                             self.whatsapp_link.begin_directory(ctx);
                             return;
@@ -1095,23 +1133,43 @@ impl Studio {
                                 let linked_inbox = self.whatsapp_link.observed_inbox_available();
                                 let notices = self.whatsapp_link.linked_notifications_available();
                                 if linked_inbox || notices {
-                                    let action = pane.indent("linked-inbox-entry", |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            if linked_inbox && ui.add_enabled(!input_owned, egui::Button::new("WhatsApp Inbox…")).clicked() {
-                                                return Some(false);
-                                            }
-                                            if notices {
-                                                let count = self.whatsapp_link.linked_notification_count();
-                                                let label = if count == 0 { "Linked notifications".into() } else {
-                                                    format!("Linked notifications · {count}")
-                                                };
-                                                if ui.add_enabled(!input_owned, egui::Button::new(label)).clicked() {
-                                                    return Some(true);
+                                    let action = pane
+                                        .indent("linked-inbox-entry", |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                if linked_inbox
+                                                    && ui
+                                                        .add_enabled(
+                                                            !input_owned,
+                                                            egui::Button::new("WhatsApp Inbox…"),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    return Some(false);
                                                 }
-                                            }
-                                            None
-                                        }).inner
-                                    }).inner;
+                                                if notices {
+                                                    let count = self
+                                                        .whatsapp_link
+                                                        .linked_notification_count();
+                                                    let label = if count == 0 {
+                                                        "Linked notifications".into()
+                                                    } else {
+                                                        format!("Linked notifications · {count}")
+                                                    };
+                                                    if ui
+                                                        .add_enabled(
+                                                            !input_owned,
+                                                            egui::Button::new(label),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        return Some(true);
+                                                    }
+                                                }
+                                                None
+                                            })
+                                            .inner
+                                        })
+                                        .inner;
                                     if let Some(notifications) = action {
                                         if notifications {
                                             self.whatsapp_link.begin_linked_notifications(ctx);
@@ -1171,9 +1229,13 @@ impl Studio {
                     }
                     #[cfg(target_os = "linux")]
                     let activity = if !input_owned && !self.starred_sidebar {
-                        self.durable.as_ref().and_then(|durable|
-                            self.whatsapp_link.chat_activity(ctx,durable,self.model.active))
-                    } else { None };
+                        self.durable.as_ref().and_then(|durable| {
+                            self.whatsapp_link
+                                .chat_activity(ctx, durable, self.model.active)
+                        })
+                    } else {
+                        None
+                    };
                     #[cfg(not(target_os = "linux"))]
                     let activity = None;
                     timeline::header(
@@ -1287,7 +1349,18 @@ impl Studio {
                             body = messages;
                         }
                     }
-                    let height = composer::height(&self.model).clamp(0.0, body.height());
+                    let height = composer::height(&self.model);
+                    #[cfg(target_os = "linux")]
+                    let height = if self
+                        .durable
+                        .as_ref()
+                        .is_some_and(|store| store.is_whatsapp_chat(self.model.active))
+                    {
+                        linked_composer::HEIGHT
+                    } else {
+                        height
+                    };
+                    let height = height.clamp(0.0, body.height());
                     let (messages, input) = body.split_top_bottom_at_y(body.bottom() - height);
                     let mut viewport = child(ui, "messages", messages);
                     if let Some(durable) = &mut self.durable {
@@ -1353,7 +1426,10 @@ impl Studio {
                             && crate::inbox::ordinary_all_route(ctx)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
-                            && matches!(plan, crate::durable_text::reading_position::ViewPlan::None)
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
                             && self.whatsapp_link.can_download(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_download = false;
@@ -1361,7 +1437,10 @@ impl Studio {
                         let linked_reply = eligible
                             && crate::inbox::ordinary_all_route(ctx)
                             && !durable.history_pending(chat)
-                            && matches!(plan, crate::durable_text::reading_position::ViewPlan::None)
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
                             && self.whatsapp_link.can_send(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_reply = false;
@@ -1370,8 +1449,11 @@ impl Studio {
                             && crate::inbox::ordinary_all_route(ctx)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
-                            && matches!(plan, crate::durable_text::reading_position::ViewPlan::None)
-                            && self.whatsapp_link.can_change_linked_star(durable,chat);
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
+                            && self.whatsapp_link.can_change_linked_star(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_star = false;
                         #[cfg(target_os = "linux")]
@@ -1379,8 +1461,11 @@ impl Studio {
                             && crate::inbox::ordinary_all_route(ctx)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
-                            && matches!(plan,crate::durable_text::reading_position::ViewPlan::None)
-                            && self.whatsapp_link.can_send_linked_reaction(durable,chat);
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
+                            && self.whatsapp_link.can_send_linked_reaction(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_react = false;
                         #[cfg(target_os = "linux")]
@@ -1388,8 +1473,11 @@ impl Studio {
                             && crate::inbox::ordinary_all_route(ctx)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
-                            && matches!(plan,crate::durable_text::reading_position::ViewPlan::None)
-                            && self.whatsapp_link.can_share_read_receipt(durable,chat);
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
+                            && self.whatsapp_link.can_share_read_receipt(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_read_receipt = false;
                         #[cfg(target_os = "linux")]
@@ -1397,8 +1485,11 @@ impl Studio {
                             && crate::inbox::ordinary_all_route(ctx)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
-                            && matches!(plan, crate::durable_text::reading_position::ViewPlan::None)
-                            && self.whatsapp_link.can_change_linked_own(durable,chat);
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
+                            && self.whatsapp_link.can_change_linked_own(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_own = false;
                         let (reaction_rows, reactions_allowed) =
@@ -1526,41 +1617,84 @@ impl Studio {
                                 durable.open_search_hit(chat, id);
                             }
                             #[cfg(target_os = "linux")]
-                            Some(timeline::DurableMessageIntent::LinkedReply(id)) if linked_reply => {
-                                self.whatsapp_link.begin_quoted_send(ctx, durable, &self.model, id);
+                            Some(timeline::DurableMessageIntent::LinkedReply(id))
+                                if linked_reply =>
+                            {
+                                self.whatsapp_link
+                                    .begin_quoted_send(ctx, durable, &self.model, id);
                             }
                             #[cfg(target_os = "linux")]
-                            Some(timeline::DurableMessageIntent::LinkedGroupReceipts(id)) if linked_own => {
-                                self.whatsapp_link.begin_group_receipts(ctx,durable,&self.model,id);
+                            Some(timeline::DurableMessageIntent::LinkedGroupReceipts(id))
+                                if linked_own =>
+                            {
+                                self.whatsapp_link.begin_group_receipts(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
                                 return;
                             }
                             #[cfg(target_os = "linux")]
-                            Some(timeline::DurableMessageIntent::LinkedOwn(id,delete)) if linked_own => {
-                                self.whatsapp_link.begin_linked_own(ctx, durable, &self.model, id, delete);
+                            Some(timeline::DurableMessageIntent::LinkedOwn(id, delete))
+                                if linked_own =>
+                            {
+                                self.whatsapp_link.begin_linked_own(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                    delete,
+                                );
                                 return;
                             }
                             #[cfg(target_os = "linux")]
-                            Some(timeline::DurableMessageIntent::LinkedReadReceipt(id)) if linked_read_receipt => {
-                                self.whatsapp_link.begin_read_receipt(ctx,durable,&self.model,id);
+                            Some(timeline::DurableMessageIntent::LinkedReadReceipt(id))
+                                if linked_read_receipt =>
+                            {
+                                self.whatsapp_link.begin_read_receipt(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
                                 return;
                             }
                             #[cfg(target_os = "linux")]
-                            Some(timeline::DurableMessageIntent::LinkedReact(id)) if linked_react => {
-                                self.whatsapp_link.begin_linked_reaction(ctx,durable,&self.model,id);
+                            Some(timeline::DurableMessageIntent::LinkedReact(id))
+                                if linked_react =>
+                            {
+                                self.whatsapp_link.begin_linked_reaction(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedPin(id)) if linked_react => {
-                                self.whatsapp_link.begin_linked_message_pin(ctx,durable,&self.model,id);
+                                self.whatsapp_link.begin_linked_message_pin(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedStar(id)) if linked_star => {
-                                self.whatsapp_link.begin_linked_star_action(ctx,durable,&self.model,id);
+                                self.whatsapp_link.begin_linked_star_action(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedDownload(id))
                                 if linked_download =>
                             {
-                                self.whatsapp_link.begin_download(ctx, durable, &self.model, id);
+                                self.whatsapp_link
+                                    .begin_download(ctx, durable, &self.model, id);
                             }
                             _ => {}
                         }
@@ -1587,35 +1721,39 @@ impl Studio {
                         if durable.is_whatsapp_chat(self.model.active) {
                             #[cfg(target_os = "linux")]
                             {
-                            let chat = self.model.active;
-                            let group = durable.is_whatsapp_group(chat);
-                            let ordinary = !locked && !input_owned && !self.starred_sidebar
-                                && self.model.query.trim().is_empty()
-                                && !timeline::find_open(ctx, chat);
-                            composer.horizontal_wrapped(|ui| {
-                                if ordinary && self.whatsapp_link.can_send(durable, chat) {
-                                    if ui.button(if group { "Write WhatsApp group text…" } else { "Write WhatsApp text…" }).clicked() {
-                                        self.whatsapp_link.begin_send(ctx, durable, &self.model);
+                                let chat = self.model.active;
+                                let ordinary = !locked
+                                    && !input_owned
+                                    && !self.starred_sidebar
+                                    && self.model.query.trim().is_empty()
+                                    && !timeline::find_open(ctx, chat)
+                                    && !ctx.input(|input| input.viewport().close_requested());
+                                let mut dock = child(
+                                    &mut composer,
+                                    "linked-conversation-actions",
+                                    input.shrink2(vec2(14.0, 6.0)),
+                                );
+                                match self.linked_dock.show(
+                                    &mut dock,
+                                    &self.model,
+                                    durable,
+                                    &self.whatsapp_link,
+                                    ordinary,
+                                ) {
+                                    linked_composer::Action::None => {}
+                                    linked_composer::Action::Write => {
+                                        self.whatsapp_link.begin_send(ctx, durable, &self.model)
                                     }
-                                } else if group {
-                                    ui.weak("WhatsApp group · Text sending isn’t available in this view or connection");
-                                } else {
-                                    ui.weak("WhatsApp text · Requires the active connection for this chat");
+                                    linked_composer::Action::Connection => {
+                                        self.whatsapp_link.open(ctx)
+                                    }
+                                    linked_composer::Action::GroupInfo => self
+                                        .whatsapp_link
+                                        .begin_group_info(ctx, durable, &self.model),
+                                    linked_composer::Action::Stars => self
+                                        .whatsapp_link
+                                        .open_linked_stars(ctx, durable, &self.model),
                                 }
-                                if group && ordinary && self.whatsapp_link.can_open_group_info(durable,chat)
-                                    && ui.button("WhatsApp group info…").clicked()
-                                {
-                                    self.whatsapp_link.begin_group_info(ctx,durable,&self.model);
-                                }
-                                if ordinary && self.whatsapp_link.can_open_linked_stars(durable, chat)
-                                    && ui.button("Stars observed in WhatsApp…").clicked()
-                                {
-                                    self.whatsapp_link.open_linked_stars(ctx, durable, &self.model);
-                                }
-                                if let Some(note) = self.whatsapp_link.send_notice(chat) {
-                                    ui.weak(note);
-                                }
-                            });
                             }
                         } else {
                             let offline = !durable.can_queue(self.model.active);
@@ -1642,12 +1780,23 @@ impl Studio {
                     && self.model.active_id() == Some(id)
                 {
                     self.conversation = true;
-                    if !self
+                    if self
                         .durable
                         .as_ref()
-                        .is_some_and(|store| store.scoped_editor_open())
+                        .is_some_and(|store| store.is_whatsapp_chat(id))
                     {
-                        composer::focus(ui, id);
+                        #[cfg(target_os = "linux")]
+                        self.linked_dock.focus_chat(ctx, id);
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        self.linked_dock.clear_focus();
+                        if !self
+                            .durable
+                            .as_ref()
+                            .is_some_and(|store| store.scoped_editor_open())
+                        {
+                            composer::focus(ui, id);
+                        }
                     }
                 }
                 if !desktop_mode && let (Some(left), Some(right)) = (list, chat) {

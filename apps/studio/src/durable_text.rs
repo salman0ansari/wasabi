@@ -677,7 +677,7 @@ impl DurableText {
     }
 
     pub(crate) fn locked(&self, chat: u64) -> bool {
-        self.drafts.locked(chat)
+        !self.is_whatsapp_chat(chat) && self.drafts.locked(chat)
     }
     pub(crate) fn submitting(&self) -> bool {
         self.groups.writing()
@@ -686,11 +686,11 @@ impl DurableText {
             || self.local_chat_create_pending()
     }
     pub(crate) fn can_queue(&self, chat: u64) -> bool {
-        !self.broken && self.drafts.can_queue(chat)
+        !self.broken && !self.is_whatsapp_chat(chat) && self.drafts.can_queue(chat)
     }
     pub(crate) fn unsaved_chat(&self, model: &Model) -> Option<u64> {
         self.drafts
-            .unsaved_chat(model)
+            .unsaved_chat(model, |chat| !self.is_whatsapp_chat(chat))
             .or_else(|| self.media_uncertain.keys().next().copied())
     }
     pub(crate) fn notice(&self, chat: u64) -> Option<&'static str> {
@@ -710,7 +710,10 @@ impl DurableText {
     }
 
     pub(crate) fn draft_controls(&mut self, ui: &mut eframe::egui::Ui, model: &mut Model) {
-        let Some(id) = model.active_id() else {
+        let Some(id) = model
+            .active_id()
+            .filter(|&chat| !self.is_whatsapp_chat(chat))
+        else {
             return;
         };
         if let Some(notice) = self.drafts.notice(model.selected()) {
@@ -807,9 +810,7 @@ impl DurableText {
     }
 
     pub(crate) fn submit(&mut self, model: &Model) {
-        if !self.broken
-            && let Some(chat) = model.active_chat()
-        {
+        if let Some(chat) = model.active_chat().filter(|chat| self.can_queue(chat.id)) {
             self.drafts.request_queue(chat);
         }
     }
@@ -823,9 +824,21 @@ impl DurableText {
         let closed_diagnostic_pending = false;
         self.activity_zone.refresh(Instant::now());
         self.retain_media_chat(model.active_id());
-        let progress =
-            self.drafts
-                .poll(&self.app, model, Instant::now(), flush_drafts, self.broken);
+        #[cfg(target_os = "linux")]
+        let local = {
+            let linked = &self.whatsapp_chats;
+            move |chat| !linked.contains_key(&chat)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let local = |_| true;
+        let progress = self.drafts.poll(
+            &self.app,
+            model,
+            Instant::now(),
+            flush_drafts,
+            self.broken,
+            local,
+        );
         self.broken |= progress.worker_stopped;
         let reset = progress.reset;
         for (id, row) in progress.queued {

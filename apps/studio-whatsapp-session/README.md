@@ -13,6 +13,12 @@ as a sensitive text payload. Link data is not stored in Studio's chat database.
 Stop locally ends this process; manage provider authorization via Linked
 Devices on your phone. It does not claim provider unlink.
 
+Opening a saved WhatsApp chat shows its linked controls, not the local
+outbox composer. When disconnected or connected to a different account, the
+connection control opens **Link** without starting a connection. Keyboard
+selection can focus **Write WhatsApp text…** or the connection control;
+activating Write opens the editor, not a send.
+
 The Workspace reopens its last explicitly selected linked conversation if the
 same saved route is still available. This does not connect, change unread or
 resume an action. In the linked composer, **Save draft locally** keeps text

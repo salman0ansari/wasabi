@@ -181,16 +181,20 @@ impl DraftEditor {
         })
     }
 
-    pub(super) fn unsaved_chat(&self, model: &Model) -> Option<u64> {
-        model.chats.iter().find_map(|chat| {
-            self.chats
-                .get(&chat.id)
-                .map_or_else(
-                    || !chat.draft.is_empty() || chat.reply_to.is_some(),
-                    |s| s.dirty(chat) || s.unknown.is_some(),
-                )
-                .then_some(chat.id)
-        })
+    pub(super) fn unsaved_chat(&self, model: &Model, local: impl Fn(u64) -> bool) -> Option<u64> {
+        model
+            .chats
+            .iter()
+            .filter(|chat| local(chat.id))
+            .find_map(|chat| {
+                self.chats
+                    .get(&chat.id)
+                    .map_or_else(
+                        || !chat.draft.is_empty() || chat.reply_to.is_some(),
+                        |s| s.dirty(chat) || s.unknown.is_some(),
+                    )
+                    .then_some(chat.id)
+            })
     }
 
     pub(super) fn uncertain_key(&self, chat: u64) -> Option<&str> {
@@ -276,6 +280,7 @@ impl DraftEditor {
         now: Instant,
         flush: bool,
         offline: bool,
+        local: impl Fn(u64) -> bool,
     ) -> Progress {
         let mut progress = Progress {
             queued: Vec::new(),
@@ -283,7 +288,10 @@ impl DraftEditor {
             again: false,
             worker_stopped: false,
         };
-        if let Some(chat) = model.active_id() {
+        // A linked chat is never a local draft reader or writer. Dropping
+        // an obsolete UI ticket does not undo already accepted Store work.
+        self.chats.retain(|chat, _| local(*chat));
+        if let Some(chat) = model.active_id().filter(|&chat| local(chat)) {
             self.chats.entry(chat).or_insert_with(|| State {
                 load: true,
                 ..State::default()
