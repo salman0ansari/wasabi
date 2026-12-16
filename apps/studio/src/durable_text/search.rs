@@ -9,7 +9,9 @@ use wasabi_backend::{
     VisibleSearchPage, VisibleSearchText,
 };
 
-use super::{Chat, DurableText, Error, LocalApplication, Message, Model, PAGE_LIMIT, Row, Ticket};
+use super::{
+    Chat, DurableText, Error, LatestRead, LocalApplication, Message, Model, PAGE_LIMIT, Row, Ticket,
+};
 
 mod earlier;
 
@@ -367,7 +369,7 @@ enum TimelineRead {
     Latest {
         chat: u64,
         checkpoint: bool,
-        ticket: Ticket<Vec<Row>>,
+        ticket: LatestRead,
     },
     Earlier(earlier::EarlierRead),
 }
@@ -526,7 +528,22 @@ impl DurableText {
         #[cfg(target_os = "linux")]
         self.cancel_linked_quote_jump();
         self.navigation.error = None;
-        self.navigation.pending = match self.app.page(chat as i64, None, PAGE_LIMIT) {
+        #[cfg(target_os = "linux")]
+        let page = if let Some(route) = self.whatsapp_saved_route(chat) {
+            self.app
+                .whatsapp_page_with_previews(route, PAGE_LIMIT)
+                .map(LatestRead::Linked)
+        } else {
+            self.app
+                .page(chat as i64, None, PAGE_LIMIT)
+                .map(LatestRead::Plain)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let page = self
+            .app
+            .page(chat as i64, None, PAGE_LIMIT)
+            .map(LatestRead::Plain);
+        self.navigation.pending = match page {
             Ok(ticket) => Some(TimelineRead::Latest {
                 chat,
                 checkpoint: self
@@ -793,8 +810,8 @@ impl DurableText {
                 let checkpoint = *checkpoint;
                 self.navigation.pending = None;
                 match result {
-                    Ok(rows) => {
-                        self.replace_rows(model.selected_mut(), rows);
+                    Ok(page) => {
+                        self.replace_latest_page(model.selected_mut(), page);
                         self.navigation.view = None;
                         self.navigation.earlier = earlier::EarlierState::default();
                         model.jump_to = model.selected().messages.last().map(|row| row.id);

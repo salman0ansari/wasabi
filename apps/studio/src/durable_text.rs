@@ -175,9 +175,40 @@ fn prepare_profile(path: &Path) -> Result<bool, OpenError> {
     Ok(media_available)
 }
 
+struct LatestPage {
+    rows: Vec<Row>,
+    preview_ids: Vec<i64>,
+}
+
+enum LatestRead {
+    Plain(Ticket<Vec<Row>>),
+    #[cfg(target_os = "linux")]
+    Linked(Ticket<wasabi_backend::whatsapp_text::link_previews::TimelinePage>),
+}
+
+impl LatestRead {
+    fn poll(&self) -> Option<Result<LatestPage, Error>> {
+        match self {
+            Self::Plain(ticket) => ticket.poll().map(|reply| {
+                reply.map(|rows| LatestPage {
+                    rows,
+                    preview_ids: Vec::new(),
+                })
+            }),
+            #[cfg(target_os = "linux")]
+            Self::Linked(ticket) => ticket.poll().map(|reply| {
+                reply.map(|page| LatestPage {
+                    rows: page.rows,
+                    preview_ids: page.preview_ids,
+                })
+            }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ChatSync {
-    read: Option<Ticket<Vec<Row>>>,
+    read: Option<LatestRead>,
     refresh: bool,
     reveal: Option<u64>,
     notice: Option<&'static str>,
@@ -252,6 +283,8 @@ pub(crate) struct DurableText {
     chats: BTreeMap<u64, ChatSync>,
     phases: HashMap<u64, Delivery>,
     image_rows: HashSet<u64>,
+    #[cfg(target_os = "linux")]
+    link_preview_rows: HashSet<u64>,
     media: media::Media,
     pdf_tray: pdf_tray::PdfTray,
     message_stars: message_stars::MessageStars,
@@ -399,6 +432,8 @@ impl DurableText {
             chats: BTreeMap::new(),
             phases: HashMap::new(),
             image_rows: HashSet::new(),
+            #[cfg(target_os = "linux")]
+            link_preview_rows: HashSet::new(),
             media: media::Media::default(),
             pdf_tray: pdf_tray::PdfTray::default(),
             message_stars: message_stars::MessageStars::default(),
@@ -529,6 +564,8 @@ impl DurableText {
         for old in &chat.messages {
             self.phases.remove(&old.id);
             self.image_rows.remove(&old.id);
+            #[cfg(target_os = "linux")]
+            self.link_preview_rows.remove(&old.id);
         }
         chat.messages = rows
             .into_iter()
@@ -542,6 +579,31 @@ impl DurableText {
                 project_row(row)
             })
             .collect();
+    }
+
+    fn replace_latest_page(&mut self, chat: &mut Chat, page: LatestPage) {
+        let LatestPage { rows, preview_ids } = page;
+        self.replace_rows(chat, rows);
+        #[cfg(target_os = "linux")]
+        self.link_preview_rows.extend(
+            preview_ids
+                .into_iter()
+                .filter_map(|id| u64::try_from(id).ok()),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = preview_ids;
+    }
+
+    pub(crate) fn has_saved_link_preview(&self, id: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.link_preview_rows.contains(&id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            false
+        }
     }
 
     pub(crate) fn is_image(&self, id: u64) -> bool {
@@ -919,7 +981,7 @@ impl DurableText {
         let hide_latest_reveal = active
             .is_some_and(|chat| self.context_chat(chat).is_some() || self.history_pending(chat));
         for (&id, state) in &mut self.chats {
-            if let Some(result) = state.read.as_ref().and_then(Ticket::poll) {
+            if let Some(result) = state.read.as_ref().and_then(LatestRead::poll) {
                 state.read = None;
                 match result {
                     Ok(rows) => {
@@ -943,7 +1005,30 @@ impl DurableText {
                 }
             }
             if state.refresh && state.read.is_none() && !self.broken {
-                match self.app.page(id as i64, None, PAGE_LIMIT) {
+                #[cfg(target_os = "linux")]
+                let page = if let Some(route) = self.whatsapp_chats.get(&id) {
+                    self.app
+                        .whatsapp_page_with_previews(
+                            wasabi_backend::whatsapp_text::compose_drafts::Route {
+                                conversation: id as i64,
+                                account: route.account,
+                                peer: route.peer,
+                                group: route.group,
+                            },
+                            PAGE_LIMIT,
+                        )
+                        .map(LatestRead::Linked)
+                } else {
+                    self.app
+                        .page(id as i64, None, PAGE_LIMIT)
+                        .map(LatestRead::Plain)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let page = self
+                    .app
+                    .page(id as i64, None, PAGE_LIMIT)
+                    .map(LatestRead::Plain);
+                match page {
                     Ok(ticket) => {
                         state.read = Some(ticket);
                         state.refresh = false;
@@ -959,11 +1044,11 @@ impl DurableText {
             }
             repaint |= state.read.is_some() || state.refresh && !self.broken;
         }
-        for (id, rows) in pages {
+        for (id, page) in pages {
             if let Some(chat) = model.chats.iter_mut().find(|chat| chat.id == id) {
-                let latest_changed =
-                    chat.messages.last().map(|old| old.id) != rows.first().map(|row| row.id as u64);
-                self.replace_rows(chat, rows);
+                let latest_changed = chat.messages.last().map(|old| old.id)
+                    != page.rows.first().map(|row| row.id as u64);
+                self.replace_latest_page(chat, page);
                 if latest_changed && self.controls.is_favourite(id) {
                     // Text and PNG history refreshes share this committed
                     // path; both can change a Favourites page sort key.

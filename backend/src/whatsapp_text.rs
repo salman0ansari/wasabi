@@ -16,6 +16,8 @@ pub mod group_details;
 pub mod groups;
 pub mod inbox_settings;
 pub mod lifecycle;
+mod link_preview_text;
+pub mod link_previews;
 pub mod locations;
 pub mod media;
 pub mod notifications;
@@ -54,6 +56,7 @@ pub struct LinkedText {
     pub attachment: Option<media::DeclaredMedia>,
     pub poll: Option<polls::Definition>,
     pub location: Option<locations::Coordinates>,
+    pub link_preview: Option<link_previews::Preview>,
     pub reference: Option<relations::Reference>,
     pub at_ms: i64,
     pub body: String,
@@ -153,6 +156,16 @@ pub(crate) fn validate(
                 && row.location.is_none()
                 && !(row.attachment.is_some() && row.body.is_empty())
                 && crate::validate_message_text(&row.body).is_err())
+            || row.link_preview.as_ref().is_some_and(|preview| {
+                row.attachment.is_some()
+                    || row.poll.is_some()
+                    || row.location.is_some()
+                    || !preview.belongs_to(&row.body)
+                    || !row
+                        .reference
+                        .as_ref()
+                        .is_some_and(|r| !r.forwarded && r.quote.is_none())
+            })
             || row.reference.as_ref().is_some_and(|r| {
                 !relations::valid_reference(r)
                     || (row.attachment.is_some() && r.reply_capsule.is_some())
@@ -174,11 +187,15 @@ pub(crate) fn validate(
                 row.body.len()
                     + row.route.len()
                     + row.label.len()
-                    + 97
+                    + 98
                     + author_size
                     + reference_size
                     + row.poll.as_ref().map_or(0, polls::Definition::charge)
-                    + row.location.map_or(0, |_| 8),
+                    + row.location.map_or(0, |_| 8)
+                    + row
+                        .link_preview
+                        .as_ref()
+                        .map_or(0, link_previews::Preview::charge),
             )
             .filter(|n| *n <= MAX_PAYLOAD)
             .ok_or(Error::Invalid("linked text payload limit"))?;
@@ -358,8 +375,8 @@ impl Store {
                 crate::InboundReceipt::Applied(id) => (id, true),
                 crate::InboundReceipt::Replayed(id) => (id, false),
             };
-            if let Some(author) = row.group_author {
-                groups::attest_author(&tx, chat.conversation, message, &author, applied)?;
+            if let Some(author) = &row.group_author {
+                groups::attest_author(&tx, chat.conversation, message, author, applied)?;
             }
             media::attest(&tx, chat.conversation, message, attachment, applied)?;
             polls::attest(&tx, chat.conversation, message, row.poll.as_ref(), applied)?;
@@ -372,7 +389,7 @@ impl Store {
                 applied,
             )?;
             if applied {
-                let revoked = if let Some(reference) = row.reference {
+                let revoked = if let Some(reference) = &row.reference {
                     let arrival = lifecycle::Arrival {
                         chat: chat.conversation,
                         message,
@@ -396,6 +413,17 @@ impl Store {
                 } else {
                     false
                 };
+                if !revoked && let Some(preview) = row.link_preview.as_ref() {
+                    let source = row.reference.as_ref().ok_or(Error::InboundLedger)?;
+                    link_previews::attach(
+                        &tx,
+                        chat.conversation,
+                        message,
+                        source.identity,
+                        row.group_author.as_ref().map(|author| author.actor),
+                        preview,
+                    )?;
+                }
                 if !revoked
                     && attachment.is_some_and(|m| {
                         m.declared

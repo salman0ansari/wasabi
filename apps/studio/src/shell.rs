@@ -633,6 +633,14 @@ impl Studio {
                             .show_static_location(ctx, durable, &self.model);
                         return;
                     }
+                    if self.whatsapp_link.saved_link_preview_open() {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                            .show(ctx, |_| {});
+                        self.whatsapp_link
+                            .show_saved_link_preview(ctx, durable, &self.model);
+                        return;
+                    }
                     if self.whatsapp_link.saved_location_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
@@ -1602,6 +1610,18 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_location = false;
                         #[cfg(target_os = "linux")]
+                        let linked_preview = eligible
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+                            && durable.whatsapp_compose_route(chat).is_some()
+                            && durable.context_chat(chat).is_none()
+                            && !durable.history_pending(chat)
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            );
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_preview = false;
+                        #[cfg(target_os = "linux")]
                         let linked_quote_jump = eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.whatsapp_compose_route(chat).is_some()
@@ -1734,6 +1754,7 @@ impl Studio {
                                 }),
                                 linked_download,
                                 linked_location,
+                                linked_preview,
                                 linked_quote_jump,
                                 linked_reply,
                                 linked_star,
@@ -1939,6 +1960,18 @@ impl Studio {
                                     &self.model,
                                     id,
                                 );
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedPreview(id))
+                                if linked_preview =>
+                            {
+                                self.whatsapp_link.begin_saved_link_preview(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
+                                return;
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedLocation(id))

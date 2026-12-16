@@ -190,6 +190,13 @@ device location, maps, or an upload. A handoff is not delivery. Wasabi
 doesn't add a provisional message, save the coordinates in its Workspace
 history, or repeat an ambiguously handed-off pin.
 
+On an intact saved incoming message with ordinary link-preview text,
+**Link preview details…** shows the host and bounded text supplied with the
+message. The site isn’t fetched, opened, or verified. No preview URL, path,
+thumbnail, or tracking data is saved by this feature, and the literal
+message text is unchanged. An observed edit, revoke or removal hides the
+original preview. Wasabi doesn’t reconstruct previews for older messages.
+
 In a saved linked chat, **Shared media & files…** lists attachment details
 already saved in that chat without downloading or opening anything. Choose
 **Photos & videos** (JPEG, PNG, MP4), **Audio** (Opus clips and voice notes),

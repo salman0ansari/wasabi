@@ -23,6 +23,7 @@ mod reaction_action;
 mod reaction_details;
 mod read_privacy;
 mod read_receipt;
+mod saved_link_preview;
 mod saved_location;
 mod send_text;
 mod shared_media;
@@ -1970,6 +1971,7 @@ pub(crate) struct Link {
     shared_media: shared_media::SharedMedia,
     contact_card: contact_card::Panel,
     location: saved_location::Viewer,
+    link_preview: saved_link_preview::Viewer,
     saved_unread: unread::Panel,
     stars: starred::Panel,
     star_action: star_action::Panel,
@@ -2141,6 +2143,7 @@ impl Link {
         self.shared_media.close();
         self.contact_card.close();
         self.location.close();
+        self.link_preview.close();
         self.saved_unread.close();
         self.stars.close();
         self.star_action.close();
@@ -2294,6 +2297,29 @@ impl Link {
     ) {
         self.location_publish
             .show(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn begin_saved_link_preview(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        self.link_preview.open(ctx, durable, model, message);
+    }
+
+    pub(super) fn saved_link_preview_open(&self) -> bool {
+        self.link_preview.is_open()
+    }
+
+    pub(super) fn show_saved_link_preview(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.link_preview.show(ctx, durable, model);
     }
 
     pub(super) fn begin_saved_location(
@@ -3216,6 +3242,8 @@ impl Link {
                         wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
                             | wasabi_backend::whatsapp_text::lifecycle::Change::RemovedForMe
                     );
+                    self.link_preview
+                        .revoke(change.chat as u64, change.message as u64);
                     self.shared_media.saved_message_changed(
                         change.chat as u64,
                         change.message as u64,
@@ -3304,6 +3332,8 @@ impl Link {
             .affected(received.scope, &received.events);
         self.download
             .revoke_preview_on_pending(received.scope, &received.events);
+        self.link_preview
+            .revoke_pending(received.scope, &received.events);
         let affect_vote = self.poll_vote.affected(received.scope, &received.events);
         let notify = self
             .notifications

@@ -947,6 +947,7 @@ struct DurableActionMenu {
     forward_batch_target: Option<forward_batch::Target>,
     linked_chat: bool,
     linked_quote_jump: bool,
+    linked_preview: bool,
     linked_download: bool,
     linked_reply: bool,
     linked_star: bool,
@@ -973,6 +974,7 @@ struct DurableMessageMenu {
     message_info_target: Option<message_info::Target>,
     forward_batch_target: Option<forward_batch::Target>,
     linked_download: Option<u64>,
+    linked_preview: Option<u64>,
     linked_reply: Option<u64>,
     linked_star: Option<u64>,
     linked_react: Option<u64>,
@@ -1009,6 +1011,7 @@ pub(crate) enum DurableMessageIntent {
     ForwardBatch(forward_batch::Target),
     LinkedDownload(u64),
     LinkedLocation(u64),
+    LinkedPreview(u64),
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
@@ -1038,6 +1041,7 @@ enum Action {
     ForwardBatch(forward_batch::Target),
     LinkedDownload(u64),
     LinkedLocation(u64),
+    LinkedPreview(u64),
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
@@ -1131,6 +1135,7 @@ fn actions(
             message_info_target,
             forward_batch_target,
             linked_download,
+            linked_preview,
             linked_reply,
             linked_star,
             linked_react,
@@ -1155,6 +1160,7 @@ fn actions(
                     message_info_target,
                     forward_batch_target,
                     linked_download: linked_download.then_some(m.id),
+                    linked_preview: linked_preview.then_some(m.id),
                     linked_reply: linked_reply.then_some(m.id),
                     linked_star: linked_star.then_some(m.id),
                     linked_react: linked_react.then_some(m.id),
@@ -1198,6 +1204,7 @@ fn actions(
                 message_info_target,
                 forward_batch_target,
                 linked_download,
+                linked_preview,
                 linked_reply,
                 linked_star,
                 linked_react,
@@ -1425,6 +1432,28 @@ fn actions(
                         }
                     }
                 }
+                if linked_preview {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_preview == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "Link preview details…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedPreview(m.id));
+                        }
+                    }
+                }
                 if linked_download {
                     let owner = message_menu_id(ui.ctx());
                     let owned = ui
@@ -1625,6 +1654,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) forward_batch_visit: Option<forward_batch::Visit>,
     pub(crate) linked_download: bool,
     pub(crate) linked_location: bool,
+    pub(crate) linked_preview: bool,
     pub(crate) linked_quote_jump: bool,
     pub(crate) linked_reply: bool,
     pub(crate) linked_star: bool,
@@ -1679,6 +1709,7 @@ fn draw_timeline(
         forward_batch_visit,
         linked_download,
         linked_location,
+        linked_preview,
         linked_quote_jump,
         linked_reply,
         linked_star,
@@ -1908,6 +1939,13 @@ fn draw_timeline(
                                 .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
                             linked_chat: linked,
                             linked_quote_jump: linked_quote_jump && !m.revoked_on_whatsapp,
+                            linked_preview: linked
+                                && linked_preview
+                                && !m.mine
+                                && !m.revoked_on_whatsapp
+                                && !m.edited_on_whatsapp
+                                && session.has_saved_link_preview(m.id)
+                                && ui.is_rect_visible(bubble),
                             linked_reply: linked
                                 && linked_reply
                                 && session.can_linked_reply(m)
@@ -2142,6 +2180,9 @@ fn draw_timeline(
         }
         Some(Action::LinkedOwn(message, delete)) => {
             intent = Some(DurableMessageIntent::LinkedOwn(message, delete))
+        }
+        Some(Action::LinkedPreview(message)) => {
+            intent = Some(DurableMessageIntent::LinkedPreview(message))
         }
         Some(Action::LinkedLocation(message)) => {
             intent = Some(DurableMessageIntent::LinkedLocation(message))

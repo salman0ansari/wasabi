@@ -564,6 +564,17 @@ impl Routes {
                 forwarded: incoming.message.is_forwarded(),
             }
         });
+        let link_preview = if attachment.is_none()
+            && !non_text
+            && !crate::relations::local(client, &sender)
+            && reference
+                .as_ref()
+                .is_some_and(|r| !r.forwarded && r.quote.is_none())
+        {
+            crate::link_preview::project(&incoming.message, body)
+        } else {
+            None
+        };
         let sender = src.sender.to_string();
         let source = src.chat.to_string();
         let event = self.digest(
@@ -584,6 +595,7 @@ impl Routes {
             attachment,
             poll,
             location,
+            link_preview,
             reference,
             at_ms,
             body: body.to_owned(),

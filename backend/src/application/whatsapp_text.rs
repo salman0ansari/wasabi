@@ -15,7 +15,11 @@ use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
 use crate::whatsapp_text::{find, notifications, send_review, unread};
 use crate::whatsapp_text::{group_create, group_details};
-use crate::whatsapp_text::{lifecycle::Event, locations::Coordinates};
+use crate::whatsapp_text::{
+    lifecycle::Event,
+    link_previews::{Preview as LinkPreview, TimelinePage},
+    locations::Coordinates,
+};
 use crate::{
     ConversationId, Store,
     whatsapp_text::{
@@ -52,6 +56,8 @@ pub(super) enum Request {
     ),
     SharedMediaOriginal(Box<(Route, shelf::OriginalChoice)>, Reply<shelf::Original>),
     ReadLocation(Route, i64, Reply<Coordinates>),
+    TimelineWithPreviews(Route, usize, Reply<TimelinePage>),
+    ReadLinkPreview(Route, i64, Reply<LinkPreview>),
     RecentContactCard(Route, Scope, Reply<()>),
     UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
     SendReview(
@@ -404,6 +410,12 @@ impl Request {
             Self::RecentContactCard(route, key, reply) => {
                 let _ = reply.send(store.can_view_recent_contact_card(route, key));
             }
+            Self::TimelineWithPreviews(route, limit, reply) => {
+                let _ = reply.send(store.whatsapp_page_with_previews(route, limit));
+            }
+            Self::ReadLinkPreview(route, message, reply) => {
+                let _ = reply.send(store.whatsapp_link_preview(route, message));
+            }
             Self::ReadLocation(route, message, reply) => {
                 let _ = reply.send(store.whatsapp_location(route, message));
             }
@@ -578,6 +590,32 @@ impl LocalApplication {
                 reply,
             ))
         })
+    }
+
+    pub fn whatsapp_page_with_previews(
+        &self,
+        route: Route,
+        limit: usize,
+    ) -> Result<Ticket<TimelinePage>> {
+        route.validate()?;
+        if !(1..=100).contains(&limit) {
+            return Err(crate::Error::Invalid("linked timeline page limit").into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::TimelineWithPreviews(route, limit, reply))
+        })
+    }
+
+    pub fn read_whatsapp_link_preview(
+        &self,
+        route: Route,
+        message: i64,
+    ) -> Result<Ticket<LinkPreview>> {
+        route.validate()?;
+        if message <= 0 {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::ReadLinkPreview(route, message, reply)))
     }
 
     pub fn read_whatsapp_location(

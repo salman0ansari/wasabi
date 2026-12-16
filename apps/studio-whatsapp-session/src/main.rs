@@ -21,6 +21,7 @@ mod group_receipts;
 mod groups;
 mod inbox_settings;
 mod lifecycle;
+mod link_preview;
 mod media;
 mod message_action_send;
 mod message_star;

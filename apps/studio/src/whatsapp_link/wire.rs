@@ -77,7 +77,13 @@ pub(crate) use wire_static_location::{
     StaticLocationCommand, StaticLocationReply, StaticLocationTicket, location_review_remaining,
 };
 
-const START: &[u8] = b"wasabi-studio-link/63\0";
+#[path = "../../../../backend/src/whatsapp_text/link_preview_text.rs"]
+pub(crate) mod link_preview_lexical;
+#[path = "wire_link_preview.rs"]
+mod wire_link_preview;
+pub(crate) use wire_link_preview::LinkPreview;
+
+const START: &[u8] = b"wasabi-studio-link/64\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -756,7 +762,7 @@ impl Location {
     }
 }
 
-const TEXT_CHARGE: usize = 97; // includes the location presence byte
+const TEXT_CHARGE: usize = 98; // includes location/preview presence bytes
 
 #[derive(Clone)]
 pub(crate) struct Text {
@@ -768,6 +774,7 @@ pub(crate) struct Text {
     pub(crate) attachment: Option<DeclaredMedia>,
     pub(crate) poll: Option<Poll>,
     pub(crate) location: Option<Location>,
+    pub(crate) link_preview: Option<LinkPreview>,
     pub(crate) reference: Option<Reference>,
     pub(crate) at_ms: i64,
     pub(crate) body: String,
@@ -791,9 +798,21 @@ impl Text {
             + reference
             + self.poll.as_ref().map_or(0, Poll::charge)
             + self.location.map_or(0, |_| 8)
+            + self.link_preview.as_ref().map_or(0, LinkPreview::charge)
     }
 
     fn content_valid(&self) -> bool {
+        if let Some(preview) = &self.link_preview {
+            return self.location.is_none()
+                && self.attachment.is_none()
+                && self.poll.is_none()
+                && valid_text(&self.body)
+                && preview.belongs_to(&self.body)
+                && self
+                    .reference
+                    .as_ref()
+                    .is_some_and(|r| r.identity != [0; 32] && !r.forwarded && r.quote.is_none());
+        }
         if let Some(location) = self.location {
             return location.valid()
                 && self.attachment.is_none()
@@ -2648,6 +2667,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             }
             _ => return Err(invalid()),
         };
+        let link_preview = LinkPreview::read(input, &mut budget)?;
         let reference = read_reference(input, &mut budget)?;
         let row = Text {
             peer,
@@ -2658,6 +2678,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             attachment,
             poll,
             location,
+            link_preview,
             reference,
             at_ms,
             body,
@@ -2769,6 +2790,7 @@ fn write_batch(
         } else {
             output.write_all(&[0])?;
         }
+        LinkPreview::write(row.link_preview.as_ref(), output)?;
         write_reference(output, row.reference.as_ref())?;
     }
     output.write_all(&(reactions.len() as u16).to_be_bytes())?;

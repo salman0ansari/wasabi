@@ -135,6 +135,13 @@ impl DurableText {
                         longitude_e5: p.longitude_e5,
                     }
                 }),
+                link_preview: row.link_preview.map(|preview| {
+                    wasabi_backend::whatsapp_text::link_previews::Preview {
+                        host: preview.host,
+                        title: preview.title,
+                        summary: preview.summary,
+                    }
+                }),
                 reference: row.reference.map(|r| Reference {
                     identity: r.identity,
                     quote: r.quote.map(project_target),
@@ -510,6 +517,23 @@ impl DurableText {
             return Err(StoreError::MissingReference.into());
         }
         self.app.whatsapp_shared_media_original(route, choice)
+    }
+
+    pub(crate) fn read_whatsapp_link_preview(
+        &self,
+        route: ComposeRoute,
+        message: u64,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::link_previews::Preview>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if !self.is_workspace()
+            || self.broken
+            || self.whatsapp_compose_route(chat) != Some(route)
+            || !self.has_saved_link_preview(message)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app.read_whatsapp_link_preview(route, message)
     }
 
     pub(crate) fn read_whatsapp_location(
@@ -1101,6 +1125,7 @@ impl DurableText {
         let mut chats = std::collections::BTreeSet::new();
         for delta in &changes {
             let chat = delta.chat as u64;
+            self.link_preview_rows.remove(&(delta.message as u64));
             chats.insert(chat);
             if let Some(current) = model.chats.iter_mut().find(|row| row.id == chat) {
                 update_linked_rows(&mut current.messages, delta);
