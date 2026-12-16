@@ -64,7 +64,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 38;
+const SCHEMA: i64 = 39;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -1055,6 +1055,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "../migrations/0038-linked-whatsapp-context.sql"
         ))?;
         tx.pragma_update(None, "user_version", 38)?;
+        current = 38;
+    }
+    if current == 38 {
+        tx.execute_batch(include_str!(
+            "../migrations/0039-linked-whatsapp-static-stickers.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 39)?;
     }
     tx.commit()?;
     Ok(())

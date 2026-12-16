@@ -5,6 +5,7 @@ use crate::{
 };
 
 pub mod shelf;
+mod sticker;
 
 use super::{Scope, lower_hex};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -12,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 pub(crate) const NO_CAPTION_MARKER: &str = "[WhatsApp attachment]";
 pub(crate) const MAX_DECLARED_SIZE: u64 = 2_147_483_648;
 const MAX_AUDIO_SECONDS: u32 = 86_400;
+pub(crate) const MAX_STATIC_STICKER_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -21,11 +23,21 @@ pub enum MediaKind {
     Pdf = 3,
     AudioOpus = 4,
     VoiceOpus = 5,
+    StickerWebp = 6,
 }
 
 impl MediaKind {
     pub(crate) fn is_opus(self) -> bool {
         matches!(self, Self::AudioOpus | Self::VoiceOpus)
+    }
+
+    pub(crate) fn supported_copy(self, bytes: u64) -> bool {
+        let limit = if self == Self::StickerWebp {
+            MAX_STATIC_STICKER_BYTES
+        } else {
+            MAX_LINKED_COPY
+        };
+        (1..=limit).contains(&bytes)
     }
 
     pub fn label(self) -> &'static str {
@@ -35,6 +47,7 @@ impl MediaKind {
             Self::Pdf => "PDF attachment",
             Self::AudioOpus => "Opus audio attachment",
             Self::VoiceOpus => "WhatsApp voice note",
+            Self::StickerWebp => "WhatsApp sticker (WebP)",
         }
     }
 }
@@ -53,7 +66,9 @@ impl DeclaredMedia {
             && self
                 .duration_seconds
                 .is_none_or(|n| self.kind.is_opus() && (1..=MAX_AUDIO_SECONDS).contains(&n))
-            && (!self.kind.is_opus() || !has_caption)
+            && (!(self.kind.is_opus() || self.kind == MediaKind::StickerWebp) || !has_caption)
+            && (self.kind != MediaKind::StickerWebp
+                || self.byte_size.is_none_or(|n| self.kind.supported_copy(n)))
     }
 }
 
@@ -70,6 +85,7 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReceivedMedia> {
         3 => MediaKind::Pdf,
         4 => MediaKind::AudioOpus,
         5 => MediaKind::VoiceOpus,
+        6 => MediaKind::StickerWebp,
         n => return Err(rusqlite::Error::IntegralValueOutOfRange(0, n)),
     };
     let byte_size: Option<u64> = row.get(1)?;
@@ -183,8 +199,13 @@ impl LinkedMediaReference {
             MediaKind::ImagePng => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             MediaKind::Pdf => bytes.starts_with(b"%PDF-"),
             MediaKind::AudioOpus | MediaKind::VoiceOpus => opus_header(bytes),
+            MediaKind::StickerWebp => sticker::static_webp(bytes),
         };
-        if !signature || !root.binds(self.directory) || bytes.len() as u64 != self.bytes {
+        if !signature
+            || !self.kind.supported_copy(self.bytes)
+            || !root.binds(self.directory)
+            || bytes.len() as u64 != self.bytes
+        {
             return Err(PdfCopyUnavailable);
         }
         publish_linked_copy(root, self.message, self.kind, bytes, still_requested)
@@ -248,6 +269,7 @@ impl Store {
              LEFT JOIN conversation_preferences p ON p.conversation_id=m.conversation_id
              WHERE a.message_id=?1 AND a.conversation_id=?2 AND r.account_scope=?3
                AND COALESCE(p.archived,0)=0 AND a.declared_size BETWEEN 1 AND ?4
+               AND (a.content_kind<>6 OR m.request_key='/inbound/' || e.stream_key || '/' || e.sequence || '/attachment')
                AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
                     WHERE l.message_id=m.id AND l.conversation_id=m.conversation_id AND l.kind=2)
                AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)",
@@ -270,7 +292,7 @@ impl Store {
             bytes: media
                 .declared
                 .byte_size
-                .filter(|n| (1..=MAX_LINKED_COPY).contains(n))
+                .filter(|n| media.declared.kind.supported_copy(*n))
                 .ok_or(Error::InboundLedger)?,
             message,
             directory,

@@ -325,6 +325,7 @@ pub(crate) fn publish_linked_copy(
         crate::whatsapp_text::media::MediaKind::Pdf => "pdf",
         crate::whatsapp_text::media::MediaKind::AudioOpus
         | crate::whatsapp_text::media::MediaKind::VoiceOpus => "ogg",
+        crate::whatsapp_text::media::MediaKind::StickerWebp => "webp",
     };
     publish_copy(
         root,

@@ -115,9 +115,13 @@ pub(crate) fn validate(
                         .as_ref()
                         .is_some_and(|label| label.is_empty() || !label_valid(label))
             })
-            || row
-                .attachment
-                .is_some_and(|a| !a.valid(!row.body.is_empty()))
+            || row.attachment.is_some_and(|a| {
+                !a.valid(!row.body.is_empty())
+                    || (a.kind == media::MediaKind::StickerWebp
+                        && !row.reference.as_ref().is_some_and(|reference| {
+                            reference.quote.is_none() && reference.reply_capsule.is_none()
+                        }))
+            })
             || row.poll.as_ref().is_some_and(|poll| {
                 !poll.valid()
                     || !row.body.is_empty()
@@ -368,9 +372,11 @@ impl Store {
                     false
                 };
                 if !revoked
-                    && attachment
-                        .and_then(|m| m.declared.byte_size)
-                        .is_some_and(|n| (1..=media::MAX_LINKED_COPY).contains(&n))
+                    && attachment.is_some_and(|m| {
+                        m.declared
+                            .byte_size
+                            .is_some_and(|n| m.declared.kind.supported_copy(n))
+                    })
                 {
                     new_media.push((row.peer, row.event, chat.conversation, message));
                 }

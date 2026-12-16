@@ -96,6 +96,9 @@ impl DurableText {
                         crate::whatsapp_link::wire::MediaKind::Pdf => MediaKind::Pdf,
                         crate::whatsapp_link::wire::MediaKind::AudioOpus => MediaKind::AudioOpus,
                         crate::whatsapp_link::wire::MediaKind::VoiceOpus => MediaKind::VoiceOpus,
+                        crate::whatsapp_link::wire::MediaKind::StickerWebp => {
+                            MediaKind::StickerWebp
+                        }
                     },
                     byte_size: media.byte_size,
                     duration_seconds: media.duration_seconds,

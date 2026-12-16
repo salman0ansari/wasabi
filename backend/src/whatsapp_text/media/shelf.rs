@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use crate::{Error, MessageId, Result, Store};
 
-use super::{DeclaredMedia, MAX_LINKED_COPY, MediaKind, decode};
+use super::{DeclaredMedia, MediaKind, decode};
 use crate::whatsapp_text::{compose_drafts::Route, lower_hex};
 
 const SCAN: usize = 256;
@@ -36,7 +36,7 @@ impl Item {
     pub fn copy_candidate(self) -> Option<(MediaKind, u64)> {
         self.declared
             .byte_size
-            .filter(|bytes| (1..=MAX_LINKED_COPY).contains(bytes))
+            .filter(|bytes| self.declared.kind.supported_copy(*bytes))
             .map(|bytes| (self.declared.kind, bytes))
     }
 }

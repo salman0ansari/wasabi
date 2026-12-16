@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/42\0";
+const START: &[u8] = b"wasabi-studio-link/43\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -102,6 +102,7 @@ pub(crate) struct GroupAuthor {
 pub(crate) const MAX_DECLARED_MEDIA: u64 = 2_147_483_648;
 pub(crate) const MAX_AUDIO_SECONDS: u32 = 86_400;
 pub(crate) const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_STATIC_STICKER_BYTES: u64 = 512 * 1024;
 pub(crate) type MediaKey = (Scope, Scope);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,11 +113,21 @@ pub(crate) enum MediaKind {
     Pdf = 3,
     AudioOpus = 4,
     VoiceOpus = 5,
+    StickerWebp = 6,
 }
 
 impl MediaKind {
     fn is_opus(self) -> bool {
         matches!(self, Self::AudioOpus | Self::VoiceOpus)
+    }
+
+    pub(crate) fn supports_copy(self, bytes: u64) -> bool {
+        let limit = if self == Self::StickerWebp {
+            MAX_STATIC_STICKER_BYTES
+        } else {
+            MAX_DOWNLOAD as u64
+        };
+        (1..=limit).contains(&bytes)
     }
 
     fn read(value: u8) -> io::Result<Self> {
@@ -126,6 +137,7 @@ impl MediaKind {
             3 => Ok(Self::Pdf),
             4 => Ok(Self::AudioOpus),
             5 => Ok(Self::VoiceOpus),
+            6 => Ok(Self::StickerWebp),
             _ => Err(invalid()),
         }
     }
@@ -140,7 +152,7 @@ pub(crate) struct MediaLookup {
 
 impl MediaLookup {
     fn valid(self) -> bool {
-        valid_media_key(&self.key) && (1..=MAX_DOWNLOAD as u64).contains(&self.bytes)
+        valid_media_key(&self.key) && self.kind.supports_copy(self.bytes)
     }
 }
 
@@ -162,7 +174,9 @@ impl DeclaredMedia {
             && self
                 .duration_seconds
                 .is_none_or(|n| self.kind.is_opus() && (1..=MAX_AUDIO_SECONDS).contains(&n))
-            && (!self.kind.is_opus() || !has_caption)
+            && (!(self.kind.is_opus() || self.kind == MediaKind::StickerWebp) || !has_caption)
+            && (self.kind != MediaKind::StickerWebp
+                || self.byte_size.is_none_or(|n| self.kind.supports_copy(n)))
     }
 }
 

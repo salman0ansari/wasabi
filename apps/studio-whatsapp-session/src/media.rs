@@ -18,8 +18,8 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    text::Routes,
-    wire::{MAX_DOWNLOAD, MediaKey, MediaKind, MediaLookup, Scope},
+    text::{Routes, static_sticker},
+    wire::{MediaKey, MediaKind, MediaLookup, Scope},
 };
 
 pub(crate) const CAPACITY: usize = 32;
@@ -56,7 +56,7 @@ impl Capability {
         lookup: MediaLookup,
         message: &wa::Message,
     ) -> Option<Self> {
-        if !(1..=MAX_DOWNLOAD as u64).contains(&lookup.bytes) {
+        if !lookup.kind.supports_copy(lookup.bytes) {
             return None;
         }
         let (payload, ty): (&dyn Downloadable, MediaType) = match lookup.kind {
@@ -66,6 +66,13 @@ impl Capability {
             MediaKind::Pdf => (message.document_message.as_option()?, MediaType::Document),
             MediaKind::AudioOpus | MediaKind::VoiceOpus => {
                 (message.audio_message.as_option()?, MediaType::Audio)
+            }
+            MediaKind::StickerWebp => {
+                let sticker = static_sticker(message)?;
+                if sticker.file_length != Some(lookup.bytes) {
+                    return None;
+                }
+                (sticker, MediaType::Sticker)
             }
         };
         let path = payload.direct_path().filter(|p| cdn_path(p))?;

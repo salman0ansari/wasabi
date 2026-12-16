@@ -520,7 +520,14 @@ impl Routes {
         } else {
             return Ok(None);
         };
-        if event_id.is_empty() || event_id.len() > 128 || at_ms <= 0 {
+        let sticker = attachment.is_some_and(|media| media.kind == wire::MediaKind::StickerWebp);
+        if (sticker
+            && (!crate::relations::message_id(info.id.as_str())
+                || crate::relations::local(client, &sender)))
+            || event_id.is_empty()
+            || event_id.len() > 128
+            || at_ms <= 0
+        {
             return Ok(None);
         }
         let address = chat.to_string();
@@ -544,7 +551,7 @@ impl Routes {
             };
             wire::Reference {
                 identity,
-                quote: if poll.is_some() {
+                quote: if poll.is_some() || sticker {
                     None
                 } else {
                     self.quote_target(client, account, &peer, &chat, &incoming.message)
@@ -734,8 +741,62 @@ pub(crate) fn plain_text(message: &wa::Message) -> Option<&str> {
     (message.encoded_len() == recognized + metadata).then_some(body)
 }
 
+// Accept the direct ordinary sticker leaf only. The SDK still exposes the
+// original view-once/ephemeral wrapper fields; the exact top-level size
+// rejects wrappers and mixed payloads. No thumbnail or URL is used.
+pub(crate) fn static_sticker(message: &wa::Message) -> Option<&wa::message::StickerMessage> {
+    let sticker = message.sticker_message.as_option()?;
+    if sticker.mimetype.as_deref() != Some("image/webp")
+        || sticker.is_animated == Some(true)
+        || sticker.is_lottie == Some(true)
+        || sticker.is_avatar == Some(true)
+        || sticker.is_ai_sticker == Some(true)
+        || sticker.premium.unwrap_or_default() != 0
+        || sticker.audio.is_some()
+        || sticker.first_frame_sidecar.is_some()
+        || sticker.first_frame_length.unwrap_or_default() != 0
+        || sticker.width.is_some_and(|n| !(1..=1024).contains(&n))
+        || sticker.height.is_some_and(|n| !(1..=1024).contains(&n))
+        || sticker
+            .file_length
+            .is_some_and(|n| !wire::MediaKind::StickerWebp.supports_copy(n))
+        || message.is_view_once()
+        || sticker.context_info.as_option().is_some_and(|context| {
+            context.expiration.unwrap_or_default() != 0
+                || context.ephemeral_shared_secret.is_some()
+                || context.disappearing_mode.is_set()
+        })
+    {
+        return None;
+    }
+    let context = message.message_context_info.as_option();
+    if context.is_some_and(|context| {
+        context.limit_sharing.is_set()
+            || context.limit_sharing_v2.is_set()
+            || context.acp2_setting.is_set()
+            || context.message_association.is_set()
+            || context.message_add_on_duration_in_secs.is_some()
+            || context.message_add_on_expiry_type.is_some()
+    }) {
+        return None;
+    }
+    let meta = context.map_or(0, |value| length_delimited(35, value.encoded_len()));
+    (message.encoded_len() == length_delimited(26, sticker.encoded_len()) + meta).then_some(sticker)
+}
+
 fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> {
     use wire::MediaKind;
+    if message.sticker_message.is_set() {
+        let sticker = static_sticker(message)?;
+        return Some((
+            "",
+            wire::DeclaredMedia {
+                kind: MediaKind::StickerWebp,
+                byte_size: sticker.file_length,
+                duration_seconds: None,
+            },
+        ));
+    }
     let image = message.image_message.as_option();
     let document = message.document_message.as_option();
     let audio = message.audio_message.as_option();

@@ -522,6 +522,7 @@ impl Session {
             MediaKind::Pdf => wire::MediaKind::Pdf,
             MediaKind::AudioOpus => wire::MediaKind::AudioOpus,
             MediaKind::VoiceOpus => wire::MediaKind::VoiceOpus,
+            MediaKind::StickerWebp => wire::MediaKind::StickerWebp,
         };
         if !self.reply(Control::ReviewMedia {
             request,
