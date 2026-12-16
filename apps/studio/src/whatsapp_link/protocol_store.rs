@@ -33,8 +33,11 @@ const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
 const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
 const MESSAGE_PIN_FENCES: &str = "message-pin-pending-v1";
 const MESSAGE_PIN_MAGIC: &[u8] = b"wasabi-message-pin-pending/1\n";
+const CONTACT_BLOCK_FENCES: &std::ffi::CStr = c"contact-block-pending-v1";
 const CONTACT_BLOCK_MAGIC: &[u8] = b"wasabi-contact-block-pending/1\n";
+const OWN_ABOUT_FENCES: &std::ffi::CStr = c"own-about-pending-v1";
 const OWN_ABOUT_MAGIC: &[u8] = b"wasabi-own-about-pending/1\n";
+const DIRECT_POLL_FENCES: &std::ffi::CStr = c"direct-poll-send-pending-v1";
 const DIRECT_POLL_SEND_MAGIC: &[u8] = b"wasabi-direct-poll-send-pending/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
 const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
@@ -136,6 +139,9 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             ADD_FENCES.as_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
             MESSAGE_PIN_FENCES.as_bytes(),
+            CONTACT_BLOCK_FENCES.to_bytes(),
+            OWN_ABOUT_FENCES.to_bytes(),
+            DIRECT_POLL_FENCES.to_bytes(),
         ]
         .contains(&bytes)
         {
@@ -831,7 +837,7 @@ impl WorkerStore {
     pub(crate) fn contact_block_pending(&self, item: Scope) -> io::Result<bool> {
         self.verify_cwd()?;
         let leaf = Self::group_action_leaf(item)?;
-        match self.group_action_directory(c"contact-block-pending-v1") {
+        match self.group_action_directory(CONTACT_BLOCK_FENCES) {
             Ok(dir) => unlink_entry_exists(&dir, &leaf),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
@@ -846,7 +852,7 @@ impl WorkerStore {
         blocking: bool,
     ) -> io::Result<GroupActionFence> {
         self.group_action_record(
-            c"contact-block-pending-v1",
+            CONTACT_BLOCK_FENCES,
             CONTACT_BLOCK_MAGIC,
             scope,
             item,
@@ -861,7 +867,7 @@ impl WorkerStore {
     pub(crate) fn about_pending(&self, item: Scope) -> io::Result<bool> {
         self.verify_cwd()?;
         let leaf = Self::group_action_leaf(item)?;
-        match self.group_action_directory(c"own-about-pending-v1") {
+        match self.group_action_directory(OWN_ABOUT_FENCES) {
             Ok(dir) => unlink_entry_exists(&dir, &leaf),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
@@ -876,7 +882,7 @@ impl WorkerStore {
         clear: bool,
     ) -> io::Result<GroupActionFence> {
         self.group_action_record(
-            c"own-about-pending-v1",
+            OWN_ABOUT_FENCES,
             OWN_ABOUT_MAGIC,
             scope,
             item,
@@ -891,7 +897,7 @@ impl WorkerStore {
     pub(crate) fn direct_poll_pending(&self, item: Scope) -> io::Result<bool> {
         self.verify_cwd()?;
         let leaf = Self::group_action_leaf(item)?;
-        match self.group_action_directory(c"direct-poll-send-pending-v1") {
+        match self.group_action_directory(DIRECT_POLL_FENCES) {
             Ok(dir) => unlink_entry_exists(&dir, &leaf),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
@@ -904,13 +910,7 @@ impl WorkerStore {
         scope: Scope,
         item: Scope,
     ) -> io::Result<GroupActionFence> {
-        self.group_action_record(
-            c"direct-poll-send-pending-v1",
-            DIRECT_POLL_SEND_MAGIC,
-            scope,
-            item,
-            &[],
-        )
+        self.group_action_record(DIRECT_POLL_FENCES, DIRECT_POLL_SEND_MAGIC, scope, item, &[])
     }
 
     fn reserve_group_action(
