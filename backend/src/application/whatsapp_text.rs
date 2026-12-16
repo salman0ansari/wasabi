@@ -8,6 +8,7 @@ use crate::whatsapp_text::inbox_settings as observed_inbox;
 use crate::whatsapp_text::media::{LinkedMediaReference, shelf};
 use crate::whatsapp_text::outgoing_reactions as outgoing;
 use crate::whatsapp_text::own_mutations as own;
+use crate::whatsapp_text::reaction_details;
 use crate::whatsapp_text::read_receipt as read;
 use crate::whatsapp_text::receipts::{self, GroupReceiptTarget, Receipt};
 use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
@@ -62,6 +63,11 @@ pub(super) enum Request {
     QuoteContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
+    ReactionDetailsLookup(Route, i64, bool, Reply<reaction_details::Lookup>),
+    ReactionDetails(
+        Box<(reaction_details::Lookup, reaction_details::ActorMatches)>,
+        Reply<reaction_details::Details>,
+    ),
     DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
     ReviewDirectPollVote(
         Scope,
@@ -260,6 +266,17 @@ impl Request {
                 let _ =
                     reply.send(store.authorize_whatsapp_read_receipt(scope, peer, chat, choice));
             }
+            Self::ReactionDetailsLookup(route, message, include_names, reply) => {
+                let _ = reply.send(store.whatsapp_reaction_details_lookup(
+                    route,
+                    message,
+                    include_names,
+                ));
+            }
+            Self::ReactionDetails(data, reply) => {
+                let (lookup, matches) = *data;
+                let _ = reply.send(store.whatsapp_reaction_details(lookup, matches));
+            }
             Self::ReviewMessageAction(scope, chat, message, group, reactor, reply) => {
                 let _ = reply.send(
                     store.review_whatsapp_message_action(scope, chat, message, group, reactor),
@@ -447,6 +464,37 @@ impl LocalApplication {
                 Box::new((route, query.into(), message)),
                 reply,
             ))
+        })
+    }
+
+    pub fn whatsapp_reaction_details_lookup(
+        &self,
+        route: Route,
+        message: i64,
+        include_names: bool,
+    ) -> Result<Ticket<reaction_details::Lookup>> {
+        route.validate()?;
+        if message <= 0 {
+            return Err(Error::MissingReference);
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReactionDetailsLookup(
+                route,
+                message,
+                include_names,
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_reaction_details(
+        &self,
+        lookup: reaction_details::Lookup,
+        matches: reaction_details::ActorMatches,
+    ) -> Result<Ticket<reaction_details::Details>> {
+        matches.validate()?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReactionDetails(Box::new((lookup, matches)), reply))
         })
     }
 

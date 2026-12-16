@@ -65,7 +65,13 @@ pub(crate) use wire_own_display_name::{
     DisplayNameSnapshot, DisplayNameTicket, MAX_DISPLAY_NAME, valid_display_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/60\0";
+#[path = "wire_reaction_details.rs"]
+mod wire_reaction_details;
+pub(crate) use wire_reaction_details::{
+    ReactionActorBindings, ReactionActorReply, ReactionActorRequest, ReactionActorTicket,
+};
+
+const START: &[u8] = b"wasabi-studio-link/61\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -1967,6 +1973,7 @@ pub(crate) enum Control {
     ReadBlockedContacts(BlockedContactsQuery),
     ChangeOwnAbout(AboutCommand),
     OwnDisplayName(DisplayNameRequest),
+    MatchReactionActors(ReactionActorRequest),
     ReadOwnReadPrivacy(ReadPrivacyQuery),
     ChangeOwnReadPrivacy(ReadPrivacyChange),
     SendDirectPoll(DirectPollCommand),
@@ -2227,6 +2234,9 @@ impl Control {
                 input,
             )?)),
             35 => Ok(Self::OwnDisplayName(DisplayNameRequest::read(input)?)),
+            36 => Ok(Self::MatchReactionActors(ReactionActorRequest::read(
+                input,
+            )?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2365,6 +2375,10 @@ impl Control {
             }
             Self::OwnDisplayName(request) if request.valid() => {
                 output.write_all(&[35])?;
+                request.write(output)?;
+            }
+            Self::MatchReactionActors(request) if request.valid() => {
+                output.write_all(&[36])?;
                 request.write(output)?;
             }
             Self::ChangeContactBlock(command) if command.valid() => {
@@ -2807,6 +2821,7 @@ pub(crate) enum Frame {
     OwnReadPrivacy(ReadPrivacyReply),
     BlockedContacts(BlockedContactsReply),
     OwnDisplayName(DisplayNameReply),
+    ReactionActors(ReactionActorReply),
     OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
@@ -2899,6 +2914,7 @@ impl Frame {
             51 => Ok(Self::PhonePairEnded(PhonePairEnd::read(input)?)),
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
+            54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3442,6 +3458,10 @@ impl Frame {
             }
             Self::OwnDisplayName(reply) => {
                 output.write_all(&[53])?;
+                reply.write(output)?;
+            }
+            Self::ReactionActors(reply) => {
+                output.write_all(&[54])?;
                 reply.write(output)?;
             }
             Self::OwnReadPrivacy(reply) => {

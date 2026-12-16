@@ -8,7 +8,7 @@ use whatsapp_rust::{
 
 use crate::{
     text::{Routes, direct, group_jid},
-    wire::{Reaction, Scope, Target},
+    wire::{Reaction, ReactionActorBindings, ReactionActorRequest, Scope, Target},
 };
 
 pub(crate) fn message_id(id: &str) -> bool {
@@ -102,6 +102,59 @@ impl Routes {
     // domain. Only the authenticated worker publishes this store/account token.
     pub(crate) fn own_direct_reactor(&self, scope: &Scope) -> Scope {
         self.digest(b"reaction-actor-own-direct/v1", &[scope])
+    }
+
+    fn own_group_reactor(&self, scope: &Scope, peer: &Scope) -> Scope {
+        self.digest(b"reaction-actor-own/v1", &[scope, peer])
+    }
+
+    fn peer_reactor(&self, scope: &Scope, peer: &Scope, actor: &Jid) -> Scope {
+        self.digest(
+            b"reaction-actor",
+            &[scope, peer, actor.to_string().as_bytes()],
+        )
+    }
+
+    pub(crate) fn match_saved_reaction_actors(
+        &self,
+        client: &Client,
+        request: ReactionActorRequest,
+        names_available: bool,
+    ) -> Option<ReactionActorBindings> {
+        use crate::group_details::connected;
+        let ticket = request.ticket;
+        let scope = &ticket.account;
+        let peer = &ticket.peer;
+        if !request.valid() || !connected(client, self, *scope) {
+            return None;
+        }
+        let chat = self.open_chat_route(scope, peer, ticket.group, request.chat_route)?;
+        if !ticket.group && local(client, &chat) {
+            return None;
+        }
+        let own = if ticket.group {
+            self.own_group_reactor(scope, peer)
+        } else {
+            self.own_direct_reactor(scope)
+        };
+        let contacts = if names_available {
+            request
+                .contacts
+                .into_iter()
+                .filter_map(|(known_peer, cap)| {
+                    let known = self.open_chat_route(scope, &known_peer, false, cap)?;
+                    // No LID/PN mapping or roster lookup. If the saved address
+                    // isn't the exact authenticated reaction actor, it won't match.
+                    if local(client, &known) || (!ticket.group && known != chat) {
+                        return None;
+                    }
+                    Some((known_peer, self.peer_reactor(scope, peer, &known)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        connected(client, self, *scope).then_some(ReactionActorBindings { own, contacts })
     }
 
     pub(crate) fn reaction(
@@ -231,12 +284,9 @@ impl Routes {
         let actor = if own_direct {
             self.own_direct_reactor(scope)
         } else if src.is_from_me {
-            self.digest(b"reaction-actor-own/v1", &[scope, &peer])
+            self.own_group_reactor(scope, &peer)
         } else {
-            self.digest(
-                b"reaction-actor",
-                &[scope, &peer, actor.to_string().as_bytes()],
-            )
+            self.peer_reactor(scope, &peer, &actor)
         };
         let glyph = match text {
             "" => 0,

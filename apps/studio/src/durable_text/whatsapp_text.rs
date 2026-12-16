@@ -7,6 +7,7 @@ use wasabi_backend::whatsapp_text::lifecycle::{self, Change, Delta};
 use wasabi_backend::whatsapp_text::media::{DeclaredMedia, LinkedMediaReference, MediaKind, shelf};
 use wasabi_backend::whatsapp_text::outgoing_reactions as outgoing;
 use wasabi_backend::whatsapp_text::own_mutations as own;
+use wasabi_backend::whatsapp_text::reaction_details;
 use wasabi_backend::whatsapp_text::receipts::{Evidence, Receipt};
 use wasabi_backend::whatsapp_text::relations::{
     QuoteChoice, QuoteReview, Reaction, Reference, Target, TargetKind,
@@ -334,6 +335,33 @@ impl DurableText {
             self.star_chat(account, chat)?,
             choice,
         )
+    }
+
+    pub(crate) fn review_linked_reaction_details(
+        &self,
+        chat: u64,
+        message: u64,
+        include_names: bool,
+    ) -> Result<Ticket<reaction_details::Lookup>, Error> {
+        let route = self
+            .whatsapp_compose_route(chat)
+            .ok_or(StoreError::MissingReference)?;
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app
+            .whatsapp_reaction_details_lookup(route, message, include_names)
+    }
+
+    pub(crate) fn linked_reaction_details(
+        &self,
+        lookup: reaction_details::Lookup,
+        matches: reaction_details::ActorMatches,
+    ) -> Result<Ticket<reaction_details::Details>, Error> {
+        let chat =
+            u64::try_from(lookup.route().conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_compose_route(chat) != Some(lookup.route()) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_reaction_details(lookup, matches)
     }
 
     pub(crate) fn review_linked_message_action(

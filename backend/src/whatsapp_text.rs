@@ -22,6 +22,7 @@ pub mod notifications;
 pub mod outgoing_reactions;
 pub mod own_mutations;
 pub mod polls;
+pub mod reaction_details;
 pub mod read_receipt;
 pub mod receipts;
 pub mod relations;

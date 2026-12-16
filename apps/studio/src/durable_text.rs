@@ -583,6 +583,19 @@ impl DurableText {
         self.displayed_delivery(id) == Some(Delivery::WhatsAppReceived)
     }
 
+    pub(crate) fn linked_reaction_details_candidate(&self, row: &crate::model::Message) -> bool {
+        !row.mine
+            && !row.revoked_on_whatsapp
+            && !row.edited_on_whatsapp
+            && !row.is_linked_poll()
+            && !self.is_linked_location(row.id)
+            && row.linked_reactions.iter().any(|count| *count > 0)
+            && matches!(
+                self.displayed_delivery(row.id),
+                Some(Delivery::WhatsAppReceived | Delivery::WhatsAppGroupReceived)
+            )
+    }
+
     pub(crate) fn can_linked_reply(&self, row: &crate::model::Message) -> bool {
         !row.revoked_on_whatsapp
             && !row.edited_on_whatsapp

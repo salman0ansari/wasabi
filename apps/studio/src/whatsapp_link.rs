@@ -20,6 +20,7 @@ mod poll_publish;
 mod poll_vote;
 pub(crate) mod protocol_store;
 mod reaction_action;
+mod reaction_details;
 mod read_privacy;
 mod read_receipt;
 mod saved_location;
@@ -282,6 +283,8 @@ struct Session {
     about_sequence: Cell<u64>,
     display_name_results: Receiver<wire::DisplayNameReply>,
     display_name_sequence: Cell<u64>,
+    reaction_actor_results: Receiver<wire::ReactionActorReply>,
+    reaction_actor_sequence: Cell<u64>,
     read_privacy_results: Receiver<wire::ReadPrivacyReply>,
     read_privacy_sequence: Cell<u64>,
     change_read_privacy_results: Receiver<wire::ReadPrivacyChangeReply>,
@@ -370,6 +373,7 @@ impl Session {
         let (blocked_contacts_pipe, blocked_contacts_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
         let (display_name_pipe, display_name_results) = sync_channel(1);
+        let (reaction_actor_pipe, reaction_actor_results) = sync_channel(1);
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
@@ -737,6 +741,15 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::ReactionActors(reply)
+                            if ready && account == Some(reply.ticket.account) =>
+                        {
+                            if reaction_actor_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::OwnDisplayName(reply)
                             if ready && account == Some(reply.ticket.scope) =>
                         {
@@ -1062,6 +1075,8 @@ impl Session {
             about_sequence: Cell::new(0),
             display_name_results,
             display_name_sequence: Cell::new(0),
+            reaction_actor_results,
+            reaction_actor_sequence: Cell::new(0),
             read_privacy_results,
             read_privacy_sequence: Cell::new(0),
             change_read_privacy_results,
@@ -1449,6 +1464,39 @@ impl Session {
         }
         self.change_read_privacy_sequence.set(sequence);
         Some(command)
+    }
+
+    fn match_reaction_actors(
+        &self,
+        lookup: &wasabi_backend::whatsapp_text::reaction_details::Lookup,
+    ) -> Option<wire::ReactionActorTicket> {
+        let route = lookup.route();
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == route.account)
+        {
+            return None;
+        }
+        let sequence = self.reaction_actor_sequence.get().checked_add(1)?;
+        let ticket = wire::ReactionActorTicket {
+            sequence,
+            account: route.account,
+            peer: route.peer,
+            group: route.group,
+        };
+        let request = wire::ReactionActorRequest {
+            ticket,
+            chat_route: lookup.sealed_chat().to_vec(),
+            contacts: lookup
+                .contacts()
+                .iter()
+                .map(|c| (c.peer, c.sealed_route.clone()))
+                .collect(),
+        };
+        if !request.valid() || !self.reply(Control::MatchReactionActors(request)) {
+            return None;
+        }
+        self.reaction_actor_sequence.set(sequence);
+        Some(ticket)
     }
 
     fn own_display_name(
@@ -1844,6 +1892,7 @@ pub(crate) struct Link {
     stars: starred::Panel,
     star_action: star_action::Panel,
     reaction_action: reaction_action::Panel,
+    reaction_details: reaction_details::Panel,
     read_receipt: read_receipt::Panel,
     delete_for_me: delete_for_me::Panel,
     own_action: own_action::Panel,
@@ -2014,6 +2063,7 @@ impl Link {
         self.stars.close();
         self.star_action.close();
         self.reaction_action.close();
+        self.reaction_details.close();
         self.read_receipt.close();
         self.delete_for_me.close();
         self.picker.retire_phone();
@@ -2594,6 +2644,53 @@ impl Link {
                 .available(self.session.as_ref(), durable, chat)
     }
 
+    pub(super) fn can_review_linked_reactions(&self, durable: &DurableText, chat: u64) -> bool {
+        self.importing.is_none()
+            && self.picker.catalogue_stable()
+            && !self.reaction_action.is_open()
+            && self.can_send_linked_reaction(durable, chat)
+            && self
+                .reaction_details
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_linked_reaction_details(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if self.can_review_linked_reactions(durable, model.active) {
+            self.reaction_details.open(
+                ctx,
+                durable,
+                model,
+                self.session.as_ref(),
+                self.picker.catalogue_generation(),
+                message,
+            );
+        }
+    }
+
+    pub(super) fn linked_reaction_details_open(&self) -> bool {
+        self.reaction_details.is_open()
+    }
+
+    pub(super) fn show_linked_reaction_details(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        let catalogue = self
+            .picker
+            .catalogue_stable()
+            .then(|| self.picker.catalogue_generation());
+        self.reaction_details
+            .show(ctx, durable, model, self.session.as_ref(), catalogue);
+    }
+
     pub(super) fn begin_linked_reaction(
         &mut self,
         ctx: &Context,
@@ -2789,6 +2886,7 @@ impl Link {
         self.stars.poll(ctx, self.session.as_ref(), durable);
         self.star_action.poll(ctx, self.session.as_ref());
         self.reaction_action.poll(ctx, self.session.as_ref());
+        self.reaction_details.poll(ctx, self.session.as_ref());
         self.read_receipt.poll(ctx, self.session.as_ref());
         self.delete_for_me.poll(ctx, self.session.as_ref());
         self.own_action.poll(ctx, self.session.as_ref());
@@ -3009,6 +3107,13 @@ impl Link {
         {
             return;
         }
+        if self
+            .reaction_details
+            .affected(received.scope, &received.reactions, &received.events)
+        {
+            self.reaction_details.close();
+            ctx.request_repaint();
+        }
         let lifecycle = !received.events.is_empty();
         let affects_find = durable.linked_find_affected(received.scope, &received.events);
         let affects_send_review =
@@ -3113,6 +3218,7 @@ impl Link {
             || self.group_receipts.is_open()
             || self.star_action.is_open()
             || self.reaction_action.is_open()
+            || self.reaction_details.is_open()
             || self.picker.phone_pending()
             || self.picker.group_create_pending()
             || self.picker.blocking_pending()

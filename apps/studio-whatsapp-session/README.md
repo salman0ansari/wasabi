@@ -254,3 +254,9 @@ for everyone in that chat; it does not copy the message body or change
 Wasabi’s local pins. An uncertain handoff remains blocked across restarts.
 Wasabi reports the typed handoff only and does not present an active pin
 or assume anyone else’s pinned list changed.
+
+The message menu’s **WhatsApp reaction details…** is a read-only view on an
+eligible saved received text. It uses only supported locally observed
+reactions. **You** is matched to the link’s authenticated own actor. Contact
+names require an exact already-saved directory match; otherwise reactions
+are anonymous. No roster fetch, read receipt, or reaction change is sent.

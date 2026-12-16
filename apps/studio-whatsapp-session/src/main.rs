@@ -590,6 +590,7 @@ async fn run(
     let mut removing_for_me: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut message_action_sequence = 0_u64;
+    let mut reaction_actor_sequence = 0_u64;
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
@@ -902,6 +903,21 @@ async fn run(
                     }).write(&mut output).is_err() {
                         break(false,None);
                     }
+                }
+                Some(Control::MatchReactionActors(request))=>{
+                    let ticket: wire::ReactionActorTicket = request.ticket;
+                    if !linked || account_scope!=Some(ticket.account)
+                        || reaction_actor_sequence.checked_add(1)!=Some(ticket.sequence){
+                        break(false,None);
+                    }
+                    reaction_actor_sequence=ticket.sequence;
+                    let bindings=if gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
+                        && (ticket.group || (!private_removal_disabled && !*removal_gap.borrow())) {
+                        routes.match_saved_reaction_actors(
+                            &client,request,!contacts_disabled && !*contact_gap.borrow() && contacts_waiting.is_none())
+                    }else{None};
+                    if Frame::ReactionActors(wire::ReactionActorReply{ticket,bindings})
+                        .write(&mut output).is_err(){break(false,None);}
                 }
                 Some(Control::OwnDisplayName(request)) => {
                     use wire::{DisplayNameAction, DisplayNameOutcome, DisplayNameReply};

@@ -23,6 +23,7 @@ enum Kind {
     ReceivedDirect,
     Own { group: bool },
     GroupReaction,
+    ReactionDetails { group: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -75,8 +76,29 @@ impl Visit {
         Self::capture_kind(ctx, model, durable, worker, message, kind)
     }
 
+    pub(super) fn capture_reaction_details(
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: &Session,
+        message: u64,
+    ) -> Option<Self> {
+        let group = durable.is_whatsapp_group(model.active_id()?);
+        Self::capture_kind(
+            ctx,
+            model,
+            durable,
+            worker,
+            message,
+            Kind::ReactionDetails { group },
+        )
+    }
+
     pub(super) fn group(self) -> bool {
-        matches!(self.kind, Kind::GroupReaction | Kind::Own { group: true })
+        matches!(
+            self.kind,
+            Kind::GroupReaction | Kind::Own { group: true } | Kind::ReactionDetails { group: true }
+        )
     }
 
     fn capture_kind(
@@ -127,6 +149,15 @@ impl Visit {
                     !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
                 }
                 Kind::ReceivedDirect => durable.is_linked_incoming_text(self.message),
+                Kind::ReactionDetails { .. } => {
+                    !durable.history_pending(self.chat)
+                        && model
+                            .active_chat()
+                            .and_then(|chat| {
+                                chat.messages.iter().find(|row| row.id == self.message)
+                            })
+                            .is_some_and(|row| durable.linked_reaction_details_candidate(row))
+                }
                 Kind::GroupReaction => {
                     !durable.history_pending(self.chat)
                         && model

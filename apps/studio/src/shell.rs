@@ -696,6 +696,14 @@ impl Studio {
                             .show_linked_own(ctx, durable, &self.model);
                         return;
                     }
+                    if self.whatsapp_link.linked_reaction_details_open() {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                            .show(ctx, |_| {});
+                        self.whatsapp_link
+                            .show_linked_reaction_details(ctx, durable, &self.model);
+                        return;
+                    }
                     if self.whatsapp_link.linked_reaction_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
@@ -1632,6 +1640,13 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_react = false;
                         #[cfg(target_os = "linux")]
+                        let linked_reaction_details = linked_react
+                            && self
+                                .whatsapp_link
+                                .can_review_linked_reactions(durable, chat);
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_reaction_details = false;
+                        #[cfg(target_os = "linux")]
                         let linked_read_receipt = eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
@@ -1715,6 +1730,7 @@ impl Studio {
                                 linked_reply,
                                 linked_star,
                                 linked_react,
+                                linked_reaction_details,
                                 linked_read_receipt,
                                 linked_delete_for_me,
                                 linked_poll_vote,
@@ -1868,6 +1884,18 @@ impl Studio {
                                 if linked_read_receipt =>
                             {
                                 self.whatsapp_link.begin_read_receipt(
+                                    ctx,
+                                    durable,
+                                    &self.model,
+                                    id,
+                                );
+                                return;
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedReactionDetails(id))
+                                if linked_reaction_details =>
+                            {
+                                self.whatsapp_link.begin_linked_reaction_details(
                                     ctx,
                                     durable,
                                     &self.model,

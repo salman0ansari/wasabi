@@ -14,7 +14,7 @@ pub(crate) fn valid_blocked_peers(scope: Scope, peers: &[Scope]) -> bool {
         && peers.windows(2).all(|rows| rows[0] < rows[1])
 }
 
-fn blocked_display_name(label: &str) -> bool {
+pub(super) fn safe_contact_name(label: &str) -> bool {
     // Metadata-only placeholders and address-shaped labels are not names.
     !label.is_empty()
         && label_valid(label)
@@ -170,7 +170,7 @@ impl Store {
                 let label: Option<String> = stmt
                     .query_row(params![scope, peer], |row| row.get(0))
                     .optional()?;
-                if let Some(label) = label.filter(|name| blocked_display_name(name)) {
+                if let Some(label) = label.filter(|name| safe_contact_name(name)) {
                     names.push(label);
                 }
             }

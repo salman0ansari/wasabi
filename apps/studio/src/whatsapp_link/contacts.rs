@@ -147,6 +147,10 @@ impl Picker {
         self.generation
     }
 
+    pub(super) fn catalogue_stable(&self) -> bool {
+        self.importing.is_none() && self.gap_ticket.is_none()
+    }
+
     pub(super) fn available(&self, session: Option<&Session>) -> bool {
         linked(session).is_some()
     }

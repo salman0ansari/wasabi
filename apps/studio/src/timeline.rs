@@ -951,6 +951,7 @@ struct DurableActionMenu {
     linked_reply: bool,
     linked_star: bool,
     linked_react: bool,
+    linked_reaction_details: bool,
     linked_read_receipt: bool,
     linked_delete_for_me: bool,
     linked_own: (bool, bool),
@@ -975,6 +976,7 @@ struct DurableMessageMenu {
     linked_reply: Option<u64>,
     linked_star: Option<u64>,
     linked_react: Option<u64>,
+    linked_reaction_details: Option<u64>,
     linked_read_receipt: Option<u64>,
     linked_delete_for_me: Option<u64>,
     linked_own: Option<(u64, (bool, bool))>,
@@ -1010,6 +1012,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
+    LinkedReactionDetails(u64),
     LinkedPin(u64),
     LinkedReadReceipt(u64),
     LinkedDeleteForMe(u64),
@@ -1038,6 +1041,7 @@ enum Action {
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
+    LinkedReactionDetails(u64),
     LinkedPin(u64),
     LinkedReadReceipt(u64),
     LinkedDeleteForMe(u64),
@@ -1130,6 +1134,7 @@ fn actions(
             linked_reply,
             linked_star,
             linked_react,
+            linked_reaction_details,
             linked_read_receipt,
             linked_delete_for_me,
             linked_own,
@@ -1153,6 +1158,7 @@ fn actions(
                     linked_reply: linked_reply.then_some(m.id),
                     linked_star: linked_star.then_some(m.id),
                     linked_react: linked_react.then_some(m.id),
+                    linked_reaction_details: linked_reaction_details.then_some(m.id),
                     linked_read_receipt: linked_read_receipt.then_some(m.id),
                     linked_delete_for_me: linked_delete_for_me.then_some(m.id),
                     linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
@@ -1195,6 +1201,7 @@ fn actions(
                 linked_reply,
                 linked_star,
                 linked_react,
+                linked_reaction_details,
                 linked_read_receipt,
                 linked_delete_for_me,
                 linked_own,
@@ -1300,6 +1307,28 @@ fn actions(
                                 });
                                 action = Some(Action::LinkedOwn(m.id, delete));
                             }
+                        }
+                    }
+                }
+                if linked_reaction_details {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_reaction_details == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "WhatsApp reaction details…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedReactionDetails(m.id));
                         }
                     }
                 }
@@ -1600,6 +1629,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) linked_reply: bool,
     pub(crate) linked_star: bool,
     pub(crate) linked_react: bool,
+    pub(crate) linked_reaction_details: bool,
     pub(crate) linked_read_receipt: bool,
     pub(crate) linked_delete_for_me: bool,
     pub(crate) linked_poll_vote: bool,
@@ -1653,6 +1683,7 @@ fn draw_timeline(
         linked_reply,
         linked_star,
         linked_react,
+        linked_reaction_details,
         linked_read_receipt,
         linked_delete_for_me,
         linked_poll_vote,
@@ -1889,6 +1920,10 @@ fn draw_timeline(
                             } else {
                                 (false, false)
                             },
+                            linked_reaction_details: linked
+                                && linked_reaction_details
+                                && session.linked_reaction_details_candidate(m)
+                                && ui.is_rect_visible(bubble),
                             linked_react: linked
                                 && linked_react
                                 && session.can_linked_reply(m)
@@ -2088,6 +2123,9 @@ fn draw_timeline(
         }
         Some(Action::LinkedReact(message)) => {
             intent = Some(DurableMessageIntent::LinkedReact(message))
+        }
+        Some(Action::LinkedReactionDetails(message)) => {
+            intent = Some(DurableMessageIntent::LinkedReactionDetails(message))
         }
         Some(Action::LinkedPin(message)) => intent = Some(DurableMessageIntent::LinkedPin(message)),
         Some(Action::LinkedPollVote(message)) => {
