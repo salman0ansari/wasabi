@@ -35,6 +35,7 @@ mod shared_wallpaper;
 pub(super) use shared_wallpaper::Choice as SharedWallpaperChoice;
 mod star_action;
 mod starred;
+mod terminal_status;
 mod unread;
 pub(crate) mod wire;
 
@@ -100,6 +101,7 @@ enum ConnectionEnd {
     ReconnectRefused,
     PhonePairEnded(PhonePairEnd),
     Ended,
+    Observed(wire::LinkEnd),
     Stopped,
     StoragePaused,
 }
@@ -129,10 +131,17 @@ impl ConnectionEnd {
                 "The account did not match the reviewed number. Check Linked Devices on your phone before reconnecting."
             }
             Self::Ended => "The local connection ended. It won’t reconnect by itself.",
+            Self::Observed(end) => terminal_status::notice(end),
             Self::Stopped => "The connection was stopped locally.",
             Self::StoragePaused => {
                 "Incoming data could not be confirmed as saved locally. The connection stopped."
             }
+        }
+    }
+    fn show(self, ui: &mut egui::Ui) {
+        ui.label(self.notice());
+        if let Self::Observed(end) = self {
+            terminal_status::details(ui, end);
         }
     }
 }
@@ -1111,6 +1120,14 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::LinkEnded(end)
+                            if monitoring.load(Ordering::Acquire)
+                                && observed_unlink
+                                    .lock()
+                                    .is_ok_and(|pending| pending.is_none()) =>
+                        {
+                            Status::Finished(ConnectionEnd::Observed(end))
+                        }
                         Frame::Failed => Status::Finished(ConnectionEnd::Failed),
                         Frame::NoSavedLink if account.is_none() => {
                             Status::Finished(ConnectionEnd::NoSavedLink)
@@ -1143,6 +1160,9 @@ impl Session {
                             .unwrap_or_else(|e| e.into_inner())
                             .clear();
                         if let Ok(mut latest) = observed_wallpapers.lock() {
+                            latest.clear();
+                        }
+                        if let Ok(mut latest) = observed_timers.lock() {
                             latest.clear();
                         }
                         let _ = worker.0.wait();
@@ -2212,6 +2232,10 @@ impl Link {
             Some(Status::Finished(ConnectionEnd::Stopped)) => {
                 ("Offline", "WhatsApp connection: stopped locally", false)
             }
+            Some(Status::Finished(ConnectionEnd::Observed(end))) => {
+                let (short, description) = terminal_status::caption(end);
+                (short, description, false)
+            }
             Some(Status::Finished(_)) => (
                 "Review",
                 "WhatsApp connection: ended; open for details",
@@ -2227,19 +2251,27 @@ impl Link {
                 "WhatsApp connection: device unlink confirmed",
                 false,
             ),
-            None if self.launch_failed.is_some()
-                || self.link_store.is_none()
-                || self
-                    .last_end
-                    .is_some_and(|end| !matches!(end, ConnectionEnd::Stopped)) =>
-            {
-                (
-                    "Review",
-                    "WhatsApp connection: not connected; open for details",
-                    false,
-                )
+            None => {
+                if let Some(ConnectionEnd::Observed(end)) = self.last_end
+                    && self.launch_failed.is_none()
+                {
+                    let (short, description) = terminal_status::caption(end);
+                    (short, description, false)
+                } else if self.launch_failed.is_some()
+                    || self.link_store.is_none()
+                    || self
+                        .last_end
+                        .is_some_and(|end| !matches!(end, ConnectionEnd::Stopped))
+                {
+                    (
+                        "Review",
+                        "WhatsApp connection: not connected; open for details",
+                        false,
+                    )
+                } else {
+                    ("Offline", "WhatsApp connection: not connected", false)
+                }
             }
-            None => ("Offline", "WhatsApp connection: not connected", false),
         };
         Some(ConnectionCaption {
             short,
@@ -4070,6 +4102,14 @@ impl Link {
             && self.root.is_some()
             && self.link_store == Some(LinkStoreState::Ready)
             && !self.fresh_failed
+            && match self.last_end {
+                Some(ConnectionEnd::Observed(wire::LinkEnd::TemporaryRestriction(Some(wait)))) => {
+                    // Wait has no capability to start a connection. An elapsed
+                    // observed deadline only makes the normal explicit start available.
+                    wait.remaining().is_some_and(|left| left.is_zero())
+                }
+                _ => true,
+            }
     }
 
     fn start(&mut self, ctx: &Context, intent: LinkIntent) {
@@ -4258,7 +4298,7 @@ impl Link {
                     if let Some(failure)=self.launch_failed {
                         ui.label(failure.notice());
                     } else if let Some(end)=self.last_end {
-                        ui.label(end.notice());
+                        end.show(ui);
                     }
                 }
                 Some(Status::Starting) => {
@@ -4300,7 +4340,7 @@ impl Link {
                     ui.weak("Open a saved direct or supported group chat to review a text send. Opening a chat alone does not send a message. Wasabi does not request history.");
                 }
                 Some(Status::Finished(end)) => {
-                    ui.label(end.notice());
+                    end.show(ui);
                     ui.weak("Finishing the previous local session…");
                     ctx.request_repaint_after(Duration::from_millis(75));
                 }

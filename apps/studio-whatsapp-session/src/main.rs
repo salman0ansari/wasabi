@@ -30,6 +30,7 @@ mod group_voice;
 mod groups;
 mod inbox_settings;
 mod lifecycle;
+mod link_end;
 mod link_preview;
 mod media;
 mod message_action_send;
@@ -71,7 +72,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use whatsapp_rust::{
     ConnectAdmission, Jid,
-    bot::Bot,
+    bot::{Bot, BotRunOutcome},
     features::PresencePolicy,
     pair_code::{PairCodeOptions, PairCodeRejection},
     prelude::{Client, Event, EventHandler, EventInterest, EventKind},
@@ -84,6 +85,7 @@ use wire::{Control, Frame, LinkIntent, LinkMode, OwnPhone, PhoneCode, PhonePairE
 const DATABASE_URI: &str = "file:protocol.sqlite3?mode=rw";
 const LINK_TIMEOUT: Duration = Duration::from_secs(180);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+const TERMINAL_OBSERVATION_LIMIT: Duration = Duration::from_secs(2);
 const PAIR_READY: u8 = 1;
 const PAIR_ACTIVE: u8 = 2;
 const APPROVED: u8 = 3;
@@ -182,6 +184,39 @@ impl Update {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Ending {
+    hint: Option<wire::LinkEnd>,
+    resuming: bool,
+}
+
+fn terminal_frame(
+    update: &Update,
+    linked: bool,
+    ending: Option<Ending>,
+    outcome: Option<&BotRunOutcome>,
+) -> Option<Frame> {
+    if let Update::PhonePairEnded(end) = update {
+        return Some(Frame::PhonePairEnded(*end));
+    }
+    if let Some(end) = link_end::observed(outcome, ending.and_then(|ending| ending.hint)) {
+        return Some(Frame::LinkEnded(end));
+    }
+    if linked {
+        // Without exact evidence, the already connected session simply ended.
+        return None;
+    }
+    Some(
+        if matches!(update, Update::ReconnectRefused)
+            || ending.is_some_and(|ending| ending.resuming)
+        {
+            Frame::ReconnectRefused
+        } else {
+            Frame::Failed
+        },
+    )
+}
+
 struct PhonePair {
     verifier: hmac::Key,
     expected: hmac::Tag,
@@ -223,10 +258,27 @@ struct Lifecycle {
     gate: Arc<DialGate>,
     client: Weak<Client>,
     updates: watch::Sender<Update>,
+    ending: watch::Sender<Option<Ending>>,
     phone: Option<Arc<PhonePair>>,
 }
 
 impl Lifecycle {
+    fn finish_connection(&self, client: &Client, hint: Option<wire::LinkEnd>) {
+        let Ok(stage) = self.gate.0.fetch_update(SeqCst, SeqCst, |stage| {
+            matches!(stage, PAIR_ACTIVE | APPROVED | REAUTH | RESUME | LINKED).then_some(0)
+        }) else {
+            return;
+        };
+        // No new action or dial once the current socket reaches a terminal
+        // transition. Keep any strong typed result until BotHandle has exited.
+        self.gate.1.store(false, SeqCst);
+        client.set_auto_reconnect(false);
+        self.ending.send_replace(Some(Ending {
+            hint,
+            resuming: stage == RESUME,
+        }));
+    }
+
     fn finish_phone(&self, client: &Client, end: PhonePairEnd) {
         if self.gate.advance(PAIR_ACTIVE, 0) {
             self.gate.1.store(false, SeqCst);
@@ -246,6 +298,12 @@ impl EventHandler for Lifecycle {
             EventKind::PairingCodeRefresh,
             EventKind::Connected,
             EventKind::LoggedOut,
+            EventKind::StreamReplaced,
+            EventKind::TemporaryBan,
+            EventKind::ClientOutdated,
+            EventKind::ConnectFailure,
+            EventKind::StreamError,
+            EventKind::Disconnected,
         ])
     }
 
@@ -310,10 +368,45 @@ impl EventHandler for Lifecycle {
                     self.updates.send_replace(Update::Linked);
                 }
             }
-            Event::PairError(_) | Event::LoggedOut(_) => {
+            Event::LoggedOut(event) => {
+                // On an active stream this event conflates device removal,
+                // unauthorized access and unknown conflicts. Await the SDK
+                // run verdict instead of parsing its private raw stanza.
+                let hint = if event.on_connect {
+                    link_end::connect_failure(event.reason)
+                } else {
+                    None
+                };
+                self.finish_connection(&client, hint);
+            }
+            Event::TemporaryBan(event) => {
+                self.finish_connection(&client, Some(wire::LinkEnd::temporary(event.expire)));
+            }
+            Event::StreamReplaced(_) => {
+                self.finish_connection(&client, Some(wire::LinkEnd::SessionReplaced));
+            }
+            Event::ClientOutdated(_) => {
+                self.finish_connection(&client, Some(wire::LinkEnd::ClientOutdated));
+            }
+            Event::ConnectFailure(event) => {
+                if let Some(end) = link_end::connect_failure(event.reason) {
+                    self.finish_connection(&client, Some(end));
+                }
+            }
+            Event::StreamError(event) if event.code == "429" => {
+                // The pin exposes the exact rate-limit signal, but not a
+                // provider retry deadline. Its own penalty isn't a timer.
+                self.finish_connection(&client, Some(wire::LinkEnd::RateLimited));
+            }
+            Event::Disconnected(event) => {
+                if let Some(end) = link_end::transport(&event.reason) {
+                    self.finish_connection(&client, Some(end));
+                }
+            }
+            Event::PairError(_) => {
                 let stage = self.gate.0.swap(0, SeqCst);
-                if stage == 0 && self.phone.is_some() {
-                    return; // Do not replace the exact phone outcome with a shutdown event.
+                if stage == 0 {
+                    return; // Preserve the already accepted terminal outcome.
                 }
                 let second = stage == RESUME;
                 self.gate.1.store(false, SeqCst);
@@ -392,6 +485,7 @@ async fn run(
         .map(Arc::new);
     let gate = Arc::new(DialGate::new(mode));
     let (updates, mut events) = watch::channel(Update::Starting);
+    let (terminal_update, mut endings) = watch::channel(None);
     let key = held.text_key(|bytes| {
         SystemRandom::new()
             .fill(bytes)
@@ -507,6 +601,7 @@ async fn run(
         gate: gate.clone(),
         client: Arc::downgrade(&client),
         updates,
+        ending: terminal_update,
         phone: phone.clone(),
     }));
 
@@ -800,17 +895,23 @@ async fn run(
         tokio::select! {
             biased;
             _ = &mut closed => break (false, None),
-            _ = &mut worker => {
-                let terminal = if linked {
-                    None
-                } else {
-                    Some(match &*events.borrow() {
-                        Update::ReconnectRefused => Frame::ReconnectRefused,
-                        Update::PhonePairEnded(end) => Frame::PhonePairEnded(*end),
-                        _ => Frame::Failed,
-                    })
+            outcome = &mut worker => {
+                break (true, terminal_frame(&events.borrow(), linked, *endings.borrow(), Some(&outcome)));
+            },
+            changed = endings.changed() => {
+                if changed.is_err() { break (false, terminal_frame(&events.borrow(), linked, None, None)); }
+                let ending = *endings.borrow_and_update();
+                let Some(ending) = ending else { continue; };
+                // The SDK is already closing this socket. Give its typed
+                // supervisor verdict a bounded chance to outrank the event,
+                // without accepting further controls or losing local Stop.
+                let outcome = tokio::select! {
+                    biased;
+                    _ = &mut closed => break (false, None),
+                    result = &mut worker => Some(result),
+                    _ = tokio::time::sleep(TERMINAL_OBSERVATION_LIMIT) => None,
                 };
-                break (true, terminal);
+                break (outcome.is_some(), terminal_frame(&events.borrow(), linked, Some(ending), outcome.as_ref()));
             },
             _ = &mut deadline, if !linked => break (false, Some(Frame::TimedOut)),
             _ = voice_tick.tick(), if group_voice.is_some() || fetching.as_ref()

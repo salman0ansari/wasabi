@@ -104,7 +104,11 @@ pub(crate) use wire_device_inventory::{
 
 pub(crate) const MAX_DEVICE_ENTRIES: u8 = 32;
 
-const START: &[u8] = b"wasabi-studio-link/83\0";
+#[path = "wire_link_end.rs"]
+mod wire_link_end;
+pub(crate) use wire_link_end::LinkEnd;
+
+const START: &[u8] = b"wasabi-studio-link/84\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -3255,6 +3259,7 @@ pub(crate) enum Frame {
     NoSavedLink,
     SavedLinkExists,
     ReconnectRefused,
+    LinkEnded(LinkEnd),
     Inbound {
         batch: u64,
         rows: Vec<Text>,
@@ -3458,6 +3463,7 @@ impl Frame {
             6 => Ok(Self::NoSavedLink),
             7 => Ok(Self::SavedLinkExists),
             8 => Ok(Self::ReconnectRefused),
+            61 => Ok(Self::LinkEnded(LinkEnd::read(input)?)),
             9 => read_batch(input),
             10 => Ok(Self::StoragePaused),
             13 => read_contacts(input),
@@ -3882,6 +3888,10 @@ impl Frame {
             Self::NoSavedLink => output.write_all(&[6])?,
             Self::SavedLinkExists => output.write_all(&[7])?,
             Self::ReconnectRefused => output.write_all(&[8])?,
+            Self::LinkEnded(end) => {
+                output.write_all(&[61])?;
+                end.write(output)?;
+            }
             Self::Inbound {
                 batch,
                 rows,
