@@ -473,7 +473,7 @@ impl DurableText {
         if let Some((chat, context)) = choice
             && model.active_id() == Some(chat)
             && let Ok(anchor) = u64::try_from(context.anchor)
-            && self.install_linked_find_window(model.selected(), anchor, context)
+            && self.install_linked_context_window(model.selected(), anchor, context)
         {
             model.jump_to = Some(anchor);
             ctx.request_repaint();

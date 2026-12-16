@@ -56,6 +56,7 @@ pub(super) enum Request {
         Reply<find::Page>,
     ),
     FindContext(Box<(Route, String, i64)>, Reply<crate::MessageContext>),
+    QuoteContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
     DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
@@ -317,6 +318,10 @@ impl Request {
                 let (route, query, message) = *request;
                 let _ = reply.send(store.whatsapp_find_context(route, &query, message));
             }
+            Self::QuoteContext(query, reply) => {
+                let (route, source, target) = *query;
+                let _ = reply.send(store.whatsapp_quote_context(route, source, target));
+            }
             Self::SendReview(query, reply) => {
                 let (route, filter, cursor) = *query;
                 let _ = reply.send(store.whatsapp_send_review(route, filter, cursor));
@@ -399,6 +404,21 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::FindContext(
                 Box::new((route, query.into(), message)),
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_quote_context(
+        &self,
+        route: Route,
+        source: i64,
+        target: i64,
+    ) -> Result<Ticket<crate::MessageContext>> {
+        find::validate_quote_jump(route, source, target)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::QuoteContext(
+                Box::new((route, source, target)),
                 reply,
             ))
         })

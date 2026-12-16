@@ -585,6 +585,7 @@ impl Studio {
                 if let Some(durable) = &mut self.durable {
                     durable.close_linked_find();
                     durable.close_linked_send_review();
+                    durable.cancel_linked_quote_jump();
                 }
             } else {
                 if let Some(durable) = &mut self.durable {
@@ -1258,6 +1259,16 @@ impl Studio {
                             .as_ref()
                             .is_some_and(|store| inbox::inbox_scope_allows(ctx, store, id))
                 });
+                #[cfg(target_os = "linux")]
+                if let Some(durable) = &mut self.durable
+                    && durable.poll_linked_quote_jump(
+                        ctx,
+                        &mut self.model,
+                        !input_owned && has_selection && !self.starred_sidebar && chat.is_some(),
+                    )
+                {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(24));
+                }
                 if (!linked_only || has_selection)
                     && !star_dialog
                     && !forward_dialog
@@ -1540,6 +1551,17 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_location = false;
                         #[cfg(target_os = "linux")]
+                        let linked_quote_jump = eligible
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+                            && durable.whatsapp_compose_route(chat).is_some()
+                            && !durable.history_pending(chat)
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            );
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_quote_jump = false;
+                        #[cfg(target_os = "linux")]
                         let linked_reply = eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && !durable.history_pending(chat)
@@ -1629,6 +1651,7 @@ impl Studio {
                                 }),
                                 linked_download,
                                 linked_location,
+                                linked_quote_jump,
                                 linked_reply,
                                 linked_star,
                                 linked_react,
@@ -1718,10 +1741,13 @@ impl Studio {
                                     target,
                                 );
                             }
-                            Some(timeline::DurableMessageIntent::LinkedQuoteJump(id))
-                                if eligible && durable.is_whatsapp_chat(chat) =>
-                            {
-                                durable.open_search_hit(chat, id);
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedQuoteJump(
+                                source,
+                                target,
+                            )) if linked_quote_jump => {
+                                durable.begin_linked_quote_jump(ctx, &self.model, source, target);
+                                return;
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedReply(id))

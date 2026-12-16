@@ -679,16 +679,15 @@ impl<'a> Row<'a> {
         };
         let quote = self
             .quote
-            .map(|q| (q.id, q.author.as_str(), q.text.as_str(), false))
+            .map(|q| (q.id, q.author.as_str(), q.text.as_str()))
             .or_else(|| {
                 Some((
                     m.reply_to?,
                     "Quoted saved message",
                     m.linked_quote.as_deref()?,
-                    true,
                 ))
             });
-        let quoted = quote.map(|(id, author, text, older)| {
+        let quoted = quote.map(|(id, author, text)| {
             let rect = Rect::from_min_size(pos, vec2(width, QUOTE - 6.));
             paint.rect_filled(rect, 7, p.accent.gamma_multiply(0.08));
             paint.rect_filled(
@@ -699,7 +698,7 @@ impl<'a> Row<'a> {
             caption(ui, pos + vec2(10., 4.), width - 18., author, 12., p.accent);
             caption(ui, pos + vec2(10., 20.), width - 18., text, 13., p.ink);
             pos.y += QUOTE;
-            (rect, id, older)
+            (rect, id)
         });
         let view_png = if self.image {
             let area = Rect::from_min_size(pos, vec2(width, IMAGE_LINE - 4.));
@@ -792,17 +791,40 @@ impl<'a> Row<'a> {
         if view_png {
             action = Some(Action::ImagePreview(m.id));
         }
-        if let Some((rect, id, older)) = quoted {
-            let response = ui
+        if let Some((rect, id)) = quoted {
+            if let ActionMenu::Durable(menu) = menu
+                && menu.linked_chat
+            {
+                // Both a loaded quote and an older quote use the same
+                // exact source+target command, never a bare local ID jump.
+                if menu.linked_quote_jump && ui.clip_rect().contains_rect(rect) {
+                    let label = "Jump to quoted message";
+                    let response = ui
+                        .interact(
+                            rect,
+                            ui.make_persistent_id((
+                                "linked-quote",
+                                crate::shell::view_session_id(ui.ctx()),
+                                m.id,
+                            )),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(label);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                    });
+                    if local_reactions::menu_activated(ui, response) {
+                        action = Some(Action::LinkedQuoteJump(m.id, id));
+                    }
+                }
+            } else if ui
                 .interact(rect, ui.make_persistent_id(("quote", m.id)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Jump to message");
-            if response.clicked() {
-                action = Some(if older {
-                    Action::LinkedQuoteJump(id)
-                } else {
-                    Action::Jump(id)
-                });
+                .on_hover_text("Jump to message")
+                .clicked()
+            {
+                action = Some(Action::Jump(id));
             }
         }
         if let ActionMenu::Durable(&DurableActionMenu {
@@ -870,6 +892,8 @@ struct DurableActionMenu {
     workspace_pin_target: Option<workspace_pin_set::Target>,
     message_info_target: Option<message_info::Target>,
     forward_batch_target: Option<forward_batch::Target>,
+    linked_chat: bool,
+    linked_quote_jump: bool,
     linked_download: bool,
     linked_reply: bool,
     linked_star: bool,
@@ -935,7 +959,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedReadReceipt(u64),
     LinkedOwn(u64, bool),
     LinkedGroupReceipts(u64),
-    LinkedQuoteJump(u64),
+    LinkedQuoteJump(u64, u64),
 }
 
 #[derive(Clone, Copy)]
@@ -961,7 +985,7 @@ enum Action {
     LinkedReadReceipt(u64),
     LinkedOwn(u64, bool),
     LinkedGroupReceipts(u64),
-    LinkedQuoteJump(u64),
+    LinkedQuoteJump(u64, u64),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
@@ -1488,6 +1512,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) forward_batch_visit: Option<forward_batch::Visit>,
     pub(crate) linked_download: bool,
     pub(crate) linked_location: bool,
+    pub(crate) linked_quote_jump: bool,
     pub(crate) linked_reply: bool,
     pub(crate) linked_star: bool,
     pub(crate) linked_react: bool,
@@ -1538,6 +1563,7 @@ fn draw_timeline(
         forward_batch_visit,
         linked_download,
         linked_location,
+        linked_quote_jump,
         linked_reply,
         linked_star,
         linked_react,
@@ -1753,6 +1779,8 @@ fn draw_timeline(
                             forward_batch_target: forward_batch_visit
                                 .filter(|_| !linked && ui.is_rect_visible(bubble))
                                 .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
+                            linked_chat: linked,
+                            linked_quote_jump: linked_quote_jump && !m.revoked_on_whatsapp,
                             linked_reply: linked
                                 && linked_reply
                                 && session.can_linked_reply(m)
@@ -1946,8 +1974,8 @@ fn draw_timeline(
         Some(Action::ForwardBatch(target)) => {
             intent = Some(DurableMessageIntent::ForwardBatch(target))
         }
-        Some(Action::LinkedQuoteJump(message)) => {
-            intent = Some(DurableMessageIntent::LinkedQuoteJump(message))
+        Some(Action::LinkedQuoteJump(source, target)) => {
+            intent = Some(DurableMessageIntent::LinkedQuoteJump(source, target))
         }
         Some(Action::LinkedReply(message)) => {
             intent = Some(DurableMessageIntent::LinkedReply(message))

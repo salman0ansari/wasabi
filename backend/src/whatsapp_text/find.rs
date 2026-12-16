@@ -9,7 +9,8 @@ use crate::{
 
 use super::{
     compose_drafts::{self, Route},
-    lower_hex,
+    lifecycle, lower_hex,
+    relations::{self, Target, TargetKind},
 };
 
 pub const PAGE_SIZE: usize = 12;
@@ -91,7 +92,79 @@ fn linked_row(conn: &Connection, route: Route, stream: &str, message: MessageId)
     )
 }
 
+pub(crate) fn validate_quote_jump(
+    route: Route,
+    source: MessageId,
+    target: MessageId,
+) -> Result<()> {
+    route.validate()?;
+    if source <= 0 || target <= 0 || source == target {
+        return Err(Error::MissingReference);
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Only the source's exact stored quote in this route grants an anchored
+    /// view. Re-attest root, row ownership and reference in a single SQLite
+    /// snapshot; neither selected text nor an embedded body is evidence.
+    pub(crate) fn whatsapp_quote_context(
+        &self,
+        route: Route,
+        source: MessageId,
+        target: MessageId,
+    ) -> Result<MessageContext> {
+        validate_quote_jump(route, source, target)?;
+        let tx = self.conn.unchecked_transaction()?;
+        compose_drafts::current_route(&tx, route)?;
+        let chat = route.conversation;
+        let stream = stream_key(route);
+        if !linked_row(&tx, route, &stream, source)?
+            || !linked_row(&tx, route, &stream, target)?
+            || lifecycle::revoked(&tx, chat, source)?
+            || lifecycle::revoked(&tx, chat, target)?
+        {
+            return Err(Error::MissingReference);
+        }
+        let (incoming, local_anchor, kind, key) = tx.query_row(
+            "SELECT i.message_id IS NOT NULL,m.reply_message_id,x.quote_kind,x.quote_key
+               FROM messages m
+               LEFT JOIN inbound_events i ON i.message_id=m.id
+               LEFT JOIN whatsapp_message_references x ON x.conversation_id=m.conversation_id
+                    AND x.message_id=m.id
+               WHERE m.conversation_id=?1 AND m.id=?2",
+            params![chat, source],
+            |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, Option<MessageId>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<super::Scope>>(3)?,
+                ))
+            },
+        )?;
+        let resolved = match (incoming, local_anchor, kind, key) {
+            (true, None, Some(kind @ (1 | 2)), Some(key)) if key != [0; 32] => {
+                let kind = if kind == 1 {
+                    TargetKind::Incoming
+                } else {
+                    TargetKind::Outgoing
+                };
+                relations::resolve(&tx, chat, &route.account, Target { kind, key })?
+            }
+            // For an app-authored reply this reference was saved with its
+            // exact one-shot attempt, before any handoff to the SDK.
+            (false, Some(saved), None, None) => Some(saved),
+            _ => None,
+        };
+        if resolved != Some(target) {
+            return Err(Error::MissingReference);
+        }
+        let window = self.scoped_linked_context(&tx, route, &stream, target)?;
+        tx.commit()?;
+        Ok(window)
+    }
+
     pub(crate) fn whatsapp_find_page(
         &self,
         route: Route,
@@ -150,13 +223,25 @@ impl Store {
         if !still_matches || !linked_row(&tx, route, &stream, target)? {
             return Err(Error::MissingReference);
         }
+        let window = self.scoped_linked_context(&tx, route, &stream, target)?;
+        tx.commit()?;
+        Ok(window)
+    }
+
+    fn scoped_linked_context(
+        &self,
+        conn: &Connection,
+        route: Route,
+        stream: &str,
+        target: MessageId,
+    ) -> Result<MessageContext> {
         let context = self.context_around(route.conversation, target, CONTEXT_RADIUS)?;
         let mut rows = Vec::with_capacity(context.rows.len());
         for row in context.rows {
             if row.conversation != route.conversation || row.id <= 0 {
                 return Err(Error::InboundLedger);
             }
-            if linked_row(&tx, route, &stream, row.id)? {
+            if linked_row(conn, route, stream, row.id)? {
                 rows.push(row);
             }
         }
@@ -167,7 +252,6 @@ impl Store {
         {
             return Err(Error::MissingReference);
         }
-        tx.commit()?;
         Ok(MessageContext {
             anchor: target,
             rows,
