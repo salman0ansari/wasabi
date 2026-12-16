@@ -102,6 +102,11 @@ impl Dock {
         ordinary: bool,
     ) -> Action {
         let chat = model.active;
+        if durable.linked_date_open(chat) {
+            self.clear_focus();
+            ui.weak("Return to latest to write or change this conversation.");
+            return Action::None;
+        }
         let Some(state) = link.compose_state(durable, chat) else {
             self.clear_focus();
             return Action::None;

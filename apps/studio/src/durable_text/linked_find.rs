@@ -1,5 +1,5 @@
-//! Find in locally saved WhatsApp history. This view owns only its query and
-//! one local actor read; opening an exact match is an explicit second action.
+//! Exact words or UTC-date navigation in one locally saved WhatsApp chat.
+//! One local actor read at a time; never request or change linked history.
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Id, Key, Modifiers};
@@ -46,10 +46,37 @@ impl Visit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Words,
+    Date,
+}
+
+fn utc_day(value: &str) -> Option<find::UtcDay> {
+    let chars = value.as_bytes();
+    if chars.len() != 10
+        || !chars.iter().enumerate().all(|(i, ch)| {
+            if matches!(i, 4 | 7) {
+                *ch == b'-'
+            } else {
+                ch.is_ascii_digit()
+            }
+        })
+    {
+        return None;
+    }
+    let at = format!("{value}T00:00:00Z")
+        .parse::<jiff::Timestamp>()
+        .ok()?;
+    find::UtcDay::from_midnight_ms(at.as_millisecond())
+}
+
 struct View {
     visit: Visit,
     serial: u64,
     revision: u64,
+    mode: Mode,
+    date: String,
     query: String,
     due: Option<Instant>,
     rows: Vec<Message>,
@@ -66,6 +93,10 @@ impl View {
         self.selected = 0;
         self.next = None;
         self.notice = None;
+        if self.mode == Mode::Date {
+            self.due = None; // Dates are explicit, never debounced/autosubmitted.
+            return;
+        }
         let query = self.query.trim();
         if query.len() > 512
             || query.split_whitespace().nth(16).is_some()
@@ -94,6 +125,11 @@ enum Read {
         target: i64,
         ticket: Ticket<MessageContext>,
     },
+    Date {
+        stamp: Stamp,
+        day: find::UtcDay,
+        ticket: Ticket<Option<MessageContext>>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +140,8 @@ enum Action {
     Newer,
     Refresh,
     Open,
+    Mode(Mode),
+    JumpDate(find::UtcDay),
 }
 
 #[derive(Default)]
@@ -116,8 +154,13 @@ pub(super) struct FindPanel {
 }
 
 impl FindPanel {
-    fn close(&mut self) {
-        self.view = None;
+    fn close(&mut self, ctx: &Context) {
+        if let Some(view) = self.view.take() {
+            let day =
+                Id::new(("linked-saved-find", view.visit.window, view.serial)).with("utc-date");
+            ctx.memory_mut(|memory| memory.surrender_focus(day));
+            egui::text_edit::TextEditState::default().store(ctx, day);
+        }
     }
 
     fn affected(&self, account: wire::Scope, events: &[wire::Mutation]) -> bool {
@@ -135,15 +178,15 @@ impl FindPanel {
         ctx: &Context,
         app: &DurableText,
         model: &Model,
-    ) -> Option<(u64, MessageContext)> {
+    ) -> Option<(u64, Mode, MessageContext)> {
         if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
-            self.close();
+            self.close(ctx);
             ctx.request_repaint();
             return None;
         }
         let view = self.view.as_mut()?;
         if Visit::at(ctx, app, model) != Some(view.visit) {
-            self.close();
+            self.close(ctx);
             ctx.request_repaint();
             return None;
         }
@@ -201,6 +244,29 @@ impl FindPanel {
                     }
                     _ => {}
                 },
+                Read::Date { stamp, day, ticket } => match ticket.poll() {
+                    None => self.pending = Some(Read::Date { stamp, day, ticket }),
+                    Some(Ok(Some(context)))
+                        if stamp == current
+                            && view.mode == Mode::Date
+                            && context.rows.iter().any(|row| {
+                                row.id == context.anchor
+                                    && row.conversation == view.visit.route.conversation
+                                    && day.contains(row.created_ms)
+                                    && !row.revoked_on_whatsapp
+                            }) =>
+                    {
+                        ready_open = Some((stamp, context));
+                    }
+                    Some(Ok(None)) if stamp == current => {
+                        view.notice = Some("No saved messages matched that UTC date.");
+                    }
+                    Some(_) if stamp == current => {
+                        view.notice =
+                            Some("Couldn’t open that saved date. The current view was kept.");
+                    }
+                    _ => {}
+                },
             }
         }
         if self.pending.is_some() {
@@ -213,6 +279,53 @@ impl FindPanel {
             ui.set_width((ctx.screen_rect().width() - 32.0).clamp(160.0, 530.0));
             ui.heading("Find in this WhatsApp chat");
             ui.add(egui::Label::new(&model.selected().name).truncate());
+            let mode = ui.horizontal_wrapped(|ui| {
+                let mut selected = None;
+                for (mode, caption) in [(Mode::Words, "Words"), (Mode::Date, "Jump to date")] {
+                    let option = ui.selectable_label(view.mode == mode, caption);
+                    if view.mode != mode && fresh_link_activation(ctx, &option) {
+                        selected = Some(mode);
+                    }
+                }
+                selected
+            }).inner;
+            if let Some(mode) = mode {
+                return Action::Mode(mode);
+            }
+            if view.mode == Mode::Date {
+                let field = modal_id.with("utc-date");
+                ui.label("Enter a UTC date to open the first saved message on that day.");
+                let date = ui.add(egui::TextEdit::singleline(&mut view.date).id(field)
+                    .char_limit(10).hint_text("YYYY-MM-DD").desired_width(175.0));
+                if view.focus && ui.input(|i| !i.pointer.any_down() && !i.key_down(Key::Enter) && !i.key_down(Key::Space)) {
+                    view.focus = false;
+                    date.request_focus();
+                }
+                if date.changed() {
+                    view.edit();
+                    ctx.request_repaint();
+                }
+                let day = utc_day(&view.date);
+                if !view.date.is_empty() && day.is_none() {
+                    ui.weak("Use a valid UTC date as YYYY-MM-DD (1970 or later).");
+                }
+                if let Some(note) = view.notice {
+                    ui.weak(note);
+                } else if busy {
+                    ui.weak("Checking saved messages…");
+                }
+                return ui.horizontal_wrapped(|ui| {
+                    if ui.button("Close").clicked() {
+                        return Action::Close;
+                    }
+                    let jump = ui.add_enabled(!busy && !date.changed() && day.is_some(),
+                        egui::Button::new("Open date in chat"));
+                    if fresh_link_activation(ctx, &jump) && let Some(day) = day {
+                        return Action::JumpDate(day);
+                    }
+                    Action::Stay
+                }).inner;
+            }
             let field = modal_id.with("query");
             let step = ui.memory(|memory| memory.has_focus(field)).then(|| {
                 ui.input(|input| input.events.iter().find_map(|event| match event {
@@ -295,7 +408,14 @@ impl FindPanel {
             action
         });
         if modal.should_close() || matches!(modal.inner, Action::Close) {
-            self.close();
+            self.close(ctx);
+            ctx.request_repaint();
+            return None;
+        }
+        if let Action::Mode(mode) = modal.inner {
+            view.mode = mode;
+            view.focus = true;
+            view.edit();
             ctx.request_repaint();
             return None;
         }
@@ -304,10 +424,10 @@ impl FindPanel {
             && read_stamp == stamp
             && Visit::at(ctx, app, model) == Some(view.visit)
         {
-            let chat = view.visit.chat;
-            self.close();
+            let (chat, mode) = (view.visit.chat, view.mode);
+            self.close(ctx);
             ctx.request_repaint();
-            return Some((chat, context));
+            return Some((chat, mode, context));
         }
         match modal.inner {
             Action::Newer => {
@@ -361,7 +481,18 @@ impl FindPanel {
                     ctx.request_repaint();
                 }
             }
-            Action::Stay | Action::Close => {}
+            Action::JumpDate(day) => {
+                view.notice = None;
+                self.pending = match app.app.whatsapp_date_context(view.visit.route, day) {
+                    Ok(ticket) => Some(Read::Date { stamp, day, ticket }),
+                    Err(_) => {
+                        view.notice = Some("Couldn’t look up that saved date.");
+                        None
+                    }
+                };
+                ctx.request_repaint();
+            }
+            Action::Stay | Action::Close | Action::Mode(_) => {}
         }
         if self.pending.is_none()
             && let Some(due) = view.due
@@ -411,6 +542,8 @@ impl DurableText {
             visit,
             serial,
             revision: 0,
+            mode: Mode::Words,
+            date: String::new(),
             query: String::new(),
             due: None,
             rows: Vec::new(),
@@ -426,14 +559,15 @@ impl DurableText {
         self.linked_find.view.is_some()
     }
 
-    pub(crate) fn close_linked_find(&mut self) {
-        self.linked_find.close();
+    pub(crate) fn close_linked_find(&mut self, ctx: &Context) {
+        self.linked_find.close(ctx);
     }
 
     pub(crate) fn retire_linked_find(&mut self) {
         let complete = match &self.linked_find.pending {
             Some(Read::Page { ticket, .. }) => ticket.poll().is_some(),
             Some(Read::Open { ticket, .. }) => ticket.poll().is_some(),
+            Some(Read::Date { ticket, .. }) => ticket.poll().is_some(),
             None => false,
         };
         if complete {
@@ -470,13 +604,20 @@ impl DurableText {
         let mut panel = std::mem::take(&mut self.linked_find);
         let choice = panel.show(ctx, self, model);
         self.linked_find = panel;
-        if let Some((chat, context)) = choice
+        if let Some((chat, mode, context)) = choice
             && model.active_id() == Some(chat)
             && let Ok(anchor) = u64::try_from(context.anchor)
-            && self.install_linked_context_window(model.selected(), anchor, context)
         {
-            model.jump_to = Some(anchor);
-            ctx.request_repaint();
+            let opened = match mode {
+                Mode::Words => {
+                    self.install_linked_context_window(model.selected(), anchor, context)
+                }
+                Mode::Date => self.install_linked_date_window(model.selected(), anchor, context),
+            };
+            if opened {
+                model.jump_to = Some(anchor);
+                ctx.request_repaint();
+            }
         }
     }
 }

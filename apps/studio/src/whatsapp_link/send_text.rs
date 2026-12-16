@@ -83,6 +83,7 @@ impl Visit {
     fn current(self, ctx: &Context, model: &Model, durable: &DurableText) -> bool {
         Self::at(ctx, model, durable, self.account, self.epoch) == Some(self)
             && !durable.archived_locally(self.chat)
+            && !durable.linked_date_open(self.chat)
             && ((!self.group && !self.is_self_chat())
                 || (crate::inbox::ordinary_linked_route(ctx, durable, self.chat)
                     && durable.context_chat(self.chat).is_none()

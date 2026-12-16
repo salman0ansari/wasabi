@@ -43,6 +43,9 @@ impl DurableText {
     }
 
     pub(crate) fn earlier_control(&self, latest: &Chat) -> Option<Result<(), &'static str>> {
+        if self.linked_date_open(latest.id) {
+            return None; // Keep this explicit day jump's read-only window bounded.
+        }
         let (boundary, count) = self.boundary(latest)?;
         Some(if self.navigation.earlier.reached == Some(boundary) {
             Err("No earlier messages")
@@ -166,6 +169,7 @@ impl DurableText {
                 chat,
                 anchor: None,
                 linked_find_highlight: None,
+                linked_date: false,
                 checkpoint_on_latest: true,
                 phases,
                 images,

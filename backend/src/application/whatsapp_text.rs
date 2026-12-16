@@ -69,6 +69,7 @@ pub(super) enum Request {
         Reply<find::Page>,
     ),
     FindContext(Box<(Route, String, i64)>, Reply<crate::MessageContext>),
+    DateContext(Route, find::UtcDay, Reply<Option<crate::MessageContext>>),
     QuoteContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
@@ -397,6 +398,9 @@ impl Request {
                 let (route, query, cursor) = *request;
                 let _ = reply.send(store.whatsapp_find_page(route, &query, cursor));
             }
+            Self::DateContext(route, day, reply) => {
+                let _ = reply.send(store.whatsapp_date_context(route, day));
+            }
             Self::FindContext(request, reply) => {
                 let (route, query, message) = *request;
                 let _ = reply.send(store.whatsapp_find_context(route, &query, message));
@@ -485,6 +489,15 @@ impl LocalApplication {
                 reply,
             ))
         })
+    }
+
+    pub fn whatsapp_date_context(
+        &self,
+        route: Route,
+        day: find::UtcDay,
+    ) -> Result<Ticket<Option<crate::MessageContext>>> {
+        route.validate()?;
+        self.submit(|reply| Command::WhatsAppText(Request::DateContext(route, day, reply)))
     }
 
     pub fn whatsapp_find_context(

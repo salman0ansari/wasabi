@@ -356,6 +356,7 @@ struct ContextView {
     chat: Chat,
     anchor: Option<u64>,
     linked_find_highlight: Option<u64>,
+    linked_date: bool,
     checkpoint_on_latest: bool,
     phases: HashMap<u64, Delivery>,
     images: std::collections::HashSet<u64>,
@@ -605,6 +606,29 @@ impl DurableText {
         true
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn install_linked_date_window(
+        &mut self,
+        current: &Chat,
+        anchor: u64,
+        context: MessageContext,
+    ) -> bool {
+        if !self.install_linked_context_window(current, anchor, context) {
+            return false;
+        }
+        if let Some(view) = &mut self.navigation.view {
+            view.linked_date = true;
+        }
+        true
+    }
+
+    pub(crate) fn linked_date_open(&self, chat: u64) -> bool {
+        self.navigation
+            .view
+            .as_ref()
+            .is_some_and(|view| view.chat.id == chat && view.linked_date)
+    }
+
     pub(crate) fn linked_find_highlight(&self, chat: u64) -> Option<u64> {
         self.navigation
             .view
@@ -654,6 +678,7 @@ impl DurableText {
             chat,
             anchor: explicit_hit,
             linked_find_highlight: None,
+            linked_date: false,
             checkpoint_on_latest: true,
             phases,
             images,
@@ -787,6 +812,7 @@ impl DurableText {
                             chat: historical,
                             anchor: Some(target),
                             linked_find_highlight: None,
+                            linked_date: false,
                             checkpoint_on_latest: true,
                             phases,
                             images,

@@ -565,7 +565,7 @@ impl Studio {
                 durable.revoke_pdf_tray(ctx);
                 #[cfg(target_os = "linux")]
                 {
-                    durable.close_linked_find();
+                    durable.close_linked_find(ctx);
                     durable.close_linked_send_review();
                 }
             }
@@ -583,7 +583,7 @@ impl Studio {
                 self.whatsapp_link.reset_linked_notifications(ctx);
                 self.whatsapp_link.close();
                 if let Some(durable) = &mut self.durable {
-                    durable.close_linked_find();
+                    durable.close_linked_find(ctx);
                     durable.close_linked_send_review();
                     durable.cancel_linked_quote_jump();
                 }
@@ -1634,6 +1634,7 @@ impl Studio {
                         let linked_quote_jump = false;
                         #[cfg(target_os = "linux")]
                         let linked_reply = eligible
+                            && !durable.linked_date_open(chat)
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && !durable.history_pending(chat)
                             && matches!(

@@ -227,6 +227,12 @@ pub fn header(
         ui.memory_mut(|m| m.request_focus(id.with("query")));
         ui.ctx().request_repaint();
     }
+    if durable
+        .as_deref()
+        .is_some_and(|store| store.linked_date_open(chat.id))
+    {
+        return; // This context is for reading; chat preferences remain on the normal pane.
+    }
     let options = control(
         ui,
         more,
