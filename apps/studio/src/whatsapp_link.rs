@@ -2101,9 +2101,15 @@ impl Link {
                 && durable.context_chat(chat).is_none()
                 && !durable.history_pending(chat)
         });
-        if let Some(choice) = self
-            .shared_media
-            .show(ctx, durable, model, can_review, can_view)
+        let can_open_original = model.active_id()
+            .and_then(|chat| durable.whatsapp_saved_route(chat))
+            .is_some_and(|route| self.session.as_ref().is_none_or(|session| {
+                !matches!(session.status(), Status::Linked(scope) | Status::Capturing(scope) if scope == route.account)
+                    || !session.private_removals_incomplete.load(Ordering::Acquire)
+            }));
+        if let Some(choice) =
+            self.shared_media
+                .show(ctx, durable, model, can_review, can_view, can_open_original)
         {
             self.download
                 .open_saved(ctx, model, durable, self.session.as_ref(), choice);
@@ -2867,14 +2873,18 @@ impl Link {
                     self.saved_unread.changed_chat(change.chat);
                     durable.linked_find_changed_chat(change.chat);
                     durable.outbound_review_changed(change.chat as u64);
-                    if matches!(
+                    let removed = matches!(
                         &change.change,
                         wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
                             | wasabi_backend::whatsapp_text::lifecycle::Change::RemovedForMe
-                    ) {
+                    );
+                    self.shared_media.saved_message_changed(
+                        change.chat as u64,
+                        change.message as u64,
+                        removed,
+                    );
+                    if removed {
                         self.notifications.revoke(ctx, change.chat, change.message);
-                        self.shared_media
-                            .attachment_revoked(change.chat as u64, change.message as u64);
                         self.location
                             .revoke(change.chat as u64, change.message as u64);
                         self.poll_vote

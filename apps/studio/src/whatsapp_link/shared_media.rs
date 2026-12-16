@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use eframe::egui::{self, Context, Id, Key};
+use eframe::egui::{self, Align, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
     whatsapp_text::{
@@ -81,6 +81,18 @@ enum Page {
     Failed,
 }
 
+enum OriginalPage {
+    Reading {
+        anchor: i64,
+        ticket: Ticket<shelf::Original>,
+    },
+    Ready {
+        original: shelf::Original,
+        jump: bool,
+    },
+    Unavailable,
+}
+
 fn request(durable: &DurableText, visit: Visit, cursor: Option<shelf::Cursor>) -> Page {
     durable
         .whatsapp_shared_media(visit.route, cursor)
@@ -90,6 +102,7 @@ fn request(durable: &DurableText, visit: Visit, cursor: Option<shelf::Cursor>) -
 struct View {
     visit: Visit,
     page: Page,
+    original: Option<OriginalPage>,
     armed: bool,
     window: u32,
 }
@@ -122,22 +135,33 @@ impl SharedMedia {
         self.view = Some(View {
             visit,
             page: request(durable, visit, None),
+            original: None,
             armed: false,
             window: 0,
         });
         ctx.request_repaint();
     }
 
-    pub(super) fn attachment_revoked(&mut self, chat: u64, message: u64) {
-        if let Some(view) = &mut self.view
-            && view.visit.chat == chat
+    pub(super) fn saved_message_changed(&mut self, chat: u64, message: u64, removed: bool) {
+        let Some(view) = self.view.as_mut().filter(|view| view.visit.chat == chat) else {
+            return;
+        };
+        if removed
             && (matches!(&view.page, Page::Reading(_))
                 || matches!(&view.page, Page::Ready(page)
                     if page.rows.iter().any(|row| row.message as u64 == message)))
         {
-            // Do not let an older accepted page restore a removed row.
-            // Refresh remains an explicit local read.
+            // An older read cannot put a removed attachment back on the shelf.
             view.page = Page::Changed;
+            view.armed = false;
+        }
+        if matches!(view.original, Some(OriginalPage::Reading { .. }))
+            || matches!(&view.original, Some(OriginalPage::Ready { original, .. })
+                if original.lines.iter().any(|line| line.message as u64 == message))
+        {
+            // This includes edits/removals of a neighboring saved message.
+            // Do not auto-load the older result or quietly replace it.
+            view.original = Some(OriginalPage::Unavailable);
             view.armed = false;
         }
     }
@@ -149,6 +173,7 @@ impl SharedMedia {
         model: &Model,
         can_review_copy: bool,
         can_view_photo: bool,
+        can_open_original: bool,
     ) -> Option<Choice> {
         if self
             .view
@@ -159,6 +184,30 @@ impl SharedMedia {
             return None;
         }
         let view = self.view.as_mut()?;
+        if !can_open_original
+            && matches!(
+                view.original,
+                Some(OriginalPage::Reading { .. } | OriginalPage::Ready { .. })
+            )
+        {
+            view.original = Some(OriginalPage::Unavailable);
+            view.armed = false;
+        }
+        if let Some(OriginalPage::Reading { anchor, ticket }) = &view.original {
+            if let Some(result) = ticket.poll() {
+                view.original = Some(match result {
+                    Ok(original) if original.anchor == *anchor => OriginalPage::Ready {
+                        original,
+                        jump: true,
+                    },
+                    _ => OriginalPage::Unavailable,
+                });
+                view.armed = false;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
+        }
         if let Page::Reading(ticket) = &view.page {
             if let Some(result) = ticket.poll() {
                 view.page = result.map_or(Page::Failed, Page::Ready);
@@ -179,10 +228,42 @@ impl SharedMedia {
             Close,
             Newest,
             Older(shelf::Cursor),
+            OpenOriginal(i64, shelf::OriginalChoice),
+            BackToShelf,
             Review(shelf::Item, MediaPurpose),
         }
         let modal = egui::Modal::new(Id::new(("shared-whatsapp-media", view.visit.window, view.visit.selection))).show(ctx, |ui| {
             ui.set_width(425.0);
+            if let Some(original) = &mut view.original {
+                ui.heading("Original message");
+                if let Some(chat) = model.active_chat() {
+                    ui.label(&chat.name);
+                }
+                ui.weak("Saved chat context. Nothing downloads or is marked read.");
+                match original {
+                    OriginalPage::Reading { .. } => {
+                        ui.spinner();
+                        ui.label("Opening the saved message…");
+                    }
+                    OriginalPage::Unavailable => {
+                        ui.label("This saved message or its context is no longer available.");
+                    }
+                    OriginalPage::Ready { original, jump } => {
+                        paint_original(ui, durable, original, std::mem::take(jump));
+                    }
+                }
+                return ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        return Action::Close;
+                    }
+                    let back = ui.add_enabled(view.armed, egui::Button::new("Back to shared media & files"));
+                    if super::star_action::fresh_activation(ctx, &back) {
+                        Action::BackToShelf
+                    } else {
+                        Action::None
+                    }
+                }).inner;
+            }
             ui.heading("Shared media & files");
             if let Some(chat) = model.active_chat() {
                 ui.label(&chat.name);
@@ -190,6 +271,9 @@ impl SharedMedia {
             ui.weak("Only attachments already saved in this chat. Viewing and saving are separate; nothing downloads automatically.");
             if !can_review_copy {
                 ui.weak("Saving copies is unavailable in the current connection or chat view.");
+            }
+            if !can_open_original {
+                ui.weak("The original context is unavailable because Wasabi may have missed a removal update.");
             }
             let mut action = Action::None;
             match &view.page {
@@ -215,11 +299,18 @@ impl SharedMedia {
                                 if let Some(seconds) = row.declared.duration_seconds {
                                     ui.weak(format!("Reported duration: {}:{:02}", seconds / 60, seconds % 60));
                                 }
-                                if let Some((kind, _)) = row.copy_candidate() {
-                                    ui.horizontal_wrapped(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(original) = row.original_choice() {
+                                        let jump=ui.add_enabled(view.armed && can_open_original,egui::Button::new("Jump to original"));
+                                        if matches!(action,Action::None) && ui.is_rect_visible(jump.rect)
+                                            && super::star_action::fresh_activation(ctx,&jump) {
+                                            action=Action::OpenOriginal(row.message, original);
+                                        }
+                                    }
+                                    if let Some((kind, _)) = row.copy_candidate() {
                                         if can_view_photo && kind==MediaKind::ImagePng {
-                                            let view=ui.add_enabled(view.armed,egui::Button::new("View PNG…"));
-                                            if matches!(action,Action::None) && super::star_action::fresh_activation(ctx,&view) {
+                                            let photo=ui.add_enabled(view.armed,egui::Button::new("View PNG…"));
+                                            if matches!(action,Action::None) && super::star_action::fresh_activation(ctx,&photo) {
                                                 action=Action::Review(*row,MediaPurpose::ViewPng);
                                             }
                                         }
@@ -229,8 +320,8 @@ impl SharedMedia {
                                                 action=Action::Review(*row,MediaPurpose::Save);
                                             }
                                         }
-                                    });
-                                }
+                                    }
+                                });
                                 ui.separator();
                             });
                         }
@@ -278,6 +369,25 @@ impl SharedMedia {
                 view.armed = false;
                 ctx.request_repaint();
             }
+            Action::OpenOriginal(anchor, choice) => {
+                if can_open_original && view.visit.current(ctx, model, durable) {
+                    view.original = Some(
+                        durable
+                            .whatsapp_shared_media_original(view.visit.route, choice)
+                            .map_or(OriginalPage::Unavailable, |ticket| OriginalPage::Reading {
+                                anchor,
+                                ticket,
+                            }),
+                    );
+                }
+                view.armed = false;
+                ctx.request_repaint();
+            }
+            Action::BackToShelf => {
+                view.original = None;
+                view.armed = false;
+                ctx.request_repaint();
+            }
             Action::Review(row, purpose) => {
                 view.armed = false;
                 ctx.request_repaint();
@@ -290,6 +400,37 @@ impl SharedMedia {
         }
         None
     }
+}
+
+fn paint_original(
+    ui: &mut egui::Ui,
+    durable: &DurableText,
+    original: &shelf::Original,
+    jump: bool,
+) {
+    let clock = durable.activity_clock();
+    egui::ScrollArea::vertical()
+        .id_salt(("shared-media-original", original.anchor))
+        .max_height(345.0)
+        .show(ui, |ui| {
+            for line in &original.lines {
+                if line.message == original.anchor {
+                    let marker = ui.strong("Original attachment");
+                    if jump {
+                        marker.scroll_to_me(Some(Align::Center));
+                    }
+                }
+                let time = clock.format(line.created_ms);
+                ui.weak(format!("{} · {}", line.author, time.label));
+                if let Some(kind) = line.kind {
+                    ui.strong(kind);
+                }
+                if !line.body.is_empty() {
+                    ui.add(egui::Label::new(line.body.as_str()).selectable(false));
+                }
+                ui.separator();
+            }
+        });
 }
 
 fn closing(ctx: &Context) -> bool {

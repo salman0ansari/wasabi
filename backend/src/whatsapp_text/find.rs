@@ -50,7 +50,7 @@ fn visibility(route: Route) -> SearchVisibility {
     }
 }
 
-fn stream_key(route: Route) -> String {
+pub(super) fn stream_key(route: Route) -> String {
     format!(
         "{}/{}",
         if route.group {
@@ -64,7 +64,12 @@ fn stream_key(route: Route) -> String {
 
 // Used before handing out any selected target or adjacent row. The chat
 // route above this check is re-attested on the same SQLite read snapshot.
-fn linked_row(conn: &Connection, route: Route, stream: &str, message: MessageId) -> Result<bool> {
+pub(super) fn linked_row(
+    conn: &Connection,
+    route: Route,
+    stream: &str,
+    message: MessageId,
+) -> Result<bool> {
     let mut statement = conn.prepare_cached(
         "SELECT EXISTS(
             SELECT 1 FROM messages m

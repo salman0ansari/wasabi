@@ -470,6 +470,18 @@ impl DurableText {
         self.app.whatsapp_shared_media(route, cursor)
     }
 
+    pub(crate) fn whatsapp_shared_media_original(
+        &self,
+        route: ComposeRoute,
+        choice: shelf::OriginalChoice,
+    ) -> Result<Ticket<shelf::Original>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_saved_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_shared_media_original(route, choice)
+    }
+
     pub(crate) fn read_whatsapp_location(
         &self,
         route: ComposeRoute,

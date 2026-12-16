@@ -165,8 +165,11 @@ as its label, not a readable full address.
 
 In a saved linked chat, **Shared media & files…** lists saved JPEG, PNG,
 PDF, and Opus attachment details without downloading or opening anything.
-**Load older** reads the next bounded window of saved history. For an
-eligible attachment, **Check save availability…** checks the matching
+**Load older** reads the next bounded window of saved history. **Jump to
+original** opens the exact attachment message and nearby saved chat context,
+even offline. **Back to shared media & files** returns to the same list page.
+Neither action downloads the attachment or changes read state or drafts.
+For an eligible attachment, **Check save availability…** checks the matching
 connection’s temporary capability; only then can you separately confirm
 **Download and save copy**. Copies are bounded to 8 MiB and never overwrite
 an existing file. Older attachments may appear without a way to download
