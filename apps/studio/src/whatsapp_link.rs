@@ -2,6 +2,7 @@
 mod about;
 mod blocked_contacts;
 mod companion;
+mod contact_about;
 mod contact_block;
 mod contact_card;
 mod contacts;
@@ -301,6 +302,8 @@ struct Session {
         wire::ContactBlockOutcome,
     )>,
     contact_block_sequence: Cell<u64>,
+    contact_about_results: Receiver<wire::ContactAboutReply>,
+    contact_about_sequence: Cell<u64>,
     device_inventory_results: Receiver<wire::DeviceInventoryReply>,
     device_inventory_sequence: Cell<u64>,
     blocked_contacts_results: Receiver<wire::BlockedContactsReply>,
@@ -402,6 +405,7 @@ impl Session {
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
+        let (contact_about_pipe, contact_about_results) = sync_channel(1);
         let (device_inventory_pipe, device_inventory_results) = sync_channel(1);
         let (blocked_contacts_pipe, blocked_contacts_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
@@ -866,6 +870,15 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::ContactAbout(reply)
+                            if ready && account == Some(reply.ticket.account) =>
+                        {
+                            if contact_about_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::AboutResult {
                             sequence,
                             scope,
@@ -1216,6 +1229,8 @@ impl Session {
             contact_rows,
             contact_block_results,
             contact_block_sequence: Cell::new(0),
+            contact_about_results,
+            contact_about_sequence: Cell::new(0),
             device_inventory_results,
             device_inventory_sequence: Cell::new(0),
             blocked_contacts_results,
@@ -1764,6 +1779,38 @@ impl Session {
         Some(sequence)
     }
 
+    fn read_contact_about(
+        &self,
+        target: wasabi_backend::whatsapp_text::compose_drafts::Route,
+        route: Vec<u8>,
+    ) -> Option<wire::ContactAboutTicket> {
+        if !self.live.load(Ordering::Acquire)
+            || self.unlink_requested()
+            || !matches!(self.status(), Status::Linked(account) if account == target.account)
+            || target.group
+            || target.peer == target.account
+            || target.peer == [0; 32]
+            || target.account == [0; 32]
+            || !(29..=96).contains(&route.len())
+        {
+            return None;
+        }
+        let sequence = self.contact_about_sequence.get().checked_add(1)?;
+        let ticket = wire::ContactAboutTicket {
+            sequence,
+            account: target.account,
+            peer: target.peer,
+        };
+        if !self.reply(Control::ReadContactAbout(wire::ContactAboutRequest {
+            ticket,
+            route,
+        })) {
+            return None;
+        }
+        self.contact_about_sequence.set(sequence);
+        Some(ticket)
+    }
+
     fn read_device_inventory(&self, scope: Scope) -> Option<wire::DeviceInventoryQuery> {
         if !self.live.load(Ordering::Acquire)
             || !matches!(self.status(), Status::Linked(account) if account == scope)
@@ -2159,6 +2206,7 @@ pub(crate) struct Link {
     shared_media: shared_media::SharedMedia,
     shared_wallpaper: shared_wallpaper::Local,
     contact_card: contact_card::Panel,
+    contact_about: contact_about::Panel,
     recent_calls: recent_calls::Panel,
     location: saved_location::Viewer,
     link_preview: saved_link_preview::Viewer,
@@ -2359,6 +2407,7 @@ impl Link {
         self.shared_media.close();
         self.shared_wallpaper.clear();
         self.contact_card.close();
+        self.contact_about.close();
         self.recent_calls.reset();
         self.location.close();
         self.link_preview.close();
@@ -2741,6 +2790,48 @@ impl Link {
         model: &Model,
     ) {
         self.contact_card
+            .show(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn can_open_contact_about(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> bool {
+        self.root.is_some()
+            && !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.picker.is_open()
+            && self
+                .contact_about
+                .available(ctx, durable, self.session.as_ref(), chat)
+    }
+
+    pub(super) fn begin_contact_about(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        if self.can_open_contact_about(ctx, durable, model.active) {
+            self.contact_about
+                .open(ctx, durable, model, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn contact_about_open(&self) -> bool {
+        self.contact_about.is_open()
+    }
+
+    pub(super) fn show_contact_about(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.contact_about
             .show(ctx, durable, model, self.session.as_ref());
     }
 
@@ -3545,6 +3636,8 @@ impl Link {
         self.own_clipboard
             .prune(ctx, durable, model, self.session.as_ref());
         self.recent_calls.poll(ctx, durable, self.session.as_ref());
+        self.contact_about
+            .poll(ctx, durable, model, self.session.as_ref());
         self.shared_wallpaper
             .reconcile(ctx, model, durable, self.session.as_ref());
         self.send.poll(ctx, self.session.as_mut(), durable, model);
@@ -3913,6 +4006,7 @@ impl Link {
             || self.send.busy()
             || self.download.is_open()
             || self.contact_card.is_open()
+            || self.contact_about.busy()
             || self.group_info.is_open()
             || self.read_receipt.is_open()
             || self.delete_for_me.is_open()

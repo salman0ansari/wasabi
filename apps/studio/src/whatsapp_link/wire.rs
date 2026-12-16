@@ -104,11 +104,17 @@ pub(crate) use wire_device_inventory::{
 
 pub(crate) const MAX_DEVICE_ENTRIES: u8 = 32;
 
+#[path = "wire_contact_about.rs"]
+mod wire_contact_about;
+pub(crate) use wire_contact_about::{
+    ContactAboutReply, ContactAboutRequest, ContactAboutSnapshot, ContactAboutTicket,
+};
+
 #[path = "wire_link_end.rs"]
 mod wire_link_end;
 pub(crate) use wire_link_end::LinkEnd;
 
-const START: &[u8] = b"wasabi-studio-link/85\0";
+const START: &[u8] = b"wasabi-studio-link/86\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -2319,6 +2325,7 @@ pub(crate) enum Control {
     ChangeContactBlock(ContactBlockCommand),
     ReadBlockedContacts(BlockedContactsQuery),
     ReadDeviceInventory(DeviceInventoryQuery),
+    ReadContactAbout(ContactAboutRequest),
     ChangeOwnAbout(AboutCommand),
     OwnDisplayName(DisplayNameRequest),
     MatchReactionActors(ReactionActorRequest),
@@ -2605,6 +2612,7 @@ impl Control {
             34 => Ok(Self::ReadBlockedContacts(BlockedContactsQuery::read(
                 input,
             )?)),
+            43 => Ok(Self::ReadContactAbout(ContactAboutRequest::read(input)?)),
             42 => Ok(Self::ReadDeviceInventory(DeviceInventoryQuery::read(
                 input,
             )?)),
@@ -2781,6 +2789,10 @@ impl Control {
             Self::ReadBlockedContacts(query) if query.valid() => {
                 output.write_all(&[34])?;
                 query.write(output)?;
+            }
+            Self::ReadContactAbout(request) => {
+                output.write_all(&[43])?;
+                request.write(output)?;
             }
             Self::ReadDeviceInventory(query) if query.valid() => {
                 output.write_all(&[42])?;
@@ -3304,6 +3316,7 @@ pub(crate) enum Frame {
     OwnReadPrivacy(ReadPrivacyReply),
     BlockedContacts(BlockedContactsReply),
     DeviceInventory(DeviceInventoryReply),
+    ContactAbout(ContactAboutReply),
     OwnDisplayName(DisplayNameReply),
     ReactionActors(ReactionActorReply),
     ContentShareResult(ContentShareReply),
@@ -3412,6 +3425,7 @@ impl Frame {
             51 => Ok(Self::PhonePairEnded(PhonePairEnd::read(input)?)),
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             60 => Ok(Self::DeviceInventory(DeviceInventoryReply::read(input)?)),
+            62 => Ok(Self::ContactAbout(ContactAboutReply::read(input)?)),
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
             55 => Ok(Self::ContentShareResult(ContentShareReply::read(input)?)),
@@ -3994,6 +4008,10 @@ impl Frame {
             }
             Self::OwnReadPrivacyChanged(reply) => {
                 output.write_all(&[49])?;
+                reply.write(output)?;
+            }
+            Self::ContactAbout(reply) => {
+                output.write_all(&[62])?;
                 reply.write(output)?;
             }
             Self::DeviceInventory(reply) => {

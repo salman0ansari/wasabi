@@ -7,6 +7,7 @@ mod activity;
 mod blocked_contacts;
 mod call_observations;
 mod chat_settings;
+mod contact_about;
 mod contact_block;
 mod contact_card;
 mod contacts;
@@ -801,6 +802,11 @@ async fn run(
     )> = None;
     let mut block_sequence = 0_u64;
     let mut blocked_contacts_sequence = 0_u64;
+    let mut contact_about_sequence = 0_u64;
+    let mut reading_contact_about: Option<(
+        wire::ContactAboutTicket,
+        tokio::task::JoinHandle<Option<wire::ContactAboutSnapshot>>,
+    )> = None;
     let mut device_inventory_sequence = 0_u64;
     type InventoryRead = (
         wire::DeviceInventoryQuery,
@@ -995,7 +1001,7 @@ async fn run(
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || reading_group_join_requests.is_some() || changing_member.is_some()
                         || blocking_contact.is_some() || reading_blocked_contacts.is_some()
-                        || reading_device_inventory.is_some()
+                        || reading_device_inventory.is_some() || reading_contact_about.is_some()
                         || changing_about.is_some() || reading_privacy.is_some()
                         || changing_read_privacy.is_some() || changing_display_name.is_some()
                         || held.verify_cwd().is_err() {
@@ -1225,6 +1231,22 @@ async fn run(
                             about::submit(client.clone(),routes.clone(),store,command))));
                     }else if (Frame::AboutResult{sequence,scope,kind,outcome:wire::AboutOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::ReadContactAbout(request)) => {
+                    let ticket = request.ticket;
+                    if !linked || account_scope != Some(ticket.account) || reading_contact_about.is_some()
+                        || contact_about_sequence.checked_add(1) != Some(ticket.sequence) {
+                        break(false,None);
+                    }
+                    contact_about_sequence = ticket.sequence;
+                    if gate.0.load(SeqCst) == LINKED && held.verify_cwd().is_ok()
+                        && group_details::connected(&client, &routes, ticket.account) {
+                        reading_contact_about = Some((ticket, tokio::spawn(
+                            contact_about::read(client.clone(), routes.clone(), request))));
+                    } else if Frame::ContactAbout(wire::ContactAboutReply { ticket, snapshot: None })
+                        .write(&mut output).is_err() {
+                        break(false,None);
+                    }
                 }
                 Some(Control::ReadDeviceInventory(query)) => {
                     if !linked || account_scope != Some(query.scope) || reading_device_inventory.is_some()
@@ -1854,6 +1876,19 @@ async fn run(
                 let outcome=done.unwrap_or(wire::AboutOutcome::Unknown);
                 if (Frame::AboutResult{sequence,scope,kind,outcome}).write(&mut output).is_err(){break(false,None);}
             },
+            done = async { (&mut reading_contact_about.as_mut().expect("armed contact About read").1).await },
+                if reading_contact_about.is_some() => {
+                let (ticket, _) = reading_contact_about.take().expect("completed contact About read");
+                let snapshot = done.ok().flatten().filter(|result|
+                    gate.0.load(SeqCst) == LINKED && account_scope == Some(ticket.account)
+                        && held.verify_cwd().is_ok()
+                        && group_details::connected(&client, &routes, ticket.account)
+                        && result.remaining().is_some());
+                if Frame::ContactAbout(wire::ContactAboutReply { ticket, snapshot })
+                    .write(&mut output).is_err() {
+                    break(false,None);
+                }
+            },
             done = async { (&mut reading_device_inventory.as_mut().expect("armed inventory read").2).await },
                 if reading_device_inventory.is_some()=>{
                 let (query,device,_)=reading_device_inventory.take().expect("completed inventory read");
@@ -2388,6 +2423,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {
+        task.abort();
+    }
+    if let Some((_, task)) = reading_contact_about {
         task.abort();
     }
     if let Some((_, _, task)) = reading_device_inventory {

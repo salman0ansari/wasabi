@@ -22,6 +22,7 @@ pub(super) enum Action {
     Connection,
     SharedMedia,
     ContactCard,
+    ContactAbout,
     SavedUnread,
     RecentCalls,
     SharedWallpaper(crate::whatsapp_link::SharedWallpaperChoice),
@@ -154,6 +155,15 @@ impl Dock {
                             button.request_focus();
                         } else if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = next;
+                            return;
+                        }
+                    }
+                    if ordinary && !group && !own
+                        && link.can_open_contact_about(&ctx, durable, chat)
+                    {
+                        let button = ui.button("WhatsApp About…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::ContactAbout;
                             return;
                         }
                     }
