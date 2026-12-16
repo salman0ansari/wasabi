@@ -295,6 +295,24 @@ impl DurableText {
     ) -> Result<(Self, Model), OpenError> {
         let workspace = crate::offline_profile::OwnedOfflineProfile::acquire(directory)
             .map_err(|error| OpenError(error.message()))?;
+        Self::open_owned_workspace(workspace, activity_zone)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_primary_workspace() -> Result<(Self, Model), OpenError> {
+        let home =
+            std::env::var_os("HOME").ok_or(OpenError("Wasabi needs an owned home directory."))?;
+        let workspace =
+            crate::offline_profile::OwnedOfflineProfile::acquire_primary(Path::new(&home))
+                .map_err(|error| OpenError(error.message()))?;
+        Self::open_owned_workspace(workspace, activity_time::SystemZone::discover)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_owned_workspace(
+        workspace: crate::offline_profile::OwnedOfflineProfile,
+        activity_zone: fn() -> activity_time::SystemZone,
+    ) -> Result<(Self, Model), OpenError> {
         let path = workspace
             .verified_path()
             .map_err(|error| OpenError(error.message()))?

@@ -1,6 +1,5 @@
-//! Linux directory capability for the explicit offline Workspace.
-//! It never opens SQLite, derives a default path, adopts a different
-//! profile, or deletes a public path.
+//! Linux directory capability for Wasabi Workspaces. It never opens
+//! SQLite, adopts a different profile, or deletes a public path.
 
 use std::{
     ffi::OsString,
@@ -40,6 +39,8 @@ const SIDECARS: &[&[u8]] = &[
     b"wasabi-backend.sqlite3-journal",
 ];
 const RESERVATION_PREFIX: &str = ".wasabi-offline-reservation-";
+const PRIMARY_PARENT: &str = ".wasabi-workspaces";
+const PRIMARY_WORKSPACE: &str = "primary";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenError {
@@ -440,6 +441,40 @@ impl OwnedOfflineProfile {
         let user = geteuid().as_raw();
         let (parent_path, leaf) = path_parts(path)?;
         let parent = open_parent(&parent_path, user)?;
+        Self::acquire_in(parent_path, leaf, parent, user)
+    }
+
+    pub(crate) fn acquire_primary(home: &Path) -> Result<Self, OpenError> {
+        let user = geteuid().as_raw();
+        if user == 0 || !home.is_absolute() || home == Path::new("/") {
+            return Err(OpenError::Path);
+        }
+        let (parent_path, leaf) = path_parts(&home.join(PRIMARY_PARENT).join(PRIMARY_WORKSPACE))?;
+        let home_path = parent_path.parent().ok_or(OpenError::Path)?;
+        let home = open_parent(home_path, user)?;
+        let created = match fs::mkdirat(&home, PRIMARY_PARENT, Mode::RWXU) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(_) => return Err(OpenError::Io),
+        };
+        // Do not use a shared, redirected, or unowned account/media parent.
+        // Acquire the actual child with the same held HOME descriptor.
+        let parent = fs::openat(&home, PRIMARY_PARENT, DIRECTORY_FLAGS, Mode::empty())
+            .map_err(|_| OpenError::UnsafeEntry)?;
+        let stat = fs::fstat(&parent).map_err(|_| OpenError::Io)?;
+        verify_named(&home, PRIMARY_PARENT.as_ref(), Identity::at(&stat), user)?;
+        if created {
+            fs::fsync(&home).map_err(|_| OpenError::Io)?;
+        }
+        Self::acquire_in(parent_path, leaf, parent, user)
+    }
+
+    fn acquire_in(
+        parent_path: PathBuf,
+        leaf: OsString,
+        parent: OwnedFd,
+        user: u32,
+    ) -> Result<Self, OpenError> {
         let final_path = parent_path.join(&leaf);
         let mut profile = match fs::openat(&parent, &leaf, DIRECTORY_FLAGS, Mode::empty()) {
             Ok(dir) => {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a deterministic Linux bundle from the isolated, locked Studio workspace.
+# Build the Linux bundle from two independently locked workspaces.
 set -euo pipefail
 umask 022
 
@@ -11,6 +11,12 @@ out=$(realpath -e -- "$1")
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd -- "$script_dir/../.." && pwd -P)
 crate=$repo/apps/studio
+companion=$repo/apps/studio-whatsapp-session
+helper=wasabi-studio-whatsapp-session
+triple=x86_64-unknown-linux-gnu
+sdk_pin=e198b99849fd67638107e724153962e1a2174876
+grep -Fq -- "rev = \"$sdk_pin\"" "$companion/Cargo.toml" \
+    || fail "update the bundled upstream notices with the WhatsApp SDK pin"
 version=$(sed -nE 's/^version *= *"([0-9][0-9a-zA-Z.+-]*)"$/\1/p' "$crate/Cargo.toml")
 [[ $version =~ ^[0-9][0-9a-zA-Z.+-]*$ ]] || fail "could not determine the Studio crate version"
 name=wasabi-studio-$version-linux-x86_64
@@ -22,12 +28,25 @@ trap 'find "$stage" -depth -delete' EXIT
 target=${CARGO_TARGET_DIR:-$repo/target}
 target=$(realpath -m -- "$target")
 
+# Keep the SDK's bundled SQLite and Studio's SQLite out of the same
+# dependency graph and process. Reserve these target dirs for this recipe.
+mkdir -p -- "$target"
+exec {build_lock}<"$target"
+flock -x "$build_lock"
 cd -- "$repo"
-cargo build --manifest-path "$repo/Cargo.toml" --locked --offline --release \
-    --target x86_64-unknown-linux-gnu --target-dir "$target" --bin wasabi-studio
-binary=$target/x86_64-unknown-linux-gnu/release/wasabi-studio
 mkdir -- "$stage/$name"
-install -m 0755 -- "$binary" "$stage/$name/wasabi-studio"
+worker_target=$target/whatsapp-companion-bundle
+studio_target=$target/studio-bundle
+cargo build --manifest-path "$companion/Cargo.toml" --locked --offline --release \
+    --target "$triple" --target-dir "$worker_target" --bin "$helper"
+install -m 0755 -- "$worker_target/$triple/release/$helper" "$stage/$name/$helper"
+worker_bytes=$(stat -c %s -- "$stage/$name/$helper")
+((worker_bytes >= 64 && worker_bytes <= 128 * 1024 * 1024)) || fail "bundled companion exceeds its accepted executable size"
+hash=$(sha256sum < "$stage/$name/$helper")
+WASABI_STUDIO_COMPANION_SHA256=${hash%% *} cargo build --manifest-path "$repo/Cargo.toml" --locked --offline --release \
+    --target "$triple" --target-dir "$studio_target" --bin wasabi-studio
+install -m 0755 -- "$studio_target/$triple/release/wasabi-studio" "$stage/$name/wasabi-studio"
+exec {build_lock}<&-
 install -m 0755 -- "$script_dir/setup.sh" "$stage/$name/setup.sh"
 install -m 0644 -- "$script_dir/wasabi-studio.desktop" "$script_dir/wasabi-studio.svg" "$repo/LICENSE" "$stage/$name/"
 
@@ -41,6 +60,12 @@ ui_assets="$crate/assets/ui"
     cat -- "$ui_assets/fonts/LICENSE.txt"
     printf '\nLucide icon license and notices\n\n'
     cat -- "$ui_assets/icons/LICENSE.txt"
+    printf '\nwhatsapp-rust SDK (https://github.com/oxidezap/whatsapp-rust, %s)\n\n' "$sdk_pin"
+    cat -- "$script_dir/licenses/WHATSAPP-RUST-MIT.txt"
+    printf '\nwaproto: retained Buffa notice and Apache license\n\n'
+    cat -- "$script_dir/licenses/WAPROTO-NOTICE.txt" "$script_dir/licenses/BUFFA-APACHE-2.0.txt"
+    printf '\nwacore/libsignal: retained curve BSD license\n\n'
+    cat -- "$script_dir/licenses/CURVE-BSD-3-CLAUSE.txt"
 ) > "$stage/$name/THIRD-PARTY-NOTICES.txt"
 
 (

@@ -1,5 +1,6 @@
 //! Opt-in desktop control for the separately built WhatsApp session process.
 mod about;
+mod companion;
 mod contact_block;
 mod contacts;
 mod download;
@@ -22,10 +23,8 @@ pub(crate) mod wire;
 use eframe::egui::{self, Color32, Context, Id, Key, Rect, Sense, Ui, vec2};
 use std::{
     cell::Cell,
-    fs::{self, File},
+    fs::File,
     io::{self, BufReader},
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -51,7 +50,6 @@ use wire::{
     Attempt, Control, Frame, LinkIntent, Scope, SendOutcome, SendText, Start, Text, UnlinkOutcome,
 };
 
-const HELPER: &str = "wasabi-studio-whatsapp-session";
 static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Default)]
@@ -100,6 +98,25 @@ impl ConnectionEnd {
             Self::Stopped => "The connection was stopped locally.",
             Self::StoragePaused => {
                 "Incoming data could not be confirmed as saved locally. The connection stopped."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LaunchFailure {
+    Companion,
+    StoreOrStart,
+}
+
+impl LaunchFailure {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Companion => {
+                "The matching WhatsApp companion is unavailable. Install both programs from the same Wasabi Linux bundle."
+            }
+            Self::StoreOrStart => {
+                "Couldn’t open this workspace’s private protocol store or start its companion process."
             }
         }
     }
@@ -221,34 +238,12 @@ fn unavailable() -> io::Error {
     io::Error::other("private WhatsApp session unavailable")
 }
 
-fn worker_path() -> io::Result<PathBuf> {
-    let studio = std::env::current_exe()?;
-    let parent = studio.parent().ok_or_else(unavailable)?;
-    let package = fs::symlink_metadata(parent)?;
-    let helper = parent.join(Path::new(HELPER));
-    let owned = fs::symlink_metadata(&helper)?;
-    let me = rustix::process::geteuid().as_raw();
-    let allowed_owner = |uid| uid == 0 || uid == me;
-    if !package.is_dir()
-        || !allowed_owner(package.uid())
-        || package.mode() & 0o022 != 0
-        || !owned.is_file()
-        || !allowed_owner(owned.uid())
-        || owned.mode() & 0o022 != 0
-        || owned.mode() & 0o111 == 0
-        || owned.nlink() != 1
-    {
-        return Err(unavailable());
-    }
-    Ok(helper)
-}
-
 impl Session {
-    fn spawn(ctx: &Context, intent: LinkIntent, grant: Grant) -> io::Result<Self> {
+    fn spawn(ctx: &Context, intent: LinkIntent, grant: Grant, image: &File) -> io::Result<Self> {
         let Grant { directory, binding } = grant;
         let ctx = ctx.clone();
         let mut worker = Reap(
-            Command::new(worker_path()?)
+            Command::new(companion::exec_path(image))
                 .env_clear()
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1349,7 +1344,7 @@ pub(crate) struct Link {
     notifications: notifications::Panel,
     open: bool,
     armed: bool,
-    launch_failed: bool,
+    launch_failed: Option<LaunchFailure>,
     last_end: Option<ConnectionEnd>,
     unlink_review: Option<UnlinkReview>,
     unlink_result: Option<UnlinkOutcome>,
@@ -1364,7 +1359,7 @@ impl Link {
         // No unlink review or terminal result is transferable between Workspace capabilities.
         self.close();
         self.session = None;
-        self.launch_failed = false;
+        self.launch_failed = None;
         self.last_end = None;
         self.unlink_result = None;
         self.fresh_prepared = false;
@@ -1410,7 +1405,7 @@ impl Link {
                 "WhatsApp connection: device unlink confirmed",
                 false,
             ),
-            None if self.launch_failed
+            None if self.launch_failed.is_some()
                 || self.link_store.is_none()
                 || self
                     .last_end
@@ -2505,8 +2500,8 @@ impl Link {
                     if self.fresh_failed {
                         ui.label("Couldn’t confirm the local store move. No connection was started. Close and reopen this panel to recheck the store.");
                     }
-                    if self.launch_failed {
-                        ui.label("Couldn’t open this workspace’s private protocol store or start its companion process.");
+                    if let Some(failure)=self.launch_failed {
+                        ui.label(failure.notice());
                     } else if let Some(end)=self.last_end {
                         ui.label(end.notice());
                     }
@@ -2630,21 +2625,25 @@ impl Link {
                     && !ctx.input(|i| i.viewport().close_requested()) =>
             {
                 self.armed = false;
-                self.launch_failed = false;
+                self.launch_failed = None;
                 self.last_end = None;
                 if let Some(root) = &self.root {
-                    match root
-                        .acquire(intent)
-                        .and_then(|grant| Session::spawn(ctx, intent, grant))
-                    {
+                    let session = companion::open()
+                        .map_err(|_| LaunchFailure::Companion)
+                        .and_then(|image| {
+                            root.acquire(intent)
+                                .and_then(|grant| Session::spawn(ctx, intent, grant, &image))
+                                .map_err(|_| LaunchFailure::StoreOrStart)
+                        });
+                    match session {
                         Ok(session) => {
                             self.has_store = true;
                             self.fresh_prepared = false;
                             self.session = Some(session);
                         }
-                        Err(_) => {
+                        Err(failure) => {
                             self.refresh_link_store();
-                            self.launch_failed = true;
+                            self.launch_failed = Some(failure);
                         }
                     }
                 }

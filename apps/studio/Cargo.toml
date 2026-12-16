@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
-description = "Independent, local-only Wasabi desktop design preview"
+description = "Native Wasabi messaging workspace for Linux"
 
 [dependencies]
 wasabi-backend = { path = "../../backend" }

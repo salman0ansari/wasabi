@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Wasabi Studio (Local Preview)
-Comment=Explore the Wasabi desktop interface with sample data
+Name=Wasabi
+Comment=Open your Wasabi messaging workspace
 Icon=wasabi-studio
 Terminal=false
 Categories=Network;Chat;

@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["apps/studio"]
 default-members = ["apps/studio"]
-exclude = ["backend", "apps/upstream-contract", "apps/upstream-client-contract"]
+exclude = ["backend", "apps/studio-whatsapp-session", "apps/upstream-contract", "apps/upstream-client-contract"]
 
 [profile.dev]
 debug = 0

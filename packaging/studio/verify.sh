@@ -12,7 +12,7 @@ expected=$(cd -- "${archive%/*}" && sha256sum -- "$name")
 [[ $(cat -- "$archive.sha256") == "$expected" ]] || fail "archive checksum mismatch"
 
 # Accept only the exact package contents, without special files or links.
-expected_members=("$bundle/" "$bundle/LICENSE" "$bundle/THIRD-PARTY-NOTICES.txt" "$bundle/setup.sh" "$bundle/wasabi-studio" "$bundle/wasabi-studio.desktop" "$bundle/wasabi-studio.svg")
+expected_members=("$bundle/" "$bundle/LICENSE" "$bundle/THIRD-PARTY-NOTICES.txt" "$bundle/setup.sh" "$bundle/wasabi-studio" "$bundle/wasabi-studio-whatsapp-session" "$bundle/wasabi-studio.desktop" "$bundle/wasabi-studio.svg")
 expected_list=$(printf '%s\n' "${expected_members[@]}")
 [[ $(tar -tzf "$archive") == "$expected_list" ]] || fail "unexpected archive entries"
 tar -tvzf "$archive" | awk 'NR == 1 { if (substr($1,1,1) != "d") exit 1; next } { if (substr($1,1,1) != "-") exit 1 }' \
@@ -31,6 +31,7 @@ home="$test_root/test home$special"
 data=$home/Custom\ Data
 xconfig=$home/.config
 bin=$home/.local/bin
+helper=$bin/wasabi-studio-whatsapp-session
 entry=$data/applications/wasabi-studio.desktop
 icon=$data/icons/hicolor/scalable/apps/wasabi-studio.svg
 record=$data/wasabi-studio/install.sha256
@@ -68,9 +69,10 @@ refuses "${clean[@]}" "$src/setup.sh" install
 unlink -- "$bin/wasabi-studio"
 
 "${clean[@]}" "$src/setup.sh" install
-[[ -x $bin/wasabi-studio && -f $entry && -f $icon && -f $record ]] || fail "install incomplete"
+[[ -x $bin/wasabi-studio && -x $helper && -f $entry && -f $icon && -f $record ]] || fail "install incomplete"
 cmp -- "$src/wasabi-studio" "$bin/wasabi-studio"
-studio=("$bin/wasabi-studio" "$entry" "$icon" "$record")
+cmp -- "$src/wasabi-studio-whatsapp-session" "$helper"
+studio=("$bin/wasabi-studio" "$helper" "$entry" "$icon" "$record")
 first=$(sha256sum -- "${studio[@]}")
 "${clean[@]}" "$src/setup.sh" install
 [[ $(sha256sum -- "${studio[@]}") == "$first" ]] || fail "reinstall changed payload content"
@@ -80,7 +82,8 @@ if command -v desktop-file-validate >/dev/null; then
 fi
 
 # Run the actual packaged entry point. A display-less run must reach the
-# native backend's expected window-system error, not a loader/link failure.
+# native backend's expected window-system error before opening a Workspace,
+# not a loader/link failure. It must not start the companion.
 profile_contents() {
     (
         cd -- "$home"
@@ -134,7 +137,7 @@ done
 default_launcher=$home/.local/share/applications/wasabi-studio.desktop
 [[ -f $default_launcher && ! -e $entry ]] || fail "default launcher not installed at the standard path"
 "${clean[@]}" XDG_DATA_HOME= "$src/setup.sh" uninstall
-[[ ! -e $default_launcher && ! -e $bin/wasabi-studio ]] || fail "default uninstall was incomplete"
+[[ ! -e $default_launcher && ! -e $bin/wasabi-studio && ! -e $helper ]] || fail "default uninstall was incomplete"
 
 # The fixture below intercepts exactly one move. Never change setup's real
 # executable or require a production fault-injection flag.
@@ -181,10 +184,10 @@ HOOK
 chmod +x -- "$hooks/"{mv,flock}
 probe=("${clean[@]}" "PATH=$hooks:/usr/bin:/bin" "PROBE_READY=$test_root/ready" "PROBE_RELEASE=$test_root/release")
 
-# Interrupted first install: only the binary was written. Refuse other XDG
+# Interrupted first install: both executables were written. Refuse other XDG
 # profiles and a modified target, then complete within the original profile.
 refuses "${probe[@]}" "PROBE_DESTINATION=$bin/wasabi-studio" PROBE_ACTION=after "$src/setup.sh" install
-[[ -f $control/pending && -f $bin/wasabi-studio && ! -e $entry ]] || fail "did not reach the partial install checkpoint"
+[[ -f $control/pending && -f $bin/wasabi-studio && -f $helper && ! -e $entry ]] || fail "did not reach the partial install checkpoint"
 refuses "${clean[@]}" XDG_DATA_HOME= "$src/setup.sh" install
 printf 'changed after interrupted install' > "$bin/wasabi-studio"
 refuses "${clean[@]}" "$src/setup.sh" install
@@ -199,7 +202,7 @@ install -m 0755 -- "$src/wasabi-studio" "$bin/wasabi-studio"
 # manifest while the replacement bytes are already installed.
 prior=$test_root/previous
 mkdir -- "$prior"
-cp -- "$src/"{setup.sh,wasabi-studio,wasabi-studio.desktop,wasabi-studio.svg} "$prior/"
+cp -- "$src/"{setup.sh,wasabi-studio,wasabi-studio-whatsapp-session,wasabi-studio.desktop,wasabi-studio.svg} "$prior/"
 printf 'X-Wasabi-Package-Test=previous\n' >> "$prior/wasabi-studio.desktop"
 "${clean[@]}" "$prior/setup.sh" install
 previous_record=$(cat -- "$record")
@@ -207,7 +210,7 @@ refuses "${probe[@]}" "PROBE_DESTINATION=$record" PROBE_ACTION=before "$src/setu
 [[ -f $control/pending && $(cat -- "$record") == "$previous_record" ]] || fail "did not reach the pre-manifest update checkpoint"
 cmp -- "$src/wasabi-studio.desktop" "$entry"
 "${clean[@]}" "$src/setup.sh" uninstall
-[[ ! -e $control/pending && ! -e $record && ! -e $entry && ! -e $icon && ! -e $bin/wasabi-studio ]] \
+[[ ! -e $control/pending && ! -e $record && ! -e $entry && ! -e $icon && ! -e $bin/wasabi-studio && ! -e $helper ]] \
     || fail "partial update uninstall left package artifacts"
 
 # Hold an installer mid-commit and start a separate remover. File-lock query
@@ -231,7 +234,7 @@ wait "$installer" || fail "installer failed during serial test"
 wait "$remover" || fail "remover failed during serial test"
 [[ -f $test_root/waiting && $(cat -- "$test_root/waiting") == contended ]] \
     || fail "remover did not observe the installer lock"
-[[ ! -e $control/pending && ! -e $record && ! -e $entry && ! -e $icon && ! -e $bin/wasabi-studio ]] \
+[[ ! -e $control/pending && ! -e $record && ! -e $entry && ! -e $icon && ! -e $bin/wasabi-studio && ! -e $helper ]] \
     || fail "serialized uninstall did not finish"
 
 [[ $(sha256sum -- "${incumbent[@]}") == "$before" ]] || fail "existing profile or incumbent client files changed"

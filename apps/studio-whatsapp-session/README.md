@@ -1,8 +1,9 @@
 # Wasabi Studio WhatsApp companion (opt-in)
 
-A separate Linux process for the pinned public whatsapp-rust SDK. Build the
-worker from this independent Cargo workspace and place the resulting executable
-beside Studio. Ordinary Studio startup does not start the worker.
+A separate Linux process for the pinned public whatsapp-rust SDK. The
+[normal Linux bundle](../../docs/RELEASING.md) builds this independent Cargo
+workspace, installs its executable beside Wasabi, and binds the packaged app
+to that exact companion image. Ordinary startup does not start the worker.
 
 From an owned Studio Workspace, open the Link panel and separately choose QR
 linking or reconnect. Studio supervises the isolated protocol store and passes

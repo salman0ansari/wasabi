@@ -12,6 +12,7 @@ home=$(realpath -e -- "$HOME")
 
 # A deliberate custom absolute XDG data path inside this home is supported.
 bin=$home/.local/bin/wasabi-studio
+helper=${bin%/*}/wasabi-studio-whatsapp-session
 data=${XDG_DATA_HOME:-$home/.local/share}
 [[ $data == /* && $data != *[[:cntrl:]]* ]] || fail "XDG_DATA_HOME must be an absolute path"
 data=$(realpath -ms -- "$data")
@@ -20,8 +21,9 @@ icon=$data/icons/hicolor/scalable/apps/wasabi-studio.svg
 manifest=$data/wasabi-studio/install.sha256
 control=$home/.local/state/wasabi-studio-package
 journal=$control/pending
-targets=("$bin" "$desktop" "$icon")
-modes=(755 644 644)
+# Preserve the first three v1 indexes, even on interrupted upgrade.
+targets=("$bin" "$desktop" "$icon" "$helper")
+modes=(755 644 644 755)
 
 # Nothing is written through a symlink, outside HOME, or under a directory
 # owned by another user. Fail for unexpected file types before opening them.
@@ -62,23 +64,29 @@ existing=()
 old=()
 incoming=()
 pending_id=
+pending_count=0
 if [[ -f $manifest ]]; then
     mapfile -t existing < "$manifest"
-    ((${#existing[@]} == ${#targets[@]})) || fail "invalid install record: $manifest"
+    ((${#existing[@]} == 3 || ${#existing[@]} == ${#targets[@]})) || fail "invalid install record: $manifest"
     for hash in "${existing[@]}"; do
         [[ $hash =~ $hash_re ]] || fail "invalid install record: $manifest"
     done
 fi
 if [[ -f $journal ]]; then
     mapfile -t record < "$journal"
-    [[ ${#record[@]} == 9 && ${record[0]} == studio-package-v1 && ${record[2]} =~ ^[a-zA-Z0-9]{16}$ ]] \
+    case ${record[0]:-} in
+        studio-package-v1) pending_count=3 ;;
+        studio-package-v2) pending_count=${#targets[@]} ;;
+        *) fail "invalid pending install record: $journal" ;;
+    esac
+    [[ ${#record[@]} == $((3 + 2 * pending_count)) && ${record[2]} =~ ^[a-zA-Z0-9]{16}$ ]] \
         || fail "invalid pending install record: $journal"
     [[ ${record[1]} == "$data" ]] \
         || fail "an install was interrupted; rerun install or uninstall with XDG_DATA_HOME=${record[1]}"
     pending_id=${record[2]}
-    for i in "${!targets[@]}"; do
+    for ((i=0; i<pending_count; i++)); do
         previous=${record[3+i]}
-        expected=${record[6+i]}
+        expected=${record[3+pending_count+i]}
         [[ ( $previous == - || $previous =~ $hash_re ) && $expected =~ $hash_re ]] \
             || fail "invalid pending install record: $journal"
         old+=("$previous")
@@ -104,12 +112,12 @@ done
 # wildcard cleanup of other installs, application folders or Studio data.
 stage_path() { printf '%s/.wasabi-studio-%s-%s\n' "${1%/*}" "$2" "$3"; }
 if [[ -n $pending_id ]]; then
-    for i in 0 1 2 3; do
-        if ((i == 3)); then destination=$manifest; else destination=${targets[i]}; fi
+    for ((i=0; i<=pending_count; i++)); do
+        if ((i == pending_count)); then destination=$manifest; else destination=${targets[i]}; fi
         staged=$(stage_path "$destination" "$pending_id" "$i")
         safe_file "$staged"
         if [[ -f $staged ]]; then
-            if ((i == 3)); then
+            if ((i == pending_count)); then
                 hash=$(printf '%s\n' "${incoming[@]}" | sha256sum)
                 hash=${hash%% *}
             else
@@ -145,12 +153,12 @@ if [[ $1 == uninstall ]]; then
         safe_file "$path"
         [[ ! -f $path ]] || unlink -- "$path"
     done
-    printf 'Removed the Wasabi Studio launcher, icon and executable. Local profile data was not removed.\n'
+    printf 'Removed the Wasabi launcher, icon and owned executables. Workspace and protocol data were not removed.\n'
     exit 0
 fi
 
 bundle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-sources=("$bundle/wasabi-studio" "$bundle/wasabi-studio.desktop" "$bundle/wasabi-studio.svg")
+sources=("$bundle/wasabi-studio" "$bundle/wasabi-studio.desktop" "$bundle/wasabi-studio.svg" "$bundle/wasabi-studio-whatsapp-session")
 new=()
 for path in "${sources[@]}"; do
     [[ -f $path && ! -L $path ]] || fail "extract the complete Studio archive before installing"
@@ -160,7 +168,9 @@ for path in "${targets[@]}"; do
     mkdir -p -- "${path%/*}"
     safe_file "$path"
 done
-# Studio creates this profile directory with private permissions on first use.
+mode=$(stat -c %a -- "${bin%/*}")
+(((8#$mode & 022) == 0)) || fail "the executable directory must not be writable by group or others"
+# This private directory contains installation metadata, not the Workspace.
 (umask 077; mkdir -p -- "${manifest%/*}")
 safe_file "$manifest"
 
@@ -170,10 +180,12 @@ safe_file "$manifest"
 staging=$(mktemp -- "$control/.pending.XXXXXXXXXXXXXXXX")
 token=${staging##*.}
 trap '[[ ! -f $staging ]] || unlink -- "$staging"' EXIT
-printf '%s\n' studio-package-v1 "$data" "$token" "${current[@]}" "${new[@]}" > "$staging"
+printf '%s\n' studio-package-v2 "$data" "$token" "${current[@]}" "${new[@]}" > "$staging"
 mv -fT -- "$staging" "$journal"
 
-for i in "${!targets[@]}"; do
+# Expose the executable pair before the launcher. If interrupted, Studio's
+# embedded companion digest rejects files from different package builds.
+for i in 3 0 2 1; do
     path=${targets[i]}
     stage=$(stage_path "$path" "$token" "$i")
     safe_file "$stage"
@@ -188,10 +200,10 @@ for i in "${!targets[@]}"; do
         mv -fT -- "$stage" "$path"
     fi
 done
-stage=$(stage_path "$manifest" "$token" 3)
+stage=$(stage_path "$manifest" "$token" "${#targets[@]}")
 safe_file "$stage"
 (umask 077; set -o noclobber; printf '%s\n' "${new[@]}" > "$stage")
 safe_file "$manifest"
 mv -fT -- "$stage" "$manifest"
 unlink -- "$journal"
-printf 'Installed Wasabi Studio (Local Preview).\nRun %q or open it from the application launcher.\n' "$bin"
+printf 'Installed Wasabi and its optional WhatsApp companion.\nRun %q or open Wasabi from the application launcher.\n' "$bin"

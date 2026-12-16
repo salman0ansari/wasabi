@@ -9,18 +9,20 @@
 
 ## Run Wasabi Studio
 
-The current app works with local conversations. It does not link to a WhatsApp
-account or send messages to WhatsApp.
+On Linux, build and install the pair of executables using the [bundle
+guide](docs/RELEASING.md). Open **Wasabi** from the application launcher. It
+creates or reopens your private Workspace at `~/.wasabi-workspaces/primary`
+without sample data or an automatic connection.
 
-Create an empty SQLite workspace under an owned directory:
+To connect, open **Link** and explicitly choose QR linking or reconnect.
+Wasabi is unofficial; WhatsApp may restrict accounts linked to unofficial
+apps. See [the companion guide](apps/studio-whatsapp-session/README.md)
+for supported linked actions and limitations.
 
-```sh
-workspace_parent="$(mktemp -d)"
-cargo run --locked -- --offline-workspace "$workspace_parent/workspace"
-```
-
-Reuse the same workspace path to reopen it. Run `cargo run --locked` with
-no app arguments to explore sample conversations instead.
+For development, use `cargo run --locked -- --local-preview` for sample
+conversations, or choose an existing/new owned Workspace with
+`--offline-workspace ABSOLUTE_DIRECTORY`. Building the root Cargo workspace
+alone does not build the separate WhatsApp companion.
 
 | Component | Location |
 | --- | --- |
@@ -33,7 +35,3 @@ The previous app and its release history are preserved on the
 [legacy branch](https://github.com/salman0ansari/wasabi/tree/legacy).
 
 [MIT](LICENSE) · Independent and not affiliated with WhatsApp or Meta.
-
-Optional Linux WhatsApp linking is available as separate source in
-[the Studio companion workspace](apps/studio-whatsapp-session/README.md).
-Studio never starts it automatically. Wasabi is unofficial.

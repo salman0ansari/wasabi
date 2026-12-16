@@ -25,6 +25,7 @@ use eframe::egui;
 use std::{ffi::OsString, path::PathBuf};
 
 enum Run {
+    Primary,
     Local,
     Durable(PathBuf),
     Workspace(PathBuf),
@@ -35,11 +36,19 @@ enum Run {
     Help,
 }
 
-const USAGE: &str = "Usage: wasabi-studio [--durable-text-preview ABSOLUTE_DIRECTORY | --offline-workspace ABSOLUTE_DIRECTORY | --fenced-client-preview | --fenced-client-check]";
+const USAGE: &str = "Usage: wasabi-studio [--local-preview | --offline-workspace ABSOLUTE_DIRECTORY | --durable-text-preview ABSOLUTE_DIRECTORY | --fenced-client-preview | --fenced-client-check]";
+
+enum Launch {
+    #[cfg(target_os = "linux")]
+    Primary,
+    Local,
+    Open(Box<dyn eframe::App>),
+}
 
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static str> {
     match (args.next(), args.next(), args.next()) {
-        (None, None, None) => Ok(Run::Local),
+        (None, None, None) => Ok(Run::Primary),
+        (Some(flag), None, None) if flag == "--local-preview" => Ok(Run::Local),
         (Some(flag), None, None) if flag == "--help" || flag == "-h" => Ok(Run::Help),
         (Some(flag), Some(path), None) if flag == "--durable-text-preview" => {
             let path = PathBuf::from(path);
@@ -66,18 +75,29 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static s
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (studio, title, id): (Option<Box<dyn eframe::App>>, _, _) = match arguments(
-        std::env::args_os().skip(1),
-    )? {
-        Run::Local => (None, "wasabi · Local preview", "wasabi-studio"),
+    let (studio, title, id) = match arguments(std::env::args_os().skip(1))? {
+        #[cfg(target_os = "linux")]
+        Run::Primary => (Launch::Primary, "Wasabi", "wasabi-studio"),
+        #[cfg(not(target_os = "linux"))]
+        Run::Primary => {
+            return Err(
+                "Wasabi Workspace requires Linux. Use --local-preview for sample conversations."
+                    .into(),
+            );
+        }
+        Run::Local => (
+            Launch::Local,
+            "wasabi · Local preview",
+            "wasabi-studio-local-preview",
+        ),
         Run::Durable(path) => (
-            Some(Box::new(shell::Studio::open_durable(&path)?)),
+            Launch::Open(Box::new(shell::Studio::open_durable(&path)?)),
             "wasabi · Offline SQLite preview",
             "wasabi-studio-durable-text",
         ),
         #[cfg(target_os = "linux")]
         Run::Workspace(path) => (
-            Some(Box::new(shell::Studio::open_workspace(&path)?)),
+            Launch::Open(Box::new(shell::Studio::open_workspace(&path)?)),
             "wasabi · Offline workspace",
             "wasabi-studio-offline-workspace",
         ),
@@ -85,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Run::Workspace(_) => return Err("The offline workspace requires Linux.".into()),
         #[cfg(target_os = "linux")]
         Run::FencedPreview => (
-            Some(Box::new(fenced_client::FencedStudio::open()?)),
+            Launch::Open(Box::new(fenced_client::FencedStudio::open()?)),
             "wasabi · Fenced Client preview",
             "wasabi-studio-fenced-client",
         ),
@@ -109,7 +129,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Run::Help => {
             println!("{USAGE}");
-            println!("Without flags, open the original local Studio preview.");
+            println!(
+                "Without flags, open your private Wasabi Workspace on Linux. No connection starts automatically."
+            );
+            println!("Use --local-preview for sample conversations without a Workspace.");
             println!(
                 "An offline workspace starts without sample data. Choose a new directory name under an existing owned parent, or an existing offline workspace."
             );
@@ -122,10 +145,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
-    let (size, minimum) = if studio.is_some() {
-        ([1280.0, 800.0], [920.0, 600.0])
-    } else {
+    let (size, minimum) = if matches!(&studio, Launch::Local) {
         ([1160.0, 760.0], [360.0, 440.0])
+    } else {
+        ([1280.0, 800.0], [920.0, 600.0])
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -139,7 +162,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         id,
         options,
-        Box::new(|_| Ok(studio.unwrap_or_else(|| Box::new(shell::Studio::open_local())))),
+        Box::new(move |_| {
+            // Creating the ordinary primary Workspace is deferred until
+            // eframe has opened a window. Invalid flags/help never touch it.
+            let app: Box<dyn eframe::App> = match studio {
+                #[cfg(target_os = "linux")]
+                Launch::Primary => Box::new(shell::Studio::open_primary_workspace()?),
+                Launch::Local => Box::new(shell::Studio::open_local()),
+                Launch::Open(studio) => studio,
+            };
+            Ok(app)
+        }),
     )?;
     Ok(())
 }
@@ -151,7 +184,8 @@ mod tests {
     #[test]
     fn mode_selection_never_falls_back_after_a_bad_flag_or_path() {
         let args = |input: &[&str]| arguments(input.iter().map(OsString::from));
-        assert!(matches!(args(&[]), Ok(Run::Local)));
+        assert!(matches!(args(&[]), Ok(Run::Primary)));
+        assert!(matches!(args(&["--local-preview"]), Ok(Run::Local)));
         assert!(matches!(args(&["--help"]), Ok(Run::Help)));
         assert!(
             matches!(args(&["--offline-workspace", "/tmp/local workspace"]), Ok(Run::Workspace(path)) if path == std::path::Path::new("/tmp/local workspace"))

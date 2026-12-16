@@ -204,7 +204,20 @@ impl Studio {
     pub(crate) fn open_workspace(
         path: &std::path::Path,
     ) -> Result<Self, crate::durable_text::OpenError> {
-        let (durable, model) = crate::durable_text::DurableText::open_workspace(path)?;
+        Self::open_link_capable_workspace(crate::durable_text::DurableText::open_workspace(path)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_primary_workspace() -> Result<Self, crate::durable_text::OpenError> {
+        Self::open_link_capable_workspace(
+            crate::durable_text::DurableText::open_primary_workspace()?
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_link_capable_workspace(
+        (durable, model): (crate::durable_text::DurableText, Model),
+    ) -> Result<Self, crate::durable_text::OpenError> {
         let root = durable.whatsapp_root();
         let mut studio = Self::open_sqlite_session(durable, model)?;
         studio.whatsapp_link.attach_workspace(root);
