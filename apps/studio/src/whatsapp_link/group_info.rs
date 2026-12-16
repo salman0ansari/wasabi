@@ -100,7 +100,7 @@ enum Stage {
     AuthorizeLeave(Scope, Ticket<Target>),
     WaitingLeave,
     LeaveResult(GroupLeaveOutcome),
-    ReviewRemoval(Loaded, usize),
+    ReviewMember(Loaded, usize, GroupMemberChange),
     AddDirectory(Loaded, Ticket<LinkedDirectory>),
     ChooseAdd(Loaded, Picker),
     ReviewAdd(Loaded, Picker, usize),
@@ -127,8 +127,19 @@ impl Loaded {
         Self { snapshot, names }
     }
 
-    fn removal(&self, index: usize) -> Option<(&SavedMember, MemberReview)> {
-        let proof = self.snapshot.roster.get(index)?.remove_proof?;
+    fn review_member(
+        &self,
+        index: usize,
+        change: GroupMemberChange,
+    ) -> Option<(&SavedMember, MemberReview)> {
+        let row = self.snapshot.roster.get(index)?;
+        let proof = match change {
+            GroupMemberChange::Remove if row.role == RosterRole::Member => row.remove_proof?,
+            role_change if GroupMemberChange::for_role(row.role) == Some(role_change) => {
+                row.role_proof?
+            }
+            _ => return None,
+        };
         let until_ns = self.snapshot.member_until_ns?;
         let member = self.names.get(index)?.as_ref()?;
         let folded = member.label.to_lowercase();
@@ -143,7 +154,7 @@ impl Loaded {
         Some((
             member,
             MemberReview {
-                change: GroupMemberChange::Remove,
+                change,
                 proof,
                 until_ns,
             },
@@ -186,8 +197,8 @@ enum Action {
     Confirm,
     ReviewLeave,
     ConfirmLeave,
-    PickRemoval(usize),
-    ConfirmRemoval,
+    PickMember(usize, GroupMemberChange),
+    ConfirmMember,
     OpenAdd,
     PickAdd(usize),
     ConfirmAdd,
@@ -510,8 +521,8 @@ impl Panel {
                 }
                 Stage::Show(loaded)=>{
                     let member_live=self.idle() && loaded.member_live(ctx,worker);
-                    if let Some(index)=roster(ui,loaded,member_live,view.armed) {
-                        action=Action::PickRemoval(index);
+                    if let Some((index, change))=roster(ui,loaded,member_live,view.armed) {
+                        action=Action::PickMember(index, change);
                     }
                     if member_live && loaded.addition().is_some() {
                         let button=ui.add_enabled(view.armed,egui::Button::new("Add member…"));
@@ -579,25 +590,42 @@ impl Panel {
                     if fresh_activation(ctx,&confirm){action=Action::ConfirmLeave;}
                     if ui.button("Stay in group").clicked(){action=Action::Cancel;}
                 }
-                Stage::ReviewRemoval(loaded,index)=>{
-                    ui.strong("Remove this member from the WhatsApp group?");
+                Stage::ReviewMember(loaded,index,change)=>{
+                    let (title, consequence, confirm_label) = match change {
+                        GroupMemberChange::Promote => (
+                            "Make this member a WhatsApp group admin?",
+                            "This gives the member admin permissions in this group.",
+                            "Confirm make admin"),
+                        GroupMemberChange::Demote => (
+                            "Dismiss this WhatsApp group admin?",
+                            "This removes their admin permissions. They stay in this group.",
+                            "Confirm dismiss as admin"),
+                        _ => (
+                            "Remove this member from the WhatsApp group?",
+                            "Wasabi won’t repeat an attempted removal. Your saved messages and drafts stay here.",
+                            "Confirm remove member"),
+                    };
+                    ui.strong(title);
                     if let Some(subject)=&loaded.snapshot.subject {
                         ui.label(subject);
                     }
-                    if let Some((member,_))=loaded.removal(*index) {
+                    let reviewed = loaded.review_member(*index,*change);
+                    if let Some((member,_))=reviewed {
                         ui.strong(&member.label);
                         ui.weak(format!("Saved phone ending {}",member.ending));
                     }
-                    ui.label("Wasabi rechecks your admin access and this exact member before making one request to WhatsApp. This only affects this group.");
-                    ui.weak("Wasabi won’t repeat an attempted removal. Your saved messages and drafts stay here.");
-                    let current=self.idle() && loaded.removal(*index).is_some()
-                        && loaded.member_live(ctx,worker);
-                    if !current {
-                        ui.label("This review no longer has a current roster or saved contact catalog. Close and load group info again.");
+                    ui.label(consequence);
+                    ui.weak("Wasabi rechecks the exact member and your admin access before one request to WhatsApp.");
+                    if change.is_role() {
+                        ui.weak("No automatic retry. Wasabi won’t send another role request for this member after an unconfirmed outcome.");
                     }
-                    let confirm=ui.add_enabled(view.armed && current,egui::Button::new("Confirm remove member"));
-                    if fresh_activation(ctx,&confirm) {action=Action::ConfirmRemoval;}
-                    if ui.button("Keep member").clicked() {action=Action::Cancel;}
+                    let current=self.idle() && reviewed.is_some() && loaded.member_live(ctx,worker);
+                    if !current {
+                        ui.label("This review is no longer current. Close and load group info again.");
+                    }
+                    let confirm=ui.add_enabled(view.armed && current,egui::Button::new(confirm_label));
+                    if fresh_activation(ctx,&confirm) {action=Action::ConfirmMember;}
+                    if ui.button("Cancel change").clicked() {action=Action::Cancel;}
                 }
                 Stage::ChooseAdd(loaded,picker)=>{
                     ui.heading("Add a saved contact");
@@ -717,23 +745,24 @@ impl Panel {
                 Stage::Edit(loaded, _)
                 | Stage::Confirm(loaded, _)
                 | Stage::ReviewLeave(loaded)
-                | Stage::ReviewRemoval(loaded, _)
+                | Stage::ReviewMember(loaded, _, _)
                 | Stage::ChooseAdd(loaded, _)
                 | Stage::ReviewAdd(loaded, _, _),
             ) => {
                 self.clear_editor();
                 Stage::Show(loaded)
             }
-            (Action::PickRemoval(index), Stage::Show(loaded)) => {
-                Stage::ReviewRemoval(loaded, index)
+            (Action::PickMember(index, change), Stage::Show(loaded)) => {
+                Stage::ReviewMember(loaded, index, change)
             }
-            (Action::ConfirmRemoval, Stage::ReviewRemoval(loaded, index)) => self.authorize_member(
-                durable,
-                worker,
-                visit,
-                GroupMemberChange::Remove,
-                loaded.removal(index),
-            ),
+            (Action::ConfirmMember, Stage::ReviewMember(loaded, index, change)) => self
+                .authorize_member(
+                    durable,
+                    worker,
+                    visit,
+                    change,
+                    loaded.review_member(index, change),
+                ),
             (Action::OpenAdd, Stage::Show(loaded)) => {
                 if let Ok(ticket) = durable.whatsapp_directory(visit.account) {
                     Stage::AddDirectory(loaded, ticket)
@@ -880,18 +909,25 @@ fn member_result(change: GroupMemberChange, outcome: GroupMemberOutcome) -> &'st
     match outcome {
         Outcome::Added => "WhatsApp accepted the add request for the selected contact.",
         Outcome::Removed => "WhatsApp reported removing the selected member.",
+        Outcome::RoleAcknowledged => {
+            "WhatsApp acknowledged the role change for the selected member."
+        }
         Outcome::InviteRequired => {
             "WhatsApp requires an invitation for this contact. Wasabi didn’t send one."
         }
         Outcome::Rejected if change == GroupMemberChange::Add => {
             "WhatsApp refused to add this contact."
         }
+        Outcome::Rejected if change.is_role() => "WhatsApp refused this member’s role change.",
         Outcome::Rejected => "WhatsApp refused to remove this member.",
         Outcome::AlreadyPresent => {
             "The exact contact was already in the group. No add request was sent."
         }
         Outcome::NotStarted => {
             "The request wasn’t sent. Wasabi couldn’t verify the group, contact, permissions, or attempt."
+        }
+        Outcome::PreviouslyAttempted if change.is_role() => {
+            "This member has an unconfirmed role request. Wasabi won’t repeat or reverse it. Check their role in WhatsApp."
         }
         Outcome::PreviouslyAttempted => {
             "An attempt is already recorded for this contact in this group. Wasabi won’t repeat it."
@@ -902,9 +938,14 @@ fn member_result(change: GroupMemberChange, outcome: GroupMemberOutcome) -> &'st
     }
 }
 
-fn roster(ui: &mut egui::Ui, loaded: &Loaded, allow_removal: bool, armed: bool) -> Option<usize> {
+fn roster(
+    ui: &mut egui::Ui,
+    loaded: &Loaded,
+    allow_action: bool,
+    armed: bool,
+) -> Option<(usize, GroupMemberChange)> {
     let snapshot = &loaded.snapshot;
-    let mut remove = None;
+    let mut chosen = None;
     if let Ok(time) = jiff::Timestamp::from_millisecond(snapshot.fetched_ms) {
         ui.weak(format!(
             "Read from WhatsApp at {time} (UTC). Not automatically refreshed."
@@ -974,11 +1015,35 @@ fn roster(ui: &mut egui::Ui, loaded: &Loaded, allow_removal: bool, armed: bool) 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
                     ui.weak(role);
-                    if allow_removal && let Some((member, _)) = loaded.removal(i) {
-                        ui.weak(format!("Ending {}", member.ending));
-                        let button = ui.add_enabled(armed, egui::Button::new("Remove member…"));
-                        if fresh_activation(ui.ctx(), &button) && remove.is_none() {
-                            remove = Some(i);
+                    if allow_action {
+                        let role = GroupMemberChange::for_role(member.role).and_then(|change| {
+                            loaded
+                                .review_member(i, change)
+                                .map(|(saved, _)| (saved, change))
+                        });
+                        let removal = loaded.review_member(i, GroupMemberChange::Remove);
+                        if let Some(saved) = role
+                            .map(|(saved, _)| saved)
+                            .or_else(|| removal.map(|(saved, _)| saved))
+                        {
+                            ui.weak(format!("Ending {}", saved.ending));
+                        }
+                        if let Some((_, change)) = role {
+                            let label = if change == GroupMemberChange::Promote {
+                                "Make admin…"
+                            } else {
+                                "Dismiss as admin…"
+                            };
+                            let button = ui.add_enabled(armed, egui::Button::new(label));
+                            if fresh_activation(ui.ctx(), &button) && chosen.is_none() {
+                                chosen = Some((i, change));
+                            }
+                        }
+                        if removal.is_some() {
+                            let button = ui.add_enabled(armed, egui::Button::new("Remove member…"));
+                            if fresh_activation(ui.ctx(), &button) && chosen.is_none() {
+                                chosen = Some((i, GroupMemberChange::Remove));
+                            }
                         }
                     }
                 });
@@ -991,5 +1056,5 @@ fn roster(ui: &mut egui::Ui, loaded: &Loaded, allow_removal: bool, armed: bool) 
     {
         ui.weak("You’re an admin in the roster WhatsApp returned.");
     }
-    remove
+    chosen
 }

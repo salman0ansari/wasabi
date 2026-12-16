@@ -150,6 +150,7 @@ pub(crate) async fn load(
     let mut roster = vec![RosterMember {
         directory_peer: None,
         remove_proof: None,
+        role_proof: None,
         mine: true,
         role: role(&metadata.participants[own]),
     }];
@@ -173,6 +174,9 @@ pub(crate) async fn load(
             remove_proof: membership
                 .as_ref()
                 .and_then(|(proof, until, store)| proof.offer(&routes, store, index, *until)),
+            role_proof: membership
+                .as_ref()
+                .and_then(|(proof, until, store)| proof.role_offer(&routes, store, index, *until)),
             mine: false,
             role: role(participant),
         });
@@ -184,7 +188,12 @@ pub(crate) async fn load(
         .as_ref()
         .and_then(|(proof, until, _)| proof.add_offer(&routes, *until));
     let member_until_ns = membership
-        .filter(|_| add_proof.is_some() || roster.iter().any(|row| row.remove_proof.is_some()))
+        .filter(|_| {
+            add_proof.is_some()
+                || roster
+                    .iter()
+                    .any(|row| row.remove_proof.is_some() || row.role_proof.is_some())
+        })
         .map(|(_, until, _)| until);
     Some(GroupInfoData {
         fetched_ms,

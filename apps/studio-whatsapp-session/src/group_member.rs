@@ -25,6 +25,7 @@ struct Member {
     address: Jid,
     phone: Option<Jid>,
     lid: Option<Jid>,
+    role: RosterRole,
     eligible: bool,
 }
 
@@ -57,6 +58,7 @@ fn identity(row: &GroupParticipant) -> Option<Member> {
         address,
         phone,
         lid,
+        role: role(row),
         eligible: false,
     })
 }
@@ -66,6 +68,7 @@ pub(crate) struct RosterProof {
     peer: Scope,
     created: u64,
     revision: Scope,
+    roles_reviewable: bool,
     members: Vec<Member>,
 }
 
@@ -143,11 +146,23 @@ impl RosterProof {
                 return None;
             }
             member.eligible = index != own
-                && role(row) == RosterRole::Member
                 && member.phone.is_some()
                 && !identities().any(|jid| creators.contains(jid));
             members.push(member);
         }
+        // Role changes require an explicit admin generation and a complete
+        // creator identity on one live row. Previously supported add/remove
+        // keep their original roster constraints.
+        let creator_bound = !creators.is_empty()
+            && members
+                .iter()
+                .filter(|member| {
+                    creators.iter().all(|id| {
+                        member.phone.as_ref() == Some(id) || member.lid.as_ref() == Some(id)
+                    })
+                })
+                .count()
+                == 1;
         let mut canonical_roster: Vec<_> = members
             .iter()
             .zip(&meta.participants)
@@ -179,6 +194,7 @@ impl RosterProof {
             peer,
             created,
             revision,
+            roles_reviewable: creator_bound && !admin_version.is_empty(),
             members,
         })
     }
@@ -209,13 +225,53 @@ impl RosterProof {
         contact: Scope,
         until_ns: u64,
     ) -> Option<Scope> {
-        member.eligible.then(|| {
+        (member.eligible && member.role == RosterRole::Member).then(|| {
             routes.digest(
                 b"reviewed-group-member-removal/v1",
                 &[
                     &self.revision,
                     &contact,
                     member.address.to_string().as_bytes(),
+                    &until_ns.to_be_bytes(),
+                ],
+            )
+        })
+    }
+
+    pub(crate) fn role_offer(
+        &self,
+        routes: &Routes,
+        store: &WorkerStore,
+        index: usize,
+        until_ns: u64,
+    ) -> Option<Scope> {
+        let member = self.members.get(index)?;
+        let contact = self.contact_peer(routes, index)?;
+        let change = GroupMemberChange::for_role(member.role)?;
+        let proof = self.role_proof(routes, member, contact, change, until_ns)?;
+        let key = self.intent(routes, contact, change);
+        matches!(store.group_role_pending(key), Ok(false)).then_some(proof)
+    }
+
+    fn role_proof(
+        &self,
+        routes: &Routes,
+        member: &Member,
+        contact: Scope,
+        change: GroupMemberChange,
+        until_ns: u64,
+    ) -> Option<Scope> {
+        (self.roles_reviewable
+            && member.eligible
+            && GroupMemberChange::for_role(member.role) == Some(change))
+        .then(|| {
+            routes.digest(
+                b"reviewed-group-member-role/v1",
+                &[
+                    &self.revision,
+                    &contact,
+                    member.address.to_string().as_bytes(),
+                    &[change as u8],
                     &until_ns.to_be_bytes(),
                 ],
             )
@@ -244,6 +300,11 @@ impl RosterProof {
         let domain: &[u8] = match change {
             GroupMemberChange::Remove => b"single-group-member-removal/v1",
             GroupMemberChange::Add => b"single-group-member-add/v1",
+            // One pending fence also blocks the inverse command if the
+            // outcome is lost. It does not expire with a new review.
+            GroupMemberChange::Promote | GroupMemberChange::Demote => {
+                b"single-group-member-role-in-flight/v1"
+            }
         };
         routes.digest(
             domain,
@@ -281,7 +342,7 @@ pub(crate) async fn submit(
     }
     let peer = request.target.peer;
     // The one explicit confirmation authorizes this live pre-write read.
-    // Neither SDK membership action has a server-side roster CAS; the server
+    // The SDK membership actions have no server-side roster CAS; the server
     // remains the final authority.
     let Some((chat, meta, own)) =
         current(&client, &routes, scope, peer, request.target.route).await
@@ -296,6 +357,21 @@ pub(crate) async fn submit(
         .iter()
         .find(|row| row.phone.as_ref() == Some(&phone));
     let (address, fresh_proof) = match request.change {
+        GroupMemberChange::Promote | GroupMemberChange::Demote => {
+            let Some(member) = found else {
+                return Outcome::NotStarted;
+            };
+            (
+                &member.address,
+                roster.role_proof(
+                    &routes,
+                    member,
+                    request.member,
+                    request.change,
+                    request.until_ns,
+                ),
+            )
+        }
         GroupMemberChange::Remove => {
             let Some(member) = found else {
                 return Outcome::NotStarted;
@@ -323,6 +399,7 @@ pub(crate) async fn submit(
     let attempted = match request.change {
         GroupMemberChange::Remove => store.group_removal_attempted(intent),
         GroupMemberChange::Add => store.group_add_attempted(intent),
+        GroupMemberChange::Promote | GroupMemberChange::Demote => store.group_role_pending(intent),
     };
     match attempted {
         Ok(false) => (),
@@ -333,14 +410,26 @@ pub(crate) async fn submit(
         return Outcome::NotStarted;
     }
     let reserved = match request.change {
-        GroupMemberChange::Remove => store.reserve_group_removal(scope, intent, request.proof),
-        GroupMemberChange::Add => store.reserve_group_add(scope, intent, request.proof),
+        GroupMemberChange::Remove => store
+            .reserve_group_removal(scope, intent, request.proof)
+            .map(|()| None),
+        GroupMemberChange::Add => store
+            .reserve_group_add(scope, intent, request.proof)
+            .map(|()| None),
+        GroupMemberChange::Promote | GroupMemberChange::Demote => store
+            .reserve_group_role(scope, intent, request.change, request.proof)
+            .map(Some),
     };
-    if reserved.is_err()
-        || !member_review_live(request.until_ns)
+    let Ok(role_fence) = reserved else {
+        return Outcome::NotStarted;
+    };
+    if !member_review_live(request.until_ns)
         || *contacts_gap.borrow()
         || !connected(&client, &routes, scope)
     {
+        if let Some(fence) = role_fence {
+            let _ = fence.release(); // definitely didn't call the SDK
+        }
         return Outcome::NotStarted;
     }
     let groups = client.groups();
@@ -348,6 +437,8 @@ pub(crate) async fn submit(
         let exact = std::slice::from_ref(address);
         match request.change {
             GroupMemberChange::Remove => groups.remove_participants(chat, exact).await,
+            GroupMemberChange::Promote => groups.promote_participants(chat, exact).await,
+            GroupMemberChange::Demote => groups.demote_participants(chat, exact).await,
             // This pin's normal Add uses only cached privacy information and
             // makes one typed request. Never call its invite or history APIs.
             GroupMemberChange::Add => groups.add_participants(chat, exact).await,
@@ -366,6 +457,32 @@ pub(crate) async fn submit(
         return Outcome::Unknown;
     }
     match request.change {
+        GroupMemberChange::Promote | GroupMemberChange::Demote => {
+            let Some(fence) = role_fence else {
+                return Outcome::Unknown;
+            };
+            if &item.jid != address || item.add_request.is_some() {
+                return Outcome::Unknown;
+            }
+            if item.is_ok() {
+                let expected = if request.change == GroupMemberChange::Promote {
+                    "admin"
+                } else {
+                    "member"
+                };
+                if item.status.as_deref().is_some_and(|role| role != expected) {
+                    return Outcome::Unknown;
+                }
+                let _ = fence.release();
+                // Positive acknowledgement for the exact row, not a roster.
+                Outcome::RoleAcknowledged
+            } else if matches!(item.error.as_deref(), Some("403" | "404")) {
+                let _ = fence.release();
+                Outcome::Rejected
+            } else {
+                Outcome::Unknown
+            }
+        }
         GroupMemberChange::Remove => {
             if &item.jid != address || item.add_request.is_some() {
                 Outcome::Unknown

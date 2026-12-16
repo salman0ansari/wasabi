@@ -68,6 +68,7 @@ impl RosterRole {
 pub(crate) struct RosterMember {
     pub(crate) directory_peer: Option<Scope>,
     pub(crate) remove_proof: Option<Scope>,
+    pub(crate) role_proof: Option<Scope>,
     pub(crate) mine: bool,
     pub(crate) role: RosterRole,
 }
@@ -159,11 +160,20 @@ impl GroupInfoData {
                             && !row.mine
                             && row.role == RosterRole::Member
                     })
+                    && row.role_proof.is_none_or(|proof| {
+                        proof != [0; 32]
+                            && row.directory_peer.is_some()
+                            && !row.mine
+                            && GroupMemberChange::for_role(row.role).is_some()
+                    })
             })
             && self.add_proof != Some([0; 32])
             && self.member_until_ns.is_some()
                 == (self.add_proof.is_some()
-                    || self.roster.iter().any(|row| row.remove_proof.is_some()))
+                    || self
+                        .roster
+                        .iter()
+                        .any(|row| row.remove_proof.is_some() || row.role_proof.is_some()))
             && self.member_until_ns.is_none_or(|until| {
                 until != 0
                     && self.subject.is_some()
@@ -200,16 +210,24 @@ impl GroupInfoData {
         for _ in 0..count {
             let tag = array::<1>(input)?[0];
             let role = RosterRole::read(array::<1>(input)?[0])?;
-            let (mine, directory_peer, remove_proof) = match tag {
-                0 => (false, None, None),
-                1 => (true, None, None),
-                2 => (false, Some(array(input)?), None),
-                3 => (false, Some(array(input)?), Some(array(input)?)),
+            let (mine, directory_peer, remove_proof, role_proof) = match tag {
+                0 => (false, None, None, None),
+                1 => (true, None, None, None),
+                2 => (false, Some(array(input)?), None, None),
+                3 => (false, Some(array(input)?), Some(array(input)?), None),
+                4 => (false, Some(array(input)?), None, Some(array(input)?)),
+                5 => (
+                    false,
+                    Some(array(input)?),
+                    Some(array(input)?),
+                    Some(array(input)?),
+                ),
                 _ => return Err(invalid()),
             };
             roster.push(RosterMember {
                 directory_peer,
                 remove_proof,
+                role_proof,
                 mine,
                 role,
             });
@@ -256,6 +274,8 @@ impl GroupInfoData {
         for row in &self.roster {
             let tag = if row.mine {
                 1
+            } else if row.role_proof.is_some() {
+                if row.remove_proof.is_some() { 5 } else { 4 }
             } else if row.remove_proof.is_some() {
                 3
             } else if row.directory_peer.is_some() {
@@ -268,6 +288,9 @@ impl GroupInfoData {
                 out.write_all(&key)?;
             }
             if let Some(proof) = row.remove_proof {
+                out.write_all(&proof)?;
+            }
+            if let Some(proof) = row.role_proof {
                 out.write_all(&proof)?;
             }
         }
@@ -417,13 +440,29 @@ impl GroupLeaveOutcome {
 pub(crate) enum GroupMemberChange {
     Remove = 1,
     Add = 2,
+    Promote = 3,
+    Demote = 4,
 }
 
 impl GroupMemberChange {
+    pub(crate) const fn for_role(role: RosterRole) -> Option<Self> {
+        match role {
+            RosterRole::Member => Some(Self::Promote),
+            RosterRole::Admin => Some(Self::Demote),
+            RosterRole::SuperAdmin => None,
+        }
+    }
+
+    pub(crate) const fn is_role(self) -> bool {
+        matches!(self, Self::Promote | Self::Demote)
+    }
+
     pub(super) fn read(value: u8) -> io::Result<Self> {
         match value {
             1 => Ok(Self::Remove),
             2 => Ok(Self::Add),
+            3 => Ok(Self::Promote),
+            4 => Ok(Self::Demote),
             _ => Err(invalid()),
         }
     }
@@ -480,17 +519,19 @@ pub(crate) enum GroupMemberOutcome {
     Added = 6,
     InviteRequired = 7,
     AlreadyPresent = 8,
+    RoleAcknowledged = 9,
 }
 
 impl GroupMemberOutcome {
     pub(super) fn valid_for(self, change: GroupMemberChange) -> bool {
-        !matches!(
-            (change, self),
-            (
-                GroupMemberChange::Remove,
-                Self::Added | Self::InviteRequired | Self::AlreadyPresent
-            ) | (GroupMemberChange::Add, Self::Removed)
-        )
+        match self {
+            Self::NotStarted | Self::Rejected | Self::PreviouslyAttempted | Self::Unknown => true,
+            Self::Removed => matches!(change, GroupMemberChange::Remove),
+            Self::Added | Self::InviteRequired | Self::AlreadyPresent => {
+                matches!(change, GroupMemberChange::Add)
+            }
+            Self::RoleAcknowledged => change.is_role(),
+        }
     }
     pub(super) fn read(tag: u8) -> io::Result<Self> {
         match tag {
@@ -502,6 +543,7 @@ impl GroupMemberOutcome {
             6 => Ok(Self::Added),
             7 => Ok(Self::InviteRequired),
             8 => Ok(Self::AlreadyPresent),
+            9 => Ok(Self::RoleAcknowledged),
             _ => Err(invalid()),
         }
     }
