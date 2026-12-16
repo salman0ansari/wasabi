@@ -23,6 +23,7 @@ enum Filter {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkedKind {
     All,
+    Unread,
     Direct,
     Groups,
 }
@@ -31,15 +32,21 @@ impl LinkedKind {
     fn contains(self, durable: &DurableText, chat: u64) -> bool {
         durable.is_whatsapp_chat(chat)
             && match self {
-                Self::All => true,
+                Self::All | Self::Unread => true,
                 Self::Direct => !durable.is_whatsapp_group(chat),
                 Self::Groups => durable.is_whatsapp_group(chat),
             }
     }
 
+    fn includes_list_row(self, durable: &DurableText, chat: u64) -> bool {
+        self.contains(durable, chat)
+            && (self != Self::Unread || durable.unread_badge(chat).is_some_and(Badge::visible))
+    }
+
     fn search_visibility(self) -> wasabi_backend::SearchVisibility {
         match self {
             Self::All => wasabi_backend::SearchVisibility::WhatsApp,
+            Self::Unread => wasabi_backend::SearchVisibility::WhatsAppUnread,
             Self::Direct => wasabi_backend::SearchVisibility::WhatsAppDirect,
             Self::Groups => wasabi_backend::SearchVisibility::WhatsAppGroups,
         }
@@ -286,10 +293,23 @@ pub(crate) fn linked_only_route(ctx: &egui::Context) -> bool {
     linked_kind(ctx).is_some()
 }
 
-/// Global shortcuts inside the WhatsApp tray still use its exact saved routes.
+/// Active-chat actions stay on the exact linked route even if that chat
+/// leaves the Unread list after an explicit local read or preference change.
 pub(crate) fn inbox_scope_allows(ctx: &egui::Context, durable: &DurableText, chat: u64) -> bool {
     linked_kind(ctx)
         .is_none_or(|kind| kind.contains(durable, chat) && durable.archive_contains(chat, false))
+}
+
+/// New destinations offered by Inbox navigation or the command palette
+/// also have to be members of the currently displayed list.
+pub(crate) fn inbox_discovery_allows(
+    ctx: &egui::Context,
+    durable: &DurableText,
+    chat: u64,
+) -> bool {
+    linked_kind(ctx).is_none_or(|kind| {
+        durable.archive_contains(chat, false) && kind.includes_list_row(durable, chat)
+    })
 }
 
 /// The WhatsApp tray permits its own linked actions, never the local
@@ -500,7 +520,13 @@ fn render(
         });
         false
     } else if let Some(linked) = &mut state.linked {
-        linked_filters(ui, linked, interactive)
+        let changed = linked_filters(ui, linked, interactive);
+        if *linked == LinkedKind::Unread {
+            ui.indent("linked-unread-policy", |ui| {
+                ui.weak("Unread in this Workspace.");
+            });
+        }
+        changed
     } else {
         ui.add_enabled_ui(interactive, |ui| {
             filters(ui, &mut state.filter, model, durable.as_deref())
@@ -536,9 +562,13 @@ fn render(
         } else if state.linked.is_none() {
             store.local_chat_page_controls(ui);
         }
-        if filter == Filter::Unread {
+        if filter == Filter::Unread || state.linked == Some(LinkedKind::Unread) {
             let mut unknown = model.chats.iter().filter(|chat| {
-                !store.archived_locally(chat.id) && store.unread_badge(chat.id).is_none()
+                !store.archived_locally(chat.id)
+                    && state
+                        .linked
+                        .is_none_or(|kind| kind.contains(store, chat.id))
+                    && store.unread_badge(chat.id).is_none()
             });
             unread_unknown = unknown.clone().next().is_some();
             if unread_unknown {
@@ -565,7 +595,7 @@ fn render(
                     store.archive_contains(chat.id, state.archived)
                         && state
                             .linked
-                            .is_none_or(|kind| kind.contains(store, chat.id))
+                            .is_none_or(|kind| kind.includes_list_row(store, chat.id))
                         && (filter != Filter::Groups || chat.group)
                         && (filter != Filter::Unread
                             || store.unread_badge(chat.id).is_some_and(Badge::visible))
@@ -680,6 +710,13 @@ fn render(
                 .as_ref()
                 .is_some_and(|store| store.favourites_unfinished());
         let label = match filter {
+            _ if state.linked == Some(LinkedKind::Unread) => {
+                if needle.is_empty() {
+                    "No unread WhatsApp chats"
+                } else {
+                    "No matches in unread WhatsApp chats"
+                }
+            }
             _ if state.linked.is_some() && !needle.is_empty() => {
                 "No matching saved WhatsApp chats or messages"
             }
@@ -954,6 +991,7 @@ fn linked_filters(ui: &mut egui::Ui, selected: &mut LinkedKind, interactive: boo
             let mut changed = false;
             for (kind, label) in [
                 (LinkedKind::All, "All"),
+                (LinkedKind::Unread, "Unread"),
                 (LinkedKind::Direct, "Direct"),
                 (LinkedKind::Groups, "Groups"),
             ] {

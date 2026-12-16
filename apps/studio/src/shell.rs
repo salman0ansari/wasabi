@@ -951,7 +951,7 @@ impl Studio {
                         self.durable.as_ref().is_some_and(|session| {
                             session.archive_contains(id, false)
                                 && (self.starred_sidebar
-                                    || inbox::inbox_scope_allows(ctx, session, id))
+                                    || inbox::inbox_discovery_allows(ctx, session, id))
                         })
                     },
                 );
