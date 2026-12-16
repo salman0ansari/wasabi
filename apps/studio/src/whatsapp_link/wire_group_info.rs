@@ -2,12 +2,17 @@
 //! cross the pipe; optional directory hashes only match already saved names.
 use std::io::{self, Read, Write};
 
-use super::{Scope, array, bytes, invalid, write_bytes};
+use super::{Scope, array, boot_ns, bytes, invalid, write_bytes};
 
 pub(crate) const MAX_GROUP_ROSTER: usize = 64;
 pub(crate) const MAX_GROUP_DESCRIPTION: usize = 1024;
 pub(crate) const MAX_GROUP_SUBJECT: usize = 120;
 const DESC_BUDGET: usize = MAX_GROUP_DESCRIPTION + MAX_GROUP_SUBJECT;
+pub(crate) const REMOVAL_REVIEW_NS: u64 = 120_000_000_000;
+
+pub(crate) fn removal_review_live(until_ns: u64) -> bool {
+    boot_ns().is_some_and(|now| now < until_ns && until_ns - now <= REMOVAL_REVIEW_NS)
+}
 
 pub(crate) struct GroupInfoRequest {
     pub(crate) sequence: u64,
@@ -62,6 +67,7 @@ impl RosterRole {
 #[derive(Clone, Copy)]
 pub(crate) struct RosterMember {
     pub(crate) directory_peer: Option<Scope>,
+    pub(crate) remove_proof: Option<Scope>,
     pub(crate) mine: bool,
     pub(crate) role: RosterRole,
 }
@@ -75,6 +81,7 @@ pub(crate) struct GroupInfoData {
     pub(crate) description_revision: Option<Scope>,
     pub(crate) leave_revision: Option<Scope>,
     pub(crate) leave_attempted: bool,
+    pub(crate) removal_until_ns: Option<u64>,
     pub(crate) excerpt: bool,
     pub(crate) admin_posting: bool,
     pub(crate) disappearing_seconds: Option<u32>,
@@ -143,7 +150,25 @@ impl GroupInfoData {
             && self.roster.len() <= usize::from(self.returned)
             && self.roster.iter().filter(|row| row.mine).count() == 1
             && self.roster.iter().all(|row| {
-                row.directory_peer != Some([0; 32]) && (!row.mine || row.directory_peer.is_none())
+                row.directory_peer != Some([0; 32])
+                    && (!row.mine || row.directory_peer.is_none())
+                    && row.remove_proof.is_none_or(|proof| {
+                        proof != [0; 32]
+                            && row.directory_peer.is_some()
+                            && !row.mine
+                            && row.role == RosterRole::Member
+                    })
+            })
+            && self.removal_until_ns.is_some()
+                == self.roster.iter().any(|row| row.remove_proof.is_some())
+            && self.removal_until_ns.is_none_or(|until| {
+                until != 0
+                    && self.subject.is_some()
+                    && self.roster.len() == usize::from(self.returned)
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.mine && row.role.can_edit_group())
             })
     }
 
@@ -159,6 +184,7 @@ impl GroupInfoData {
         let version = i64::from_be_bytes(array(input)?);
         let description_revision: Scope = array(input)?;
         let leave_revision: Scope = array(input)?;
+        let removal_until_ns = u64::from_be_bytes(array(input)?);
         let mut budget = DESC_BUDGET;
         let subject = optional_text(input, MAX_GROUP_SUBJECT, &mut budget)?;
         let description = optional_text(input, MAX_GROUP_DESCRIPTION, &mut budget)?;
@@ -170,14 +196,16 @@ impl GroupInfoData {
         for _ in 0..count {
             let tag = array::<1>(input)?[0];
             let role = RosterRole::read(array::<1>(input)?[0])?;
-            let (mine, directory_peer) = match tag {
-                0 => (false, None),
-                1 => (true, None),
-                2 => (false, Some(array(input)?)),
+            let (mine, directory_peer, remove_proof) = match tag {
+                0 => (false, None, None),
+                1 => (true, None, None),
+                2 => (false, Some(array(input)?), None),
+                3 => (false, Some(array(input)?), Some(array(input)?)),
                 _ => return Err(invalid()),
             };
             roster.push(RosterMember {
                 directory_peer,
+                remove_proof,
                 mine,
                 role,
             });
@@ -190,6 +218,7 @@ impl GroupInfoData {
             description_revision: (description_revision != [0; 32]).then_some(description_revision),
             leave_revision: (leave_revision != [0; 32]).then_some(leave_revision),
             leave_attempted: flags & 4 != 0,
+            removal_until_ns: (removal_until_ns != 0).then_some(removal_until_ns),
             excerpt: flags & 2 != 0,
             admin_posting: flags & 1 != 0,
             disappearing_seconds: (expiration != u32::MAX).then_some(expiration),
@@ -214,12 +243,15 @@ impl GroupInfoData {
         out.write_all(&self.subject_version_ms.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.description_revision.unwrap_or([0; 32]))?;
         out.write_all(&self.leave_revision.unwrap_or([0; 32]))?;
+        out.write_all(&self.removal_until_ns.unwrap_or(0).to_be_bytes())?;
         write_bytes(out, self.subject.as_deref().unwrap_or("").as_bytes())?;
         write_bytes(out, self.description.as_deref().unwrap_or("").as_bytes())?;
         out.write_all(&[self.roster.len() as u8])?;
         for row in &self.roster {
             let tag = if row.mine {
                 1
+            } else if row.remove_proof.is_some() {
+                3
             } else if row.directory_peer.is_some() {
                 2
             } else {
@@ -228,6 +260,9 @@ impl GroupInfoData {
             out.write_all(&[tag, row.role as u8])?;
             if let Some(key) = row.directory_peer {
                 out.write_all(&key)?;
+            }
+            if let Some(proof) = row.remove_proof {
+                out.write_all(&proof)?;
             }
         }
         Ok(())
@@ -366,6 +401,66 @@ impl GroupLeaveOutcome {
                 out.write_all(&at.to_be_bytes())
             }
             Self::Unknown => out.write_all(&[4]),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) struct GroupRemoveRequest {
+    pub(crate) target: GroupInfoRequest,
+    pub(crate) member: Scope,
+    pub(crate) member_route: Vec<u8>,
+    pub(crate) proof: Scope,
+    pub(crate) until_ns: u64,
+}
+
+impl GroupRemoveRequest {
+    pub(super) fn valid(&self) -> bool {
+        self.target.valid()
+            && self.member != [0; 32]
+            && self.proof != [0; 32]
+            && (29..=96).contains(&self.member_route.len())
+            && self.until_ns != 0
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let request = Self {
+            target: GroupInfoRequest::read(input)?,
+            member: array(input)?,
+            member_route: bytes(input, 29, 96, &mut 96)?,
+            proof: array(input)?,
+            until_ns: u64::from_be_bytes(array(input)?),
+        };
+        request.valid().then_some(request).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.target.write(out)?;
+        out.write_all(&self.member)?;
+        write_bytes(out, &self.member_route)?;
+        out.write_all(&self.proof)?;
+        out.write_all(&self.until_ns.to_be_bytes())
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum GroupRemoveOutcome {
+    NotStarted = 1,
+    Removed = 2,
+    Rejected = 3,
+    PreviouslyAttempted = 4,
+    Unknown = 5,
+}
+
+impl GroupRemoveOutcome {
+    pub(super) fn read(tag: u8) -> io::Result<Self> {
+        match tag {
+            1 => Ok(Self::NotStarted),
+            2 => Ok(Self::Removed),
+            3 => Ok(Self::Rejected),
+            4 => Ok(Self::PreviouslyAttempted),
+            5 => Ok(Self::Unknown),
             _ => Err(invalid()),
         }
     }

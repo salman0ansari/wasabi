@@ -2,7 +2,12 @@
 //! metadata request. The roster and its fresh metadata aren't stored here.
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Scope, label_valid};
+use super::{
+    Scope,
+    contacts::{GroupMemberChoice, incomplete},
+    group_create::MemberRoute,
+    label_valid,
+};
 use crate::{ConversationId, Error, Result, Store};
 
 pub const MAX_ROSTER_ROWS: usize = 64;
@@ -10,6 +15,33 @@ pub const MAX_ROSTER_ROWS: usize = 64;
 pub struct Target {
     pub peer: Scope,
     pub route: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct SavedMember {
+    pub choice: GroupMemberChoice,
+    pub label: String,
+    pub ending: String,
+}
+
+impl SavedMember {
+    pub(crate) fn valid(&self, scope: Scope) -> bool {
+        scope != [0; 32]
+            && self.choice.scope == scope
+            && self.choice.peer != [0; 32]
+            && self.choice.revision > 0
+            && !self.label.is_empty()
+            && label_valid(&self.label)
+            && self.ending.len() == 4
+            && self.ending.bytes().all(|byte| byte.is_ascii_digit())
+    }
+}
+
+pub type KnownRoster = Vec<Option<SavedMember>>;
+
+pub struct RemoveTarget {
+    pub group: Target,
+    pub member: MemberRoute,
 }
 
 fn group(conn: &Connection, scope: Scope, chat: ConversationId, peer: Scope) -> Result<Target> {
@@ -49,7 +81,7 @@ impl Store {
         chat: ConversationId,
         peer: Scope,
         rows: Vec<Option<Scope>>,
-    ) -> Result<Vec<Option<String>>> {
+    ) -> Result<KnownRoster> {
         if !(1..=MAX_ROSTER_ROWS).contains(&rows.len())
             || rows.iter().flatten().any(|key| *key == [0; 32])
         {
@@ -57,23 +89,32 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         group(&tx, scope, chat, peer)?;
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM whatsapp_contact_catalog_gaps WHERE account_scope=?1)",
-            [scope],
-            |r| r.get::<_, bool>(0),
-        )? {
+        if incomplete(&tx, scope)? {
             return Ok(vec![None; rows.len()]);
         }
         let mut stmt = tx.prepare_cached(
-            "SELECT label FROM whatsapp_contact_directory WHERE account_scope=?1 AND peer=?2
-             AND label IS NOT NULL AND typeof(label)='text' AND length(CAST(label AS BLOB)) BETWEEN 1 AND 120",
+            "SELECT version_ms,label,ending FROM whatsapp_contact_directory
+             WHERE account_scope=?1 AND peer=?2 AND typeof(label)='text'
+               AND length(CAST(label AS BLOB)) BETWEEN 1 AND 120
+               AND length(ending)=4 AND length(route) BETWEEN 29 AND 96",
         )?;
         let mut names = Vec::with_capacity(rows.len());
         for key in rows {
             let known = if let Some(key) = key {
-                stmt.query_row(params![scope, key], |r| r.get::<_, String>(0))
-                    .optional()?
-                    .filter(|label| !label.is_empty() && label_valid(label))
+                stmt.query_row(params![scope, key], |r| {
+                    Ok(SavedMember {
+                        choice: GroupMemberChoice {
+                            scope,
+                            profile: self.profile,
+                            peer: key,
+                            revision: r.get(0)?,
+                        },
+                        label: r.get(1)?,
+                        ending: r.get(2)?,
+                    })
+                })
+                .optional()?
+                .filter(|member| member.valid(scope))
             } else {
                 None
             };
@@ -82,5 +123,49 @@ impl Store {
         drop(stmt);
         tx.commit()?;
         Ok(names)
+    }
+
+    // The group route and exact saved contact must still match in one
+    // snapshot before the private worker can re-check current remote authority.
+    pub(crate) fn authorize_whatsapp_member_removal(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        peer: Scope,
+        member: SavedMember,
+    ) -> Result<RemoveTarget> {
+        if !member.valid(scope) || member.choice.profile != self.profile {
+            return Err(Error::MissingReference);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let group = group(&tx, scope, chat, peer)?;
+        if incomplete(&tx, scope)? {
+            return Err(Error::Conflict);
+        }
+        let expected = member.choice;
+        let route: Vec<u8> = tx
+            .query_row(
+                "SELECT route FROM whatsapp_contact_directory
+             WHERE account_scope=?1 AND peer=?2 AND version_ms=?3 AND label=?4 AND ending=?5
+               AND length(route) BETWEEN 29 AND 96",
+                params![
+                    scope,
+                    expected.peer,
+                    expected.revision,
+                    member.label,
+                    member.ending
+                ],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Conflict)?;
+        tx.commit()?;
+        Ok(RemoveTarget {
+            group,
+            member: MemberRoute {
+                peer: expected.peer,
+                route,
+            },
+        })
     }
 }

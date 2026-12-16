@@ -3,7 +3,10 @@
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
-use wasabi_backend::{application::Ticket, whatsapp_text::group_details::Target};
+use wasabi_backend::{
+    application::Ticket,
+    whatsapp_text::group_details::{KnownRoster, RemoveTarget, SavedMember, Target},
+};
 
 use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
 
@@ -12,7 +15,8 @@ use super::{
     star_action::fresh_activation,
     wire::{
         GroupDescriptionChange, GroupDescriptionOutcome, GroupInfoData, GroupLeaveOutcome,
-        MAX_GROUP_DESCRIPTION, RosterRole, Scope, valid_group_description,
+        GroupRemoveOutcome, MAX_GROUP_DESCRIPTION, REMOVAL_REVIEW_NS, RosterRole, Scope, boot_ns,
+        removal_review_live, valid_group_description,
     },
 };
 
@@ -79,7 +83,7 @@ enum Stage {
     Review,
     Authorize(Ticket<Target>),
     Waiting,
-    Names(GroupInfoData, Ticket<Vec<Option<String>>>),
+    Names(GroupInfoData, Ticket<KnownRoster>),
     Show(Loaded),
     Edit(Loaded, String),
     Confirm(Loaded, GroupDescriptionChange),
@@ -90,17 +94,59 @@ enum Stage {
     AuthorizeLeave(Scope, Ticket<Target>),
     WaitingLeave,
     LeaveResult(GroupLeaveOutcome),
+    ReviewRemoval(Loaded, usize),
+    AuthorizeRemoval(Removal, Ticket<RemoveTarget>),
+    WaitingRemoval,
+    RemovalResult(GroupRemoveOutcome),
     Unavailable,
 }
 
 struct Loaded {
     snapshot: GroupInfoData,
-    names: Vec<Option<String>>,
+    names: KnownRoster,
+}
+
+#[derive(Clone, Copy)]
+struct Removal {
+    proof: Scope,
+    until_ns: u64,
 }
 
 impl Loaded {
-    fn new(snapshot: GroupInfoData, names: Vec<Option<String>>) -> Self {
+    fn new(snapshot: GroupInfoData, names: KnownRoster) -> Self {
         Self { snapshot, names }
+    }
+
+    fn removal(&self, index: usize) -> Option<(&SavedMember, Removal)> {
+        let proof = self.snapshot.roster.get(index)?.remove_proof?;
+        let until_ns = self.snapshot.removal_until_ns?;
+        let member = self.names.get(index)?.as_ref()?;
+        let folded = member.label.to_lowercase();
+        if self.names.iter().enumerate().any(|(other, entry)| {
+            other != index
+                && entry.as_ref().is_some_and(|saved| {
+                    saved.ending == member.ending && saved.label.to_lowercase() == folded
+                })
+        }) {
+            return None;
+        }
+        Some((member, Removal { proof, until_ns }))
+    }
+
+    fn removal_live(&self, ctx: &Context, worker: &Session) -> bool {
+        if worker.contacts_incomplete.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(remaining) = self
+            .snapshot
+            .removal_until_ns
+            .and_then(|until| until.checked_sub(boot_ns()?))
+            .filter(|remaining| (1..=REMOVAL_REVIEW_NS).contains(remaining))
+        else {
+            return false;
+        };
+        ctx.request_repaint_after(Duration::from_nanos(remaining));
+        true
     }
 }
 
@@ -115,6 +161,8 @@ enum Action {
     Confirm,
     ReviewLeave,
     ConfirmLeave,
+    PickRemoval(usize),
+    ConfirmRemoval,
     Cancel,
 }
 
@@ -130,6 +178,7 @@ pub(super) struct Panel {
     pending: Option<(Visit, u64)>,
     pending_description: Option<(Visit, u64)>,
     pending_leave: Option<(Visit, u64)>,
+    pending_removal: Option<(Visit, u64)>,
     used_revisions: BTreeSet<(Scope, Scope)>,
     editor: Option<(Context, Id)>,
     epoch: Option<u64>,
@@ -148,8 +197,7 @@ impl Panel {
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        self.view.is_none() && self.pending.is_none() && self.pending_description.is_none()
-            && self.pending_leave.is_none()
+        self.view.is_none() && self.idle()
             && !durable.archived_locally(chat) && worker.is_some_and(|worker|
                 worker.live.load(Ordering::Acquire) && matches!(worker.status(),Status::Linked(account)
                     if durable.whatsapp_chat_route(chat).is_some_and(|route|route.group && route.account==account)))
@@ -198,6 +246,17 @@ impl Panel {
         self.pending_leave.is_some()
     }
 
+    pub(super) fn removal_pending(&self) -> bool {
+        self.pending_removal.is_some()
+    }
+
+    fn idle(&self) -> bool {
+        self.pending.is_none()
+            && self.pending_description.is_none()
+            && self.pending_leave.is_none()
+            && self.pending_removal.is_none()
+    }
+
     pub(super) fn poll(
         &mut self,
         ctx: &Context,
@@ -212,6 +271,7 @@ impl Panel {
             self.pending = None;
             self.pending_description = None;
             self.pending_leave = None;
+            self.pending_removal = None;
             self.used_revisions.clear();
         }
         let Some(worker) = worker else {
@@ -307,18 +367,38 @@ impl Panel {
                 ctx.request_repaint();
             }
         }
-        if self.pending.is_some()
-            || self.pending_description.is_some()
-            || self.pending_leave.is_some()
-        {
+        if let Some((visit, sequence)) = self.pending_removal {
+            let result = match worker.group_remove_results.try_recv() {
+                Ok((seen, scope, peer, outcome))
+                    if sequence == seen && scope == visit.account && peer == visit.peer =>
+                {
+                    Some(outcome)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if worker.live.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                _ => Some(GroupRemoveOutcome::Unknown),
+            };
+            if let Some(outcome) = result {
+                self.pending_removal = None;
+                if let Some(view) = self.view.as_mut()
+                    && view.visit == visit
+                    && matches!(view.stage, Stage::WaitingRemoval)
+                {
+                    view.stage = Stage::RemovalResult(outcome);
+                }
+                ctx.request_repaint();
+            }
+        }
+        if !self.idle() {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
 
     fn can_change(&self, peer: Scope, snapshot: &GroupInfoData) -> bool {
-        self.pending.is_none()
-            && self.pending_description.is_none()
-            && self.pending_leave.is_none()
+        self.idle()
             && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
             && snapshot
                 .description_revision
@@ -359,12 +439,16 @@ impl Panel {
                     if fresh_activation(ctx,&button) {action=Action::Load;}
                 }
                 Stage::Authorize(_)|Stage::Waiting|Stage::Names(..)|
-                Stage::AuthorizeDescription(..)|Stage::WaitingDescription|Stage::AuthorizeLeave(..)|Stage::WaitingLeave=>{
+                Stage::AuthorizeDescription(..)|Stage::WaitingDescription|Stage::AuthorizeLeave(..)|Stage::WaitingLeave|
+                Stage::AuthorizeRemoval(..)|Stage::WaitingRemoval=>{
                     ui.spinner();
                     ctx.request_repaint_after(Duration::from_millis(60));
                 }
                 Stage::Show(loaded)=>{
-                    roster(ui,&loaded.snapshot,&loaded.names);
+                    let removal_live=self.idle() && loaded.removal_live(ctx,worker);
+                    if let Some(index)=roster(ui,loaded,removal_live,view.armed) {
+                        action=Action::PickRemoval(index);
+                    }
                     if loaded.snapshot.leave_attempted {
                         ui.weak("A leave attempt is already recorded for this saved group. Wasabi won’t repeat it. Check membership in WhatsApp.");
                     }else if loaded.snapshot.leave_revision.is_some(){
@@ -426,6 +510,36 @@ impl Panel {
                         && self.pending_leave.is_none(),egui::Button::new("Confirm leave group"));
                     if fresh_activation(ctx,&confirm){action=Action::ConfirmLeave;}
                     if ui.button("Stay in group").clicked(){action=Action::Cancel;}
+                }
+                Stage::ReviewRemoval(loaded,index)=>{
+                    ui.strong("Remove this member from the WhatsApp group?");
+                    if let Some(subject)=&loaded.snapshot.subject {
+                        ui.label(subject);
+                    }
+                    if let Some((member,_))=loaded.removal(*index) {
+                        ui.strong(&member.label);
+                        ui.weak(format!("Saved phone ending {}",member.ending));
+                    }
+                    ui.label("Wasabi rechecks your admin access and this exact member before making one request to WhatsApp. This only affects this group.");
+                    ui.weak("Wasabi won’t repeat an attempted removal. Your saved messages and drafts stay here.");
+                    let current=self.idle() && loaded.removal(*index).is_some()
+                        && loaded.removal_live(ctx,worker);
+                    if !current {
+                        ui.label("This review no longer has a current roster or saved contact catalog. Close and load group info again.");
+                    }
+                    let confirm=ui.add_enabled(view.armed && current,egui::Button::new("Confirm remove member"));
+                    if fresh_activation(ctx,&confirm) {action=Action::ConfirmRemoval;}
+                    if ui.button("Keep member").clicked() {action=Action::Cancel;}
+                }
+                Stage::RemovalResult(outcome)=>{
+                    ui.label(match outcome {
+                        GroupRemoveOutcome::Removed=>"WhatsApp reported removing the selected member.",
+                        GroupRemoveOutcome::Rejected=>"WhatsApp rejected the removal for the selected member.",
+                        GroupRemoveOutcome::NotStarted=>"The request wasn’t sent. Wasabi couldn’t verify the group, member, permissions, or attempt.",
+                        GroupRemoveOutcome::PreviouslyAttempted=>"An attempt is already recorded for this member in this group. Wasabi won’t repeat it.",
+                        GroupRemoveOutcome::Unknown=>"Couldn’t confirm whether WhatsApp removed the member. Wasabi won’t retry.",
+                    });
+                    ui.weak("No saved messages or drafts were deleted. To see the current roster, load group info again.");
                 }
                 Stage::LeaveResult(outcome)=>{
                     match outcome{
@@ -508,11 +622,54 @@ impl Panel {
             }
             (
                 Action::Cancel,
-                Stage::Edit(loaded, _) | Stage::Confirm(loaded, _) | Stage::ReviewLeave(loaded),
+                Stage::Edit(loaded, _)
+                | Stage::Confirm(loaded, _)
+                | Stage::ReviewLeave(loaded)
+                | Stage::ReviewRemoval(loaded, _),
             ) => {
                 self.clear_editor();
                 Stage::Show(loaded)
             }
+            (Action::PickRemoval(index), Stage::Show(loaded)) => {
+                Stage::ReviewRemoval(loaded, index)
+            }
+            (Action::ConfirmRemoval, Stage::ReviewRemoval(loaded, index)) => {
+                if let Some((member, review)) = loaded.removal(index)
+                    && self.idle()
+                    && loaded.removal_live(ctx, worker)
+                    && let Ok(ticket) = durable.authorize_whatsapp_member_removal(
+                        visit.chat,
+                        visit.account,
+                        visit.peer,
+                        member.clone(),
+                    )
+                {
+                    Stage::AuthorizeRemoval(review, ticket)
+                } else {
+                    Stage::RemovalResult(GroupRemoveOutcome::NotStarted)
+                }
+            }
+            (_, Stage::AuthorizeRemoval(review, ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeRemoval(review, ticket),
+                Some(Ok(target))
+                    if target.group.peer == visit.peer
+                        && self.idle()
+                        && visit.current(ctx, model, durable, worker) =>
+                {
+                    if let Some(sequence) = worker.remove_group_member(
+                        visit.account,
+                        target,
+                        review.proof,
+                        review.until_ns,
+                    ) {
+                        self.pending_removal = Some((visit, sequence));
+                        Stage::WaitingRemoval
+                    } else {
+                        Stage::RemovalResult(GroupRemoveOutcome::NotStarted)
+                    }
+                }
+                _ => Stage::RemovalResult(GroupRemoveOutcome::NotStarted),
+            },
             (Action::ReviewLeave, Stage::Show(loaded)) => Stage::ReviewLeave(loaded),
             (Action::ConfirmLeave, Stage::ReviewLeave(loaded)) => {
                 if let Some(revision) = loaded.snapshot.leave_revision
@@ -528,9 +685,7 @@ impl Panel {
                 None => Stage::AuthorizeLeave(revision, ticket),
                 Some(Ok(target))
                     if target.peer == visit.peer
-                        && self.pending.is_none()
-                        && self.pending_description.is_none()
-                        && self.pending_leave.is_none()
+                        && self.idle()
                         && visit.current(ctx, model, durable, worker) =>
                 {
                     if let Some(sequence) = worker.leave_group(target, revision) {
@@ -564,8 +719,7 @@ impl Panel {
                 None => Stage::AuthorizeDescription(revision, change, ticket),
                 Some(Ok(target))
                     if target.peer == visit.peer
-                        && self.pending_description.is_none()
-                        && self.pending.is_none()
+                        && self.idle()
                         && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
                         && !self.used_revisions.contains(&(visit.peer, revision))
                         && visit.current(ctx, model, durable, worker) =>
@@ -599,7 +753,9 @@ impl Panel {
     }
 }
 
-fn roster(ui: &mut egui::Ui, snapshot: &GroupInfoData, names: &[Option<String>]) {
+fn roster(ui: &mut egui::Ui, loaded: &Loaded, allow_removal: bool, armed: bool) -> Option<usize> {
+    let snapshot = &loaded.snapshot;
+    let mut remove = None;
     if let Ok(time) = jiff::Timestamp::from_millisecond(snapshot.fetched_ms) {
         ui.weak(format!(
             "Read from WhatsApp at {time} (UTC). Not automatically refreshed."
@@ -655,10 +811,11 @@ fn roster(ui: &mut egui::Ui, snapshot: &GroupInfoData, names: &[Option<String>])
                 let name = if member.mine {
                     "You"
                 } else {
-                    names
+                    loaded
+                        .names
                         .get(i)
-                        .and_then(Option::as_deref)
-                        .unwrap_or("Unnamed member")
+                        .and_then(Option::as_ref)
+                        .map_or("Unnamed member", |known| known.label.as_str())
                 };
                 let role = match member.role {
                     RosterRole::Member => "Member",
@@ -668,6 +825,13 @@ fn roster(ui: &mut egui::Ui, snapshot: &GroupInfoData, names: &[Option<String>])
                 ui.horizontal_wrapped(|ui| {
                     ui.label(name);
                     ui.weak(role);
+                    if allow_removal && let Some((member, _)) = loaded.removal(i) {
+                        ui.weak(format!("Ending {}", member.ending));
+                        let button = ui.add_enabled(armed, egui::Button::new("Remove member…"));
+                        if fresh_activation(ui.ctx(), &button) && remove.is_none() {
+                            remove = Some(i);
+                        }
+                    }
                 });
             }
         });
@@ -678,4 +842,5 @@ fn roster(ui: &mut egui::Ui, snapshot: &GroupInfoData, names: &[Option<String>])
     {
         ui.weak("You’re an admin in the roster WhatsApp returned.");
     }
+    remove
 }

@@ -132,6 +132,8 @@ struct Session {
     group_description_sequence: Cell<u64>,
     group_leave_results: Receiver<(u64, Scope, wire::GroupLeaveOutcome)>,
     group_leave_sequence: Cell<u64>,
+    group_remove_results: Receiver<(u64, Scope, Scope, wire::GroupRemoveOutcome)>,
+    group_remove_sequence: Cell<u64>,
     star_rows: Receiver<starred::Batch>,
     stars_incomplete: Arc<AtomicBool>,
     inbox_rows: Receiver<observed_inbox::Batch>,
@@ -209,6 +211,7 @@ impl Session {
         let (group_create_pipe, group_create_results) = sync_channel(1);
         let (group_description_pipe, group_description_results) = sync_channel(1);
         let (group_leave_pipe, group_leave_results) = sync_channel(1);
+        let (group_remove_pipe, group_remove_results) = sync_channel(1);
         let (star_pipe, star_rows) = sync_channel(1);
         let stars_incomplete = Arc::new(AtomicBool::new(false));
         let star_gap = stars_incomplete.clone();
@@ -354,6 +357,21 @@ impl Session {
                         } if ready && account == Some(scope) => {
                             if group_create_pipe
                                 .try_send((sequence, scope, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::GroupRemoveResult {
+                            sequence,
+                            scope,
+                            peer,
+                            outcome,
+                        } if ready && account == Some(scope) => {
+                            if group_remove_pipe
+                                .try_send((sequence, scope, peer, outcome))
                                 .is_err()
                             {
                                 break;
@@ -645,6 +663,8 @@ impl Session {
             group_description_sequence: Cell::new(0),
             group_leave_results,
             group_leave_sequence: Cell::new(0),
+            group_remove_results,
+            group_remove_sequence: Cell::new(0),
             star_rows,
             stars_incomplete,
             inbox_rows,
@@ -770,6 +790,38 @@ impl Session {
             return None;
         }
         self.group_info_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn remove_group_member(
+        &self,
+        owner: Scope,
+        target: wasabi_backend::whatsapp_text::group_details::RemoveTarget,
+        proof: Scope,
+        until_ns: u64,
+    ) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(scope) if scope == owner)
+            || self.contacts_incomplete.load(Ordering::Acquire)
+            || !wire::removal_review_live(until_ns)
+        {
+            return None;
+        }
+        let sequence = self.group_remove_sequence.get().checked_add(1)?;
+        if !self.reply(Control::RemoveGroupMember(wire::GroupRemoveRequest {
+            target: wire::GroupInfoRequest {
+                sequence,
+                peer: target.group.peer,
+                route: target.group.route,
+            },
+            member: target.member.peer,
+            member_route: target.member.route,
+            proof,
+            until_ns,
+        })) {
+            return None;
+        }
+        self.group_remove_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1183,11 +1235,14 @@ impl Link {
     }
 
     pub(super) fn can_send(&self, durable: &DurableText, chat: u64) -> bool {
-        self.send.can_open(self.session.as_ref(), durable, chat)
+        !self.group_info.removal_pending()
+            && self.send.can_open(self.session.as_ref(), durable, chat)
     }
 
     pub(super) fn begin_send(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
-        self.send.open(ctx, model, durable, self.session.as_ref());
+        if !self.group_info.removal_pending() {
+            self.send.open(ctx, model, durable, self.session.as_ref());
+        }
     }
 
     pub(super) fn begin_quoted_send(
@@ -1197,8 +1252,10 @@ impl Link {
         model: &Model,
         message: u64,
     ) {
-        self.send
-            .open_reply(ctx, model, durable, self.session.as_ref(), message);
+        if !self.group_info.removal_pending() {
+            self.send
+                .open_reply(ctx, model, durable, self.session.as_ref(), message);
+        }
     }
 
     pub(super) fn send_open(&self) -> bool {
@@ -1797,6 +1854,7 @@ impl Link {
             || self.picker.phone_pending()
             || self.picker.group_create_pending()
             || self.group_info.leave_pending()
+            || self.group_info.removal_pending()
             || ctx.input(|i| i.viewport().close_requested())
         {
             return None;

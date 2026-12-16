@@ -99,3 +99,13 @@ and one to eight exact, individually selected saved contacts before sending
 one create request. Wasabi opens only the group returned by WhatsApp; it
 doesn’t assume that every contact joined or send fallback invitations. An
 uncertain request isn’t repeated for that same title and member set.
+
+
+Current admins can use **WhatsApp group info → Load group info → Remove member…**
+next to a saved regular member, then review the group and the contact’s masked
+phone ending before separately confirming. This requires a fresh, unambiguous,
+versioned standalone roster of at most 64 members. Wasabi rechecks the roster
+and role before one SDK call, and reports only the exact typed response. The
+same protocol store won’t repeat an attempted removal for that group and saved
+contact. The roster is not changed optimistically and local messages and drafts
+are left intact.

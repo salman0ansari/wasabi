@@ -8,6 +8,7 @@ mod contacts;
 mod group_create;
 mod group_details;
 mod group_leave;
+mod group_remove;
 mod groups;
 mod inbox_settings;
 mod lifecycle;
@@ -433,6 +434,13 @@ async fn run(
         wire::Scope,
         tokio::task::JoinHandle<wire::GroupLeaveOutcome>,
     )> = None;
+    let mut group_remove_sequence = 0_u64;
+    let mut removing_member: Option<(
+        u64,
+        wire::Scope,
+        wire::Scope,
+        tokio::task::JoinHandle<wire::GroupRemoveOutcome>,
+    )> = None;
     let mut reading_group: Option<(
         u64,
         wire::Scope,
@@ -508,7 +516,7 @@ async fn run(
                         || mutating_own.is_some() || outbound_reaction.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
-                        || held.verify_cwd().is_err() {
+                        || removing_member.is_some() || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
                     gate.0.store(0,SeqCst);
@@ -576,10 +584,27 @@ async fn run(
                     if groups_waiting.take()!=Some(batch)||!linked {break(false,None);}
                     if !stored {group_facts_disabled=true;}
                 }
+                Some(Control::RemoveGroupMember(request)) => {
+                    let Some(scope)=account_scope else{break(false,None);};
+                    if !linked || removing_member.is_some()
+                        || group_remove_sequence.checked_add(1)!=Some(request.target.sequence){
+                        break(false,None);
+                    }
+                    group_remove_sequence=request.target.sequence;
+                    let (sequence,peer)=(request.target.sequence,request.target.peer);
+                    if let Some(store)=leave_store.clone().filter(|_| reading_group.is_none()
+                        && describing_group.is_none() && leaving_group.is_none() && creating_group.is_none()
+                        && !contacts_disabled && !*contact_gap.borrow()
+                        && sending.is_none() && prepared_text.is_none()){
+                        removing_member=Some((sequence,scope,peer,tokio::spawn(group_remove::submit(
+                            client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
+                    }else if (Frame::GroupRemoveResult{sequence,scope,peer,outcome:wire::GroupRemoveOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
                 Some(Control::ReadGroupInfo(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
                     if !linked || reading_group.is_some() || describing_group.is_some() || leaving_group.is_some()
-                        || group_info_sequence.checked_add(1)!=Some(command.sequence) {
+                        || removing_member.is_some() || group_info_sequence.checked_add(1)!=Some(command.sequence) {
                         break(false,None);
                     }
                     group_info_sequence=command.sequence;
@@ -594,7 +619,8 @@ async fn run(
                     group_create_sequence=request.sequence;
                     let (sequence,scope)=(request.sequence,request.scope);
                     if let Some(store)=leave_store.clone().filter(|_| leaving_group.is_none()
-                        && describing_group.is_none() && sending.is_none() && prepared_text.is_none()){
+                        && describing_group.is_none() && removing_member.is_none()
+                        && sending.is_none() && prepared_text.is_none()){
                         creating_group=Some((sequence,scope,tokio::spawn(group_create::submit(
                             client.clone(),routes.clone(),store,request))));
                     }else if (Frame::GroupCreateResult{sequence,scope,outcome:wire::GroupCreateOutcome::NotStarted})
@@ -608,7 +634,8 @@ async fn run(
                     }
                     group_leave_sequence=command.target.sequence;
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
-                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()&&creating_group.is_none()) {
+                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
+                        &&creating_group.is_none()&&removing_member.is_none()) {
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
                             client.clone(),routes.clone(),account,command,store,observed_membership.clone()))));
                     }else if (Frame::GroupLeaveResult{sequence,peer,outcome:wire::GroupLeaveOutcome::NotStarted})
@@ -619,7 +646,7 @@ async fn run(
                 Some(Control::ChangeGroupDescription(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
                     if !linked || describing_group.is_some() || reading_group.is_some() || leaving_group.is_some()
-                        || group_description_sequence.checked_add(1)!=Some(command.target.sequence) {
+                        || removing_member.is_some() || group_description_sequence.checked_add(1)!=Some(command.target.sequence) {
                         break(false,None);
                     }
                     group_description_sequence=command.target.sequence;
@@ -709,7 +736,7 @@ async fn run(
                         ||send_sequence.checked_add(1)!=Some(send.sequence) {break(false,None);}
                     send_sequence=send.sequence;
                     let attempt=send.attempt;
-                    if let Some(proof)=routes.prepare(account,&client,send) {
+                    if removing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
                         let frame=Frame::SendPrepared{attempt,peer:proof.peer,key:proof.key,capsule:proof.capsule.clone()};
                         if frame.write(&mut output).is_err(){break(false,None);}
                         prepared_text=Some(proof);
@@ -758,6 +785,12 @@ async fn run(
                     }
                 }
                 None => break (false, None),
+            },
+            done=async{(&mut removing_member.as_mut().expect("armed member removal").3).await},
+                if removing_member.is_some()=>{
+                let (sequence,scope,peer,_)=removing_member.take().expect("completed member removal");
+                let outcome=done.unwrap_or(wire::GroupRemoveOutcome::Unknown);
+                if (Frame::GroupRemoveResult{sequence,scope,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done=async{(&mut creating_group.as_mut().expect("armed group create").2).await},
                 if creating_group.is_some()=>{
@@ -1069,6 +1102,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, task)) = modifying_star {
+        task.abort();
+    }
+    if let Some((_, _, _, task)) = removing_member {
         task.abort();
     }
     if let Some((_, _, task)) = creating_group {

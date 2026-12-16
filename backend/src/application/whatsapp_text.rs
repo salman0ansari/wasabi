@@ -115,7 +115,14 @@ pub(super) enum Request {
         ConversationId,
         Scope,
         Vec<Option<Scope>>,
-        Reply<Vec<Option<String>>>,
+        Reply<group_details::KnownRoster>,
+    ),
+    AuthorizeMemberRemoval(
+        Scope,
+        ConversationId,
+        Scope,
+        group_details::SavedMember,
+        Reply<group_details::RemoveTarget>,
     ),
     ContactChanges(Scope, Vec<ContactChange>, Reply<()>),
     ContactGap(Scope, Reply<()>),
@@ -215,6 +222,10 @@ impl Request {
             }
             Self::GroupDetailsNames(scope, chat, peer, rows, reply) => {
                 let _ = reply.send(store.whatsapp_group_details_names(scope, chat, peer, rows));
+            }
+            Self::AuthorizeMemberRemoval(scope, chat, peer, member, reply) => {
+                let _ =
+                    reply.send(store.authorize_whatsapp_member_removal(scope, chat, peer, member));
             }
             Self::GroupFacts(scope, rows, reply) => {
                 let _ = reply.send(store.update_whatsapp_groups(scope, rows));
@@ -538,12 +549,29 @@ impl LocalApplication {
         chat: ConversationId,
         peer: Scope,
         rows: Vec<Option<Scope>>,
-    ) -> Result<Ticket<Vec<Option<String>>>> {
+    ) -> Result<Ticket<group_details::KnownRoster>> {
         if !(1..=group_details::MAX_ROSTER_ROWS).contains(&rows.len()) {
             return Err(crate::Error::Invalid("linked roster names bound").into());
         }
         self.submit(|reply| {
             Command::WhatsAppText(Request::GroupDetailsNames(scope, chat, peer, rows, reply))
+        })
+    }
+
+    pub fn authorize_whatsapp_member_removal(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        peer: Scope,
+        member: group_details::SavedMember,
+    ) -> Result<Ticket<group_details::RemoveTarget>> {
+        if !member.valid(scope) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeMemberRemoval(
+                scope, chat, peer, member, reply,
+            ))
         })
     }
 
