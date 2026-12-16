@@ -35,6 +35,11 @@ pub(super) enum Request {
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
+    BlockContact(
+        Scope,
+        contacts::BlockContactChoice,
+        Reply<contacts::BlockContactTarget>,
+    ),
     BindReceipt(
         Scope,
         ConversationId,
@@ -238,6 +243,9 @@ impl Request {
             }
             Self::GroupFacts(scope, rows, reply) => {
                 let _ = reply.send(store.update_whatsapp_groups(scope, rows));
+            }
+            Self::BlockContact(scope, choice, reply) => {
+                let _ = reply.send(store.whatsapp_block_contact(scope, choice));
             }
             Self::GroupReceiptTarget(scope, chat, message, reply) => {
                 let _ = reply.send(store.whatsapp_group_receipt_target(scope, chat, message));
@@ -643,6 +651,14 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::AuthorizeOwn(scope, chat, choice, action, reply))
         })
+    }
+
+    pub fn whatsapp_block_contact(
+        &self,
+        scope: Scope,
+        choice: contacts::BlockContactChoice,
+    ) -> Result<Ticket<contacts::BlockContactTarget>> {
+        self.submit(|reply| Command::WhatsAppText(Request::BlockContact(scope, choice, reply)))
     }
 
     pub fn whatsapp_group_receipt_target(

@@ -91,6 +91,13 @@ worker; **Start QR linking** is a separate choice. A suspended or uncertain
 unlink never enables store rotation or reuse. Old linked chats stay saved
 locally and aren’t automatically attached to the fresh identity.
 
+In **New WhatsApp chat**, **Privacy…** appears on an exact saved contact.
+Choose Block or Unblock and confirm separately. The companion uses only the
+contact's proven local PN/LID mapping and sends one normal SDK privacy
+request. It doesn't fetch the blocklist or infer current status from an
+acknowledged request. An uncertain request is not repeated. This does not
+remove local chats, messages or drafts.
+
 **New WhatsApp chat → Find by phone number…** can explicitly check one
 international number with the connected account. Only an exact registered
 direct result from the pinned SDK can be opened, and that takes a separate

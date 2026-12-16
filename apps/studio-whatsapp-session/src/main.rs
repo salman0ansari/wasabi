@@ -4,6 +4,7 @@
 
 mod activity;
 mod chat_settings;
+mod contact_block;
 mod contacts;
 mod group_create;
 mod group_details;
@@ -426,6 +427,13 @@ async fn run(
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
+    let mut block_sequence = 0_u64;
+    let mut blocking_contact: Option<(
+        u64,
+        wire::Scope,
+        wire::ContactBlockAction,
+        tokio::task::JoinHandle<wire::ContactBlockOutcome>,
+    )> = None;
     let mut group_receipt_sequence = 0_u64;
     let mut group_create_sequence = 0_u64;
     let mut creating_group: Option<(
@@ -522,7 +530,7 @@ async fn run(
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
-                        || changing_member.is_some() || held.verify_cwd().is_err() {
+                        || changing_member.is_some() || blocking_contact.is_some() || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
                     gate.0.store(0,SeqCst);
@@ -606,6 +614,18 @@ async fn run(
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::ChangeContactBlock(command)) => {
+                    let Some(scope)=account_scope else {break(false,None);};
+                    if !linked || blocking_contact.is_some()
+                        || block_sequence.checked_add(1)!=Some(command.sequence) {break(false,None);}
+                    block_sequence=command.sequence;
+                    let (sequence,peer,action)=(command.sequence,command.peer,command.action);
+                    if let Some(store)=leave_store.clone().filter(|_|!contacts_disabled && !*contact_gap.borrow()) {
+                        blocking_contact=Some((sequence,peer,action,tokio::spawn(contact_block::submit(
+                            client.clone(),routes.clone(),scope,command,store,contact_gap.clone()))));
+                    }else if (Frame::ContactBlockResult{sequence,peer,action,outcome:wire::ContactBlockOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
                 }
                 Some(Control::ReadGroupReceipts(request)) => {
@@ -845,6 +865,14 @@ async fn run(
                 let (sequence,peer,_)=reading_group.take().expect("completed group detail");
                 let view=done.ok().flatten();
                 if (Frame::GroupInfo{sequence,peer,view}).write(&mut output).is_err(){break(false,None);}
+            },
+            done = async { (&mut blocking_contact.as_mut().expect("armed contact privacy request").3).await },
+                if blocking_contact.is_some()=>{
+                let (sequence,peer,action,_)=blocking_contact.take().expect("completed contact privacy request");
+                let outcome=done.unwrap_or(wire::ContactBlockOutcome::Unknown);
+                if (Frame::ContactBlockResult{sequence,peer,action,outcome}).write(&mut output).is_err(){
+                    break(false,None);
+                }
             },
             done = async { (&mut mutating_own.as_mut().expect("armed mutation").2).await },
                 if mutating_own.is_some() => {
@@ -1149,6 +1177,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, task)) = reading_group {
+        task.abort();
+    }
+    if let Some((_, _, _, task)) = blocking_contact {
         task.abort();
     }
     if let Some((_, _, task)) = mutating_own {

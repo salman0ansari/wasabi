@@ -645,6 +645,17 @@ impl DurableText {
             .bind_whatsapp_receipt(scope, chat as i64, attempt, peer, key, capsule)
     }
 
+    pub(crate) fn whatsapp_block_contact(
+        &self,
+        scope: Scope,
+        choice: wasabi_backend::whatsapp_text::contacts::BlockContactChoice,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::contacts::BlockContactTarget>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_block_contact(scope, choice)
+    }
+
     pub(crate) fn whatsapp_group_receipt_target(
         &self,
         chat: u64,

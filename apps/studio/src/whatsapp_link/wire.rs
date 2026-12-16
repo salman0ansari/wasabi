@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/37\0";
+const START: &[u8] = b"wasabi-studio-link/38\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1452,6 +1452,65 @@ impl GroupReceiptCounts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ContactBlockAction {
+    Block = 1,
+    Unblock = 2,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum ContactBlockOutcome {
+    NotStarted = 1,
+    Acknowledged = 2,
+    Unknown = 3,
+}
+
+pub(crate) struct ContactBlockCommand {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) ending: [u8; 4],
+    pub(crate) action: ContactBlockAction,
+}
+
+impl ContactBlockCommand {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.ending.iter().all(u8::is_ascii_digit)
+    }
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let peer = array(input)?;
+        let ending = array(input)?;
+        let action = match array::<1>(input)?[0] {
+            1 => ContactBlockAction::Block,
+            2 => ContactBlockAction::Unblock,
+            _ => return Err(invalid()),
+        };
+        let mut budget = 96;
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let command = Self {
+            sequence,
+            peer,
+            route,
+            ending,
+            action,
+        };
+        command.valid().then_some(command).ok_or_else(invalid)
+    }
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        output.write_all(&self.ending)?;
+        output.write_all(&[self.action as u8])?;
+        write_bytes(output, &self.route)
+    }
+}
+
 pub(crate) enum Control {
     LookupPhone(PhoneQuery),
     Unlink {
@@ -1471,6 +1530,7 @@ pub(crate) enum Control {
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
     ReadGroupReceipts(GroupReceiptQuery),
+    ChangeContactBlock(ContactBlockCommand),
     ChangeGroupDescription(GroupDescriptionRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
@@ -1691,6 +1751,7 @@ impl Control {
             21 => Ok(Self::CreateGroup(CreateGroupRequest::read(input)?)),
             22 => Ok(Self::ChangeGroupMember(GroupMemberRequest::read(input)?)),
             23 => Ok(Self::ReadGroupReceipts(GroupReceiptQuery::read(input)?)),
+            24 => Ok(Self::ChangeContactBlock(ContactBlockCommand::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1780,6 +1841,10 @@ impl Control {
             Self::ChangeGroupDescription(request) if request.valid() => {
                 output.write_all(&[16])?;
                 request.write(output)?;
+            }
+            Self::ChangeContactBlock(command) if command.valid() => {
+                output.write_all(&[24])?;
+                command.write(output)?;
             }
             Self::ReadGroupReceipts(request) => {
                 output.write_all(&[23])?;
@@ -2080,6 +2145,12 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    ContactBlockResult {
+        sequence: u64,
+        peer: Scope,
+        action: ContactBlockAction,
+        outcome: ContactBlockOutcome,
+    },
     GroupReceiptInfo {
         request: GroupReceiptQuery,
         counts: Option<GroupReceiptCounts>,
@@ -2384,6 +2455,30 @@ impl Frame {
                 Ok(Self::MessageActionResult {
                     sequence,
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            38 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let peer = array(input)?;
+                let action = match array::<1>(input)?[0] {
+                    1 => ContactBlockAction::Block,
+                    2 => ContactBlockAction::Unblock,
+                    _ => return Err(invalid()),
+                };
+                let outcome = match array::<1>(input)?[0] {
+                    1 => ContactBlockOutcome::NotStarted,
+                    2 => ContactBlockOutcome::Acknowledged,
+                    3 => ContactBlockOutcome::Unknown,
+                    _ => return Err(invalid()),
+                };
+                if sequence == 0 || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::ContactBlockResult {
+                    sequence,
+                    peer,
+                    action,
+                    outcome,
                 })
             }
             37 => Ok(Self::GroupReceiptInfo {
@@ -2693,6 +2788,20 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(peer)?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::ContactBlockResult {
+                sequence,
+                peer,
+                action,
+                outcome,
+            } => {
+                if *sequence == 0 || *peer == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[38])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(peer)?;
+                output.write_all(&[*action as u8, *outcome as u8])?;
             }
             Self::GroupReceiptInfo { request, counts } => {
                 output.write_all(&[37])?;

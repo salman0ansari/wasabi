@@ -10,7 +10,7 @@ use wasabi_backend::{
 };
 
 use super::{
-    Session, Status, group_create, phone_lookup,
+    Session, Status, contact_block, group_create, phone_lookup,
     star_action::fresh_activation,
     wire::{Contact, Control, Scope},
 };
@@ -33,6 +33,7 @@ pub(super) struct Picker {
     form: Option<Form>,
     phone: phone_lookup::Panel,
     group_create: group_create::Panel,
+    blocking: contact_block::Panel,
 }
 
 struct Form {
@@ -66,6 +67,7 @@ impl Picker {
     ) {
         self.phone.poll(ctx, session.as_deref(), store);
         self.group_create.poll(ctx, store, session.as_deref());
+        self.blocking.poll(ctx, session.as_deref());
         let Some(session) = session else {
             return;
         };
@@ -155,6 +157,7 @@ impl Picker {
         ctx.memory_mut(|memory| memory.close_popup());
         self.phone.close();
         self.group_create.close();
+        self.blocking.close();
         self.form = Some(Form {
             scope,
             epoch: session.epoch,
@@ -180,6 +183,7 @@ impl Picker {
         self.form = None;
         self.phone.close();
         self.group_create.close();
+        self.blocking.close();
         ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
         egui::text_edit::TextEditState::default().store(ctx, query_id());
         ctx.request_repaint();
@@ -199,6 +203,13 @@ impl Picker {
 
     pub(super) fn group_create_pending(&self) -> bool {
         self.group_create.pending()
+    }
+
+    pub(super) fn retire_blocking(&mut self) {
+        self.blocking.close();
+    }
+    pub(super) fn blocking_pending(&self) -> bool {
+        self.blocking.pending()
     }
 
     pub(super) fn show(
@@ -233,6 +244,14 @@ impl Picker {
             });
         if unavailable {
             self.close(ctx);
+            return None;
+        }
+        if self.blocking.is_open() {
+            if self.gap || self.importing.is_some() {
+                self.blocking.close();
+            } else {
+                self.blocking.show(ctx, store, session);
+            }
             return None;
         }
         if let Some((was_existing, ticket)) = &form.opening
@@ -294,6 +313,7 @@ impl Picker {
                 }
             }
             let mut choice = None;
+            let mut block_choice=None;
             if let Some(directory) = &form.directory {
                 let incomplete = self.gap || directory.contacts_incomplete;
                 if incomplete {
@@ -319,11 +339,20 @@ impl Picker {
                             (None,_) => "Existing chat".to_owned(),
                         };
                         ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 146.0).max(72.0);
+                            let privacy=(!incomplete).then(|| row.block_choice()).flatten();
+                            let reserve=if privacy.is_some(){230.0}else{146.0};
+                            let w = (ui.available_width() - reserve).max(72.0);
                             let button = ui.add_enabled_ui(form.opening.is_none() && self.importing.is_none(), |ui| {
                                 ui.add_sized([w,24.0],egui::Button::new(&row.caption).truncate())
                             }).inner;
                             ui.small(detail);
+                            if let Some(saved)=privacy {
+                                let button=ui.add_enabled(
+                                    form.opening.is_none() && self.importing.is_none() && !self.blocking.pending(),
+                                    egui::Button::new("Privacy…"),
+                                ).on_hover_text("Review Block or Unblock on WhatsApp");
+                                if fresh_activation(ctx,&button){block_choice=Some(saved);}
+                            }
                             if button.clicked_by(PointerButton::Primary) || (button.has_focus()
                                 && !button.gained_focus() && ui.input(|input|input.events.iter().any(|event|
                                     matches!(event,egui::Event::Key { key:Key::Enter|Key::Space,
@@ -346,11 +375,18 @@ impl Picker {
             let create=eligible_group && fresh_activation(ctx,&ui.add_enabled(
                 !self.group_create.pending() && form.opening.is_none(),
                 egui::Button::new("New WhatsApp group…")));
-            (choice, ui.button("Cancel").clicked(), fresh_activation(ctx,&find),create)
+            (choice,block_choice,ui.button("Cancel").clicked(), fresh_activation(ctx,&find),create)
         });
-        let (choice, cancel, find_phone, create_group) = modal.inner;
+        let (choice, block_choice, cancel, find_phone, create_group) = modal.inner;
         if cancel || modal.should_close() {
             self.close(ctx);
+            return None;
+        }
+        if let Some(choice) = block_choice {
+            if let Some(worker) = session {
+                ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+                self.blocking.open(ctx, store, worker, form.scope, choice);
+            }
             return None;
         }
         if create_group {

@@ -1,4 +1,5 @@
 //! Opt-in desktop control for the separately built WhatsApp session process.
+mod contact_block;
 mod contacts;
 mod download;
 mod group_create;
@@ -132,6 +133,13 @@ struct Session {
     download_sequence: u64,
     receipt_rows: Receiver<ReceiptBatch>,
     contact_rows: Receiver<contacts::Batch>,
+    contact_block_results: Receiver<(
+        u64,
+        Scope,
+        wire::ContactBlockAction,
+        wire::ContactBlockOutcome,
+    )>,
+    contact_block_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
     group_receipt_results: Receiver<(wire::GroupReceiptQuery, Option<wire::GroupReceiptCounts>)>,
@@ -217,6 +225,7 @@ impl Session {
         let (download_pipe, downloads) = sync_channel(2);
         let (observed, receipt_rows) = sync_channel(4);
         let (contact_pipe, contact_rows) = sync_channel(1);
+        let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_receipt_pipe, group_receipt_results) = sync_channel(1);
@@ -413,6 +422,21 @@ impl Session {
                         } if ready => {
                             if group_description_pipe
                                 .try_send((sequence, peer, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::ContactBlockResult {
+                            sequence,
+                            peer,
+                            action,
+                            outcome,
+                        } if ready && account.is_some() => {
+                            if contact_block_pipe
+                                .try_send((sequence, peer, action, outcome))
                                 .is_err()
                             {
                                 break;
@@ -676,6 +700,8 @@ impl Session {
             download_sequence: 0,
             receipt_rows,
             contact_rows,
+            contact_block_results,
+            contact_block_sequence: Cell::new(0),
             group_rows,
             group_info_results,
             group_info_sequence: Cell::new(0),
@@ -892,6 +918,36 @@ impl Session {
             return None;
         }
         self.group_description_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn change_contact_block(
+        &self,
+        scope: Scope,
+        target: wasabi_backend::whatsapp_text::contacts::BlockContactTarget,
+        action: wire::ContactBlockAction,
+    ) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || self.contacts_incomplete.load(Ordering::Acquire)
+            || !matches!(self.status(),Status::Linked(owner) if scope==owner)
+        {
+            return None;
+        }
+        let ending: [u8; 4] = target.ending.as_bytes().try_into().ok()?;
+        if !ending.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let sequence = self.contact_block_sequence.get().checked_add(1)?;
+        if !self.reply(Control::ChangeContactBlock(wire::ContactBlockCommand {
+            sequence,
+            peer: target.peer,
+            route: target.route,
+            ending,
+            action,
+        })) {
+            return None;
+        }
+        self.contact_block_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1245,6 +1301,7 @@ impl Link {
         self.read_receipt.close();
         self.picker.retire_phone();
         self.picker.retire_group_create();
+        self.picker.retire_blocking();
         self.own_action.close();
         self.group_receipts.close();
         self.group_info.close();
@@ -1983,6 +2040,7 @@ impl Link {
             || self.reaction_action.is_open()
             || self.picker.phone_pending()
             || self.picker.group_create_pending()
+            || self.picker.blocking_pending()
             || self.group_info.leave_pending()
             || self.group_info.member_action_pending()
             || ctx.input(|i| i.viewport().close_requested())

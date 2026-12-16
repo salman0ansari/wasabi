@@ -48,12 +48,30 @@ impl GroupMemberChoice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BlockContactChoice(GroupMemberChoice);
+
+pub struct BlockContactTarget {
+    pub peer: Scope,
+    pub label: String,
+    pub ending: String,
+    pub route: Vec<u8>,
+}
+
 pub struct ContactRow {
     pub choice: ContactChoice,
     pub caption: String,
     pub phone_ending: Option<String>,
     pub existing_chat: bool,
     pub group_member: Option<GroupMemberChoice>,
+}
+
+impl ContactRow {
+    /// The saved-contact identity, even when its Open action uses a chat ID.
+    /// Existing-chat-only rows never grant authority over account privacy.
+    pub fn block_choice(&self) -> Option<BlockContactChoice> {
+        self.group_member.map(BlockContactChoice)
+    }
 }
 
 /// Open one already verified route supplied by the currently bound worker
@@ -111,6 +129,56 @@ pub(super) fn incomplete(db: &Connection, scope: Scope) -> Result<bool> {
 }
 
 impl Store {
+    pub(crate) fn whatsapp_block_contact(
+        &self,
+        scope: Scope,
+        choice: BlockContactChoice,
+    ) -> Result<BlockContactTarget> {
+        let BlockContactChoice(saved) = choice;
+        if scope == [0; 32]
+            || saved.scope != scope
+            || saved.profile != self.profile
+            || saved.peer == [0; 32]
+            || saved.revision <= 0
+        {
+            return Err(Error::MissingReference);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if incomplete(&tx, scope)? {
+            return Err(Error::MissingReference);
+        }
+        let (label, ending, route) = tx
+            .query_row(
+                "SELECT label, ending, route FROM whatsapp_contact_directory
+             WHERE account_scope=?1 AND peer=?2 AND version_ms=?3 AND route IS NOT NULL",
+                params![scope, saved.peer, saved.revision],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(Error::MissingReference)?;
+        if label.is_empty()
+            || !label_valid(&label)
+            || ending.len() != 4
+            || !ending.bytes().all(|byte| byte.is_ascii_digit())
+            || !(29..=96).contains(&route.len())
+        {
+            return Err(Error::MissingReference);
+        }
+        tx.commit()?;
+        Ok(BlockContactTarget {
+            peer: saved.peer,
+            label,
+            ending,
+            route,
+        })
+    }
+
     pub(crate) fn update_whatsapp_contacts(
         &mut self,
         scope: Scope,
