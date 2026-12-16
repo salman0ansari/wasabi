@@ -5,31 +5,31 @@
   </picture>
 </h1>
 
-<p align="center"><strong>Native messaging for Linux, in development.</strong></p>
+<p align="center"><strong>Native messaging for Linux, written in Rust.</strong></p>
 
-## Studio preview
+## Run Wasabi Studio
 
-Try the independent Rust desktop app from the repo root:
+The current app works with local conversations. It does not link to a WhatsApp
+account or send messages to WhatsApp.
 
-```sh
-cargo run --locked --manifest-path apps/studio/Cargo.toml
-```
-
-For local SQLite storage and the test outbox, use a dedicated directory:
+Create an empty SQLite workspace under an owned directory:
 
 ```sh
-cargo run --locked --manifest-path apps/studio/Cargo.toml -- --durable-text-preview "$(mktemp -d)"
+workspace_parent="$(mktemp -d)"
+cargo run --locked -- --offline-workspace "$workspace_parent/workspace"
 ```
 
-This preview uses sample chats. You can search saved text, jump to older messages, and queue text locally. **The preview does not connect to WhatsApp or send messages.** Backend tests use local fixtures.
+Reuse the same workspace path to reopen it. Run `cargo run --locked` with
+no app arguments to explore sample conversations instead.
 
 | Component | Location |
 | --- | --- |
-| Studio desktop preview | [apps/studio](apps/studio/) |
-| Rust message storage and outbox | [backend](backend/) |
-| Offline checks against pinned upstream types | [apps/upstream-contract](apps/upstream-contract/) |
-| Linux Studio packaging | [packaging/studio](packaging/studio/) |
+| Linux desktop app | [apps/studio](apps/studio/) |
+| Durable storage and local outbox | [backend](backend/) |
+| Checks against pinned upstream types and client APIs | [type contract](apps/upstream-contract/) · [client contract](apps/upstream-client-contract/) |
+| Build and verify a Linux bundle | [Release guide](docs/RELEASING.md) |
 
-Legacy version metadata: 0.4.0-beta.1. The older implementation is still in the repository during the rewrite.
+The previous app and its release history are preserved on the
+[legacy branch](https://github.com/salman0ansari/wasabi/tree/legacy).
 
 [MIT](LICENSE) · Independent and not affiliated with WhatsApp or Meta.

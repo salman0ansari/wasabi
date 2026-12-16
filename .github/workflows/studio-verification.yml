@@ -2,10 +2,13 @@ name: Studio offline verification
 
 on:
   push:
-    branches: [main, 'feat/**', 'fix/**', 'ci/**']
+    branches: [main, 'feat/**', 'fix/**', 'ci/**', 'refactor/**']
     paths:
       - 'apps/studio/**'
       - 'backend/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'packaging/studio/**'
       - '.cargo/**'
       - 'rust-toolchain.toml'
       - '.github/workflows/studio-verification.yml'
@@ -15,6 +18,9 @@ on:
     paths:
       - 'apps/studio/**'
       - 'backend/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'packaging/studio/**'
       - '.cargo/**'
       - 'rust-toolchain.toml'
       - '.github/workflows/studio-verification.yml'
@@ -83,7 +89,7 @@ jobs:
           public_registry = "registry+https://github.com/rust-lang/crates.io-index"
           locks = {
               "backend/Cargo.lock": {"wasabi-backend"},
-              "apps/studio/Cargo.lock": {"wasabi-backend", "wasabi-studio"},
+              "Cargo.lock": {"wasabi-backend", "wasabi-studio"},
           }
           for name, expected in locks.items():
               local_packages = set()
@@ -112,7 +118,7 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
             --component rustfmt --component clippy
           rustc "+$RUST_TOOLCHAIN" -vV
-          for manifest in backend/Cargo.toml apps/studio/Cargo.toml; do
+          for manifest in backend/Cargo.toml Cargo.toml; do
             cargo "+$RUST_TOOLCHAIN" fetch --locked --target "$RUST_TARGET" --manifest-path "$manifest"
           done
 
@@ -126,7 +132,7 @@ jobs:
           unset GH_TOKEN GITHUB_TOKEN WASABI_FENCED_CLIENT_HOST_SHA256 \
             WASABI_FENCED_CLIENT_PREFLIGHT_HOST_SHA256
 
-          for manifest in backend/Cargo.toml apps/studio/Cargo.toml; do
+          for manifest in backend/Cargo.toml Cargo.toml; do
             cargo "+$RUST_TOOLCHAIN" fmt --manifest-path "$manifest" --all -- --check
             cargo "+$RUST_TOOLCHAIN" test --manifest-path "$manifest" \
               --locked --offline --target "$RUST_TARGET" --all-targets
