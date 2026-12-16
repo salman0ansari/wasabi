@@ -87,7 +87,11 @@ pub(crate) use wire_link_preview::LinkPreview;
 mod wire_call_observation;
 pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcome};
 
-const START: &[u8] = b"wasabi-studio-link/70\0";
+#[path = "wire_shared_wallpaper.rs"]
+mod wire_shared_wallpaper;
+pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
+
+const START: &[u8] = b"wasabi-studio-link/71\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -3125,6 +3129,10 @@ pub(crate) enum Frame {
         rows: Vec<ActiveChat>,
     },
     CallObserved(CallObservation),
+    SharedWallpapers {
+        scope: Scope,
+        rows: Vec<SharedWallpaper>,
+    },
     MediaReady {
         request: u64,
         available: bool,
@@ -3181,6 +3189,10 @@ impl Frame {
                 input,
             )?)),
             56 => Ok(Self::CallObserved(CallObservation::read(input)?)),
+            57 => {
+                let (scope, rows) = wire_shared_wallpaper::read(input)?;
+                Ok(Self::SharedWallpapers { scope, rows })
+            }
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3756,6 +3768,10 @@ impl Frame {
             Self::CallObserved(call) => {
                 output.write_all(&[56])?;
                 call.write(output)?;
+            }
+            Self::SharedWallpapers { scope, rows } => {
+                output.write_all(&[57])?;
+                wire_shared_wallpaper::write(output, *scope, rows)?;
             }
             Self::OwnReadPrivacy(reply) => {
                 output.write_all(&[48])?;

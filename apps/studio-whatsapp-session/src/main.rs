@@ -41,6 +41,7 @@ mod read_receipt;
 mod receipts;
 mod relations;
 mod self_chat;
+mod shared_wallpaper;
 mod stars;
 mod static_location_send;
 mod text;
@@ -563,6 +564,15 @@ async fn run(
         routes: routes.clone(),
         ready: verified_call_session,
         updates: calls,
+    }));
+
+    let (wallpaper_ready, verified_wallpaper_session) = watch::channel(None);
+    let (wallpapers, mut wallpaper_updates) = watch::channel(shared_wallpaper::Snapshot::default());
+    let _observe_wallpapers = client.subscribe_handler(Arc::new(shared_wallpaper::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        ready: verified_wallpaper_session,
+        latest: wallpapers,
     }));
 
     let (star_changes, mut star_observations) = mpsc::channel(256);
@@ -1908,12 +1918,24 @@ async fn run(
                     account_scope = Some(account);
                     linked = true;
                     call_ready.send_replace(call_observations::Ready::current(account));
+                    wallpaper_ready.send_replace(shared_wallpaper::Ready::current(account));
                 } else if let Some(frame) = update.frame() {
                     if matches!(frame, Frame::ReconnectRefused | Frame::Failed | Frame::PhonePairEnded(_)) {
                         break (false, Some(frame));
                     }
                     if frame.write(&mut output).is_err() {
                         break (false, None);
+                    }
+                }
+            },
+            Ok(())=wallpaper_updates.changed(), if linked => {
+                let Some(scope)=account_scope else { continue };
+                if gate.0.load(SeqCst)==LINKED && group_details::connected(&client,&routes,scope)
+                    && held.verify_cwd().is_ok()
+                {
+                    let rows=wallpaper_updates.borrow_and_update().for_account(scope);
+                    if (Frame::SharedWallpapers { scope, rows }).write(&mut output).is_err() {
+                        break(false,None);
                     }
                 }
             },

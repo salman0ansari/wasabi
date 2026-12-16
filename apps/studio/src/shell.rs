@@ -1416,6 +1416,16 @@ impl Studio {
                 if let Some(rect) = chat.filter(|_| has_selection) {
                     ui.painter().rect_filled(rect, 0, p.canvas);
                     let (mut top, body) = rect.split_top_bottom_at_y(rect.top() + HEADER);
+                    #[cfg(target_os = "linux")]
+                    if !input_owned
+                        && !self.starred_sidebar
+                        && let Some(color) = self.durable.as_ref().and_then(|durable| {
+                            self.whatsapp_link
+                                .shared_backdrop(ctx, durable, &self.model)
+                        })
+                    {
+                        ui.painter().rect_filled(body, 0, color);
+                    }
                     ui.painter().rect_filled(top, 0, p.surface);
                     if !split {
                         if !input_owned && back_button(ui, top, p) {
@@ -2092,6 +2102,9 @@ impl Studio {
                                     linked_composer::Action::RecentCalls => self
                                         .whatsapp_link
                                         .begin_recent_calls(ctx, durable, &self.model),
+                                    linked_composer::Action::SharedWallpaper(choice) => self
+                                        .whatsapp_link
+                                        .apply_shared_wallpaper(ctx, &self.model, durable, choice),
                                     linked_composer::Action::SavedUnread => self
                                         .whatsapp_link
                                         .begin_saved_unread(ctx, durable, &self.model),

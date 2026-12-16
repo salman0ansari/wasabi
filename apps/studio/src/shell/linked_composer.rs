@@ -23,6 +23,7 @@ pub(super) enum Action {
     ContactCard,
     SavedUnread,
     RecentCalls,
+    SharedWallpaper(crate::whatsapp_link::SharedWallpaperChoice),
     GroupInfo,
     Stars,
 }
@@ -189,6 +190,23 @@ impl Dock {
                         let button = ui.button("Shared media & files…");
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = Action::SharedMedia;
+                            return;
+                        }
+                    }
+                    if ordinary && !own && !group
+                        && let Some(choice) = link.shared_wallpaper_choice(&ctx, durable, chat)
+                    {
+                        let button = ui.push_id(choice.gesture_key(), |ui| {
+                            if choice.reset {
+                                ui.button("Restore default background")
+                            } else {
+                                let caption = egui::RichText::new("Use shared solid background")
+                                    .color(super::palette(model.dark).ink);
+                                ui.add(egui::Button::new(caption).fill(choice.swatch(model.dark)))
+                            }
+                        }).inner.on_hover_text("Only changes this chat on this device for this connection. Nothing is sent.");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::SharedWallpaper(choice);
                             return;
                         }
                     }

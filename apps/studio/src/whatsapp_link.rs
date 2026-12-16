@@ -28,6 +28,8 @@ mod saved_link_preview;
 mod saved_location;
 mod send_text;
 mod shared_media;
+mod shared_wallpaper;
+pub(super) use shared_wallpaper::Choice as SharedWallpaperChoice;
 mod star_action;
 mod starred;
 mod static_location_send;
@@ -341,6 +343,7 @@ struct Session {
     own_results: Receiver<(u64, wire::SendOutcome)>,
     own_sequence: Cell<u64>,
     activity: Arc<Mutex<Vec<wire::ActiveChat>>>,
+    shared_wallpapers: Arc<Mutex<Vec<wire::SharedWallpaper>>>,
     card_notices: Arc<Mutex<Vec<wire::ContactCardNotice>>>,
     card_results: Receiver<wire::ContactCardReply>,
     card_sequence: Cell<u64>,
@@ -434,6 +437,8 @@ impl Session {
         let monitoring = live.clone();
         let activity = Arc::new(Mutex::new(Vec::new()));
         let observed_activity = activity.clone();
+        let shared_wallpapers = Arc::new(Mutex::new(Vec::new()));
+        let observed_wallpapers = shared_wallpapers.clone();
         let card_notices = Arc::new(Mutex::new(Vec::<wire::ContactCardNotice>::new()));
         let observed_cards = card_notices.clone();
         let own_direct_reactor = Arc::new(Mutex::new(None));
@@ -616,6 +621,19 @@ impl Session {
                             if monitoring.load(Ordering::Acquire)
                                 && call_pipe.try_send(call).is_ok()
                             {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Frame::SharedWallpapers { scope, rows }
+                            if ready && account == Some(scope) =>
+                        {
+                            if monitoring.load(Ordering::Acquire) {
+                                let Ok(mut latest) = observed_wallpapers.lock() else {
+                                    break;
+                                };
+                                *latest = rows;
+                                drop(latest);
                                 ctx.request_repaint();
                             }
                             continue;
@@ -1064,6 +1082,9 @@ impl Session {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clear();
+                        if let Ok(mut latest) = observed_wallpapers.lock() {
+                            latest.clear();
+                        }
                         let _ = worker.0.wait();
                         return;
                     }
@@ -1075,6 +1096,9 @@ impl Session {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                if let Ok(mut latest) = observed_wallpapers.lock() {
+                    latest.clear();
+                }
                 drop(worker);
                 *next.lock().unwrap_or_else(|e| e.into_inner()) = if observed_unlink
                     .lock()
@@ -1162,6 +1186,7 @@ impl Session {
             own_results,
             own_sequence: Cell::new(0),
             activity,
+            shared_wallpapers,
             card_notices,
             card_results,
             card_sequence: Cell::new(0),
@@ -2010,6 +2035,7 @@ pub(crate) struct Link {
     picker: contacts::Picker,
     download: download::Download,
     shared_media: shared_media::SharedMedia,
+    shared_wallpaper: shared_wallpaper::Local,
     contact_card: contact_card::Panel,
     recent_calls: recent_calls::Panel,
     location: saved_location::Viewer,
@@ -2160,6 +2186,7 @@ impl Link {
             _ => return false,
         }
         self.session = None;
+        self.shared_wallpaper.clear();
         self.recent_calls.reset();
         self.refresh_link_store();
         if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) {
@@ -2184,6 +2211,7 @@ impl Link {
         self.observing_receipts = None;
         self.download.revoke();
         self.shared_media.close();
+        self.shared_wallpaper.clear();
         self.contact_card.close();
         self.recent_calls.reset();
         self.location.close();
@@ -2212,6 +2240,37 @@ impl Link {
         if let Some(session) = &mut self.session {
             session.stop();
         }
+    }
+
+    pub(super) fn shared_wallpaper_choice(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> Option<SharedWallpaperChoice> {
+        self.shared_wallpaper
+            .choice(ctx, durable, self.session.as_ref(), chat)
+    }
+
+    pub(super) fn apply_shared_wallpaper(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        choice: SharedWallpaperChoice,
+    ) {
+        self.shared_wallpaper
+            .apply(ctx, model, durable, self.session.as_ref(), choice);
+    }
+
+    pub(super) fn shared_backdrop(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) -> Option<Color32> {
+        let choice = self.shared_wallpaper_choice(ctx, durable, model.active_id()?)?;
+        (choice.reset && model.query.trim().is_empty()).then(|| choice.swatch(model.dark))
     }
 
     pub(super) fn chat_activity(
@@ -3147,6 +3206,8 @@ impl Link {
         self.notifications.sync(ctx, durable, self.session.as_ref());
         self.poll_intake(ctx, durable, model);
         self.recent_calls.poll(ctx, durable, self.session.as_ref());
+        self.shared_wallpaper
+            .reconcile(ctx, model, durable, self.session.as_ref());
         self.send.poll(ctx, self.session.as_mut(), durable, model);
         self.picker.poll(ctx, self.session.as_mut(), durable);
         self.blocked_contacts.poll(
