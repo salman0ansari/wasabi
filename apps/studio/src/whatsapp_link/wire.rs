@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/44\0";
+const START: &[u8] = b"wasabi-studio-link/45\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -101,6 +101,7 @@ pub(crate) struct GroupAuthor {
 
 pub(crate) const MAX_DECLARED_MEDIA: u64 = 2_147_483_648;
 pub(crate) const MAX_AUDIO_SECONDS: u32 = 86_400;
+pub(crate) const MAX_VIDEO_SECONDS: u32 = 7_200;
 pub(crate) const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_STATIC_STICKER_BYTES: u64 = 512 * 1024;
 pub(crate) type MediaKey = (Scope, Scope);
@@ -114,11 +115,21 @@ pub(crate) enum MediaKind {
     AudioOpus = 4,
     VoiceOpus = 5,
     StickerWebp = 6,
+    VideoMp4 = 7,
 }
 
 impl MediaKind {
     fn is_opus(self) -> bool {
         matches!(self, Self::AudioOpus | Self::VoiceOpus)
+    }
+
+    fn valid_duration(self, seconds: u32) -> bool {
+        let maximum = match self {
+            Self::AudioOpus | Self::VoiceOpus => MAX_AUDIO_SECONDS,
+            Self::VideoMp4 => MAX_VIDEO_SECONDS,
+            _ => return false,
+        };
+        (1..=maximum).contains(&seconds)
     }
 
     pub(crate) fn supports_copy(self, bytes: u64) -> bool {
@@ -138,6 +149,7 @@ impl MediaKind {
             4 => Ok(Self::AudioOpus),
             5 => Ok(Self::VoiceOpus),
             6 => Ok(Self::StickerWebp),
+            7 => Ok(Self::VideoMp4),
             _ => Err(invalid()),
         }
     }
@@ -173,7 +185,7 @@ impl DeclaredMedia {
             .is_none_or(|n| (1..=MAX_DECLARED_MEDIA).contains(&n))
             && self
                 .duration_seconds
-                .is_none_or(|n| self.kind.is_opus() && (1..=MAX_AUDIO_SECONDS).contains(&n))
+                .is_none_or(|seconds| self.kind.valid_duration(seconds))
             && (!(self.kind.is_opus() || self.kind == MediaKind::StickerWebp) || !has_caption)
             && (self.kind != MediaKind::StickerWebp
                 || self.byte_size.is_none_or(|n| self.kind.supports_copy(n)))

@@ -520,8 +520,13 @@ impl Routes {
         } else {
             return Ok(None);
         };
-        let sticker = attachment.is_some_and(|media| media.kind == wire::MediaKind::StickerWebp);
-        if (sticker
+        let exact_attachment = attachment.is_some_and(|media| {
+            matches!(
+                media.kind,
+                wire::MediaKind::StickerWebp | wire::MediaKind::VideoMp4
+            )
+        });
+        if (exact_attachment
             && (!crate::relations::message_id(info.id.as_str())
                 || crate::relations::local(client, &sender)))
             || event_id.is_empty()
@@ -551,7 +556,7 @@ impl Routes {
             };
             wire::Reference {
                 identity,
-                quote: if poll.is_some() || sticker {
+                quote: if poll.is_some() || exact_attachment {
                     None
                 } else {
                     self.quote_target(client, account, &peer, &chat, &incoming.message)
@@ -760,14 +765,75 @@ pub(crate) fn static_sticker(message: &wa::Message) -> Option<&wa::message::Stic
         || sticker
             .file_length
             .is_some_and(|n| !wire::MediaKind::StickerWebp.supports_copy(n))
-        || message.is_view_once()
-        || sticker.context_info.as_option().is_some_and(|context| {
+    {
+        return None;
+    }
+    direct_unrestricted_media(
+        message,
+        sticker.context_info.as_option(),
+        26,
+        sticker.encoded_len(),
+    )
+    .then_some(sticker)
+}
+
+/// An ordinary direct MP4 leaf, not a round-video message, GIF, status,
+/// disappearing item or forwarded media wrapper. Optional alternate
+/// representations and preview credentials never leave the envelope.
+pub(crate) fn ordinary_video(message: &wa::Message) -> Option<&wa::message::VideoMessage> {
+    use wa::message::video_message::{Attribution, VideoSourceType};
+
+    let video = message.video_message.as_option()?;
+    let context = video.context_info.as_option();
+    if video.mimetype.as_deref() != Some("video/mp4")
+        || video.view_once == Some(true)
+        || video.gif_playback == Some(true)
+        || video
+            .gif_attribution
+            .is_some_and(|a| a != Attribution::NONE)
+        || video
+            .video_source_type
+            .is_some_and(|kind| kind != VideoSourceType::USER_VIDEO)
+        || video
+            .external_share_full_video_duration_in_seconds
+            .is_some()
+        || video.motion_photo_presentation_offset_ms.is_some()
+        || video.static_url.is_some()
+        || video.metadata_url.is_some()
+        || video.dash_manifest_url.is_some()
+        || !video.interactive_annotations.is_empty()
+        || !video.annotations.is_empty()
+        || video.width.is_some_and(|n| !(1..=8192).contains(&n))
+        || video.height.is_some_and(|n| !(1..=8192).contains(&n))
+        || video
+            .file_length
+            .is_some_and(|n| !(1..=wire::MAX_DECLARED_MEDIA).contains(&n))
+        || context.is_some_and(|context| {
+            context.after_read_duration.unwrap_or_default() != 0
+                || context.is_group_status == Some(true)
+                || context.is_spoiler == Some(true)
+                || context.paired_media_type.is_some()
+        })
+    {
+        return None;
+    }
+    direct_unrestricted_media(message, context, 9, video.encoded_len()).then_some(video)
+}
+
+fn direct_unrestricted_media(
+    message: &wa::Message,
+    leaf_context: Option<&wa::ContextInfo>,
+    tag: u32,
+    size: u32,
+) -> bool {
+    if message.is_view_once()
+        || leaf_context.is_some_and(|context| {
             context.expiration.unwrap_or_default() != 0
                 || context.ephemeral_shared_secret.is_some()
                 || context.disappearing_mode.is_set()
         })
     {
-        return None;
+        return false;
     }
     let context = message.message_context_info.as_option();
     if context.is_some_and(|context| {
@@ -778,10 +844,10 @@ pub(crate) fn static_sticker(message: &wa::Message) -> Option<&wa::message::Stic
             || context.message_add_on_duration_in_secs.is_some()
             || context.message_add_on_expiry_type.is_some()
     }) {
-        return None;
+        return false;
     }
     let meta = context.map_or(0, |value| length_delimited(35, value.encoded_len()));
-    (message.encoded_len() == length_delimited(26, sticker.encoded_len()) + meta).then_some(sticker)
+    message.encoded_len() == length_delimited(tag, size) + meta
 }
 
 fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> {
@@ -794,6 +860,20 @@ fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> 
                 kind: MediaKind::StickerWebp,
                 byte_size: sticker.file_length,
                 duration_seconds: None,
+            },
+        ));
+    }
+    if message.video_message.is_set() {
+        let video = ordinary_video(message)?;
+        let caption = video.caption.as_deref().filter(|s| wire::valid_text(s));
+        return Some((
+            caption.unwrap_or_default(),
+            wire::DeclaredMedia {
+                kind: MediaKind::VideoMp4,
+                byte_size: video.file_length,
+                duration_seconds: video
+                    .seconds
+                    .filter(|n| (1..=wire::MAX_VIDEO_SECONDS).contains(n)),
             },
         ));
     }

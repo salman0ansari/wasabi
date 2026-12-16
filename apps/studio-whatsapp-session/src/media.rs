@@ -18,7 +18,7 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    text::{Routes, static_sticker},
+    text::{Routes, ordinary_video, static_sticker},
     wire::{MediaKey, MediaKind, MediaLookup, Scope},
 };
 
@@ -73,6 +73,13 @@ impl Capability {
                     return None;
                 }
                 (sticker, MediaType::Sticker)
+            }
+            MediaKind::VideoMp4 => {
+                let video = ordinary_video(message)?;
+                if video.file_length != Some(lookup.bytes) {
+                    return None;
+                }
+                (video, MediaType::Video)
             }
         };
         let path = payload.direct_path().filter(|p| cdn_path(p))?;

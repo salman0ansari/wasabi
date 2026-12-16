@@ -118,10 +118,12 @@ pub(crate) fn validate(
             })
             || row.attachment.is_some_and(|a| {
                 !a.valid(!row.body.is_empty())
-                    || (a.kind == media::MediaKind::StickerWebp
-                        && !row.reference.as_ref().is_some_and(|reference| {
-                            reference.quote.is_none() && reference.reply_capsule.is_none()
-                        }))
+                    || (matches!(
+                        a.kind,
+                        media::MediaKind::StickerWebp | media::MediaKind::VideoMp4
+                    ) && !row.reference.as_ref().is_some_and(|reference| {
+                        reference.quote.is_none() && reference.reply_capsule.is_none()
+                    }))
             })
             || row.poll.as_ref().is_some_and(|poll| {
                 !poll.valid()

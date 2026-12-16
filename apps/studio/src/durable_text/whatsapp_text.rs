@@ -99,6 +99,7 @@ impl DurableText {
                         crate::whatsapp_link::wire::MediaKind::StickerWebp => {
                             MediaKind::StickerWebp
                         }
+                        crate::whatsapp_link::wire::MediaKind::VideoMp4 => MediaKind::VideoMp4,
                     },
                     byte_size: media.byte_size,
                     duration_seconds: media.duration_seconds,

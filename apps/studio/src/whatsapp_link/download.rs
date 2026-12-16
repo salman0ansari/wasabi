@@ -295,7 +295,7 @@ impl Download {
             && matches!(worker.status(), Status::Linked(account) if account == form.visit.account);
         let visit = form.visit;
         let waiting = !matches!(&form.stage, Stage::Ready(_) | Stage::Done(..));
-        const UNAVAILABLE: &str = "This connection can’t download this attachment. Only supported images, PDFs and Opus audio up to 8 MiB may be available.";
+        const UNAVAILABLE: &str = "This connection doesn’t have a downloadable copy of this attachment. Only supported attachments up to 8 MiB may be available.";
         const CHANGED: &str = "This attachment or conversation changed. Nothing was saved.";
         let check = || durable.linked_media_reference(visit.account, visit.chat, visit.message);
         form.stage = match form.stage {
@@ -523,6 +523,7 @@ impl Session {
             MediaKind::AudioOpus => wire::MediaKind::AudioOpus,
             MediaKind::VoiceOpus => wire::MediaKind::VoiceOpus,
             MediaKind::StickerWebp => wire::MediaKind::StickerWebp,
+            MediaKind::VideoMp4 => wire::MediaKind::VideoMp4,
         };
         if !self.reply(Control::ReviewMedia {
             request,
