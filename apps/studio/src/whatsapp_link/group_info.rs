@@ -19,11 +19,12 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        GroupInfoData, GroupJoinRequestsOffer, GroupJoinRequestsOutcome, GroupLeaveOutcome,
-        GroupMemberChange, GroupMemberOutcome, GroupNameEdit, GroupPropertyChange,
-        GroupPropertyKind, GroupPropertyOutcome, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
-        MAX_GROUP_DESCRIPTION, MAX_NEW_GROUP_NAME, MEMBER_REVIEW_NS, RosterRole, Scope, boot_ns,
-        member_review_live, new_group_name_valid, valid_group_description, valid_invite_code,
+        GroupEditingReview, GroupInfoData, GroupJoinRequestsOffer, GroupJoinRequestsOutcome,
+        GroupLeaveOutcome, GroupMemberChange, GroupMemberOutcome, GroupNameEdit,
+        GroupPropertyChange, GroupPropertyKind, GroupPropertyOutcome, INVITE_PREVIEW_NS,
+        INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_NEW_GROUP_NAME, MEMBER_REVIEW_NS,
+        RosterRole, Scope, boot_ns, member_review_live, new_group_name_valid,
+        valid_group_description, valid_invite_code,
     },
 };
 
@@ -248,6 +249,7 @@ enum Action {
     Confirm,
     ReviewLeave,
     ReviewPosting,
+    ReviewEditing,
     ConfirmLeave,
     PickMember(usize, GroupMemberChange),
     ConfirmMember,
@@ -615,6 +617,23 @@ impl Panel {
         self.can_change(peer, snapshot.posting_revision)
     }
 
+    fn editing_review(
+        &self,
+        ctx: &Context,
+        peer: Scope,
+        snapshot: &GroupInfoData,
+    ) -> Option<(Scope, u64)> {
+        let GroupEditingReview::Review { revision, until_ns } = snapshot.editing? else {
+            return None;
+        };
+        let remaining = until_ns
+            .checked_sub(boot_ns()?)
+            .filter(|remaining| (1..=MEMBER_REVIEW_NS).contains(remaining))?;
+        ctx.request_repaint_after(Duration::from_nanos(remaining));
+        self.can_change(peer, Some(revision))
+            .then_some((revision, until_ns))
+    }
+
     fn name_review(
         &self,
         ctx: &Context,
@@ -775,6 +794,16 @@ impl Panel {
                         let posting=ui.add_enabled(view.armed,egui::Button::new("Change who can post…"));
                         if fresh_activation(ctx,&posting) {action=Action::ReviewPosting;}
                     }
+                    if let Some(editing) = loaded.snapshot.editing {
+                        ui.weak(if loaded.snapshot.admin_editing { "Last loaded: Only admins can edit group info" }
+                            else { "Last loaded: All members can edit group info" });
+                        if matches!(editing, GroupEditingReview::Pending) {
+                            ui.weak("An editing-permission change is unconfirmed. Check the group in WhatsApp. Wasabi won’t repeat it.");
+                        } else if self.editing_review(ctx, visit.peer, &loaded.snapshot).is_some() {
+                            let edit=ui.add_enabled(view.armed,egui::Button::new("Change who can edit group info…"));
+                            if fresh_activation(ctx,&edit) {action=Action::ReviewEditing;}
+                        }
+                    }
                     if matches!(loaded.snapshot.name_edit, Some(GroupNameEdit::Pending)) {
                         ui.weak("A group name change is unconfirmed. Check this group in WhatsApp. Wasabi won’t repeat it.");
                     } else if self.name_review(ctx,visit.peer,&loaded.snapshot).is_some() {
@@ -883,6 +912,19 @@ impl Panel {
                         let current=self.name_review(ctx,visit.peer,&loaded.snapshot).is_some_and(|(_, deadline)|deadline==*until_ns);
                         if !current {ui.weak("This review expired. Close and load group info again.");}
                         ("Confirm name on WhatsApp", current)
+                    } else if let GroupPropertyChange::SetEditing { admins_only, until_ns } = change {
+                        ui.strong("Change who can edit group info on WhatsApp?");
+                        if let Some(subject)=&loaded.snapshot.subject {
+                            ui.add(egui::Label::new(subject).selectable(false));
+                        }
+                        ui.label(if loaded.snapshot.admin_editing { "Last loaded: Only admins" }
+                            else { "Last loaded: All members" });
+                        ui.strong(if *admins_only { "Requested: Only admins" }
+                            else { "Requested: All members" });
+                        ui.weak("This changes who can edit the group’s info, not who can post. Wasabi checks your admin access and the current setting before requesting the change.");
+                        let current=self.editing_review(ctx,visit.peer,&loaded.snapshot).is_some_and(|(_, deadline)|deadline==*until_ns);
+                        if !current {ui.weak("This review expired. Close and load group info again.");}
+                        (if *admins_only { "Confirm editing: admins only" } else { "Confirm editing: all members" }, current)
                     } else if let GroupPropertyChange::SetPosting { admins_only, .. } = change {
                         ui.strong("Change who can post in this WhatsApp group?");
                         if let Some(subject)=&loaded.snapshot.subject { ui.label(subject); }
@@ -906,7 +948,8 @@ impl Panel {
                             match change {
                                 GroupPropertyChange::SetDescription(text)=>{ui.label(text.as_str());}
                                 GroupPropertyChange::ClearDescription=>{ui.label("(No description)");}
-                                GroupPropertyChange::SetPosting { .. } | GroupPropertyChange::SetName { .. }=>{}
+                                GroupPropertyChange::SetPosting { .. } | GroupPropertyChange::SetEditing { .. }
+                                    | GroupPropertyChange::SetName { .. }=>{}
                             }
                         });
                         (if matches!(change,GroupPropertyChange::ClearDescription) {"Confirm removal on WhatsApp"}
@@ -1029,6 +1072,11 @@ impl Panel {
                         GroupPropertyOutcome::Acknowledged=>"WhatsApp acknowledged the posting request. Close and load group info again to see who can post now.",
                         GroupPropertyOutcome::ChangedElsewhere=>"The posting settings or group authority changed after review. Nothing was applied.",
                         GroupPropertyOutcome::Unknown=>"Couldn’t confirm who can post. Wasabi won’t retry. Check this group in WhatsApp.",
+                    }, GroupPropertyKind::Editing => match outcome {
+                        GroupPropertyOutcome::NotStarted=>"The editing-permission request wasn’t sent. The current group, your admin access, or the review couldn’t be verified.",
+                        GroupPropertyOutcome::Acknowledged=>"WhatsApp acknowledged the request. Close and load group info again to see the current editing permission.",
+                        GroupPropertyOutcome::ChangedElsewhere=>"The group or its editing permission changed after review. No change was requested.",
+                        GroupPropertyOutcome::Unknown=>"Couldn’t confirm the editing-permission change. Wasabi won’t repeat it. Check the group in WhatsApp.",
                     }, GroupPropertyKind::Description => match outcome {
                         GroupPropertyOutcome::NotStarted=>"The change wasn’t sent because the group, permission, or connection couldn’t be verified.",
                         GroupPropertyOutcome::Acknowledged=>"WhatsApp acknowledged the request. To see the current description, close and load group info again.",
@@ -1184,6 +1232,21 @@ impl Panel {
                     self.clear_editor();
                     self.editor = Some((ctx.clone(), name_editor));
                     Stage::EditName(loaded, text)
+                } else {
+                    Stage::Show(loaded)
+                }
+            }
+            (Action::ReviewEditing, Stage::Show(loaded)) => {
+                if let Some((_, until_ns)) = self.editing_review(ctx, visit.peer, &loaded.snapshot)
+                {
+                    let admins_only = !loaded.snapshot.admin_editing;
+                    Stage::Confirm(
+                        loaded,
+                        GroupPropertyChange::SetEditing {
+                            admins_only,
+                            until_ns,
+                        },
+                    )
                 } else {
                     Stage::Show(loaded)
                 }
@@ -1351,6 +1414,10 @@ impl Panel {
                         loaded.snapshot.posting_revision
                     }
                     GroupPropertyKind::Posting => None,
+                    GroupPropertyKind::Editing => self
+                        .editing_review(ctx, visit.peer, &loaded.snapshot)
+                        .filter(|(_, deadline)| change.expires() == Some(*deadline))
+                        .map(|(revision, _)| revision),
                     GroupPropertyKind::Name => self
                         .name_review(ctx, visit.peer, &loaded.snapshot)
                         .filter(|(_, deadline)| change.expires() == Some(*deadline))

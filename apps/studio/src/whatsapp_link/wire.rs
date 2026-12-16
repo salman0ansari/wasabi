@@ -5,13 +5,14 @@ use std::io::{self, Read, Write};
 #[path = "wire_group_info.rs"]
 mod wire_group_info;
 pub(crate) use wire_group_info::{
-    GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupJoinRequestsOffer,
-    GroupJoinRequestsOutcome, GroupJoinRequestsQuery, GroupJoinRequestsReply, GroupLeaveOutcome,
-    GroupLeaveRequest, GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, GroupNameEdit,
-    GroupPropertyChange, GroupPropertyKind, GroupPropertyOutcome, GroupPropertyRequest,
-    INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER,
-    MAX_JOIN_REQUESTS, RosterMember, RosterRole, join_requests_expiry, join_requests_remaining,
-    member_review_live, valid_group_description, valid_invite_code,
+    GroupEditingReview, GroupInfoData, GroupInfoRequest, GroupInviteRequest,
+    GroupJoinRequestsOffer, GroupJoinRequestsOutcome, GroupJoinRequestsQuery,
+    GroupJoinRequestsReply, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberChange,
+    GroupMemberOutcome, GroupMemberRequest, GroupNameEdit, GroupPropertyChange, GroupPropertyKind,
+    GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
+    MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MAX_JOIN_REQUESTS, RosterMember, RosterRole,
+    join_requests_expiry, join_requests_remaining, member_review_live, valid_group_description,
+    valid_invite_code,
 };
 
 #[path = "wire_phone_lookup.rs"]
@@ -38,7 +39,7 @@ pub(crate) use wire_contact_card::{
     ContactCardQuery, ContactCardReply, valid_card_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/53\0";
+const START: &[u8] = b"wasabi-studio-link/54\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {

@@ -12,10 +12,12 @@ use whatsapp_rust::{
         GroupDescription, GroupError, GroupMetadata, GroupParticipant, PreviousDescription,
     },
     prelude::Client,
+    wacore::iq::groups::{GroupMetadataOutcome, GroupQueryIq},
+    wacore_binary::{NodeRef, node::ValueRef},
 };
 
 use crate::{
-    group_join_requests, group_leave,
+    group_editing, group_join_requests, group_leave,
     group_member::RosterProof,
     group_name,
     protocol_store::WorkerStore,
@@ -68,6 +70,68 @@ pub(crate) async fn current(
         return None;
     }
     Some((chat, metadata, index))
+}
+
+// Use the pinned full query directly, with no phash, cache, LID/PN discovery,
+// or reuse of a metadata request already in flight before this check.
+pub(crate) async fn fresh_metadata(
+    client: &Client,
+    routes: &Routes,
+    scope: Scope,
+    chat: &Jid,
+) -> Option<(GroupMetadata, usize)> {
+    if !connected(client, routes, scope) {
+        return None;
+    }
+    let GroupMetadataOutcome::Full(raw) = tokio::time::timeout(
+        Duration::from_secs(12),
+        client.execute(GroupQueryIq::new(chat)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    else {
+        return None;
+    };
+    let metadata = GroupMetadata::from(*raw);
+    if !connected(client, routes, scope)
+        || group_jid(&metadata.id).as_ref() != Some(chat)
+        || !(1..=1024).contains(&metadata.participants.len())
+    {
+        return None;
+    }
+    let mut own = metadata
+        .participants
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| direct(&row.jid).is_some_and(|actor| local(client, &actor)));
+    let index = own.next()?.0;
+    if own.next().is_some() {
+        return None;
+    }
+    Some((metadata, index))
+}
+
+pub(crate) fn string_attr<'a>(node: &'a NodeRef<'_>, key: &str) -> Option<&'a str> {
+    match node.get_attr(key)? {
+        ValueRef::String(value) => Some(value.as_ref()),
+        ValueRef::Jid(_) => None,
+    }
+}
+
+pub(crate) fn address_bounded(value: &ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::String(raw) => (3..=64).contains(&raw.len()),
+        ValueRef::Jid(jid) => (1..=48).contains(&jid.user.len()),
+    }
+}
+
+pub(crate) fn exact_group_attr(node: &NodeRef<'_>, key: &str, group: &Jid) -> bool {
+    node.get_attr(key)
+        .filter(|value| address_bounded(value))
+        .and_then(ValueRef::to_jid)
+        .as_ref()
+        == Some(group)
 }
 
 /// An expressly requested read of an existing bearer link, not a reset,
@@ -188,6 +252,9 @@ pub(crate) async fn load(
             Err(_) => None,
         }
     });
+    let editing = leave_store.as_ref().and_then(|store| {
+        group_editing::offer(&routes, store, scope, command.peer, &metadata, own)
+    });
     let posting_pending = posting.is_some_and(|(_, _, pending)| pending);
     let posting_revision = posting
         .filter(|(_, _, pending)| !pending)
@@ -289,6 +356,8 @@ pub(crate) async fn load(
         posting_revision,
         posting_until_ns,
         posting_pending,
+        admin_editing: metadata.is_locked,
+        editing,
         leave_revision,
         leave_attempted,
         member_until_ns,
@@ -490,6 +559,14 @@ pub(crate) async fn change_property(
         GroupPropertyKind::Posting => {
             return match store {
                 Some(store) => change_posting(&client, &routes, &store, scope, command).await,
+                None => Outcome::NotStarted,
+            };
+        }
+        GroupPropertyKind::Editing => {
+            return match store {
+                Some(store) => {
+                    group_editing::submit(&client, &routes, &store, scope, command).await
+                }
                 None => Outcome::NotStarted,
             };
         }

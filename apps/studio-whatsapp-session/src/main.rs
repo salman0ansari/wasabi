@@ -11,6 +11,7 @@ mod contacts;
 mod delete_for_me;
 mod group_create;
 mod group_details;
+mod group_editing;
 mod group_join_requests;
 mod group_leave;
 mod group_member;
@@ -802,6 +803,7 @@ async fn run(
                     // A transport-unknown request never opens a retry path for
                     // that reviewed revision on this worker.
                     if reviewed_group_properties.len()>=64
+                        || (command.change.kind()==wire::GroupPropertyKind::Editing && reading_group_join_requests.is_some())
                         || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
                             || creating_group.is_some() || outbound_message_action.is_some()
                             || mutating_own.as_ref().is_some_and(|(_, group, _)| *group)))

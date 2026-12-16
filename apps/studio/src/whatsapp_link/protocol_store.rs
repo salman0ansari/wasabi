@@ -33,6 +33,8 @@ const ROLE_FENCES: &std::ffi::CStr = c"group-role-pending-v1";
 const ROLE_MAGIC: &[u8] = b"wasabi-group-member-role-pending/1\n";
 const POSTING_FENCES: &std::ffi::CStr = c"group-posting-pending-v1";
 const POSTING_MAGIC: &[u8] = b"wasabi-group-posting-pending/1\n";
+const GROUP_EDITING_FENCES: &std::ffi::CStr = c"group-editing-pending-v1";
+const GROUP_EDITING_MAGIC: &[u8] = b"wasabi-group-editing-pending/1\n";
 const GROUP_NAME_FENCES: &std::ffi::CStr = c"group-name-pending-v1";
 const GROUP_NAME_MAGIC: &[u8] = b"wasabi-group-name-pending/1\n";
 const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
@@ -147,6 +149,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             ADD_FENCES.as_bytes(),
             ROLE_FENCES.to_bytes(),
             POSTING_FENCES.to_bytes(),
+            GROUP_EDITING_FENCES.to_bytes(),
             GROUP_NAME_FENCES.to_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
             MESSAGE_PIN_FENCES.as_bytes(),
@@ -846,6 +849,43 @@ impl WorkerStore {
         witness[0] = u8::from(admins_only);
         witness[1..].copy_from_slice(&revision);
         self.group_action_record(POSTING_FENCES, POSTING_MAGIC, scope, item, &witness)
+    }
+
+    #[allow(dead_code, reason = "only the worker reads editing-permission holds")]
+    pub(crate) fn group_editing_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(GROUP_EDITING_FENCES) {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker admits an editing-permission change"
+    )]
+    pub(crate) fn reserve_group_editing(
+        &self,
+        scope: Scope,
+        item: Scope,
+        admins_only: bool,
+        revision: Scope,
+    ) -> io::Result<GroupActionFence> {
+        if revision == [0; 32] {
+            return Err(invalid());
+        }
+        let mut witness = [0; 33];
+        witness[0] = u8::from(admins_only);
+        witness[1..].copy_from_slice(&revision);
+        self.group_action_record(
+            GROUP_EDITING_FENCES,
+            GROUP_EDITING_MAGIC,
+            scope,
+            item,
+            &witness,
+        )
     }
 
     #[allow(

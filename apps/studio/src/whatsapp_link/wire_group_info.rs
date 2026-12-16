@@ -324,6 +324,12 @@ pub(crate) enum GroupNameEdit {
     Review { revision: Scope, until_ns: u64 },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GroupEditingReview {
+    Pending,
+    Review { revision: Scope, until_ns: u64 },
+}
+
 #[derive(Clone)]
 pub(crate) struct GroupInfoData {
     pub(crate) fetched_ms: i64,
@@ -335,6 +341,8 @@ pub(crate) struct GroupInfoData {
     pub(crate) posting_revision: Option<Scope>,
     pub(crate) posting_until_ns: Option<u64>,
     pub(crate) posting_pending: bool,
+    pub(crate) admin_editing: bool,
+    pub(crate) editing: Option<GroupEditingReview>,
     pub(crate) leave_revision: Option<Scope>,
     pub(crate) leave_attempted: bool,
     pub(crate) member_until_ns: Option<u64>,
@@ -398,6 +406,19 @@ impl GroupInfoData {
                 .description
                 .as_deref()
                 .is_none_or(valid_group_description)
+            && self.editing.is_none_or(|offer| {
+                self.subject.is_some()
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.mine && row.role.can_edit_group())
+                    && match offer {
+                        GroupEditingReview::Pending => true,
+                        GroupEditingReview::Review { revision, until_ns } => {
+                            revision != [0; 32] && until_ns != 0
+                        }
+                    }
+            })
             && self.description_revision.is_none_or(|revision| {
                 revision != [0; 32]
                     && !self.excerpt
@@ -476,7 +497,7 @@ impl GroupInfoData {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         let fetched_ms = i64::from_be_bytes(array(input)?);
         let flags = array::<1>(input)?[0];
-        if flags > 15 {
+        if flags > 31 {
             return Err(invalid());
         }
         let expiration = u32::from_be_bytes(array(input)?);
@@ -487,6 +508,15 @@ impl GroupInfoData {
             0 => None,
             1 => Some(GroupNameEdit::Pending),
             2 => Some(GroupNameEdit::Review {
+                revision: array(input)?,
+                until_ns: u64::from_be_bytes(array(input)?),
+            }),
+            _ => return Err(invalid()),
+        };
+        let editing = match array::<1>(input)?[0] {
+            0 => None,
+            1 => Some(GroupEditingReview::Pending),
+            2 => Some(GroupEditingReview::Review {
                 revision: array(input)?,
                 until_ns: u64::from_be_bytes(array(input)?),
             }),
@@ -548,6 +578,8 @@ impl GroupInfoData {
             posting_until_ns: (posting_until_ns != 0).then_some(posting_until_ns),
             leave_attempted: flags & 4 != 0,
             posting_pending: flags & 8 != 0,
+            admin_editing: flags & 16 != 0,
+            editing,
             member_until_ns: (member_until_ns != 0).then_some(member_until_ns),
             add_proof: (add_proof != [0; 32]).then_some(add_proof),
             join_requests,
@@ -569,7 +601,8 @@ impl GroupInfoData {
         out.write_all(&[u8::from(self.admin_posting)
             | (u8::from(self.excerpt) << 1)
             | (u8::from(self.leave_attempted) << 2)
-            | (u8::from(self.posting_pending) << 3)])?;
+            | (u8::from(self.posting_pending) << 3)
+            | (u8::from(self.admin_editing) << 4)])?;
         out.write_all(&self.disappearing_seconds.unwrap_or(u32::MAX).to_be_bytes())?;
         out.write_all(&self.returned.to_be_bytes())?;
         out.write_all(&self.reported.unwrap_or(0).to_be_bytes())?;
@@ -578,6 +611,15 @@ impl GroupInfoData {
             None => out.write_all(&[0])?,
             Some(GroupNameEdit::Pending) => out.write_all(&[1])?,
             Some(GroupNameEdit::Review { revision, until_ns }) => {
+                out.write_all(&[2])?;
+                out.write_all(&revision)?;
+                out.write_all(&until_ns.to_be_bytes())?;
+            }
+        }
+        match self.editing {
+            None => out.write_all(&[0])?,
+            Some(GroupEditingReview::Pending) => out.write_all(&[1])?,
+            Some(GroupEditingReview::Review { revision, until_ns }) => {
                 out.write_all(&[2])?;
                 out.write_all(&revision)?;
                 out.write_all(&until_ns.to_be_bytes())?;
@@ -629,6 +671,7 @@ pub(crate) enum GroupPropertyChange {
     SetDescription(String),
     ClearDescription,
     SetPosting { admins_only: bool, until_ns: u64 },
+    SetEditing { admins_only: bool, until_ns: u64 },
     SetName { name: String, until_ns: u64 },
 }
 
@@ -636,6 +679,7 @@ pub(crate) enum GroupPropertyChange {
 pub(crate) enum GroupPropertyKind {
     Description,
     Posting,
+    Editing,
     Name,
 }
 
@@ -644,13 +688,16 @@ impl GroupPropertyChange {
         match self {
             Self::SetDescription(_) | Self::ClearDescription => GroupPropertyKind::Description,
             Self::SetPosting { .. } => GroupPropertyKind::Posting,
+            Self::SetEditing { .. } => GroupPropertyKind::Editing,
             Self::SetName { .. } => GroupPropertyKind::Name,
         }
     }
 
     pub(crate) const fn expires(&self) -> Option<u64> {
         match self {
-            Self::SetPosting { until_ns, .. } | Self::SetName { until_ns, .. } => Some(*until_ns),
+            Self::SetPosting { until_ns, .. }
+            | Self::SetEditing { until_ns, .. }
+            | Self::SetName { until_ns, .. } => Some(*until_ns),
             _ => None,
         }
     }
@@ -669,7 +716,8 @@ impl GroupPropertyRequest {
             && match &self.change {
                 GroupPropertyChange::SetDescription(text) => valid_group_description(text),
                 GroupPropertyChange::ClearDescription => true,
-                GroupPropertyChange::SetPosting { until_ns, .. } => *until_ns != 0,
+                GroupPropertyChange::SetPosting { until_ns, .. }
+                | GroupPropertyChange::SetEditing { until_ns, .. } => *until_ns != 0,
                 GroupPropertyChange::SetName { name, until_ns } => {
                     *until_ns != 0 && new_group_name_valid(name)
                 }
@@ -702,6 +750,17 @@ impl GroupPropertyRequest {
                 name: String::from_utf8(bytes(input, 1, MAX_NEW_GROUP_NAME, &mut budget)?)
                     .map_err(|_| invalid())?,
             },
+            5 => {
+                let admins_only = match array::<1>(input)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid()),
+                };
+                GroupPropertyChange::SetEditing {
+                    admins_only,
+                    until_ns: u64::from_be_bytes(array(input)?),
+                }
+            }
             _ => return Err(invalid()),
         };
         let command = Self {
@@ -726,6 +785,13 @@ impl GroupPropertyRequest {
                 until_ns,
             } => {
                 out.write_all(&[3, u8::from(*admins_only)])?;
+                out.write_all(&until_ns.to_be_bytes())
+            }
+            GroupPropertyChange::SetEditing {
+                admins_only,
+                until_ns,
+            } => {
+                out.write_all(&[5, u8::from(*admins_only)])?;
                 out.write_all(&until_ns.to_be_bytes())
             }
             GroupPropertyChange::SetName { name, until_ns } => {
