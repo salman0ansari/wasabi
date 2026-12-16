@@ -18,6 +18,7 @@ pub(crate) use wire_group_info::{
 #[path = "wire_read_privacy.rs"]
 mod wire_read_privacy;
 pub(crate) use wire_read_privacy::{
+    ReadPrivacyAccess, ReadPrivacyChange, ReadPrivacyChangeOutcome, ReadPrivacyChangeReply,
     ReadPrivacyObservation, ReadPrivacyQuery, ReadPrivacyReply, ReadPrivacyValue,
 };
 
@@ -45,7 +46,7 @@ pub(crate) use wire_contact_card::{
     ContactCardQuery, ContactCardReply, valid_card_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/55\0";
+const START: &[u8] = b"wasabi-studio-link/56\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1872,6 +1873,7 @@ pub(crate) enum Control {
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
     ReadOwnReadPrivacy(ReadPrivacyQuery),
+    ChangeOwnReadPrivacy(ReadPrivacyChange),
     SendDirectPoll(DirectPollCommand),
     VoteDirectPoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
@@ -2125,6 +2127,7 @@ impl Control {
                 input,
             )?)),
             32 => Ok(Self::ReadOwnReadPrivacy(ReadPrivacyQuery::read(input)?)),
+            33 => Ok(Self::ChangeOwnReadPrivacy(ReadPrivacyChange::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2243,6 +2246,10 @@ impl Control {
             }
             Self::SendDirectPoll(command) if command.valid() => {
                 output.write_all(&[26])?;
+                command.write(output)?;
+            }
+            Self::ChangeOwnReadPrivacy(command) if command.valid() => {
+                output.write_all(&[33])?;
                 command.write(output)?;
             }
             Self::ReadOwnReadPrivacy(query) if query.valid() => {
@@ -2688,6 +2695,7 @@ pub(crate) enum Frame {
     PrivateRemovalsIncomplete,
     GroupJoinRequests(GroupJoinRequestsReply),
     OwnReadPrivacy(ReadPrivacyReply),
+    OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
         outcome: SendOutcome,
@@ -2955,6 +2963,9 @@ impl Frame {
                 input,
             )?)),
             48 => Ok(Self::OwnReadPrivacy(ReadPrivacyReply::read(input)?)),
+            49 => Ok(Self::OwnReadPrivacyChanged(ReadPrivacyChangeReply::read(
+                input,
+            )?)),
             40 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -3289,6 +3300,10 @@ impl Frame {
                 output.write_all(scope)?;
                 output.write_all(peer)?;
                 output.write_all(&[*change as u8, *outcome as u8])?;
+            }
+            Self::OwnReadPrivacyChanged(reply) => {
+                output.write_all(&[49])?;
+                reply.write(output)?;
             }
             Self::OwnReadPrivacy(reply) => {
                 output.write_all(&[48])?;

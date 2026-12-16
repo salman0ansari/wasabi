@@ -461,6 +461,13 @@ async fn run(
         None;
     let mut about_sequence = 0_u64;
     let mut read_privacy_sequence = 0_u64;
+    let mut change_read_privacy_sequence = 0_u64;
+    let mut read_privacy_offer: Option<(wire::ReadPrivacyQuery, wire::ReadPrivacyObservation)> =
+        None;
+    let mut changing_read_privacy: Option<(
+        wire::ReadPrivacyChange,
+        tokio::task::JoinHandle<wire::ReadPrivacyChangeOutcome>,
+    )> = None;
     let mut reading_privacy: Option<(
         wire::ReadPrivacyQuery,
         tokio::task::JoinHandle<Option<wire::ReadPrivacyObservation>>,
@@ -598,6 +605,7 @@ async fn run(
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || reading_group_join_requests.is_some() || changing_member.is_some()
                         || blocking_contact.is_some() || changing_about.is_some() || reading_privacy.is_some()
+                        || changing_read_privacy.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
@@ -697,11 +705,42 @@ async fn run(
                         break(false,None);
                     }
                     read_privacy_sequence = query.sequence;
-                    if held.verify_cwd().is_ok() && group_details::connected(&client,&routes,query.scope) {
+                    read_privacy_offer = None;
+                    if changing_read_privacy.is_none() && held.verify_cwd().is_ok()
+                        && group_details::connected(&client,&routes,query.scope) {
+
                         reading_privacy=Some((query,tokio::spawn(
                             read_privacy::read(client.clone(),routes.clone(),query.scope))));
-                    } else if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,observed:None})
+                    } else if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {
+                        query,observed:None,access:wire::ReadPrivacyAccess::Unavailable,
+                    })
                         .write(&mut output).is_err() {
+                        break(false,None);
+                    }
+                }
+                Some(Control::ChangeOwnReadPrivacy(command)) => {
+                    if !linked || account_scope != Some(command.scope) || changing_read_privacy.is_some()
+                        || change_read_privacy_sequence.checked_add(1) != Some(command.sequence)
+                    {
+                        break(false,None);
+                    }
+                    change_read_privacy_sequence = command.sequence;
+                    // Consume only this active worker's last authoritative read;
+                    // an observation from a former account or older query is not an offer.
+                    let review=read_privacy_offer.take().filter(|(query, observation)|{
+                        query.scope==command.scope && query.sequence==command.reviewed_sequence
+                            && observation.remaining().is_some() && observation.value!=command.value
+                    });
+                    if let (Some((_, reviewed)),Some(store))=(review,leave_store.clone())
+                        && reading_privacy.is_none()
+                        && sharing_read.is_none()
+                        && held.verify_cwd().is_ok()
+                        && group_details::connected(&client,&routes,command.scope) {
+                        changing_read_privacy=Some((command,tokio::spawn(read_privacy::submit(
+                            client.clone(),routes.clone(),store,command,reviewed))));
+                    } else if Frame::OwnReadPrivacyChanged(wire::ReadPrivacyChangeReply{
+                        command,outcome:wire::ReadPrivacyChangeOutcome::NotStarted,
+                    }).write(&mut output).is_err() {
                         break(false,None);
                     }
                 }
@@ -875,7 +914,8 @@ async fn run(
                         break(false,None);
                     }
                     receipt_sequence=command.sequence;
-                    if shared_reads.len()>=128 || !shared_reads.insert((command.peer,command.proof.identity)) {
+                    if changing_read_privacy.is_some()
+                        || shared_reads.len()>=128 || !shared_reads.insert((command.peer,command.proof.identity)) {
                         if (Frame::ReadReceiptResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
                             .write(&mut output).is_err(){
                             break(false,None);
@@ -1101,8 +1141,27 @@ async fn run(
                 let observed=done.ok().flatten().filter(|observation| {
                     observation.remaining().is_some() && group_details::connected(&client,&routes,query.scope)
                 });
-                if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,observed})
+                let access=if observed.is_some() {
+                    read_privacy::edit_access(&routes,leave_store.as_deref(),query.scope)
+                } else {
+                    wire::ReadPrivacyAccess::Unavailable
+                };
+                read_privacy_offer=observed.filter(|_|access==wire::ReadPrivacyAccess::Available)
+                    .map(|value|(query,value));
+                if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,observed,access})
                     .write(&mut output).is_err() { break(false,None); }
+            },
+            done=async{(&mut changing_read_privacy.as_mut().expect("armed account privacy change").1).await},
+                if changing_read_privacy.is_some()=>{
+                let (command,_)=changing_read_privacy.take().expect("completed account privacy change");
+                let mut outcome=done.unwrap_or(wire::ReadPrivacyChangeOutcome::Unknown);
+                if matches!(&outcome,wire::ReadPrivacyChangeOutcome::Observed(observed)
+                    if observed.remaining().is_none() || !group_details::connected(&client,&routes,command.scope))
+                {
+                    outcome=wire::ReadPrivacyChangeOutcome::Unknown;
+                }
+                if Frame::OwnReadPrivacyChanged(wire::ReadPrivacyChangeReply{command,outcome})
+                    .write(&mut output).is_err() {break(false,None);}
             },
             done=async{(&mut changing_about.as_mut().expect("armed About request").3).await},
                 if changing_about.is_some()=>{
@@ -1505,6 +1564,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, task)) = reading_privacy {
+        task.abort();
+    }
+    if let Some((_, task)) = changing_read_privacy {
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {

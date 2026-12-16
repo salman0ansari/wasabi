@@ -45,6 +45,8 @@ const PRIVATE_REMOVAL_FENCES: &std::ffi::CStr = c"direct-delete-for-me-pending-v
 const PRIVATE_REMOVAL_MAGIC: &[u8] = b"wasabi-direct-delete-for-me-pending/1\n";
 const CONTACT_BLOCK_FENCES: &std::ffi::CStr = c"contact-block-pending-v1";
 const CONTACT_BLOCK_MAGIC: &[u8] = b"wasabi-contact-block-pending/1\n";
+const READ_PRIVACY_FENCES: &std::ffi::CStr = c"own-read-receipt-privacy-pending-v1";
+const READ_PRIVACY_MAGIC: &[u8] = b"wasabi-own-read-receipt-privacy-pending/1\n";
 const OWN_ABOUT_FENCES: &std::ffi::CStr = c"own-about-pending-v1";
 const OWN_ABOUT_MAGIC: &[u8] = b"wasabi-own-about-pending/1\n";
 const DIRECT_POLL_FENCES: &std::ffi::CStr = c"direct-poll-send-pending-v1";
@@ -156,6 +158,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             PRIVATE_REMOVAL_FENCES.to_bytes(),
             CONTACT_BLOCK_FENCES.to_bytes(),
             OWN_ABOUT_FENCES.to_bytes(),
+            READ_PRIVACY_FENCES.to_bytes(),
             DIRECT_POLL_FENCES.to_bytes(),
         ]
         .contains(&bytes)
@@ -947,6 +950,40 @@ impl WorkerStore {
         witness[0] = change as u8;
         witness[1..].copy_from_slice(&proof);
         self.group_action_record(ROLE_FENCES, ROLE_MAGIC, scope, item, &witness)
+    }
+
+    #[allow(dead_code, reason = "only the worker reads the account privacy hold")]
+    pub(crate) fn read_privacy_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(READ_PRIVACY_FENCES) {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker admits a read-receipt privacy change"
+    )]
+    pub(crate) fn reserve_read_privacy(
+        &self,
+        scope: Scope,
+        item: Scope,
+        reviewed: super::wire::ReadPrivacyValue,
+        requested: super::wire::ReadPrivacyValue,
+    ) -> io::Result<GroupActionFence> {
+        if reviewed == requested {
+            return Err(invalid());
+        }
+        self.group_action_record(
+            READ_PRIVACY_FENCES,
+            READ_PRIVACY_MAGIC,
+            scope,
+            item,
+            &[reviewed as u8, requested as u8],
+        )
     }
 
     #[allow(dead_code, reason = "only the worker checks pending message actions")]

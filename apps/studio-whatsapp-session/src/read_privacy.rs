@@ -1,6 +1,6 @@
-//! Explicit own-account observation only. The ordinary privacy GET
-//! returns all categories; expose just readreceipts and never publish the
-//! reply to the SDK's local receipt gate, other settings or Studio storage.
+//! Explicit own-account GET and one confirmed readreceipts-only SET.
+//! The standard GET returns all categories; only readreceipts can cross the
+//! pipe. It never publishes the result to the SDK gate or any app store.
 use std::{fmt, sync::Arc, time::Duration};
 
 use whatsapp_rust::{
@@ -16,8 +16,12 @@ use whatsapp_rust::{
 
 use crate::{
     group_details::{connected, string_attr},
+    protocol_store::WorkerStore,
     text::Routes,
-    wire::{ReadPrivacyObservation, ReadPrivacyValue, Scope},
+    wire::{
+        ReadPrivacyAccess, ReadPrivacyChange, ReadPrivacyChangeOutcome, ReadPrivacyObservation,
+        ReadPrivacyValue, Scope,
+    },
 };
 
 const MAX_CATEGORIES: usize = 32;
@@ -134,7 +138,11 @@ pub(crate) async fn read(
     routes: Arc<Routes>,
     scope: Scope,
 ) -> Option<ReadPrivacyObservation> {
-    if !connected(&client, &routes, scope) {
+    fetch(&client, &routes, scope).await
+}
+
+async fn fetch(client: &Client, routes: &Routes, scope: Scope) -> Option<ReadPrivacyObservation> {
+    if !connected(client, routes, scope) {
         return None;
     }
     // Same non-mutating IQ as Client::fetch_privacy_settings; the contextual
@@ -146,8 +154,94 @@ pub(crate) async fn read(
     .await
     .ok()?
     .ok()?;
-    if !connected(&client, &routes, scope) {
+    if !connected(client, routes, scope) {
         return None;
     }
     ReadPrivacyObservation::new(value)
+}
+
+fn hold(routes: &Routes, scope: Scope) -> Scope {
+    routes.digest(b"own-read-receipt-privacy-in-flight/v1", &[&scope])
+}
+
+pub(crate) fn edit_access(
+    routes: &Routes,
+    store: Option<&WorkerStore>,
+    scope: Scope,
+) -> ReadPrivacyAccess {
+    match store.and_then(|store| store.read_privacy_pending(hold(routes, scope)).ok()) {
+        Some(false) => ReadPrivacyAccess::Available,
+        Some(true) => ReadPrivacyAccess::Pending,
+        None => ReadPrivacyAccess::Unavailable,
+    }
+}
+
+pub(crate) async fn submit(
+    client: Arc<Client>,
+    routes: Arc<Routes>,
+    store: Arc<WorkerStore>,
+    command: ReadPrivacyChange,
+    reviewed: ReadPrivacyObservation,
+) -> ReadPrivacyChangeOutcome {
+    use ReadPrivacyChangeOutcome as Outcome;
+    let scope = command.scope;
+    let item = hold(&routes, scope);
+    if !connected(&client, &routes, scope) {
+        return Outcome::NotStarted;
+    }
+    if reviewed.remaining().is_none() || reviewed.value == command.value {
+        return Outcome::Stale;
+    }
+    match edit_access(&routes, Some(&store), scope) {
+        ReadPrivacyAccess::Available => (),
+        ReadPrivacyAccess::Pending => return Outcome::Unknown,
+        ReadPrivacyAccess::Unavailable => return Outcome::NotStarted,
+    }
+    // No server compare-and-set: reread only for this explicit confirmation.
+    // Checking an old cached value would allow an unnoticed remote change.
+    let Some(current) = fetch(&client, &routes, scope).await else {
+        return Outcome::NotStarted;
+    };
+    if reviewed.remaining().is_none() || current.value != reviewed.value {
+        return Outcome::Stale;
+    }
+    let Ok(fence) = store.reserve_read_privacy(scope, item, reviewed.value, command.value) else {
+        return Outcome::NotStarted;
+    };
+    if !connected(&client, &routes, scope)
+        || current.remaining().is_none()
+        || reviewed.remaining().is_none()
+    {
+        let _ = fence.release();
+        return Outcome::NotStarted;
+    }
+    let value = match command.value {
+        ReadPrivacyValue::On => PrivacyValue::All,
+        ReadPrivacyValue::Off => PrivacyValue::None,
+    };
+    // Use the normal typed setter, not a direct IQ, so the SDK keeps its
+    // captured-connection guard and updates the local receipt gate only
+    // on success. No other category can be selected here.
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            client.set_privacy_setting(PrivacyCategory::ReadReceipts, value),
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
+        return Outcome::Unknown;
+    }
+    // Neither the requested value nor even a successful SET is UI state.
+    // The separate exact GET is the only source of the displayed result.
+    let Some(observed) = fetch(&client, &routes, scope).await else {
+        return Outcome::Unknown;
+    };
+    if observed.value != command.value
+        || !connected(&client, &routes, scope)
+        || fence.release().is_err()
+    {
+        return Outcome::Unknown;
+    }
+    Outcome::Observed(observed)
 }

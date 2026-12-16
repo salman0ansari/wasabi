@@ -1,4 +1,5 @@
-//! A temporary read-only view of this connection's own read receipt setting.
+//! An explicit own-account read, and a separately confirmed one-setting
+//! change. A displayed value must come from an authenticated observation.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
@@ -8,14 +9,30 @@ use crate::shell;
 use super::{
     Session, Status,
     star_action::fresh_activation,
-    wire::{ReadPrivacyObservation, ReadPrivacyQuery, ReadPrivacyValue, Scope},
+    wire::{
+        ReadPrivacyAccess, ReadPrivacyChange, ReadPrivacyChangeOutcome, ReadPrivacyObservation,
+        ReadPrivacyQuery, ReadPrivacyValue, Scope,
+    },
 };
 
+#[derive(Clone, Copy)]
+struct Snapshot {
+    actual: ReadPrivacyObservation,
+    query: Option<ReadPrivacyQuery>,
+    access: ReadPrivacyAccess,
+}
+
+#[derive(Clone, Copy)]
 enum Stage {
     Review,
-    Waiting,
-    Observed(ReadPrivacyObservation),
-    Unknown,
+    WaitingRead,
+    Observed(Snapshot),
+    ReviewChange(Snapshot),
+    WaitingChange,
+    UnknownRead,
+    UnknownChange,
+    NotStarted,
+    Stale,
     Expired,
 }
 
@@ -37,11 +54,76 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Pending {
+    Read(ReadPrivacyQuery),
+    Change(ReadPrivacyChange),
+}
+
+impl Pending {
+    fn scope(self) -> Scope {
+        match self {
+            Self::Read(query) => query.scope,
+            Self::Change(change) => change.scope,
+        }
+    }
+
+    fn matches_stage(self, stage: Stage) -> bool {
+        matches!(
+            (self, stage),
+            (Self::Read(_), Stage::WaitingRead) | (Self::Change(_), Stage::WaitingChange)
+        )
+    }
+
+    fn poll(self, worker: &Session) -> Option<Stage> {
+        use std::sync::mpsc::TryRecvError;
+        match self {
+            Self::Read(query) => match worker.read_privacy_results.try_recv() {
+                Ok(reply) if reply.query == query => {
+                    Some(reply.observed.map_or(Stage::UnknownRead, |actual| {
+                        Stage::Observed(Snapshot {
+                            actual,
+                            query: Some(query),
+                            access: reply.access,
+                        })
+                    }))
+                }
+                Err(TryRecvError::Empty) if worker.live.load(Ordering::Acquire) => None,
+                _ => Some(Stage::UnknownRead),
+            },
+            Self::Change(command) => match worker.change_read_privacy_results.try_recv() {
+                Ok(reply) if reply.command == command => Some(match reply.outcome {
+                    ReadPrivacyChangeOutcome::Observed(actual) => Stage::Observed(Snapshot {
+                        actual,
+                        query: None,
+                        access: ReadPrivacyAccess::Unavailable,
+                    }),
+                    ReadPrivacyChangeOutcome::Stale => Stage::Stale,
+                    ReadPrivacyChangeOutcome::NotStarted => Stage::NotStarted,
+                    ReadPrivacyChangeOutcome::Unknown => Stage::UnknownChange,
+                }),
+                Err(TryRecvError::Empty) if worker.live.load(Ordering::Acquire) => None,
+                _ => Some(Stage::UnknownChange),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     epoch: Option<u64>,
-    pending: Option<ReadPrivacyQuery>,
+    pending: Option<Pending>,
     view: Option<View>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Action {
+    #[default]
+    None,
+    Read,
+    ReviewChange,
+    ReturnToObservation,
+    ConfirmChange,
 }
 
 impl Panel {
@@ -95,23 +177,16 @@ impl Panel {
         {
             self.close();
         }
-        let Some(query) = self.pending else {
+        let Some(pending) = self.pending else {
             return;
         };
-        let result = match worker.read_privacy_results.try_recv() {
-            Ok(reply) if reply.query == query => Some(reply.observed),
-            Err(std::sync::mpsc::TryRecvError::Empty) if worker.live.load(Ordering::Acquire) => {
-                None
-            }
-            _ => Some(None),
-        };
-        if let Some(result) = result {
+        if let Some(result) = pending.poll(worker) {
             self.pending = None;
             if let Some(view) = self.view.as_mut()
-                && view.scope == query.scope
-                && matches!(view.stage, Stage::Waiting)
+                && view.scope == pending.scope()
+                && pending.matches_stage(view.stage)
             {
-                view.stage = result.map_or(Stage::Unknown, Stage::Observed);
+                view.stage = result;
                 view.armed = false;
             }
             ctx.request_repaint();
@@ -127,55 +202,133 @@ impl Panel {
         if !view.owns(ctx, worker) {
             return;
         }
-        let updated = match &view.stage {
-            Stage::Observed(observation) => observation.remaining(),
-            _ => None,
-        };
-        if matches!(view.stage, Stage::Observed(_)) && updated.is_none() {
+        if matches!(view.stage, Stage::Observed(snapshot) | Stage::ReviewChange(snapshot)
+            if snapshot.actual.remaining().is_none())
+        {
             view.stage = Stage::Expired;
         }
-        let dialog = egui::Modal::new(Id::new(("own-whatsapp-read-privacy",view.window,view.epoch))).show(ctx,|ui|{
+        let dialog = egui::Modal::new(Id::new(("own-whatsapp-read-privacy", view.window, view.epoch))).show(ctx, |ui| {
             ui.set_width(412.);
             ui.heading("WhatsApp read receipt privacy");
-            let mut check = false;
+            let mut action = Action::None;
+            let ready = view.armed && !self.pending();
             match view.stage {
                 Stage::Review => {
                     ui.label("Check the setting for the WhatsApp account connected to this workspace.");
-                    let button = ui.add_enabled(view.armed && !self.pending(),egui::Button::new("Check on WhatsApp"));
-                    check = fresh_activation(ctx,&button);
+                    ui.weak("Checking does not change your setting, mark a chat read, or send a receipt.");
+                    if fresh_activation(ctx, &ui.add_enabled(ready, egui::Button::new("Check on WhatsApp"))) {
+                        action = Action::Read;
+                    }
                 }
-                Stage::Waiting => { ui.spinner(); ui.label("Checking the setting…"); }
-                Stage::Observed(observation) => {
-                    if let Some(remaining) = observation.remaining() {
+                Stage::WaitingRead | Stage::WaitingChange => {
+                    ui.spinner();
+                    ui.label(if matches!(view.stage, Stage::WaitingRead) {
+                        "Checking the setting…"
+                    } else {
+                        "Checking the setting with WhatsApp…"
+                    });
+                }
+                Stage::Observed(snapshot) => {
+                    if let Some(remaining) = snapshot.actual.remaining() {
                         ctx.request_repaint_after(Duration::from_nanos(remaining));
-                        ui.strong(match observation.value {
+                        ui.strong(match snapshot.actual.value {
                             ReadPrivacyValue::On => "Read receipts are on",
                             ReadPrivacyValue::Off => "Read receipts are off",
                         });
-                        ui.weak("Last checked on WhatsApp just now. This temporary result does not refresh on its own.");
-                    } else {
-                        ui.label("This result expired. Return to the connection panel to check again.");
+                        ui.weak("Last checked on WhatsApp. This result does not refresh on its own.");
+                        if snapshot.query.is_some() {
+                            match snapshot.access {
+                                ReadPrivacyAccess::Available => {
+                                    let label = match snapshot.actual.value {
+                                        ReadPrivacyValue::On => "Review turning off read receipts…",
+                                        ReadPrivacyValue::Off => "Review turning on read receipts…",
+                                    };
+                                    if fresh_activation(ctx, &ui.add_enabled(ready, egui::Button::new(label))) {
+                                        action = Action::ReviewChange;
+                                    }
+                                }
+                                ReadPrivacyAccess::Pending => {
+                                    ui.weak("A previous change is unconfirmed. Wasabi won’t repeat it. You can manage this setting in WhatsApp on your phone.");
+                                }
+                                ReadPrivacyAccess::Unavailable => {
+                                    ui.weak("Changing this setting is unavailable for this connection.");
+                                }
+                            }
+                        }
                     }
                 }
-                Stage::Unknown => { ui.label("Couldn’t verify the setting. Its current value is unknown."); }
+                Stage::ReviewChange(snapshot) => {
+                    if let Some(remaining) = snapshot.actual.remaining() {
+                        ctx.request_repaint_after(Duration::from_nanos(remaining));
+                        let (title, confirm) = match snapshot.actual.value {
+                            ReadPrivacyValue::On => ("Turn off read receipts on WhatsApp?", "Confirm turning off"),
+                            ReadPrivacyValue::Off => ("Turn on read receipts on WhatsApp?", "Confirm turning on"),
+                        };
+                        ui.strong(title);
+                        ui.label("This changes the read receipt privacy setting for the connected account. It doesn’t mark chats read or send a read receipt.");
+                        ui.weak("Wasabi checks the current setting again before requesting the change, then reads it back.");
+                        if fresh_activation(ctx, &ui.add_enabled(ready, egui::Button::new(confirm))) {
+                            action = Action::ConfirmChange;
+                        }
+                        if ui.button("Keep current setting").clicked() {
+                            action = Action::ReturnToObservation;
+                        }
+                    }
+                }
+                Stage::UnknownRead => { ui.label("Couldn’t verify the setting. Its current value is unknown."); }
+                Stage::UnknownChange => { ui.label("Couldn’t confirm the result. Wasabi won’t repeat the change. You can check the setting again without changing it."); }
+                Stage::NotStarted => { ui.label("No change was requested. Check the current setting again before reviewing another change."); }
+                Stage::Stale => { ui.label("The reviewed result changed or expired. No change was requested."); }
                 Stage::Expired => { ui.label("This result expired. Return to the connection panel to check again."); }
             }
-            ui.weak("This check doesn’t change the setting, mark a chat as read, or send a read receipt.");
-            (check,ui.button("Back to connection").clicked())
+            (action, ui.button("Back to connection").clicked())
         });
         if dialog.should_close() || dialog.inner.1 || !view.owns(ctx, worker) {
             return;
         }
-        if dialog.inner.0 && view.armed && matches!(view.stage, Stage::Review) && !self.pending() {
+        let next = match (dialog.inner.0, view.stage) {
+            (Action::Read, Stage::Review) if view.armed && !self.pending() => {
+                if let Some(query) = worker.read_own_privacy(view.scope) {
+                    self.pending = Some(Pending::Read(query));
+                    Stage::WaitingRead
+                } else {
+                    Stage::UnknownRead
+                }
+            }
+            (Action::ReviewChange, Stage::Observed(snapshot))
+                if view.armed
+                    && snapshot.query.is_some()
+                    && snapshot.access == ReadPrivacyAccess::Available =>
+            {
+                Stage::ReviewChange(snapshot)
+            }
+            (Action::ReturnToObservation, Stage::ReviewChange(snapshot)) => {
+                Stage::Observed(snapshot)
+            }
+            (Action::ConfirmChange, Stage::ReviewChange(snapshot))
+                if view.armed
+                    && !self.pending()
+                    && snapshot.access == ReadPrivacyAccess::Available =>
+            {
+                if let Some(query) = snapshot.query
+                    && query.scope == view.scope
+                    && snapshot.actual.remaining().is_some()
+                    && let Some(command) =
+                        worker.change_own_read_privacy(query, snapshot.actual.value.opposite())
+                {
+                    self.pending = Some(Pending::Change(command));
+                    Stage::WaitingChange
+                } else {
+                    Stage::NotStarted
+                }
+            }
+            (_, stage) => stage,
+        };
+        if !matches!(dialog.inner.0, Action::None) {
             view.armed = false;
-            view.stage = if let Some(query) = worker.read_own_privacy(view.scope) {
-                self.pending = Some(query);
-                Stage::Waiting
-            } else {
-                Stage::Unknown
-            };
             ctx.request_repaint();
         }
+        view.stage = next;
         if !view.armed
             && ctx.input(|i| {
                 i.raw.events.is_empty()

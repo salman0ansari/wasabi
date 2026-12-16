@@ -261,6 +261,8 @@ struct Session {
     about_sequence: Cell<u64>,
     read_privacy_results: Receiver<wire::ReadPrivacyReply>,
     read_privacy_sequence: Cell<u64>,
+    change_read_privacy_results: Receiver<wire::ReadPrivacyChangeReply>,
+    change_read_privacy_sequence: Cell<u64>,
     direct_poll_results: Receiver<(u64, Scope, SendOutcome)>,
     direct_poll_sequence: Cell<u64>,
     poll_vote_results: Receiver<wire::PollVoteReply>,
@@ -342,6 +344,7 @@ impl Session {
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
+        let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
         let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
@@ -660,6 +663,15 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::OwnReadPrivacyChanged(reply)
+                            if ready && account == Some(reply.command.scope) =>
+                        {
+                            if change_read_privacy_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::AboutResult {
                             sequence,
                             scope,
@@ -967,6 +979,8 @@ impl Session {
             about_sequence: Cell::new(0),
             read_privacy_results,
             read_privacy_sequence: Cell::new(0),
+            change_read_privacy_results,
+            change_read_privacy_sequence: Cell::new(0),
             direct_poll_results,
             direct_poll_sequence: Cell::new(0),
             poll_vote_results,
@@ -1319,6 +1333,30 @@ impl Session {
         }
         self.read_privacy_sequence.set(sequence);
         Some(query)
+    }
+
+    fn change_own_read_privacy(
+        &self,
+        query: wire::ReadPrivacyQuery,
+        value: wire::ReadPrivacyValue,
+    ) -> Option<wire::ReadPrivacyChange> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == query.scope)
+        {
+            return None;
+        }
+        let sequence = self.change_read_privacy_sequence.get().checked_add(1)?;
+        let command = wire::ReadPrivacyChange {
+            sequence,
+            scope: query.scope,
+            reviewed_sequence: query.sequence,
+            value,
+        };
+        if !self.reply(Control::ChangeOwnReadPrivacy(command)) {
+            return None;
+        }
+        self.change_read_privacy_sequence.set(sequence);
+        Some(command)
     }
 
     fn change_about(&self, scope: Scope, action: wire::AboutAction) -> Option<u64> {
