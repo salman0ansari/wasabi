@@ -172,7 +172,7 @@ enum Stage {
     #[cfg(feature = "voice-playback")]
     AwaitGroupVoice(voice::Clip, std::time::Instant),
     #[cfg(feature = "voice-playback")]
-    Playing(Receiver<voice::Played>),
+    Playing(VoiceJob),
     Save(
         Arc<AtomicBool>,
         Receiver<Result<PdfCopyOutcome, PdfCopyUnavailable>>,
@@ -187,7 +187,7 @@ impl Stage {
             #[cfg(feature = "voice-playback")]
             Self::VoiceDecode(_, done) => matches!(done.try_recv(), Err(TryRecvError::Empty)),
             #[cfg(feature = "voice-playback")]
-            Self::Playing(done) => matches!(done.try_recv(), Err(TryRecvError::Empty)),
+            Self::Playing(job) => matches!(job.done.try_recv(), Err(TryRecvError::Empty)),
             _ => false,
         }
     }
@@ -217,6 +217,20 @@ impl Stage {
     fn note(note: &'static str) -> Self {
         Self::Done(note, None)
     }
+}
+
+#[cfg(feature = "voice-playback")]
+struct VoiceJob {
+    control: Arc<voice::Playback>,
+    done: Receiver<voice::Played>,
+}
+
+enum PanelAction {
+    Close,
+    Start,
+    None,
+    #[cfg(feature = "voice-playback")]
+    Voice(voice::Command),
 }
 
 struct Requested {
@@ -308,12 +322,14 @@ fn start_voice_output(
 ) -> Stage {
     let linked = worker.live.clone();
     let gap = worker.private_removals_incomplete.clone();
+    let control = Arc::new(voice::Playback::new(&clip));
+    let playback = control.clone();
     let (send, done) = sync_channel(1);
     let repaint = ctx.clone();
     let start = thread::Builder::new()
         .name("wasabi-voice-play".into())
         .spawn(move || {
-            let outcome = clip.play(|| {
+            let outcome = clip.play(&playback, || {
                 permit.load(Ordering::Acquire)
                     && linked.load(Ordering::Acquire)
                     && !gap.load(Ordering::Acquire)
@@ -325,7 +341,7 @@ fn start_voice_output(
             repaint.request_repaint();
         });
     if start.is_ok() {
-        Stage::Playing(done)
+        Stage::Playing(VoiceJob { control, done })
     } else {
         Stage::note("Couldn’t start the Linux audio output.")
     }
@@ -837,13 +853,19 @@ impl Download {
                 }
             }
             #[cfg(feature = "voice-playback")]
-            Stage::Playing(done) => match done.try_recv() {
-                Err(TryRecvError::Empty) => Stage::Playing(done),
+            Stage::Playing(job) => match job.done.try_recv() {
+                Err(TryRecvError::Empty) => Stage::Playing(job),
                 _ if !current => return,
                 Ok(voice::Played::Finished) => Stage::note("Playback ended. No copy was saved."),
                 Ok(voice::Played::Stopped) => Stage::note("Playback stopped. No copy was saved."),
                 Ok(voice::Played::NoOutput) => Stage::note(
                     "No compatible default Linux audio output is available. No copy was saved.",
+                ),
+                Ok(voice::Played::Expired) => {
+                    Stage::note("The playback time limit expired. No copy was saved.")
+                }
+                Ok(voice::Played::ControlFailed) => Stage::note(
+                    "The Linux audio output couldn’t safely pause or resume. Playback stopped.",
                 ),
                 _ => Stage::note(
                     "The Linux audio output stopped accepting the voice note. No copy was saved.",
@@ -924,7 +946,12 @@ impl Download {
         let preview = form.purpose == MediaPurpose::ViewPng;
         let playing_voice = form.purpose == MediaPurpose::PlayVoice;
         #[cfg(feature = "voice-playback")]
-        let stopping = matches!(&form.stage, Stage::Playing(_));
+        let playback = match &form.stage {
+            Stage::Playing(job) => Some(job.control.snapshot()),
+            _ => None,
+        };
+        #[cfg(feature = "voice-playback")]
+        let stopping = playback.is_some();
         #[cfg(not(feature = "voice-playback"))]
         let stopping = false;
         let modal =
@@ -969,7 +996,29 @@ impl Download {
                     #[cfg(feature = "voice-playback")]
                     Stage::AwaitGroupVoice(..) => {ui.label("Rechecking the current group review…");}
                     #[cfg(feature = "voice-playback")]
-                    Stage::Playing(_) => {ui.label("Voice note playback on the default Linux audio output.");}
+                    Stage::Playing(_) => {
+                        if let Some(status) = playback {
+                            use voice::Phase;
+                            ui.label(match status.phase {
+                                Phase::Opening => "Starting the Linux audio output…",
+                                Phase::Playing | Phase::Pausable => "Playing voice note",
+                                Phase::Pausing => "Pausing…",
+                                Phase::Paused => "Playback paused",
+                                Phase::Resuming => "Resuming…",
+                                Phase::Finishing => "Finishing the audio already submitted…",
+                            });
+                            if status.phase != Phase::Opening {
+                                ui.add(egui::ProgressBar::new(status.submitted)
+                                    .text("Audio submitted to output"));
+                            }
+                            if status.phase == Phase::Playing {
+                                ui.weak("Pause isn’t available on this audio output.");
+                            }
+                            if status.phase == Phase::Paused {
+                                ui.weak("Pausing doesn’t extend the playback time limit.");
+                            }
+                        }
+                    }
                     Stage::Photo(texture) => {
                         let size=texture.size_vec2();
                         let screen=ctx.screen_rect().size();
@@ -1004,19 +1053,35 @@ impl Download {
                     } else {
                         false
                     };
-                    (close, start)
+                    #[cfg(feature = "voice-playback")]
+                    if let Some(command) = playback.and_then(|view| view.phase.command()) {
+                        let button = ui.button(command.label());
+                        if !close && super::star_action::fresh_activation(ctx, &button) {
+                            return PanelAction::Voice(command);
+                        }
+                    }
+                    if close {
+                        PanelAction::Close
+                    } else if start {
+                        PanelAction::Start
+                    } else {
+                        PanelAction::None
+                    }
                 })
                 .inner
             });
-        let (close, start) = modal.inner;
-        if close || modal.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let action = &modal.inner;
+        if matches!(action, PanelAction::Close)
+            || modal.should_close()
+            || ctx.input(|i| i.key_pressed(Key::Escape))
+        {
             #[cfg(feature = "voice-playback")]
             if let (Some(group), Some(worker)) = (&form.group_playback, session) {
                 group.retire(worker, form.visit);
             }
             self.revoke();
             ctx.request_repaint();
-        } else if start {
+        } else if matches!(action, PanelAction::Start) {
             let stage = std::mem::replace(&mut form.stage, Stage::note("Download canceled."));
             if let Stage::Ready(reviewed) = stage {
                 let visit = form.visit;
@@ -1039,9 +1104,16 @@ impl Download {
                 form.armed = false;
             }
             ctx.request_repaint();
-        } else if neutral && !form.armed && matches!(form.stage, Stage::Ready(_)) {
-            form.armed = true;
-            ctx.request_repaint();
+        } else {
+            #[cfg(feature = "voice-playback")]
+            if let (PanelAction::Voice(command), Stage::Playing(job)) = (action, &form.stage) {
+                job.control.request(*command);
+                ctx.request_repaint();
+            }
+            if neutral && !form.armed && matches!(form.stage, Stage::Ready(_)) {
+                form.armed = true;
+                ctx.request_repaint();
+            }
         }
     }
 }

@@ -53,6 +53,13 @@ minutes are eligible. **Stop playback** or closing the panel stops output;
 there is no automatic playback, file export or played receipt. A note
 saved earlier as a file is not reopened for playback.
 
+**Pause** and **Resume** are available when the default ALSA endpoint
+supports native pause. They use the same local output and never download
+again. Paused time counts against the original playback limit. The
+progress bar shows audio submitted to ALSA, not what has reached the
+speakers. If the endpoint cannot pause, **Stop playback** is still
+available.
+
 In an ordinary group, the note must arrive after an explicit **Group Details**
 review in the same connection. The sender and the linked account must both
 match that review’s complete roster of up to 256 members. Older notes and

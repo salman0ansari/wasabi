@@ -1,7 +1,10 @@
 //! Decode a scoped, integrity-checked voice-note buffer. This module never
 //! opens an input path, enumerates devices or plays anything on its own.
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +17,7 @@ use ogg::reading::{BasePacketReader, PageParser, PageParsingOptions};
 use opus_decoder::OpusDecoder;
 use rustix::io::Errno;
 
-use crate::whatsapp_link::wire::{MAX_VOICE_PLAY_BYTES, MAX_VOICE_PLAY_SECONDS};
+use crate::whatsapp_link::wire::{MAX_VOICE_PLAY_BYTES, MAX_VOICE_PLAY_SECONDS, boot_ns};
 
 const RATE: usize = 48_000;
 const MAX_SAMPLES: usize = RATE * MAX_VOICE_PLAY_SECONDS as usize;
@@ -31,7 +34,153 @@ pub(super) enum Played {
     Finished,
     Stopped,
     NoOutput,
+    Expired,
+    ControlFailed,
     Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Phase {
+    Opening,
+    Playing,
+    Pausable,
+    Pausing,
+    Paused,
+    Resuming,
+    Finishing,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Pause,
+    Resume,
+}
+
+impl Phase {
+    pub(super) fn command(self) -> Option<Command> {
+        match self {
+            Self::Pausable => Some(Command::Pause),
+            Self::Paused => Some(Command::Resume),
+            _ => None,
+        }
+    }
+}
+
+impl Command {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Snapshot {
+    pub(super) phase: Phase,
+    // Count of frames ALSA accepted, never a cursor at the speaker.
+    pub(super) submitted: f32,
+}
+
+pub(super) struct Playback {
+    phase: AtomicU8,
+    submitted: AtomicUsize,
+    total: usize,
+}
+
+enum Step {
+    Write,
+    Wait,
+    Resumed,
+}
+
+impl Playback {
+    pub(super) fn new(clip: &Clip) -> Self {
+        Self {
+            phase: AtomicU8::new(Phase::Opening as u8),
+            submitted: AtomicUsize::new(0),
+            total: clip.0.len(),
+        }
+    }
+
+    fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Acquire) {
+            n if n == Phase::Playing as u8 => Phase::Playing,
+            n if n == Phase::Pausable as u8 => Phase::Pausable,
+            n if n == Phase::Pausing as u8 => Phase::Pausing,
+            n if n == Phase::Paused as u8 => Phase::Paused,
+            n if n == Phase::Resuming as u8 => Phase::Resuming,
+            n if n == Phase::Finishing as u8 => Phase::Finishing,
+            _ => Phase::Opening,
+        }
+    }
+
+    fn publish(&self, phase: Phase) {
+        self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(super) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            phase: self.phase(),
+            submitted: self.submitted.load(Ordering::Acquire) as f32 / self.total as f32,
+        }
+    }
+
+    pub(super) fn request(&self, command: Command) {
+        let (from, to) = match command {
+            Command::Pause => (Phase::Pausable, Phase::Pausing),
+            Command::Resume => (Phase::Paused, Phase::Resuming),
+        };
+        // One fixed state slot. A late click cannot queue up a future toggle.
+        let _ =
+            self.phase
+                .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn advance(
+        &self,
+        sink: &Output,
+        valid: &impl Fn() -> Result<(), Played>,
+    ) -> Result<Step, Played> {
+        let pause = match self.phase() {
+            Phase::Pausing => true,
+            Phase::Resuming => false,
+            Phase::Paused => {
+                return if sink.pcm.state() == State::Paused {
+                    Ok(Step::Wait)
+                } else {
+                    Err(Played::ControlFailed)
+                };
+            }
+            _ => return Ok(Step::Write),
+        };
+        let (before, after) = if pause {
+            (State::Running, State::Paused)
+        } else {
+            (State::Paused, State::Running)
+        };
+        // Native ALSA pause, not the separate suspend recovery operation.
+        // Use the same PCM and require its actual state. Never drop and
+        // reconstruct a cursor or prepare/replay after an ambiguous result.
+        if !sink.can_pause || sink.pcm.state() != before {
+            return Err(Played::ControlFailed);
+        }
+        valid()?;
+        let changed = sink.pcm.pause(pause).is_ok();
+        valid()?;
+        if !changed || sink.pcm.state() != after {
+            return Err(Played::ControlFailed);
+        }
+        valid()?;
+        if pause {
+            self.publish(Phase::Paused);
+            Ok(Step::Wait)
+        } else {
+            self.publish(Phase::Pausable);
+            Ok(Step::Resumed)
+        }
+    }
 }
 
 fn read_u32(bytes: &[u8]) -> Option<u32> {
@@ -211,76 +360,121 @@ impl Clip {
         (ended && !pcm.is_empty() && live()).then_some(Self(pcm))
     }
 
-    pub(super) fn play(self, live: impl Fn() -> bool) -> Played {
-        if !live() {
-            return Played::Stopped;
+    pub(super) fn play(self, playback: &Playback, live: impl Fn() -> bool) -> Played {
+        match self.play_pcm(playback, &live) {
+            Ok(()) => Played::Finished,
+            Err(outcome) => outcome,
         }
-        let Some(sink) = Output::open(&live) else {
-            return if live() {
+    }
+
+    fn play_pcm(self, playback: &Playback, live: &impl Fn() -> bool) -> Result<(), Played> {
+        if !live() {
+            return Err(Played::Stopped);
+        }
+        let sink = Output::open(live).ok_or_else(|| {
+            if live() {
                 Played::NoOutput
             } else {
                 Played::Stopped
-            };
-        };
-        let Ok(io) = sink.0.io_i16() else {
-            return Played::NoOutput;
-        };
+            }
+        })?;
+        let io = sink.pcm.io_i16().map_err(|_| Played::NoOutput)?;
         let allotted_ms = (self.0.len() as u64 * 1000).div_ceil(RATE as u64);
-        let deadline = Instant::now() + Duration::from_millis(allotted_ms + 5_000);
+        // Same absolute length-plus-5-seconds allowance. Pauses and
+        // suspend consume it, and no local action can refresh the lease.
+        let deadline = boot_ns()
+            .and_then(|now| now.checked_add((allotted_ms + 5_000) * 1_000_000))
+            .ok_or(Played::Failed)?;
+        let valid = || {
+            if !live() {
+                return Err(Played::Stopped);
+            }
+            match boot_ns() {
+                Some(now) if now < deadline => Ok(()),
+                Some(_) => Err(Played::Expired),
+                None => Err(Played::Failed),
+            }
+        };
         let mut submitted = 0;
         let mut progress_deadline = Instant::now() + Duration::from_secs(2);
         let mut stereo = [0_i16; CHUNK * 2];
         while submitted < self.0.len() {
-            if !live() {
-                return Played::Stopped;
+            valid()?;
+            match playback.advance(&sink, &valid)? {
+                Step::Wait => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Step::Resumed => {
+                    // Reset only the I/O stall watchdog, not the hard cap.
+                    progress_deadline = Instant::now() + Duration::from_secs(2);
+                    continue;
+                }
+                Step::Write => (),
             }
-            if Instant::now() >= deadline.min(progress_deadline) {
-                return Played::Failed;
+            if Instant::now() >= progress_deadline {
+                return Err(Played::Failed);
             }
             let source = &self.0[submitted..];
             let n = source.len().min(CHUNK);
             for (&sample, pair) in source[..n].iter().zip(stereo.chunks_exact_mut(2)) {
                 pair.fill(sample);
             }
-            if !live() {
-                return Played::Stopped;
+            valid()?;
+            if playback.phase() == Phase::Pausing {
+                continue; // A request may have arrived while filling this chunk.
             }
             match io.writei(&stereo[..n * 2]) {
                 Ok(frames) if (1..=n).contains(&frames) => {
                     submitted += frames;
+                    playback.submitted.store(submitted, Ordering::Release);
+                    if submitted == self.0.len() {
+                        // The final write wins over a late pause request.
+                        // There's no later restart or replay of the tail.
+                        playback.publish(Phase::Finishing);
+                    } else if matches!(playback.phase(), Phase::Opening | Phase::Playing) {
+                        // Some plugins report Running only after the first
+                        // accepted block. Expose Pause once that is true.
+                        playback.publish(if sink.can_pause && sink.pcm.state() == State::Running {
+                            Phase::Pausable
+                        } else {
+                            Phase::Playing
+                        });
+                    }
                     progress_deadline = Instant::now() + Duration::from_secs(2);
                     continue;
                 }
                 Ok(0) => (),
                 Err(error) if error.errno() == Errno::AGAIN.raw_os_error() => (),
-                _ => return Played::Failed,
+                _ => return Err(Played::Failed),
             }
-            match sink.0.wait(Some(20)) {
+            match sink.pcm.wait(Some(20)) {
                 Ok(true) => thread::sleep(Duration::from_millis(2)),
                 Ok(false) => (),
                 Err(error) if error.errno() == Errno::INTR.raw_os_error() => (),
-                Err(_) => return Played::Failed,
+                Err(_) => return Err(Played::Failed),
             }
         }
 
         // Don't use blocking drain. Stop can still discard buffered sound.
-        let tail = deadline.min(Instant::now() + Duration::from_millis(500));
+        let tail = Instant::now() + Duration::from_millis(500);
         loop {
-            if !live() {
-                return Played::Stopped;
-            }
-            match sink.0.delay() {
-                Ok(delay) if delay <= 0 => return Played::Finished,
-                Err(_) if sink.0.state() == State::XRun => return Played::Finished,
-                _ if Instant::now() >= tail => return Played::Failed,
+            valid()?;
+            match sink.pcm.delay() {
+                Ok(delay) if delay <= 0 => return Ok(()),
+                Err(_) if sink.pcm.state() == State::XRun => return Ok(()),
+                _ if Instant::now() >= tail => return Err(Played::Failed),
                 Ok(_) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => return Played::Failed,
+                Err(_) => return Err(Played::Failed),
             }
         }
     }
 }
 
-struct Output(PCM);
+struct Output {
+    pcm: PCM,
+    can_pause: bool,
+}
 
 impl Output {
     fn open(live: &impl Fn() -> bool) -> Option<Self> {
@@ -293,7 +487,7 @@ impl Output {
         if !live() {
             return None;
         }
-        {
+        let can_pause = {
             let params = HwParams::any(&pcm).ok()?;
             params.set_access(Access::RWInterleaved).ok()?;
             params.set_format(Format::s16()).ok()?;
@@ -316,6 +510,7 @@ impl Output {
             {
                 return None;
             }
+            let can_pause = actual.can_pause();
             let settings = pcm.sw_params_current().ok()?;
             settings.set_start_threshold(1).ok()?;
             settings.set_avail_min(period).ok()?;
@@ -324,13 +519,14 @@ impl Output {
                 return None;
             }
             pcm.prepare().ok()?;
-        }
-        Some(Self(pcm))
+            can_pause
+        };
+        Some(Self { pcm, can_pause })
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        let _ = PCM::drop(&self.0);
+        let _ = PCM::drop(&self.pcm);
     }
 }
