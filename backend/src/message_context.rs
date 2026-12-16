@@ -49,7 +49,25 @@ impl Store {
              ), context_ids AS (
                  SELECT id FROM older UNION ALL SELECT id FROM anchor UNION ALL SELECT id FROM newer
              )",
-            "CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+            "CASE WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/0' THEN 9
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/1' THEN 10
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/2' THEN 11
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/3' THEN 13
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/4' THEN 14
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/5' THEN 15
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/attachment' THEN 17
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/attachment' THEN 16
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL THEN 12
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL THEN 8
+                      WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                   WHEN i.message_id IS NULL AND typeof(o.phase)='integer' AND o.phase=0
                        AND typeof(o.attempt)='integer' AND o.attempt=0
                        AND o.leased_ms IS NULL AND o.deadline_ms IS NULL
@@ -68,7 +86,8 @@ impl Store {
             params![chat, message, radius as i64],
             decode_message_with_image,
         )?;
-        let rows: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut rows: Vec<Message> = rows.collect::<rusqlite::Result<_>>()?;
+        crate::decorate_whatsapp_metadata(&self.conn, &mut rows)?;
         if rows.is_empty() {
             return Err(Error::MissingReference);
         }

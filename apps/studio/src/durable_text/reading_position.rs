@@ -344,6 +344,18 @@ impl ReadingPositions {
 }
 
 impl DurableText {
+    #[cfg(target_os = "linux")]
+    pub(super) fn refresh_linked_read_restore(&mut self, chat: u64) {
+        if let Some(visit) = &mut self.reading.visit
+            && visit.scope.chat == chat
+            && let Some(Restore::Fetch { .. }) = visit.restore
+        {
+            // Re-read the same stored checkpoint behind the mutation. Do
+            // not invent a new reading position or reset a settled view.
+            visit.restore = Some(Restore::Unrequested);
+        }
+    }
+
     pub(crate) fn reading_scope_nonce(&self) -> u128 {
         self.media_request_scope
     }

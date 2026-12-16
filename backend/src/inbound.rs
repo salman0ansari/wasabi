@@ -150,6 +150,25 @@ pub(crate) fn append_in_transaction(
     tx: &Transaction<'_>,
     cmd: InboundText<'_>,
 ) -> Result<InboundReceipt> {
+    append_with_kind(tx, cmd, None)
+}
+
+/// Only linked media may omit the text index. The fixed storage marker is
+/// never projected as a caption or indexed as message content.
+#[cfg(target_os = "linux")]
+pub(crate) fn append_metadata_in_transaction(
+    tx: &Transaction<'_>,
+    cmd: InboundText<'_>,
+    has_caption: bool,
+) -> Result<InboundReceipt> {
+    append_with_kind(tx, cmd, Some(has_caption))
+}
+
+fn append_with_kind(
+    tx: &Transaction<'_>,
+    cmd: InboundText<'_>,
+    attachment: Option<bool>,
+) -> Result<InboundReceipt> {
     let cursor = match inspect_slot(tx, cmd, read_cursor(tx, cmd.stream_key)?)? {
         InboundSlot::Stored(message) => return Ok(InboundReceipt::Replayed(message)),
         InboundSlot::Missing { cursor } => cursor,
@@ -169,7 +188,10 @@ pub(crate) fn append_in_transaction(
     // valid outbound caller can store. The last slash separates the
     // decimal sequence. Legacy stream keys have no slash; only the internal
     // fixed closed-fixture namespace uses a slash-prefixed stream key.
-    let request_key = format!("/inbound/{}/{}", cmd.stream_key, cmd.sequence);
+    let mut request_key = format!("/inbound/{}/{}", cmd.stream_key, cmd.sequence);
+    if attachment.is_some() {
+        request_key.push_str("/attachment");
+    }
     tx.execute(
         "INSERT INTO messages(conversation_id,request_key,body,reply_message_id,created_ms)
              VALUES (?1,?2,?3,?4,?5)",
@@ -182,7 +204,9 @@ pub(crate) fn append_in_transaction(
         ],
     )?;
     let message = tx.last_insert_rowid();
-    crate::search::index_text(tx, message, cmd.conversation, cmd.text)?;
+    if attachment != Some(false) {
+        crate::search::index_text(tx, message, cmd.conversation, cmd.text)?;
+    }
     tx.execute(
         "INSERT INTO inbound_streams (stream_key,last_sequence) VALUES (?1,0)
              ON CONFLICT(stream_key) DO NOTHING",

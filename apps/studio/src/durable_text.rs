@@ -27,6 +27,8 @@ mod queued_text_editor;
 pub(crate) mod reading_position;
 mod search;
 pub(crate) mod unread;
+#[cfg(target_os = "linux")]
+mod whatsapp_text;
 pub(crate) mod workspace_message_pin;
 pub(crate) mod workspace_pin_set;
 pub(crate) use search::Hit;
@@ -223,6 +225,8 @@ pub(crate) struct DurableText {
     closed_inbound: closed_inbound::ClosedInbound,
     #[cfg(target_os = "linux")]
     closed_outbound: closed_outbound::ClosedOutbound,
+    #[cfg(target_os = "linux")]
+    whatsapp_chats: HashMap<u64, whatsapp_text::LinkedRoute>,
     archive: archive::Archive,
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
@@ -304,6 +308,16 @@ impl DurableText {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn whatsapp_root(
+        &self,
+    ) -> Option<crate::whatsapp_link::protocol_store::WorkspaceRoot> {
+        match &self.profile {
+            ProfileGuard::Workspace(profile) => profile.whatsapp_root(),
+            ProfileGuard::Preview { .. } => None,
+        }
+    }
+
     fn start(
         directory: &Path,
         profile: ProfileGuard,
@@ -332,6 +346,8 @@ impl DurableText {
             closed_inbound: closed_inbound::ClosedInbound::default(),
             #[cfg(target_os = "linux")]
             closed_outbound: closed_outbound::ClosedOutbound::default(),
+            #[cfg(target_os = "linux")]
+            whatsapp_chats: HashMap::new(),
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
@@ -402,6 +418,12 @@ impl DurableText {
             .initialize_groups(&mut model)
             .map_err(|_| OpenError("Could not load saved local groups."))?;
         let direct_ready = session.initialize_local_chats(&mut model);
+        #[cfg(target_os = "linux")]
+        if workspace {
+            session
+                .initialize_whatsapp_chats(&mut model)
+                .map_err(|_| OpenError("Could not read this workspace’s saved WhatsApp chats."))?;
+        }
         let archive_ready = session.initialize_archive(&mut model);
         if workspace && !(direct_ready && archive_ready) {
             return Err(OpenError(
@@ -413,6 +435,32 @@ impl DurableText {
             .initialize(&session.app, &mut model)
             .map_err(|_| OpenError("Could not load the preview's saved chat preferences."))?;
         Ok((session, model))
+    }
+
+    pub(crate) fn is_whatsapp_group(&self, chat: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.whatsapp_chats
+                .get(&chat)
+                .is_some_and(|route| route.group)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = chat;
+            false
+        }
+    }
+
+    pub(crate) fn is_whatsapp_chat(&self, chat: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.whatsapp_chat_scope(chat).is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = chat;
+            false
+        }
     }
 
     pub(crate) fn is_workspace(&self) -> bool {
@@ -470,6 +518,42 @@ impl DurableText {
         }
     }
 
+    pub(crate) fn is_linked_incoming_text(&self, id: u64) -> bool {
+        self.displayed_delivery(id) == Some(Delivery::WhatsAppReceived)
+    }
+
+    pub(crate) fn is_linked_own_text(&self, id: u64) -> bool {
+        matches!(
+            self.displayed_delivery(id),
+            Some(Delivery::WhatsAppSent | Delivery::WhatsAppDelivered | Delivery::WhatsAppRead)
+        )
+    }
+
+    pub(crate) fn linked_own_actions(&self, row: &crate::model::Message) -> (bool, bool) {
+        #[cfg(target_os = "linux")]
+        if row.mine
+            && !row.revoked_on_whatsapp
+            && self.is_linked_own_text(row.id)
+            && let (Some(created), Some(now)) = (row.created_ms, now_millis())
+        {
+            use wasabi_backend::whatsapp_text::own_mutations::Kind;
+            return (
+                row.reply_to.is_none() && Kind::Edit.permits(created, now),
+                Kind::DeleteForEveryone.permits(created, now),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = row;
+        (false, false)
+    }
+
+    pub(crate) fn is_linked_attachment(&self, id: u64) -> bool {
+        matches!(
+            self.displayed_delivery(id),
+            Some(Delivery::WhatsAppMediaReceived | Delivery::WhatsAppGroupMediaReceived)
+        )
+    }
+
     pub(crate) fn is_canceled_locally(&self, id: u64) -> bool {
         self.displayed_delivery(id) == Some(Delivery::CanceledLocally)
     }
@@ -477,6 +561,16 @@ impl DurableText {
     pub(crate) fn status(&self, id: u64) -> Option<&'static str> {
         Some(match self.displayed_delivery(id)? {
             Delivery::Received => "Recorded locally",
+            Delivery::WhatsAppReceived | Delivery::WhatsAppGroupReceived => "Received on WhatsApp",
+            Delivery::WhatsAppSubmissionUnknown => "WhatsApp send status unknown",
+            Delivery::WhatsAppSubmitted => "Handed to WhatsApp connection",
+            Delivery::WhatsAppNotStarted => "Not submitted to WhatsApp",
+            Delivery::WhatsAppSent => "Sent",
+            Delivery::WhatsAppDelivered => "Delivered",
+            Delivery::WhatsAppRead => "Read",
+            Delivery::WhatsAppMediaReceived | Delivery::WhatsAppGroupMediaReceived => {
+                "WhatsApp attachment"
+            }
             Delivery::Queued => "Queued locally",
             Delivery::Leased => "Claimed in store",
             Delivery::RetryScheduled => "Retry recorded",
@@ -776,11 +870,65 @@ fn project_row(row: Row) -> Message {
     let seconds = row.created_ms / 1000;
     let minutes = (seconds / 60) % 60;
     let hours = (seconds / 3600) % 24;
-    let mine = row.delivery != Delivery::Received;
+    let mine = !matches!(
+        row.delivery,
+        Delivery::Received
+            | Delivery::WhatsAppReceived
+            | Delivery::WhatsAppGroupReceived
+            | Delivery::WhatsAppMediaReceived
+            | Delivery::WhatsAppGroupMediaReceived
+    );
+    let author = match row.delivery {
+        Delivery::Received => "Local input".into(),
+        Delivery::WhatsAppReceived | Delivery::WhatsAppMediaReceived => "WhatsApp".into(),
+        Delivery::WhatsAppGroupReceived | Delivery::WhatsAppGroupMediaReceived => {
+            #[cfg(target_os = "linux")]
+            if let Some(author) = row.group_author {
+                let code = u32::from_be_bytes(
+                    author.actor[..4]
+                        .try_into()
+                        .expect("fixed author fingerprint"),
+                );
+                let label = author.label.as_deref().unwrap_or("Participant");
+                format!("{label} · {code:08X}")
+            } else {
+                "Group participant".into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "Group participant".into()
+            }
+        }
+        _ => "You".into(),
+    };
+    #[cfg(target_os = "linux")]
+    let text = match row.received_media {
+        Some(attachment) => {
+            use wasabi_backend::whatsapp_text::media::MediaKind;
+            let kind = match attachment.declared.kind {
+                MediaKind::ImageJpeg => "JPEG image attachment",
+                MediaKind::ImagePng => "PNG image attachment",
+                MediaKind::Pdf => "PDF attachment",
+            };
+            let mut caption = if let Some(n) = attachment.declared.byte_size {
+                format!("{kind} · {n} bytes reported")
+            } else {
+                kind.to_owned()
+            };
+            if attachment.has_caption {
+                caption.push('\n');
+                caption.push_str(&row.body);
+            }
+            caption
+        }
+        None => row.body,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let text = row.body;
     Message {
         id,
-        author: if mine { "You" } else { "Local input" }.into(),
-        text: row.body,
+        author,
+        text,
         mine,
         day: format!("{} · UTC", civil_date(seconds / 86_400)),
         time: format!("{hours:02}:{minutes:02}"),
@@ -791,6 +939,22 @@ fn project_row(row: Row) -> Message {
         // separate JSON mode retain their existing behavior.
         edited: row.edited_locally,
         reaction: None,
+        #[cfg(target_os = "linux")]
+        linked_quote: row.linked_quote.map(|quote| quote.body),
+        #[cfg(not(target_os = "linux"))]
+        linked_quote: None,
+        #[cfg(target_os = "linux")]
+        linked_reactions: row.linked_reactions,
+        #[cfg(not(target_os = "linux"))]
+        linked_reactions: [0; 7],
+        #[cfg(target_os = "linux")]
+        edited_on_whatsapp: row.edited_on_whatsapp,
+        #[cfg(not(target_os = "linux"))]
+        edited_on_whatsapp: false,
+        #[cfg(target_os = "linux")]
+        revoked_on_whatsapp: row.revoked_on_whatsapp,
+        #[cfg(not(target_os = "linux"))]
+        revoked_on_whatsapp: false,
         reply_to: row.reply_to.map(|id| id as u64),
     }
 }

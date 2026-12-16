@@ -1,0 +1,555 @@
+use super::{Command, LocalApplication, Reply, Result, Ticket};
+use crate::whatsapp_text::contacts::{self, ContactChange, ContactChoice, LinkedDirectory};
+use crate::whatsapp_text::group_details;
+use crate::whatsapp_text::groups::{self, GroupChange};
+use crate::whatsapp_text::inbox_settings as observed_inbox;
+use crate::whatsapp_text::lifecycle::Event;
+use crate::whatsapp_text::media::LinkedMediaReference;
+use crate::whatsapp_text::notifications;
+use crate::whatsapp_text::outgoing_reactions as outgoing;
+use crate::whatsapp_text::own_mutations as own;
+use crate::whatsapp_text::read_receipt as read;
+use crate::whatsapp_text::receipts::{self, Receipt};
+use crate::whatsapp_text::relations::{QuoteReview, Reaction};
+use crate::whatsapp_text::stars;
+use crate::{
+    ConversationId, Store,
+    whatsapp_text::{
+        self, Attempt, AuthorizeText, AuthorizedText, LinkedChat, LinkedCommit, LinkedText, Scope,
+        Submission,
+    },
+};
+
+pub(super) enum Request {
+    Ingest(
+        Scope,
+        Vec<LinkedText>,
+        Vec<Reaction>,
+        Vec<Event>,
+        Option<notifications::Window>,
+        Reply<LinkedCommit>,
+    ),
+    Chats(Reply<Vec<LinkedChat>>),
+    MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
+    QuoteReview(Scope, ConversationId, i64, Reply<QuoteReview>),
+    BindReceipt(
+        Scope,
+        ConversationId,
+        Attempt,
+        Scope,
+        Scope,
+        Vec<u8>,
+        Reply<()>,
+    ),
+    ReviewOwn(Scope, ConversationId, i64, own::Kind, Reply<own::Review>),
+    AuthorizeOwn(
+        Scope,
+        ConversationId,
+        own::Choice,
+        own::Action,
+        Reply<own::Authorized>,
+    ),
+    Receipts(Scope, Vec<Receipt>, Reply<Vec<ConversationId>>),
+
+    Stars(Scope, Vec<stars::Observation>, Reply<()>),
+    StarGap(Scope, Reply<()>),
+    ReviewStar(Scope, ConversationId, i64, Reply<stars::StarReview>),
+    ReviewReadReceipt(Scope, Scope, ConversationId, i64, Reply<read::Review>),
+    AuthorizeReadReceipt(
+        Scope,
+        Scope,
+        ConversationId,
+        read::Choice,
+        Reply<read::Authorized>,
+    ),
+    ReviewReaction(Scope, ConversationId, i64, Reply<outgoing::ReactionReview>),
+    AuthorizeReaction(
+        Scope,
+        ConversationId,
+        outgoing::ReactionChoice,
+        outgoing::Emoji,
+        Reply<outgoing::AuthorizedReaction>,
+    ),
+    AuthorizeStar(
+        Scope,
+        ConversationId,
+        stars::StarChoice,
+        bool,
+        Reply<stars::AuthorizedStar>,
+    ),
+    ObserveInbox(Scope, Vec<observed_inbox::Observation>, Reply<()>),
+    InboxGap(Scope, Reply<()>),
+    AuthorizeSetting(
+        Scope,
+        ConversationId,
+        observed_inbox::SettingChoice,
+        String,
+        observed_inbox::Setting,
+        Reply<observed_inbox::AuthorizedSetting>,
+    ),
+    ObservedInbox(
+        Scope,
+        observed_inbox::Filter,
+        Option<observed_inbox::Cursor>,
+        bool,
+        Reply<observed_inbox::Page>,
+    ),
+    StarPage(
+        Scope,
+        ConversationId,
+        Option<stars::Cursor>,
+        Reply<stars::Page>,
+    ),
+    ViewStar(
+        Scope,
+        ConversationId,
+        stars::Choice,
+        Reply<crate::MessageContext>,
+    ),
+    GroupFacts(Scope, Vec<GroupChange>, Reply<Vec<LinkedChat>>),
+    GroupDetailsTarget(Scope, ConversationId, Scope, Reply<group_details::Target>),
+    GroupDetailsNames(
+        Scope,
+        ConversationId,
+        Scope,
+        Vec<Option<Scope>>,
+        Reply<Vec<Option<String>>>,
+    ),
+    ContactChanges(Scope, Vec<ContactChange>, Reply<()>),
+    ContactGap(Scope, Reply<()>),
+    Directory(Scope, Reply<LinkedDirectory>),
+    OpenContact(Scope, ContactChoice, Reply<LinkedChat>),
+    Authorize(AuthorizeText, Reply<AuthorizedText>),
+    Settle(Scope, ConversationId, Attempt, Submission, Reply<()>),
+}
+
+impl Request {
+    pub(super) fn run(self, store: &mut Store) {
+        match self {
+            Self::Ingest(account, rows, reactions, events, notices, reply) => {
+                let _ = reply
+                    .send(store.ingest_whatsapp_text(account, rows, reactions, events, notices));
+            }
+            Self::Authorize(send, reply) => {
+                let _ = reply.send(store.authorize_whatsapp_text(send));
+            }
+            Self::Settle(account, chat, attempt, outcome, reply) => {
+                let _ = reply.send(store.settle_whatsapp_text(account, chat, attempt, outcome));
+            }
+            Self::ContactChanges(scope, rows, reply) => {
+                let _ = reply.send(store.update_whatsapp_contacts(scope, rows));
+            }
+            Self::ContactGap(scope, reply) => {
+                let _ = reply.send(store.mark_whatsapp_contacts_incomplete(scope));
+            }
+            Self::Directory(scope, reply) => {
+                let _ = reply.send(store.whatsapp_directory(scope));
+            }
+            Self::OpenContact(scope, contact, reply) => {
+                let _ = reply.send(store.open_whatsapp_contact(scope, contact));
+            }
+            Self::Stars(scope, observations, reply) => {
+                let _ = reply.send(store.store_whatsapp_stars(scope, observations));
+            }
+            Self::StarGap(scope, reply) => {
+                let _ = reply.send(store.mark_whatsapp_star_gap(scope));
+            }
+            Self::ReviewReadReceipt(scope, peer, chat, message, reply) => {
+                let _ = reply.send(store.review_whatsapp_read_receipt(scope, peer, chat, message));
+            }
+            Self::AuthorizeReadReceipt(scope, peer, chat, choice, reply) => {
+                let _ =
+                    reply.send(store.authorize_whatsapp_read_receipt(scope, peer, chat, choice));
+            }
+            Self::ReviewReaction(scope, chat, message, reply) => {
+                let _ = reply.send(store.review_whatsapp_reaction(scope, chat, message));
+            }
+            Self::AuthorizeReaction(scope, chat, choice, emoji, reply) => {
+                let _ = reply.send(store.authorize_whatsapp_reaction(scope, chat, choice, emoji));
+            }
+            Self::ReviewStar(scope, chat, message, reply) => {
+                let _ = reply.send(store.review_whatsapp_star(scope, chat, message));
+            }
+            Self::AuthorizeStar(scope, chat, choice, starred, reply) => {
+                let _ = reply.send(store.authorize_whatsapp_star(scope, chat, choice, starred));
+            }
+            Self::ObserveInbox(scope, rows, reply) => {
+                let _ = reply.send(store.store_whatsapp_inbox_settings(scope, rows));
+            }
+            Self::InboxGap(scope, reply) => {
+                let _ = reply.send(store.mark_whatsapp_inbox_gap(scope));
+            }
+            Self::AuthorizeSetting(scope, chat, choice, title, setting, reply) => {
+                let _ = reply
+                    .send(store.authorize_whatsapp_setting(scope, chat, choice, &title, setting));
+            }
+            Self::ObservedInbox(scope, filter, before, mask, reply) => {
+                let _ = reply.send(store.whatsapp_inbox_settings(scope, filter, before, mask));
+            }
+            Self::StarPage(scope, chat, before, reply) => {
+                let _ = reply.send(store.whatsapp_stars(scope, chat, before));
+            }
+            Self::ViewStar(scope, chat, choice, reply) => {
+                let _ = reply.send(store.view_whatsapp_star(scope, chat, choice));
+            }
+            Self::GroupDetailsTarget(scope, chat, peer, reply) => {
+                let _ = reply.send(store.whatsapp_group_details_target(scope, chat, peer));
+            }
+            Self::GroupDetailsNames(scope, chat, peer, rows, reply) => {
+                let _ = reply.send(store.whatsapp_group_details_names(scope, chat, peer, rows));
+            }
+            Self::GroupFacts(scope, rows, reply) => {
+                let _ = reply.send(store.update_whatsapp_groups(scope, rows));
+            }
+            Self::BindReceipt(scope, chat, attempt, peer, key, capsule, reply) => {
+                let _ = reply
+                    .send(store.bind_whatsapp_receipt(scope, chat, attempt, peer, key, capsule));
+            }
+            Self::ReviewOwn(scope, chat, message, kind, reply) => {
+                let _ = reply.send(store.review_whatsapp_own(scope, chat, message, kind));
+            }
+            Self::AuthorizeOwn(scope, chat, choice, action, reply) => {
+                let _ = reply.send(store.authorize_whatsapp_own(scope, chat, choice, action));
+            }
+            Self::Receipts(scope, rows, reply) => {
+                let _ = reply.send(store.apply_whatsapp_receipts(scope, rows));
+            }
+            Self::QuoteReview(scope, chat, message, reply) => {
+                let _ = reply.send(store.review_whatsapp_quote(scope, chat, message));
+            }
+            Self::MediaReference(scope, chat, message, reply) => {
+                let _ = reply.send(store.linked_media_reference(scope, chat, message));
+            }
+            Self::Chats(reply) => {
+                let _ = reply.send(store.linked_whatsapp_chats());
+            }
+        }
+    }
+}
+
+impl LocalApplication {
+    pub fn ingest_whatsapp_text(
+        &self,
+        account: Scope,
+        rows: Vec<LinkedText>,
+        reactions: Vec<Reaction>,
+        events: Vec<Event>,
+        notices: Option<notifications::Window>,
+    ) -> Result<Ticket<LinkedCommit>> {
+        whatsapp_text::validate(&account, &rows, &reactions, &events)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::Ingest(
+                account, rows, reactions, events, notices, reply,
+            ))
+        })
+    }
+
+    pub fn review_whatsapp_quote(
+        &self,
+        account: Scope,
+        chat: ConversationId,
+        id: i64,
+    ) -> Result<Ticket<QuoteReview>> {
+        if account == [0; 32] || chat <= 0 || id <= 0 {
+            return Err(Error::Invalid("linked quoted target"));
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::QuoteReview(account, chat, id, reply)))
+    }
+
+    pub fn linked_media_reference(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: i64,
+    ) -> Result<Ticket<LinkedMediaReference>> {
+        if scope == [0; 32] || chat <= 0 || message <= 0 {
+            return Err(Error::Invalid("linked attachment reference"));
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::MediaReference(scope, chat, message, reply))
+        })
+    }
+
+    pub fn linked_whatsapp_chats(&self) -> Result<Ticket<Vec<LinkedChat>>> {
+        self.submit(|reply| Command::WhatsAppText(Request::Chats(reply)))
+    }
+    pub fn authorize_whatsapp_text(&self, send: AuthorizeText) -> Result<Ticket<AuthorizedText>> {
+        send.validate()?;
+        self.submit(|reply| Command::WhatsAppText(Request::Authorize(send, reply)))
+    }
+
+    pub fn settle_whatsapp_text(
+        &self,
+        account: Scope,
+        chat: ConversationId,
+        attempt: Attempt,
+        outcome: Submission,
+    ) -> Result<Ticket<()>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::Settle(account, chat, attempt, outcome, reply))
+        })
+    }
+    pub fn update_whatsapp_contacts(
+        &self,
+        scope: Scope,
+        rows: Vec<ContactChange>,
+    ) -> Result<Ticket<()>> {
+        contacts::validate(scope, &rows)?;
+        self.submit(|reply| Command::WhatsAppText(Request::ContactChanges(scope, rows, reply)))
+    }
+
+    pub fn mark_whatsapp_contacts_incomplete(&self, scope: Scope) -> Result<Ticket<()>> {
+        self.submit(|reply| Command::WhatsAppText(Request::ContactGap(scope, reply)))
+    }
+
+    pub fn whatsapp_directory(&self, scope: Scope) -> Result<Ticket<LinkedDirectory>> {
+        self.submit(|reply| Command::WhatsAppText(Request::Directory(scope, reply)))
+    }
+
+    pub fn open_whatsapp_contact(
+        &self,
+        scope: Scope,
+        choice: ContactChoice,
+    ) -> Result<Ticket<LinkedChat>> {
+        self.submit(|reply| Command::WhatsAppText(Request::OpenContact(scope, choice, reply)))
+    }
+    pub fn store_whatsapp_stars(
+        &self,
+        scope: Scope,
+        observations: Vec<stars::Observation>,
+    ) -> Result<Ticket<()>> {
+        stars::valid(scope, &observations)?;
+        self.submit(|reply| Command::WhatsAppText(Request::Stars(scope, observations, reply)))
+    }
+
+    pub fn store_whatsapp_inbox_settings(
+        &self,
+        scope: Scope,
+        rows: Vec<observed_inbox::Observation>,
+    ) -> Result<Ticket<()>> {
+        observed_inbox::validate(scope, &rows)?;
+        self.submit(|reply| Command::WhatsAppText(Request::ObserveInbox(scope, rows, reply)))
+    }
+
+    pub fn mark_whatsapp_inbox_gap(&self, scope: Scope) -> Result<Ticket<()>> {
+        self.submit(|reply| Command::WhatsAppText(Request::InboxGap(scope, reply)))
+    }
+
+    pub fn authorize_whatsapp_setting(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        choice: observed_inbox::SettingChoice,
+        reviewed_title: String,
+        setting: observed_inbox::Setting,
+    ) -> Result<Ticket<observed_inbox::AuthorizedSetting>> {
+        if !setting.valid() || !(1..=256).contains(&reviewed_title.len()) {
+            return Err(crate::Error::Invalid("linked setting review").into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeSetting(
+                scope,
+                chat,
+                choice,
+                reviewed_title,
+                setting,
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_inbox_settings(
+        &self,
+        scope: Scope,
+        filter: observed_inbox::Filter,
+        before: Option<observed_inbox::Cursor>,
+        mask: bool,
+    ) -> Result<Ticket<observed_inbox::Page>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ObservedInbox(scope, filter, before, mask, reply))
+        })
+    }
+
+    pub fn review_whatsapp_read_receipt(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        chat: ConversationId,
+        message: i64,
+    ) -> Result<Ticket<read::Review>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewReadReceipt(
+                scope, peer, chat, message, reply,
+            ))
+        })
+    }
+
+    pub fn authorize_whatsapp_read_receipt(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        chat: ConversationId,
+        choice: read::Choice,
+    ) -> Result<Ticket<read::Authorized>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeReadReceipt(
+                scope, peer, chat, choice, reply,
+            ))
+        })
+    }
+
+    pub fn review_whatsapp_reaction(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: i64,
+    ) -> Result<Ticket<outgoing::ReactionReview>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewReaction(scope, chat, message, reply))
+        })
+    }
+
+    pub fn authorize_whatsapp_reaction(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        choice: outgoing::ReactionChoice,
+        emoji: outgoing::Emoji,
+    ) -> Result<Ticket<outgoing::AuthorizedReaction>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeReaction(
+                scope, chat, choice, emoji, reply,
+            ))
+        })
+    }
+
+    pub fn review_whatsapp_star(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: i64,
+    ) -> Result<Ticket<stars::StarReview>> {
+        self.submit(|reply| Command::WhatsAppText(Request::ReviewStar(scope, chat, message, reply)))
+    }
+
+    pub fn authorize_whatsapp_star(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        choice: stars::StarChoice,
+        starred: bool,
+    ) -> Result<Ticket<stars::AuthorizedStar>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeStar(scope, chat, choice, starred, reply))
+        })
+    }
+
+    pub fn mark_whatsapp_star_gap(&self, scope: Scope) -> Result<Ticket<()>> {
+        self.submit(|reply| Command::WhatsAppText(Request::StarGap(scope, reply)))
+    }
+
+    pub fn whatsapp_stars(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        before: Option<stars::Cursor>,
+    ) -> Result<Ticket<stars::Page>> {
+        self.submit(|reply| Command::WhatsAppText(Request::StarPage(scope, chat, before, reply)))
+    }
+
+    pub fn view_whatsapp_star(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        choice: stars::Choice,
+    ) -> Result<Ticket<crate::MessageContext>> {
+        self.submit(|reply| Command::WhatsAppText(Request::ViewStar(scope, chat, choice, reply)))
+    }
+
+    pub fn whatsapp_group_details_target(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        peer: Scope,
+    ) -> Result<Ticket<group_details::Target>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::GroupDetailsTarget(scope, chat, peer, reply))
+        })
+    }
+
+    pub fn whatsapp_group_details_names(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        peer: Scope,
+        rows: Vec<Option<Scope>>,
+    ) -> Result<Ticket<Vec<Option<String>>>> {
+        if !(1..=group_details::MAX_ROSTER_ROWS).contains(&rows.len()) {
+            return Err(crate::Error::Invalid("linked roster names bound").into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::GroupDetailsNames(scope, chat, peer, rows, reply))
+        })
+    }
+
+    pub fn update_whatsapp_groups(
+        &self,
+        scope: Scope,
+        rows: Vec<GroupChange>,
+    ) -> Result<Ticket<Vec<LinkedChat>>> {
+        groups::validate(scope, &rows)?;
+        self.submit(|reply| Command::WhatsAppText(Request::GroupFacts(scope, rows, reply)))
+    }
+    pub fn bind_whatsapp_receipt(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        attempt: Attempt,
+        peer: Scope,
+        key: Scope,
+        capsule: Vec<u8>,
+    ) -> Result<Ticket<()>> {
+        if !capsule.is_empty() && !(29..=156).contains(&capsule.len()) {
+            return Err(crate::Error::Invalid("linked outgoing target").into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::BindReceipt(
+                scope, chat, attempt, peer, key, capsule, reply,
+            ))
+        })
+    }
+
+    pub fn review_whatsapp_own(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: i64,
+        kind: own::Kind,
+    ) -> Result<Ticket<own::Review>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewOwn(scope, chat, message, kind, reply))
+        })
+    }
+
+    pub fn authorize_whatsapp_own(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        choice: own::Choice,
+        action: own::Action,
+    ) -> Result<Ticket<own::Authorized>> {
+        action.validate()?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeOwn(scope, chat, choice, action, reply))
+        })
+    }
+
+    pub fn apply_whatsapp_receipts(
+        &self,
+        scope: Scope,
+        rows: Vec<Receipt>,
+    ) -> Result<Ticket<Vec<ConversationId>>> {
+        receipts::validate(scope, &rows)?;
+        self.submit(|reply| Command::WhatsAppText(Request::Receipts(scope, rows, reply)))
+    }
+}

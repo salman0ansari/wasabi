@@ -44,6 +44,8 @@ mod queued_text_cancel;
 mod queued_text_edit;
 mod reading_positions;
 mod visible_search;
+#[cfg(target_os = "linux")]
+mod whatsapp_text;
 mod workspace_message_pins;
 pub use groups::{FixtureGroupApplicationError, FixtureGroupTicket};
 pub use inbox::PreferenceResult;
@@ -215,6 +217,8 @@ enum Command {
     Search(Search, Reply<SearchPage>),
     VisibleSearch(visible_search::Request),
     WorkspaceMessagePins(workspace_message_pins::Request),
+    #[cfg(target_os = "linux")]
+    WhatsAppText(whatsapp_text::Request),
     LocalMessageInfo(ConversationId, MessageId, Reply<LocalMessageInfo>),
     Context(ConversationId, MessageId, usize, Reply<MessageContext>),
     #[cfg(test)]
@@ -289,6 +293,8 @@ impl LocalApplication {
                         }
                         Command::VisibleSearch(request) => request.run(&store),
                         Command::WorkspaceMessagePins(request) => request.run(&mut store),
+                        #[cfg(target_os = "linux")]
+                        Command::WhatsAppText(request) => request.run(&mut store),
                         Command::LocalMessageInfo(chat, message, reply) => {
                             let _ = reply.send(store.local_message_info(chat, message));
                         }

@@ -1,0 +1,769 @@
+//! The SDK's pre-ack callback. Plain text and a narrow attachment metadata
+//! allowlist from authenticated direct/group messages, never media bytes here.
+use std::{io, sync::Arc, time::Duration};
+
+use ring::{
+    aead, hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use whatsapp_rust::{
+    Client, InboundDurabilityHook, Jid, MessageId, SendOptions, SendRequest,
+    cache::Freshness,
+    prelude::{InboundMessage, MessageBuilderExt, MessageExt, ProtoMessage, wa},
+    types::message::EditAttribute,
+    wacore_binary::JidExt,
+};
+
+use crate::{
+    media,
+    wire::{self, Scope, Text},
+};
+
+const COMMIT_LIMIT: Duration = Duration::from_secs(20);
+
+pub(crate) struct PreparedText {
+    pub(crate) attempt: wire::Attempt,
+    pub(crate) peer: Scope,
+    pub(crate) key: Scope,
+    pub(crate) capsule: Vec<u8>,
+    account: Scope,
+    recipient: Jid,
+    id: MessageId,
+    body: String,
+    quote: Option<Box<wa::ContextInfo>>,
+    group: Option<wire::GroupDestination>,
+}
+
+pub(crate) struct Routes {
+    opaque: hmac::Key,
+    encryption: aead::LessSafeKey,
+    quote_encryption: aead::LessSafeKey,
+    own_encryption: aead::LessSafeKey,
+}
+
+fn unavailable() -> io::Error {
+    io::Error::other("linked text storage unavailable")
+}
+
+impl Routes {
+    pub(crate) fn new(master: [u8; 32]) -> io::Result<Self> {
+        let master = hmac::Key::new(hmac::HMAC_SHA256, &master);
+        let opaque = hmac::sign(&master, b"wasabi/whatsapp/routes-and-events/v1");
+        let encryption = hmac::sign(&master, b"wasabi/whatsapp/recipient-capsule/v1");
+        let quotes = hmac::sign(&master, b"wasabi/whatsapp/quote-reference-capsule/v1");
+        let own = hmac::sign(&master, b"wasabi/whatsapp/own-id-capsule/v1");
+        Ok(Self {
+            opaque: hmac::Key::new(hmac::HMAC_SHA256, opaque.as_ref()),
+            encryption: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, encryption.as_ref())
+                    .map_err(|_| unavailable())?,
+            ),
+            quote_encryption: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, quotes.as_ref())
+                    .map_err(|_| unavailable())?,
+            ),
+            own_encryption: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, own.as_ref())
+                    .map_err(|_| unavailable())?,
+            ),
+        })
+    }
+
+    pub(crate) fn digest(&self, domain: &[u8], components: &[&[u8]]) -> Scope {
+        let mut ctx = hmac::Context::with_key(&self.opaque);
+        for part in std::iter::once(domain).chain(components.iter().copied()) {
+            ctx.update(&(part.len() as u64).to_be_bytes());
+            ctx.update(part);
+        }
+        let tag = ctx.sign();
+        let mut out = [0; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+
+    pub(crate) fn account_scope(&self, client: &Client) -> Option<Scope> {
+        let me = client.pn()?;
+        let normalized = direct(&me)?;
+        Some(self.digest(b"account", &[normalized.to_string().as_bytes()]))
+    }
+
+    pub(crate) fn peer(&self, account: &Scope, address: &str) -> Scope {
+        self.digest(b"peer", &[account, address.as_bytes()])
+    }
+
+    fn aad(account: &Scope, peer: &Scope) -> [u8; 64] {
+        let mut aad = [0; 64];
+        aad[..32].copy_from_slice(account);
+        aad[32..].copy_from_slice(peer);
+        aad
+    }
+
+    pub(crate) fn seal(&self, account: &Scope, peer: &Scope, address: &str) -> io::Result<Vec<u8>> {
+        let mut nonce = [0; 12];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| unavailable())?;
+        let mut encrypted = address.as_bytes().to_vec();
+        self.encryption
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(Self::aad(account, peer)),
+                &mut encrypted,
+            )
+            .map_err(|_| unavailable())?;
+        let mut capsule = Vec::with_capacity(nonce.len() + encrypted.len());
+        capsule.extend_from_slice(&nonce);
+        capsule.extend_from_slice(&encrypted);
+        Ok(capsule)
+    }
+
+    pub(crate) fn open_chat_route(
+        &self,
+        account: &Scope,
+        peer: &Scope,
+        group: bool,
+        mut capsule: Vec<u8>,
+    ) -> Option<Jid> {
+        if !(29..=96).contains(&capsule.len()) {
+            return None;
+        }
+        let nonce = aead::Nonce::try_assume_unique_for_key(&capsule[..12]).ok()?;
+        let opened = self
+            .encryption
+            .open_in_place(
+                nonce,
+                aead::Aad::from(Self::aad(account, peer)),
+                &mut capsule[12..],
+            )
+            .ok()?;
+        let address = std::str::from_utf8(opened).ok()?;
+        let recipient = address.parse::<Jid>().ok()?;
+        let expected = if group {
+            group_jid(&recipient)?
+        } else {
+            direct(&recipient)?
+        };
+        if expected.to_string() != address || self.peer(account, address) != *peer {
+            return None;
+        }
+        Some(expected)
+    }
+
+    pub(crate) fn receipt_key(&self, scope: &Scope, peer: &Scope, id: &str) -> Scope {
+        self.digest(b"outgoing-receipt", &[scope, peer, id.as_bytes()])
+    }
+
+    fn own_aad(&self, scope: &Scope, peer: &Scope, receipt: &Scope) -> Scope {
+        self.digest(b"own-id-capsule", &[scope, peer, receipt])
+    }
+
+    fn seal_own_id(&self, scope: &Scope, peer: &Scope, key: &Scope, id: &str) -> Option<Vec<u8>> {
+        if !crate::relations::message_id(id) || self.receipt_key(scope, peer, id) != *key {
+            return None;
+        }
+        let mut nonce = [0; 12];
+        SystemRandom::new().fill(&mut nonce).ok()?;
+        let mut encrypted = id.as_bytes().to_vec();
+        self.own_encryption
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(self.own_aad(scope, peer, key)),
+                &mut encrypted,
+            )
+            .ok()?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&encrypted);
+        Some(out)
+    }
+
+    pub(crate) fn open_own_id(
+        &self,
+        scope: &Scope,
+        peer: &Scope,
+        key: &Scope,
+        mut capsule: Vec<u8>,
+    ) -> Option<MessageId> {
+        if !(29..=156).contains(&capsule.len()) {
+            return None;
+        }
+        let nonce = aead::Nonce::try_assume_unique_for_key(&capsule[..12]).ok()?;
+        let bytes = self
+            .own_encryption
+            .open_in_place(
+                nonce,
+                aead::Aad::from(self.own_aad(scope, peer, key)),
+                &mut capsule[12..],
+            )
+            .ok()?;
+        let id = std::str::from_utf8(bytes).ok()?;
+        if !crate::relations::message_id(id) || self.receipt_key(scope, peer, id) != *key {
+            return None;
+        }
+        MessageId::new(id).ok()
+    }
+
+    fn quote_aad(&self, scope: &Scope, peer: &Scope, identity: &Scope, body: &str) -> Scope {
+        self.digest(
+            b"direct-quote-capsule",
+            &[scope, peer, identity, body.as_bytes()],
+        )
+    }
+
+    fn seal_quote(
+        &self,
+        scope: &Scope,
+        peer: &Scope,
+        identity: &Scope,
+        body: &str,
+        id: &str,
+    ) -> Option<Vec<u8>> {
+        let mut nonce = [0; 12];
+        SystemRandom::new().fill(&mut nonce).ok()?;
+        let mut encrypted = id.as_bytes().to_vec();
+        self.quote_encryption
+            .seal_in_place_append_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(self.quote_aad(scope, peer, identity, body)),
+                &mut encrypted,
+            )
+            .ok()?;
+        let mut capsule = Vec::with_capacity(nonce.len() + encrypted.len());
+        capsule.extend_from_slice(&nonce);
+        capsule.extend_from_slice(&encrypted);
+        Some(capsule)
+    }
+
+    pub(crate) fn open_direct_message_id(
+        &self,
+        scope: &Scope,
+        peer: &Scope,
+        recipient: &Jid,
+        proof: &mut wire::OutQuote,
+    ) -> Option<whatsapp_rust::MessageId> {
+        if !(29..=156).contains(&proof.capsule.len()) || !wire::valid_text(&proof.body) {
+            return None;
+        }
+        let nonce = aead::Nonce::try_assume_unique_for_key(&proof.capsule[..12]).ok()?;
+        let opened = self
+            .quote_encryption
+            .open_in_place(
+                nonce,
+                aead::Aad::from(self.quote_aad(scope, peer, &proof.identity, &proof.body)),
+                &mut proof.capsule[12..],
+            )
+            .ok()?;
+        let id = std::str::from_utf8(opened).ok()?;
+        if !crate::relations::message_id(id)
+            || self.message_reference(scope, peer, recipient, id) != proof.identity
+        {
+            return None;
+        }
+        whatsapp_rust::MessageId::new(id).ok()
+    }
+
+    fn open_quote(
+        &self,
+        scope: &Scope,
+        peer: &Scope,
+        recipient: &Jid,
+        mut quote: wire::OutQuote,
+    ) -> Option<Box<wa::ContextInfo>> {
+        let id = self.open_direct_message_id(scope, peer, recipient, &mut quote)?;
+        let original = wa::Message::text(quote.body);
+        Some(Box::new(
+            whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
+                id.as_str(),
+                recipient,
+                recipient,
+                recipient,
+                &original,
+            ),
+        ))
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        scope: Scope,
+        client: &Client,
+        send: wire::SendText,
+    ) -> Option<PreparedText> {
+        let recipient =
+            self.open_chat_route(&scope, &send.peer, send.group.is_some(), send.route)?;
+        if send.group.is_some() && send.quote.is_some() {
+            return None;
+        }
+        if !client.is_logged_in()
+            || !client.is_socket_connected()
+            || self.account_scope(client) != Some(scope)
+        {
+            return None;
+        }
+        let quote = if let Some(quote) = send.quote {
+            Some(self.open_quote(&scope, &send.peer, &recipient, quote)?)
+        } else {
+            None
+        };
+        let id = client.generate_message_id();
+        let key = self.receipt_key(&scope, &send.peer, id.as_str());
+        let capsule = if send.group.is_some() {
+            Vec::new() // No own edit/revoke authority for groups in this slice.
+        } else {
+            self.seal_own_id(&scope, &send.peer, &key, id.as_str())?
+        };
+        Some(PreparedText {
+            attempt: send.attempt,
+            peer: send.peer,
+            key,
+            capsule,
+            account: scope,
+            recipient,
+            id,
+            body: send.body,
+            quote,
+            group: send.group,
+        })
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        client: Arc<Client>,
+        send: PreparedText,
+    ) -> wire::SendOutcome {
+        use wire::SendOutcome;
+        if !client.is_logged_in()
+            || !client.is_socket_connected()
+            || self.account_scope(&client) != Some(send.account)
+        {
+            return SendOutcome::NotStarted;
+        }
+        let message = if let Some(quote) = send.quote {
+            wa::Message::text_with_context(send.body, *quote)
+        } else {
+            wa::Message::text(send.body)
+        };
+        let mut options = SendOptions::default().with_message_id(send.id.clone());
+        if let Some(group) = &send.group {
+            if !group_may_send(&client, &send.recipient, group.observed_subject.as_deref()).await
+                || !client.is_logged_in()
+                || !client.is_socket_connected()
+                || self.account_scope(&client) != Some(send.account)
+            {
+                return SendOutcome::NotStarted;
+            }
+            // Built-in exact-group topology validation for this one action.
+            // The canonical SDK alone can do same-ID delta repair to uncovered
+            // devices; Studio never replays this command.
+            options = options.with_group_metadata_freshness(Freshness::Refresh);
+        }
+        let request = SendRequest::new(&send.recipient, message).with_options(options);
+        match tokio::time::timeout(Duration::from_secs(30), client.send(request)).await {
+            Ok(Ok(result)) if result.message_id == send.id && result.to == send.recipient => {
+                SendOutcome::HandedToConnection
+            }
+            _ => SendOutcome::Unknown,
+        }
+    }
+
+    fn project(
+        &self,
+        client: &Client,
+        account: &Scope,
+        incoming: &InboundMessage,
+    ) -> io::Result<Option<Text>> {
+        let info = &incoming.info;
+        let src = &info.source;
+        if info.is_status_stanza
+            || src.is_from_me
+            || info.unavailable_request_id.is_some()
+            || !matches!(info.edit, EditAttribute::Empty)
+            || incoming.edit_origin.is_some()
+            || incoming.ephemeral_expiration.is_some_and(|secs| secs > 0)
+            || incoming.comment_target.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(sender) = direct(&src.sender) else {
+            return Ok(None);
+        };
+        let (chat, group_author) = if src.is_group {
+            let Some(group) = group_jid(&src.chat) else {
+                return Ok(None);
+            };
+            let address = group.to_string();
+            let sender = sender.to_string();
+            let actor = self.digest(
+                b"group-author",
+                &[account, address.as_bytes(), sender.as_bytes()],
+            );
+            let label = display_name(&info.push_name);
+            (
+                group,
+                Some(wire::GroupAuthor {
+                    actor,
+                    label: (!label.is_empty()).then_some(label),
+                }),
+            )
+        } else {
+            let Some(chat) = direct(&src.chat) else {
+                return Ok(None);
+            };
+            if chat != sender {
+                return Ok(None);
+            }
+            (chat, None)
+        };
+        let event_id = info.id.as_str().as_bytes();
+        let at_ms = info.timestamp.as_millis();
+        let (body, attachment) = if let Some(text) = plain_text(&incoming.message) {
+            (text, None)
+        } else if let Some((caption, media)) = media_metadata(&incoming.message) {
+            (caption, Some(media))
+        } else {
+            return Ok(None);
+        };
+        if event_id.is_empty() || event_id.len() > 128 || at_ms <= 0 {
+            return Ok(None);
+        }
+        let address = chat.to_string();
+        let peer = self.peer(account, &address);
+        let reference = crate::relations::message_id(info.id.as_str()).then(|| {
+            let identity = self.message_reference(account, &peer, &sender, info.id.as_str());
+            let reply_capsule = if group_author.is_none() && attachment.is_none() {
+                self.seal_quote(account, &peer, &identity, body, info.id.as_str())
+            } else {
+                None
+            };
+            wire::Reference {
+                identity,
+                quote: self.quote_target(client, account, &peer, &chat, &incoming.message),
+                reply_capsule,
+                forwarded: incoming.message.is_forwarded(),
+            }
+        });
+        let sender = src.sender.to_string();
+        let source = src.chat.to_string();
+        let event = self.digest(
+            b"event",
+            &[account, source.as_bytes(), sender.as_bytes(), event_id],
+        );
+        let route = self.seal(account, &peer, &address)?;
+        Ok(Some(Text {
+            peer,
+            event,
+            route,
+            label: if group_author.is_none() {
+                display_name(&info.push_name)
+            } else {
+                String::new()
+            },
+            group_author,
+            attachment,
+            reference,
+            at_ms,
+            body: body.to_owned(),
+        }))
+    }
+}
+
+async fn group_may_send(client: &Client, expected: &Jid, reviewed_subject: Option<&str>) -> bool {
+    // A full, standard exact-group lookup is permitted only inside the
+    // explicit send. It is never a background roster or history import.
+    let groups = client.groups();
+    let Ok(Ok(metadata)) =
+        tokio::time::timeout(Duration::from_secs(12), groups.fetch_metadata(expected)).await
+    else {
+        return false;
+    };
+    if group_jid(&metadata.id).as_ref() != Some(expected)
+        || metadata.is_parent_group
+        || metadata.parent_group_jid.is_some()
+        || metadata.is_default_sub_group
+        || metadata.is_general_chat
+        || metadata.is_announcement
+        || metadata.is_suspended
+        || metadata.is_hidden_group
+        || metadata.is_incognito
+        || metadata.has_missing_participant_identification
+        || metadata
+            .ephemeral
+            .is_some_and(|settings| settings.expiration != Some(0))
+        || !(1..=1024).contains(&metadata.participants.len())
+        || metadata
+            .participant_count
+            .is_some_and(|n| n as usize != metadata.participants.len())
+        || reviewed_subject.is_some_and(|subject| {
+            metadata.subject.as_deref().map(display_name).as_deref() != Some(subject)
+        })
+    {
+        return false;
+    }
+    // Never treat the group send helper's synthetic self append as
+    // membership. The authenticated group reply itself must name this account.
+    metadata
+        .participants
+        .iter()
+        .filter(|p| direct(&p.jid).is_some_and(|author| crate::relations::local(client, &author)))
+        .take(2)
+        .count()
+        == 1
+}
+
+pub(crate) fn group_jid(jid: &Jid) -> Option<Jid> {
+    let id = jid.user.as_str();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if jid.is_group()
+        && jid.device == 0
+        && jid.agent == 0
+        && jid.integrator == 0
+        && id.len() <= 48
+        && (digits(id)
+            || id
+                .split_once('-')
+                .is_some_and(|(a, b)| digits(a) && digits(b)))
+    {
+        Some(jid.clone())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn direct(jid: &Jid) -> Option<Jid> {
+    if !(jid.is_pn() || jid.is_lid())
+        || jid.integrator != 0
+        || !(1..=32).contains(&jid.user.len())
+        || jid.user.as_str() == "0"
+        || !jid.user.bytes().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let plain = jid.to_non_ad();
+    (!plain.is_bot()).then_some(plain)
+}
+
+pub(crate) fn length_delimited(tag: u32, value: u32) -> u32 {
+    fn varint(n: u32) -> u32 {
+        (32 - n.leading_zeros()).max(1).div_ceil(7)
+    }
+    varint(tag << 3 | 2) + varint(value) + value
+}
+
+pub(crate) fn plain_text(message: &wa::Message) -> Option<&str> {
+    // Select only direct conversation/extended text, not nested wrappers or
+    // captions. Comparing encoded size also refuses mixed top-level payloads.
+    let (body, recognized) = match (
+        &message.conversation,
+        message.extended_text_message.as_option(),
+    ) {
+        (Some(text), None) if wire::valid_text(text) => {
+            (text.as_str(), length_delimited(1, text.len() as u32))
+        }
+        (None, Some(ext))
+            if ext.view_once != Some(true)
+                && ext
+                    .context_info
+                    .as_option()
+                    .is_none_or(|ctx| ctx.expiration.unwrap_or(0) == 0) =>
+        {
+            let body = ext.text.as_deref().filter(|body| wire::valid_text(body))?;
+            (body, length_delimited(6, ext.encoded_len()))
+        }
+        _ => return None,
+    };
+    let metadata = message
+        .message_context_info
+        .as_option()
+        .map_or(0, |ctx| length_delimited(35, ctx.encoded_len()));
+    (message.encoded_len() == recognized + metadata).then_some(body)
+}
+
+fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> {
+    use wire::MediaKind;
+    let image = message.image_message.as_option();
+    let document = message.document_message.as_option();
+    let (tag, size, caption, declared, kind) = match (image, document) {
+        (Some(image), None)
+            if image.view_once != Some(true)
+                && image
+                    .context_info
+                    .as_option()
+                    .is_none_or(|c| c.expiration.unwrap_or(0) == 0) =>
+        {
+            let kind = match image.mimetype.as_deref()? {
+                "image/jpeg" => MediaKind::ImageJpeg,
+                "image/png" => MediaKind::ImagePng,
+                _ => return None,
+            };
+            (
+                3,
+                image.encoded_len(),
+                image.caption.as_deref(),
+                image.file_length,
+                kind,
+            )
+        }
+        (None, Some(document))
+            if document.mimetype.as_deref() == Some("application/pdf")
+                && document.contact_vcard != Some(true)
+                && document
+                    .context_info
+                    .as_option()
+                    .is_none_or(|c| c.expiration.unwrap_or(0) == 0) =>
+        {
+            (
+                7,
+                document.encoded_len(),
+                document.caption.as_deref(),
+                document.file_length,
+                MediaKind::Pdf,
+            )
+        }
+        _ => return None,
+    };
+    // Direct top-level supported frames only; no view-once/ephemeral or other
+    // wrappers, mixed payloads, names, URLs, hashes, thumbnails, keys or bytes.
+    let meta = message
+        .message_context_info
+        .as_option()
+        .map_or(0, |m| length_delimited(35, m.encoded_len()));
+    if message.encoded_len() != length_delimited(tag, size) + meta {
+        return None;
+    }
+    let caption = caption.filter(|s| wire::valid_text(s)).unwrap_or_default();
+    let byte_size = declared.filter(|n| (1..=wire::MAX_DECLARED_MEDIA).contains(n));
+    Some((caption, wire::DeclaredMedia { kind, byte_size }))
+}
+
+pub(crate) fn display_name(value: &str) -> String {
+    let value = value.trim();
+    if value.len() > 120
+        || value.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        String::new()
+    } else {
+        value.to_owned()
+    }
+}
+
+pub(crate) struct PendingBatch {
+    pub(crate) account: Scope,
+    pub(crate) rows: Vec<Text>,
+    pub(crate) reactions: Vec<wire::Reaction>,
+    pub(crate) events: Vec<wire::Mutation>,
+    pub(crate) candidates: Vec<media::Capability>,
+    pub(crate) durable: oneshot::Sender<bool>,
+}
+
+pub(crate) struct Intake {
+    routes: Arc<Routes>,
+    pipe: mpsc::Sender<PendingBatch>,
+    one_batch: Semaphore,
+}
+
+impl Intake {
+    pub(crate) fn new(routes: Arc<Routes>, pipe: mpsc::Sender<PendingBatch>) -> Self {
+        Self {
+            routes,
+            pipe,
+            one_batch: Semaphore::new(1),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InboundDurabilityHook for Intake {
+    async fn on_messages(
+        &self,
+        client: Arc<Client>,
+        batch: &[InboundMessage],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Do not hold a Studio/SDK payload queue on overflow. Let the pin's
+        // own bounded journals retain unacknowledged supported messages.
+        let _one = self.one_batch.try_acquire().map_err(|_| unavailable())?;
+        let outcome = tokio::time::timeout(COMMIT_LIMIT, async {
+            // e198 declares Connected only after its offline delivery drain.
+            // This hook participates in settling that drain. Gate intake on
+            // an authenticated socket; never wait here for full readiness.
+            if !client.is_logged_in() || !client.is_socket_connected() {
+                return Err(unavailable());
+            }
+            let account = self.routes.account_scope(&client).ok_or_else(unavailable)?;
+            let mut rows = Vec::new();
+            let mut reactions = Vec::new();
+            let mut events = Vec::new();
+            let mut charge = 0;
+            let mut candidates = Vec::new();
+            let mut seen_media = std::collections::HashSet::new();
+            for message in batch {
+                if let Some(event) = self.routes.mutation(&client, &account, message) {
+                    charge += event.charge();
+                    if rows.len() + reactions.len() + events.len() == wire::MAX_BATCH
+                        || charge > wire::MAX_BYTES
+                    {
+                        return Err(unavailable());
+                    }
+                    events.push(event);
+                } else if let Some(reaction) = self.routes.reaction(&client, &account, message) {
+                    charge += wire::REACTION_CHARGE;
+                    if rows.len() + reactions.len() + events.len() == wire::MAX_BATCH
+                        || charge > wire::MAX_BYTES
+                    {
+                        return Err(unavailable());
+                    }
+                    reactions.push(reaction);
+                } else if let Some(row) = self.routes.project(&client, &account, message)? {
+                    charge += row.charge();
+                    if rows.len() + reactions.len() + events.len() == wire::MAX_BATCH
+                        || charge > wire::MAX_BYTES
+                    {
+                        return Err(unavailable());
+                    }
+                    if let Some(media) = row.attachment
+                        && seen_media.insert((row.peer, row.event))
+                        && candidates.len() < media::CAPACITY
+                        && let Some(bytes) = media.byte_size
+                        && let Some(capability) = media::Capability::capture(
+                            account,
+                            wire::MediaLookup {
+                                key: (row.peer, row.event),
+                                kind: media.kind,
+                                bytes,
+                            },
+                            &message.message,
+                        )
+                    {
+                        candidates.push(capability);
+                    }
+                    rows.push(row);
+                }
+            }
+            if rows.is_empty() && reactions.is_empty() && events.is_empty() {
+                return Ok(());
+            }
+            let (durable, reply) = oneshot::channel();
+            self.pipe
+                .send(PendingBatch {
+                    account,
+                    rows,
+                    reactions,
+                    events,
+                    candidates,
+                    durable,
+                })
+                .await
+                .map_err(|_| unavailable())?;
+            if reply.await == Ok(true) {
+                Ok(())
+            } else {
+                Err(unavailable())
+            }
+        })
+        .await
+        .map_err(|_| unavailable())?;
+        outcome.map_err(Into::into)
+    }
+}

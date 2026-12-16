@@ -1,0 +1,332 @@
+//! Authenticated, locally observed contact/chat picker. Opening a row is a
+//! SQLite/navigation action only; the separate text composer starts blank.
+use std::{sync::atomic::Ordering, time::Duration};
+
+use crate::{durable_text::DurableText, shell};
+use eframe::egui::{self, Context, Id, Key, PointerButton};
+use wasabi_backend::{
+    application::{Error, Ticket},
+    whatsapp_text::{LinkedChat, contacts::LinkedDirectory},
+};
+
+use super::{
+    Session, Status,
+    wire::{Contact, Control, Scope},
+};
+
+pub(super) struct Batch {
+    pub(super) scope: Scope,
+    pub(super) sequence: u64,
+    pub(super) rows: Vec<Contact>,
+}
+
+#[derive(Default)]
+pub(super) struct Picker {
+    scope: Option<Scope>,
+    epoch: Option<u64>,
+    importing: Option<(u64, Ticket<()>)>,
+    gap: bool,
+    gap_ticket: Option<Ticket<()>>,
+    gap_recorded: bool,
+    generation: u64,
+    form: Option<Form>,
+}
+
+struct Form {
+    scope: Scope,
+    epoch: u64,
+    window: u64,
+    selection: u64,
+    query: String,
+    generation: u64,
+    read: Option<Ticket<LinkedDirectory>>,
+    directory: Option<LinkedDirectory>,
+    read_failed: bool,
+    opening: Option<(bool, Ticket<LinkedChat>)>,
+    note: Option<&'static str>,
+    focus: bool,
+}
+
+fn linked(session: Option<&Session>) -> Option<Scope> {
+    match session.map(Session::status) {
+        Some(Status::Linked(scope)) => Some(scope),
+        _ => None,
+    }
+}
+
+impl Picker {
+    pub(super) fn poll(
+        &mut self,
+        ctx: &Context,
+        session: Option<&mut Session>,
+        store: &DurableText,
+    ) {
+        let Some(session) = session else {
+            return;
+        };
+        let Some(scope) = linked(Some(session)) else {
+            return;
+        };
+        if self.epoch != Some(session.epoch) {
+            self.epoch = Some(session.epoch);
+            let changed = self.scope != Some(scope);
+            self.scope = Some(scope);
+            self.importing = None;
+            if changed {
+                self.gap_ticket = None;
+                self.gap_recorded = false;
+                self.gap = false;
+            }
+            self.generation = self.generation.wrapping_add(1);
+        }
+        let lost = session.contacts_incomplete.load(Ordering::Acquire);
+        if lost && !self.gap {
+            self.gap = true;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if self.gap && !self.gap_recorded {
+            if let Some(result) = self.gap_ticket.as_ref().and_then(Ticket::poll) {
+                self.gap_ticket = None;
+                self.gap_recorded = result.is_ok();
+                self.generation = self.generation.wrapping_add(1);
+            }
+            if self.gap_ticket.is_none() && !self.gap_recorded {
+                match store.mark_whatsapp_contacts_incomplete(scope) {
+                    Ok(ticket) => self.gap_ticket = Some(ticket),
+                    Err(Error::QueueFull) => {}
+                    Err(_) => self.gap_recorded = true, // Still suppressed in this view.
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        if let Some((sequence, ticket)) = &self.importing {
+            let Some(result) = ticket.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(45));
+                return;
+            };
+            let batch = *sequence;
+            self.importing = None;
+            self.generation = self.generation.wrapping_add(1);
+            let stored = result.is_ok() && !self.gap;
+            if !stored {
+                session.contacts_incomplete.store(true, Ordering::Release);
+            }
+            if !session.reply(Control::SavedContacts { batch, stored }) {
+                session.stop();
+            }
+            ctx.request_repaint();
+        }
+        if let Ok(batch) = session.contact_rows.try_recv() {
+            let sequence = batch.sequence;
+            if batch.scope == scope
+                && !self.gap
+                && let Ok(ticket) = store.ingest_whatsapp_contacts(scope, batch.rows)
+            {
+                self.importing = Some((sequence, ticket));
+            } else {
+                session.contacts_incomplete.store(true, Ordering::Release);
+                if !session.reply(Control::SavedContacts {
+                    batch: sequence,
+                    stored: false,
+                }) {
+                    session.stop();
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn available(&self, session: Option<&Session>) -> bool {
+        linked(session).is_some()
+    }
+
+    pub(super) fn open(&mut self, ctx: &Context, session: Option<&Session>) {
+        let Some(scope) = linked(session) else {
+            return;
+        };
+        let Some(session) = session else {
+            return;
+        };
+        ctx.memory_mut(|memory| memory.close_popup());
+        self.form = Some(Form {
+            scope,
+            epoch: session.epoch,
+            window: shell::view_session_id(ctx),
+            selection: shell::selection_generation(ctx),
+            query: String::new(),
+            generation: self.generation,
+            read: None,
+            directory: None,
+            read_failed: false,
+            opening: None,
+            note: None,
+            focus: true,
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.form.is_some()
+    }
+
+    pub(super) fn close(&mut self, ctx: &Context) {
+        self.form = None;
+        ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+        egui::text_edit::TextEditState::default().store(ctx, query_id());
+        ctx.request_repaint();
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        session: Option<&Session>,
+        store: &DurableText,
+    ) -> Option<LinkedChat> {
+        let Some(form) = &mut self.form else {
+            return None;
+        };
+        let unavailable = linked(session) != Some(form.scope)
+            || session.is_none_or(|s| s.epoch != form.epoch)
+            || form.window != shell::view_session_id(ctx)
+            || form.selection != shell::selection_generation(ctx)
+            || ctx.input(|input| {
+                input.viewport().close_requested() || input.key_pressed(Key::Escape)
+            });
+        if unavailable {
+            self.close(ctx);
+            return None;
+        }
+        if let Some((was_existing, ticket)) = &form.opening
+            && let Some(result) = ticket.poll()
+        {
+            let existing = *was_existing;
+            form.opening = None;
+            match result {
+                Ok(chat) if chat.scope == form.scope && (existing || !self.gap) => {
+                    self.close(ctx);
+                    return Some(chat);
+                }
+                _ => {
+                    form.note = Some(
+                        "That contact changed or is unavailable. Choose again from the refreshed list.",
+                    );
+                    form.directory = None;
+                    form.read = None;
+                }
+            }
+        }
+        if form.generation != self.generation {
+            form.generation = self.generation;
+            form.directory = None;
+            form.read = None;
+            form.read_failed = false;
+        }
+        if let Some(result) = form.read.as_ref().and_then(Ticket::poll) {
+            form.read = None;
+            match result {
+                Ok(directory) => form.directory = Some(directory),
+                Err(_) => form.read_failed = true,
+            }
+        }
+        if form.directory.is_none() && form.read.is_none() && !form.read_failed {
+            match store.whatsapp_directory(form.scope) {
+                Ok(ticket) => form.read = Some(ticket),
+                Err(Error::QueueFull) => {}
+                Err(_) => form.read_failed = true,
+            }
+        }
+
+        let modal = egui::Modal::new(Id::new("whatsapp-contact-picker")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("New WhatsApp chat");
+            ui.label("Choose a saved contact seen on this link or an existing WhatsApp chat.");
+            let input = ui.add(egui::TextEdit::singleline(&mut form.query)
+                .id(query_id()).char_limit(80).desired_width(440.).hint_text("Search name or phone ending"));
+            if form.focus {
+                input.request_focus();
+                form.focus = false;
+            }
+            if let Some(note) = form.note { ui.weak(note); }
+            if form.read_failed {
+                ui.weak("Couldn’t read the saved WhatsApp contacts.");
+                if ui.button("Retry local list").clicked() {
+                    form.read_failed = false;
+                    ctx.request_repaint();
+                }
+            }
+            let mut choice = None;
+            if let Some(directory) = &form.directory {
+                let incomplete = self.gap || directory.contacts_incomplete;
+                if incomplete {
+                    ui.weak("The saved contact list is incomplete. Only existing WhatsApp chats are available.");
+                }
+                let query = form.query.trim().to_lowercase();
+                let visible: Vec<_> = directory.rows.iter()
+                    .filter(|row| (!incomplete || row.existing_chat) && (query.is_empty()
+                        || row.caption.to_lowercase().contains(&query)
+                        || row.phone_ending.as_ref().is_some_and(|end|end.contains(&query))))
+                    .collect();
+                if visible.is_empty() {
+                    ui.label(if query.is_empty() {
+                        "No contacts or direct chats saved from this link yet."
+                    } else { "No matching contacts or chats." });
+                }
+                egui::ScrollArea::vertical().max_height(282.).show_rows(ui,27.,visible.len(),|ui,range| {
+                    for index in range {
+                        let row = visible[index];
+                        let detail = match (&row.phone_ending,row.existing_chat) {
+                            (Some(end),true) => format!("Existing chat · Ends in {end}"),
+                            (Some(end),false) => format!("Saved contact · Ends in {end}"),
+                            (None,_) => "Existing chat".to_owned(),
+                        };
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 146.0).max(72.0);
+                            let button = ui.add_enabled_ui(form.opening.is_none() && self.importing.is_none(), |ui| {
+                                ui.add_sized([w,24.0],egui::Button::new(&row.caption).truncate())
+                            }).inner;
+                            ui.small(detail);
+                            if button.clicked_by(PointerButton::Primary) || (button.has_focus()
+                                && !button.gained_focus() && ui.input(|input|input.events.iter().any(|event|
+                                    matches!(event,egui::Event::Key { key:Key::Enter|Key::Space,
+                                        pressed:true,repeat:false,modifiers:egui::Modifiers::NONE,.. }))))
+                            {
+                                if button.enabled() { choice=Some((row.choice,row.existing_chat)); }
+                            }
+                        });
+                    }
+                });
+            } else if form.read.is_some() {
+                ui.weak("Loading local contacts…");
+            }
+            ui.weak("Choosing a contact opens a blank composer. It does not send anything.");
+            (choice, ui.button("Cancel").clicked())
+        });
+        let (choice, cancel) = modal.inner;
+        if cancel || modal.should_close() {
+            self.close(ctx);
+            return None;
+        }
+        if let Some((choice, existing)) = choice {
+            match store.open_whatsapp_contact(form.scope, choice) {
+                Ok(ticket) => {
+                    form.opening = Some((existing, ticket));
+                    form.note = None;
+                }
+                Err(_) => form.note = Some("Couldn’t open this contact. Nothing was sent."),
+            }
+        }
+        if (form.directory.is_none() && !form.read_failed)
+            || form.read.is_some()
+            || form.opening.is_some()
+            || self.importing.is_some()
+            || self.gap_ticket.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(45));
+        }
+        None
+    }
+}
+
+fn query_id() -> Id {
+    Id::new("whatsapp-contact-query")
+}

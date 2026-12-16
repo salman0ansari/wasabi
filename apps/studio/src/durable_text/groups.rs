@@ -292,6 +292,7 @@ impl Groups {
         model: &Model,
         unavailable: bool,
         info_owner: Option<info::Owner>,
+        local: impl Fn(u64) -> bool,
     ) -> Option<u64> {
         let screen = self.screen?;
         // A close/Escape in this subview wins before widget dispatch and
@@ -403,7 +404,7 @@ impl Groups {
                 .min_scrolled_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| match screen {
-                    Screen::List => self.show_list(app, ui, model, enabled),
+                    Screen::List => self.show_list(app, ui, model, enabled, &local),
                     Screen::Create => self.show_create(app, ui, enabled, &p),
                     Screen::Roster(id) => {
                         opening = self.show_roster(ui, id, enabled, &p, info_owner.is_some());
@@ -448,7 +449,14 @@ impl Groups {
         opening
     }
 
-    fn show_list(&mut self, app: &LocalApplication, ui: &mut Ui, model: &Model, enabled: bool) {
+    fn show_list(
+        &mut self,
+        app: &LocalApplication,
+        ui: &mut Ui,
+        model: &Model,
+        enabled: bool,
+        local: &impl Fn(u64) -> bool,
+    ) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -470,10 +478,14 @@ impl Groups {
         });
         ui.add_space(4.0);
         ui.label(RichText::new("Saved groups").strong());
-        if !model.chats.iter().any(|chat| chat.group) {
+        if !model.chats.iter().any(|chat| chat.group && local(chat.id)) {
             ui.weak("No saved fixture groups yet.");
         }
-        for chat in model.chats.iter().filter(|chat| chat.group) {
+        for chat in model
+            .chats
+            .iter()
+            .filter(|chat| chat.group && local(chat.id))
+        {
             ui.push_id(chat.id, |ui| {
                 if ui
                     .add_enabled(enabled, egui::Button::new(&chat.name).truncate())
@@ -899,6 +911,7 @@ impl DurableText {
         }
         if let Some(active) = model.active_chat()
             && active.group
+            && !self.is_whatsapp_group(active.id)
             && self.groups.started_history.insert(active.id)
             && let Some(chat) = self.chats.get_mut(&active.id)
         {
@@ -990,8 +1003,16 @@ impl DurableText {
         if self.groups.polls.update(&self.app, ctx, visible) {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+        #[cfg(target_os = "linux")]
+        let linked = &self.whatsapp_chats;
+        #[cfg(target_os = "linux")]
+        let local = |chat| !linked.get(&chat).is_some_and(|(_, group)| *group);
+        #[cfg(not(target_os = "linux"))]
+        let local = |_| true;
         if !ctx.input(|input| input.viewport().close_requested())
-            && let Some(chat) = self.groups.show(&self.app, ctx, model, self.broken, owner)
+            && let Some(chat) = self
+                .groups
+                .show(&self.app, ctx, model, self.broken, owner, local)
         {
             self.clear_history_view();
             shell::open_saved_chat(ui, model, chat);

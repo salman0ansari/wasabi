@@ -1,0 +1,73 @@
+# Wasabi Studio WhatsApp companion (opt-in)
+
+A separate Linux process for the pinned public whatsapp-rust SDK. Build the
+worker from this independent Cargo workspace and place the resulting executable
+beside Studio. Ordinary Studio startup does not start the worker.
+
+From an owned Studio Workspace, open the Link panel and separately choose QR
+linking or reconnect. Studio supervises the isolated protocol store and passes
+only the private bounded command pipe and directory capability to the worker.
+The normal SDK QR is painted as a private bitmap, not copied to a log or shown
+as a sensitive text payload. Link data is not stored in Studio's chat database.
+Stop locally ends this process; manage provider authorization via Linked
+Devices on your phone. It does not claim provider unlink.
+
+Live sends require explicit action. Plain text to an exact saved standalone
+group requires a separate review and
+confirmation. The worker checks current membership and posting settings for
+that group inside the action. It does not send to announcement groups,
+communities, or groups with disappearing messages enabled. The app reports the local handoff or an unknown outcome, not group Sent,
+Delivered, or Read: the pinned public ACK projection omits some rejection codes. The SDK’s
+normal same-ID repair only covers previously unaddressed devices of originally
+included group members; Studio never resends the command. It does not send its
+local outbox or request chat history. Scope-checked passive observations are distinct from
+local-only chat settings. No optimistic linked status is inferred from a local
+command. Supported attachment download requires a separate review; it does not
+automatically fetch or open anything.
+
+Wasabi is unofficial. Connecting unofficial software may put an account at
+risk. This reconstructed source has not been tested against WhatsApp.
+
+For confirmed direct text sent by Studio, the message menu can separately
+review Edit or Delete for everyone. Editing is limited to unquoted text
+within 15 minutes and deletion to within 48 hours; WhatsApp may reject a
+request sooner. Older messages without an exact protected sender ID aren't
+eligible. A local request never updates the saved message optimistically. A
+matching authenticated update changes the visible text/search or stores a
+terminal tombstone. A missing result is not replayed.
+
+In a saved linked group, **WhatsApp group info…** opens a review. Only
+**Load group info** requests current metadata. This view requires exact current
+membership and shows when it was fetched. The roster is limited to 64 rows and
+not saved. Member names appear only when matched to this workspace’s existing
+linked contact records; no bare addresses, numbers, or automatic contact lookups
+are shown or performed.
+
+From a fully loaded group snapshot, current admins can separately review and
+confirm a description change or removal. The worker checks current membership
+and authority, then passes WhatsApp the previous description token from the
+exact reviewed version. A conflict is not applied or rebased; a missing result
+is not replayed. The preview stays unchanged until the user loads fresh group
+info. Group names and membership are not changed by this action.
+
+For an exact saved incoming direct text, the message menu offers **Send
+WhatsApp read receipt…** and a separate confirmation. The normal SDK uses
+the account’s saved read-receipt privacy (the sender may be told, or only the
+account’s other devices). This is not Studio’s local Mark read or the linked
+chat-level setting. Opening and scrolling never request a read receipt.
+Necessary transport and delivery acknowledgements still occur separately.
+Wasabi does not retry or treat a handoff as receipt delivery.
+
+**Unlink this device…** is separate from Stop locally. It only appears for
+the exact current authenticated companion and has a separate confirmation.
+The SDK’s server confirmation is the only successful unlink result; timeout,
+disconnect and local shutdown do not confirm removal. Uncertain requests
+are not retried. No saved chats, drafts or local protocol files are deleted.
+Use WhatsApp → Linked Devices on your phone to check an uncertain result.
+
+A confirmed unlink is also recorded in its exact held protocol store. After
+confirmation, **Review a fresh link…** can preserve that old store under a new
+local name and make room for a fresh one. This review does not start the
+worker; **Start QR linking** is a separate choice. A suspended or uncertain
+unlink never enables store rotation or reuse. Old linked chats stay saved
+locally and aren’t automatically attached to the fresh identity.

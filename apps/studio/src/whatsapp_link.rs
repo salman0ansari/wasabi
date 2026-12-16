@@ -1,0 +1,2048 @@
+//! Opt-in desktop control for the separately built WhatsApp session process.
+mod contacts;
+mod download;
+mod group_info;
+mod notifications;
+mod observed_inbox;
+mod own_action;
+pub(crate) mod protocol_store;
+mod reaction_action;
+mod read_receipt;
+mod send_text;
+mod star_action;
+mod starred;
+pub(crate) mod wire;
+
+use eframe::egui::{self, Color32, Context, Id, Key, Rect, Sense, Ui, vec2};
+use std::{
+    cell::Cell,
+    fs::{self, File},
+    io::{self, BufReader},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use wasabi_backend::{
+    application::Ticket,
+    whatsapp_text::{
+        AuthorizedText, LinkedChat, LinkedCommit,
+        inbox_settings::{AuthorizedSetting, Setting},
+    },
+};
+
+use crate::{durable_text::DurableText, model::Model};
+
+use protocol_store::{ConfirmedUnlink, Grant, LinkStoreState, WorkspaceRoot};
+use wire::{
+    Attempt, Control, Frame, LinkIntent, Scope, SendOutcome, SendText, Start, Text, UnlinkOutcome,
+};
+
+const HELPER: &str = "wasabi-studio-whatsapp-session";
+static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Default)]
+enum Status {
+    #[default]
+    Starting,
+    Qr {
+        side: u16,
+        expires: Instant,
+        pixels: Arc<[u8]>,
+    },
+    Authenticating,
+    Capturing(Scope),
+    Linked(Scope),
+    Failed,
+    TimedOut,
+    NoSavedLink,
+    SavedLinkExists,
+    ReconnectRefused,
+    Ended,
+    Unlinking,
+    UnlinkDone(UnlinkOutcome),
+    Stopping,
+    StoragePaused,
+}
+
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct ReceivedBatch {
+    scope: Scope,
+    batch: u64,
+    rows: Vec<Text>,
+    reactions: Vec<wire::Reaction>,
+    events: Vec<wire::Mutation>,
+}
+
+struct GroupFactsBatch {
+    scope: Scope,
+    sequence: u64,
+    rows: Vec<wire::GroupChange>,
+}
+
+enum TransmitReply {
+    Prepared {
+        attempt: Attempt,
+        peer: Scope,
+        key: Scope,
+        capsule: Vec<u8>,
+    },
+    Done(Attempt, SendOutcome),
+}
+
+struct ReceiptBatch {
+    scope: Scope,
+    rows: Vec<wire::Receipt>,
+}
+
+struct Session {
+    epoch: u64,
+    intent: LinkIntent,
+    control: Option<SyncSender<Control>>,
+    live: Arc<AtomicBool>,
+    batches: Receiver<ReceivedBatch>,
+    results: Receiver<TransmitReply>,
+    downloads: Receiver<download::Reply>,
+    download_sequence: u64,
+    receipt_rows: Receiver<ReceiptBatch>,
+    contact_rows: Receiver<contacts::Batch>,
+    group_rows: Receiver<GroupFactsBatch>,
+    group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
+    group_info_sequence: Cell<u64>,
+    group_description_results: Receiver<(u64, Scope, wire::GroupDescriptionOutcome)>,
+    group_description_sequence: Cell<u64>,
+    star_rows: Receiver<starred::Batch>,
+    stars_incomplete: Arc<AtomicBool>,
+    inbox_rows: Receiver<observed_inbox::Batch>,
+    inbox_incomplete: Arc<AtomicBool>,
+    setting_results: Receiver<(u64, wire::SettingOutcome)>,
+    setting_sequence: Cell<u64>,
+    star_action_results: Receiver<(u64, wire::SettingOutcome)>,
+    star_action_sequence: Cell<u64>,
+    reaction_results: Receiver<(u64, wire::SendOutcome)>,
+    reaction_sequence: Cell<u64>,
+    read_receipt_results: Receiver<(u64, wire::SendOutcome)>,
+    read_receipt_sequence: Cell<u64>,
+    own_results: Receiver<(u64, wire::SendOutcome)>,
+    own_sequence: Cell<u64>,
+    activity: Arc<Mutex<Vec<wire::ActiveChat>>>,
+    contacts_incomplete: Arc<AtomicBool>,
+    send_sequence: u64,
+    monitor: JoinHandle<()>,
+    view: Arc<Mutex<Status>>,
+    unlink_offer: Arc<Mutex<Option<Scope>>>,
+    unlink_pending: Arc<Mutex<Option<Scope>>>,
+}
+
+fn unavailable() -> io::Error {
+    io::Error::other("private WhatsApp session unavailable")
+}
+
+fn worker_path() -> io::Result<PathBuf> {
+    let studio = std::env::current_exe()?;
+    let parent = studio.parent().ok_or_else(unavailable)?;
+    let package = fs::symlink_metadata(parent)?;
+    let helper = parent.join(Path::new(HELPER));
+    let owned = fs::symlink_metadata(&helper)?;
+    let me = rustix::process::geteuid().as_raw();
+    let allowed_owner = |uid| uid == 0 || uid == me;
+    if !package.is_dir()
+        || !allowed_owner(package.uid())
+        || package.mode() & 0o022 != 0
+        || !owned.is_file()
+        || !allowed_owner(owned.uid())
+        || owned.mode() & 0o022 != 0
+        || owned.mode() & 0o111 == 0
+        || owned.nlink() != 1
+    {
+        return Err(unavailable());
+    }
+    Ok(helper)
+}
+
+impl Session {
+    fn spawn(ctx: &Context, intent: LinkIntent, grant: Grant) -> io::Result<Self> {
+        let Grant { directory, binding } = grant;
+        let ctx = ctx.clone();
+        let mut worker = Reap(
+            Command::new(worker_path()?)
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(File::from(directory)))
+                .spawn()?,
+        );
+        let mut control = worker.0.stdin.take().ok_or_else(unavailable)?;
+        let output = worker.0.stdout.take().ok_or_else(unavailable)?;
+        Start { intent, binding }.write(&mut control)?;
+        let (write, controls) = sync_channel::<Control>(4);
+        let (publish, batches) = sync_channel(1);
+        let (finished, results) = sync_channel(2);
+        let (download_pipe, downloads) = sync_channel(2);
+        let (observed, receipt_rows) = sync_channel(4);
+        let (contact_pipe, contact_rows) = sync_channel(1);
+        let (group_pipe, group_rows) = sync_channel(1);
+        let (group_info_pipe, group_info_results) = sync_channel(1);
+        let (group_description_pipe, group_description_results) = sync_channel(1);
+        let (star_pipe, star_rows) = sync_channel(1);
+        let stars_incomplete = Arc::new(AtomicBool::new(false));
+        let star_gap = stars_incomplete.clone();
+        let (inbox_pipe, inbox_rows) = sync_channel(1);
+        let inbox_incomplete = Arc::new(AtomicBool::new(false));
+        let inbox_gap = inbox_incomplete.clone();
+        let (setting_pipe, setting_results) = sync_channel(1);
+        let (star_action_pipe, star_action_results) = sync_channel(1);
+        let (reaction_pipe, reaction_results) = sync_channel(1);
+        let (read_receipt_pipe, read_receipt_results) = sync_channel(1);
+        let (own_pipe, own_results) = sync_channel(1);
+        let contacts_incomplete = Arc::new(AtomicBool::new(false));
+        let gap = contacts_incomplete.clone();
+        let live = Arc::new(AtomicBool::new(true));
+        let writing = live.clone();
+        thread::Builder::new()
+            .name("wasabi-studio-link-controls".into())
+            .spawn(move || {
+                while let Ok(command) = controls.recv() {
+                    if !writing.load(Ordering::Acquire) || command.write(&mut control).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let view = Arc::new(Mutex::new(Status::Starting));
+        let next = view.clone();
+        let monitoring = live.clone();
+        let activity = Arc::new(Mutex::new(Vec::new()));
+        let observed_activity = activity.clone();
+        let unlink_offer = Arc::new(Mutex::new(None));
+        let unlink_pending = Arc::new(Mutex::new(None));
+        let observed_offer = unlink_offer.clone();
+        let observed_unlink = unlink_pending.clone();
+        let monitor = thread::Builder::new()
+            .name("wasabi-studio-link".into())
+            .spawn(move || {
+                let mut input = BufReader::new(output);
+                let mut authorizing = false;
+                let mut account = None;
+                let mut ready = false;
+                while let Ok(frame) = Frame::read(&mut input) {
+                    let status = match frame {
+                        Frame::Qr {
+                            side,
+                            valid_ms,
+                            pixels,
+                        } if !authorizing && account.is_none() => Status::Qr {
+                            side,
+                            expires: Instant::now() + Duration::from_millis(u64::from(valid_ms)),
+                            pixels: pixels.into(),
+                        },
+                        Frame::Authenticating if account.is_none() => {
+                            authorizing = true;
+                            Status::Authenticating
+                        }
+                        Frame::Capturing(scope) if account.is_none() && !ready => {
+                            account = Some(scope);
+                            Status::Capturing(scope)
+                        }
+                        Frame::Linked {
+                            scope,
+                            unlink_ticket,
+                        } if !ready && account.is_none_or(|known| known == scope) => {
+                            account = Some(scope);
+                            ready = true;
+                            *observed_offer.lock().unwrap_or_else(|e| e.into_inner()) =
+                                unlink_ticket;
+                            Status::Linked(scope)
+                        }
+                        Frame::UnlinkResult { ticket, outcome }
+                            if ready
+                                && observed_unlink
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                                    == Some(&ticket) =>
+                        {
+                            Status::UnlinkDone(outcome)
+                        }
+                        Frame::Inbound {
+                            batch,
+                            rows,
+                            reactions,
+                            events,
+                        } if account.is_some() => {
+                            let scope = account.expect("authenticated scope");
+                            if publish
+                                .try_send(ReceivedBatch {
+                                    scope,
+                                    batch,
+                                    rows,
+                                    reactions,
+                                    events,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::StoragePaused if account.is_some() => Status::StoragePaused,
+                        Frame::ContactBatch { batch, rows } if ready => {
+                            let Some(scope) = account else {
+                                break;
+                            };
+                            if contact_pipe
+                                .try_send(contacts::Batch {
+                                    scope,
+                                    sequence: batch,
+                                    rows,
+                                })
+                                .is_err()
+                            {
+                                gap.store(true, Ordering::Release);
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::Activity { scope, mut rows } if ready && account == Some(scope) => {
+                            // Replace the whole sample. Losing an intermediate
+                            // pause can't leave an actor stuck as composing.
+                            if monitoring.load(Ordering::Acquire) {
+                                if let Some(now) = wire::boot_ns() {
+                                    rows.retain(|row| {
+                                        row.until_ns > now
+                                            && row.until_ns - now <= wire::ACTIVITY_LIFE_NS
+                                    });
+                                } else {
+                                    rows.clear();
+                                }
+                                *observed_activity.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Frame::GroupDescriptionResult {
+                            sequence,
+                            peer,
+                            outcome,
+                        } if ready => {
+                            if group_description_pipe
+                                .try_send((sequence, peer, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::GroupInfo {
+                            sequence,
+                            peer,
+                            view,
+                        } if ready => {
+                            if group_info_pipe.try_send((sequence, peer, view)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::GroupBatch { batch, rows } if ready => {
+                            let Some(scope) = account else {
+                                break;
+                            };
+                            if group_pipe
+                                .try_send(GroupFactsBatch {
+                                    scope,
+                                    sequence: batch,
+                                    rows,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::ReadReceiptResult { sequence, outcome } if ready => {
+                            if read_receipt_pipe.try_send((sequence, outcome)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::OwnMutationResult { sequence, outcome } if ready => {
+                            if own_pipe.try_send((sequence, outcome)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::MessageReactionResult { sequence, outcome } if ready => {
+                            if reaction_pipe.try_send((sequence, outcome)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::MessageStarResult { sequence, outcome } if ready => {
+                            if star_action_pipe.try_send((sequence, outcome)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::SettingResult { sequence, outcome } if ready => {
+                            if setting_pipe.try_send((sequence, outcome)).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::ObservedInboxBatch { batch, rows } if ready => {
+                            let Some(scope) = account else {
+                                break;
+                            };
+                            if inbox_pipe
+                                .try_send(observed_inbox::Batch {
+                                    scope,
+                                    sequence: batch,
+                                    rows,
+                                })
+                                .is_err()
+                            {
+                                inbox_gap.store(true, Ordering::Release);
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::ObservedInboxIncomplete if ready => {
+                            inbox_gap.store(true, Ordering::Release);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::StarBatch { batch, rows } if ready => {
+                            let Some(scope) = account else {
+                                break;
+                            };
+                            if star_pipe
+                                .try_send(starred::Batch {
+                                    scope,
+                                    sequence: batch,
+                                    rows,
+                                })
+                                .is_err()
+                            {
+                                // Never close the linked transport for an
+                                // optional, incomplete stars observation.
+                                star_gap.store(true, Ordering::Release);
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::StarsIncomplete if ready => {
+                            star_gap.store(true, Ordering::Release);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::ContactsIncomplete if ready => {
+                            gap.store(true, Ordering::Release);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::MediaReady { request, available } if ready => {
+                            if download_pipe
+                                .try_send(download::Reply::Ready(request, available))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::MediaData { request, data } if ready => {
+                            if download_pipe
+                                .try_send(download::Reply::Data(request, data))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::SendPrepared {
+                            attempt,
+                            peer,
+                            key,
+                            capsule,
+                        } if ready => {
+                            if finished
+                                .try_send(TransmitReply::Prepared {
+                                    attempt,
+                                    peer,
+                                    key,
+                                    capsule,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::Receipts(rows) if ready => {
+                            let Some(scope) = account else {
+                                break;
+                            };
+                            // Optional evidence can lag on pressure; inbound
+                            // text and the one-shot send remain independent.
+                            if observed.try_send(ReceiptBatch { scope, rows }).is_ok() {
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Frame::SendResult { attempt, outcome } if account.is_some() => {
+                            if finished
+                                .try_send(TransmitReply::Done(attempt, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::Failed => Status::Failed,
+                        Frame::NoSavedLink if account.is_none() => Status::NoSavedLink,
+                        Frame::SavedLinkExists if account.is_none() => Status::SavedLinkExists,
+                        Frame::ReconnectRefused if account.is_none() => Status::ReconnectRefused,
+                        Frame::TimedOut if account.is_none() => Status::TimedOut,
+                        _ => break,
+                    };
+                    let terminal = matches!(
+                        status,
+                        Status::Failed
+                            | Status::TimedOut
+                            | Status::NoSavedLink
+                            | Status::SavedLinkExists
+                            | Status::ReconnectRefused
+                            | Status::StoragePaused
+                            | Status::UnlinkDone(_)
+                    );
+                    *next.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                    ctx.request_repaint();
+                    if terminal {
+                        monitoring.store(false, Ordering::Release);
+                        observed_activity
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                        let _ = worker.0.wait();
+                        return;
+                    }
+                }
+                // EOF may be worker failure or a normal disconnect; neither is
+                // evidence of an account unlink. Malformed input retires it too.
+                monitoring.store(false, Ordering::Release);
+                observed_activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                drop(worker);
+                *next.lock().unwrap_or_else(|e| e.into_inner()) = if observed_unlink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    Status::UnlinkDone(UnlinkOutcome::Unknown)
+                } else if account.is_some() {
+                    Status::Ended
+                } else {
+                    Status::Failed
+                };
+                ctx.request_repaint();
+            })?;
+        Ok(Self {
+            epoch: SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            intent,
+            control: Some(write),
+            live,
+            batches,
+            results,
+            downloads,
+            download_sequence: 0,
+            receipt_rows,
+            contact_rows,
+            group_rows,
+            group_info_results,
+            group_info_sequence: Cell::new(0),
+            group_description_results,
+            group_description_sequence: Cell::new(0),
+            star_rows,
+            stars_incomplete,
+            inbox_rows,
+            inbox_incomplete,
+            setting_results,
+            setting_sequence: Cell::new(0),
+            star_action_results,
+            star_action_sequence: Cell::new(0),
+            reaction_results,
+            reaction_sequence: Cell::new(0),
+            read_receipt_results,
+            read_receipt_sequence: Cell::new(0),
+            own_results,
+            own_sequence: Cell::new(0),
+            activity,
+            contacts_incomplete,
+            send_sequence: 0,
+            monitor,
+            view,
+            unlink_offer,
+            unlink_pending,
+        })
+    }
+
+    fn unlink_requested(&self) -> bool {
+        self.unlink_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn unlink_target(&self) -> Option<(Scope, Scope)> {
+        if !self.live.load(Ordering::Acquire) || self.unlink_requested() {
+            return None;
+        }
+        let Status::Linked(scope) = self.status() else {
+            return None;
+        };
+        let ticket = (*self.unlink_offer.lock().unwrap_or_else(|e| e.into_inner()))?;
+        Some((scope, ticket))
+    }
+
+    fn unlink(&self, scope: Scope, ticket: Scope) -> bool {
+        if self.unlink_target() != Some((scope, ticket)) {
+            return false;
+        }
+        let mut pending = self
+            .unlink_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() {
+            return false;
+        }
+        // Register before the command leaves the process so even an
+        // immediate typed refusal can be matched to its reviewer.
+        *pending = Some(ticket);
+        if !self.reply(Control::Unlink { scope, ticket }) {
+            *pending = None;
+            return false;
+        }
+        true
+    }
+
+    fn stop(&mut self) {
+        // Close the private pipe and drop commands not yet taken by its writer.
+        self.live.store(false, Ordering::Release);
+        self.activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.control.take();
+    }
+
+    fn reply(&self, control: Control) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|writer| writer.try_send(control).is_ok())
+    }
+
+    fn read_group_info(
+        &self,
+        target: wasabi_backend::whatsapp_text::group_details::Target,
+    ) -> Option<u64> {
+        let sequence = self.group_info_sequence.get().checked_add(1)?;
+        if !self.reply(Control::ReadGroupInfo(wire::GroupInfoRequest {
+            sequence,
+            peer: target.peer,
+            route: target.route,
+        })) {
+            return None;
+        }
+        self.group_info_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn change_group_description(
+        &self,
+        target: wasabi_backend::whatsapp_text::group_details::Target,
+        revision: Scope,
+        change: wire::GroupDescriptionChange,
+    ) -> Option<u64> {
+        let sequence = self.group_description_sequence.get().checked_add(1)?;
+        if !self.reply(Control::ChangeGroupDescription(
+            wire::GroupDescriptionRequest {
+                target: wire::GroupInfoRequest {
+                    sequence,
+                    peer: target.peer,
+                    route: target.route,
+                },
+                revision,
+                change,
+            },
+        )) {
+            return None;
+        }
+        self.group_description_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn mutate_own(
+        &self,
+        plan: wasabi_backend::whatsapp_text::own_mutations::Authorized,
+    ) -> Option<u64> {
+        use wasabi_backend::whatsapp_text::own_mutations::Action;
+        let sequence = self.own_sequence.get().checked_add(1)?;
+        if !self.reply(Control::MutateOwnMessage(wire::OwnCommand {
+            sequence,
+            peer: plan.peer,
+            route: plan.route,
+            key: plan.key,
+            capsule: plan.capsule,
+            created_ms: plan.created_ms,
+            action: match plan.action {
+                Action::Edit(body) => wire::MutationAction::Edit(body),
+                Action::DeleteForEveryone => wire::MutationAction::Revoke,
+            },
+        })) {
+            return None;
+        }
+        self.own_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn send_read_receipt(
+        &self,
+        plan: wasabi_backend::whatsapp_text::read_receipt::Authorized,
+    ) -> Option<u64> {
+        let sequence = self.read_receipt_sequence.get().checked_add(1)?;
+        if !self.reply(Control::SendReadReceipt(wire::ReadReceiptCommand {
+            sequence,
+            peer: plan.peer,
+            route: plan.route,
+            proof: wire::OutQuote {
+                identity: plan.proof.identity,
+                capsule: plan.proof.capsule,
+                body: plan.proof.body,
+            },
+        })) {
+            return None;
+        }
+        self.read_receipt_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn submit_reaction(
+        &self,
+        plan: wasabi_backend::whatsapp_text::outgoing_reactions::AuthorizedReaction,
+    ) -> Option<u64> {
+        let sequence = self.reaction_sequence.get().checked_add(1)?;
+        if !self.reply(Control::ReactToMessage(wire::ReactCommand {
+            sequence,
+            peer: plan.peer,
+            route: plan.route,
+            glyph: plan.emoji as u8,
+            proof: wire::OutQuote {
+                identity: plan.proof.identity,
+                capsule: plan.proof.capsule,
+                body: plan.proof.body,
+            },
+        })) {
+            return None;
+        }
+        self.reaction_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn change_message_star(
+        &self,
+        plan: wasabi_backend::whatsapp_text::stars::AuthorizedStar,
+    ) -> Option<u64> {
+        let sequence = self.star_action_sequence.get().checked_add(1)?;
+        if !self.reply(Control::SetMessageStar(wire::StarCommand {
+            sequence,
+            peer: plan.peer,
+            route: plan.route,
+            starred: plan.starred,
+            proof: wire::OutQuote {
+                identity: plan.proof.identity,
+                capsule: plan.proof.capsule,
+                body: plan.proof.body,
+            },
+        })) {
+            return None;
+        }
+        self.star_action_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn change_setting(&self, authorized: AuthorizedSetting) -> Option<u64> {
+        let sequence = self.setting_sequence.get().checked_add(1)?;
+        if !self.reply(Control::SetChat(wire::SetChat {
+            sequence,
+            peer: authorized.peer,
+            group: authorized.group,
+            route: authorized.route,
+            setting: match authorized.setting {
+                Setting::Archive(value) => wire::Setting::Archive(value),
+                Setting::Pin(value) => wire::Setting::Pin(value),
+                Setting::MuteUntil(until) => wire::Setting::MuteUntil(until),
+                Setting::MuteIndefinitely => wire::Setting::MuteIndefinitely,
+                Setting::Unmute => wire::Setting::Unmute,
+                Setting::Read(value) => wire::Setting::Read(value),
+            },
+        })) {
+            return None;
+        }
+        self.setting_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn send(&mut self, plan: AuthorizedText) -> bool {
+        let Some(sequence) = self.send_sequence.checked_add(1) else {
+            return false;
+        };
+        if !self.reply(Control::Send(SendText {
+            sequence,
+            attempt: plan.attempt,
+            peer: plan.peer,
+            route: plan.route,
+            body: plan.body,
+            group: plan.group.then_some(wire::GroupDestination {
+                observed_subject: plan.group_subject,
+            }),
+            quote: plan.quote.map(|quote| wire::OutQuote {
+                identity: quote.identity,
+                capsule: quote.capsule,
+                body: quote.body,
+            }),
+        })) {
+            return false;
+        }
+        self.send_sequence = sequence;
+        true
+    }
+
+    fn status(&self) -> Status {
+        let observed = self.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Status::UnlinkDone(_) = observed {
+            return observed;
+        }
+        if self.unlink_requested() {
+            return if self.monitor.is_finished() {
+                Status::UnlinkDone(UnlinkOutcome::Unknown)
+            } else {
+                Status::Unlinking
+            };
+        }
+        if self.control.is_none() {
+            return if self.monitor.is_finished() {
+                Status::Ended
+            } else {
+                Status::Stopping
+            };
+        }
+        observed
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UnlinkReview {
+    window: u64,
+    epoch: u64,
+    scope: Scope,
+    ticket: Scope,
+}
+
+#[derive(Clone, Copy)]
+struct FreshReview {
+    window: u64,
+    record: ConfirmedUnlink,
+}
+
+#[derive(Default)]
+pub(crate) struct Link {
+    root: Option<WorkspaceRoot>,
+    has_store: bool,
+    session: Option<Session>,
+    importing: Option<(u64, Ticket<LinkedCommit>, Option<notifications::Admission>)>,
+    observing_groups: Option<(u64, u64, Ticket<Vec<LinkedChat>>)>,
+    observing_receipts: Option<(u64, Ticket<Vec<i64>>)>,
+    send: send_text::Compose,
+    picker: contacts::Picker,
+    download: download::Download,
+    stars: starred::Panel,
+    star_action: star_action::Panel,
+    reaction_action: reaction_action::Panel,
+    read_receipt: read_receipt::Panel,
+    own_action: own_action::Panel,
+    group_info: group_info::Panel,
+    observed_inbox: observed_inbox::Panel,
+    notifications: notifications::Panel,
+    open: bool,
+    armed: bool,
+    launch_failed: bool,
+    unlink_review: Option<UnlinkReview>,
+    unlink_result: Option<UnlinkOutcome>,
+    link_store: Option<LinkStoreState>,
+    fresh_review: Option<FreshReview>,
+    fresh_prepared: bool,
+    fresh_failed: bool,
+}
+
+impl Link {
+    pub(crate) fn attach_workspace(&mut self, root: Option<WorkspaceRoot>) {
+        // No unlink review or terminal result is transferable between Workspace capabilities.
+        self.close();
+        self.session = None;
+        self.unlink_result = None;
+        self.fresh_prepared = false;
+        self.fresh_failed = false;
+        self.root = root;
+        self.refresh_link_store();
+    }
+
+    fn refresh_link_store(&mut self) {
+        self.has_store = self.root.as_ref().is_some_and(WorkspaceRoot::has_store);
+        self.link_store = self.root.as_ref().and_then(|root| root.link_state().ok());
+    }
+
+    pub(crate) fn connection_available(&self) -> bool {
+        self.root.is_some()
+    }
+
+    pub(crate) fn open(&mut self, ctx: &Context) {
+        self.reap_finished();
+        if self.root.is_some() {
+            self.open = true;
+            self.armed = false;
+            self.launch_failed = false;
+            self.unlink_review = None;
+            self.fresh_review = None;
+            self.fresh_failed = false;
+            if self.session.is_none() {
+                self.refresh_link_store();
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn reap_finished(&mut self) {
+        if let Some(run) = self
+            .session
+            .as_ref()
+            .filter(|run| run.monitor.is_finished())
+        {
+            if let Status::UnlinkDone(outcome) = run.status() {
+                self.unlink_result = Some(outcome);
+            }
+            self.session = None;
+            self.importing = None;
+            self.observing_groups = None;
+            self.observing_receipts = None;
+            self.refresh_link_store();
+            if matches!(self.link_store, Some(LinkStoreState::Unlinked(_))) {
+                // A matching persisted typed receipt is stronger than a lost
+                // response over the pipe from the same held Workspace.
+                self.unlink_result = Some(UnlinkOutcome::Confirmed);
+            }
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.armed = false;
+        self.unlink_review = None;
+        self.fresh_review = None;
+        self.importing = None;
+        self.observing_groups = None;
+        self.observing_receipts = None;
+        self.download.revoke();
+        self.stars.close();
+        self.star_action.close();
+        self.reaction_action.close();
+        self.read_receipt.close();
+        self.own_action.close();
+        self.group_info.close();
+        self.observed_inbox.close();
+        if let Some(session) = &mut self.session {
+            session.stop();
+        }
+    }
+
+    pub(super) fn chat_activity(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> Option<&'static str> {
+        let route = durable.whatsapp_chat_route(chat)?;
+        let session = self.session.as_ref()?;
+        if !session.live.load(Ordering::Acquire)
+            || !matches!(session.status(), Status::Linked(account) if route.account == account)
+        {
+            return None;
+        }
+        let now = wire::boot_ns()?;
+        let mut rows = session.activity.lock().unwrap_or_else(|e| e.into_inner());
+        rows.retain(|row| row.until_ns > now && row.until_ns - now <= wire::ACTIVITY_LIFE_NS);
+        let current = rows
+            .iter()
+            .filter(|row| row.peer == route.peer && row.group == route.group)
+            .max_by_key(|row| row.until_ns)?;
+        ctx.request_repaint_after(Duration::from_nanos(current.until_ns - now));
+        Some(match (route.group, current.kind) {
+            (false, wire::ChatActivity::Composing) => "Composing…",
+            (false, wire::ChatActivity::Recording) => "Recording audio…",
+            (true, wire::ChatActivity::Composing) => "Someone is composing…",
+            (true, wire::ChatActivity::Recording) => "Someone is recording audio…",
+        })
+    }
+
+    pub(super) fn can_download(&self, durable: &DurableText, chat: u64) -> bool {
+        self.download.can_open(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_download(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        id: u64,
+    ) {
+        self.download
+            .open(ctx, model, durable, self.session.as_ref(), id);
+    }
+
+    pub(super) fn download_open(&self) -> bool {
+        self.download.is_open()
+    }
+
+    pub(super) fn show_download(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        self.download
+            .show(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn pump_download(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        self.download
+            .poll(ctx, model, durable, self.session.as_mut());
+    }
+
+    pub(super) fn can_send(&self, durable: &DurableText, chat: u64) -> bool {
+        self.send.can_open(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_send(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        self.send.open(ctx, model, durable, self.session.as_ref());
+    }
+
+    pub(super) fn begin_quoted_send(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        self.send
+            .open_reply(ctx, model, durable, self.session.as_ref(), message);
+    }
+
+    pub(super) fn send_open(&self) -> bool {
+        self.send.is_open()
+    }
+
+    pub(super) fn show_send(&mut self, ctx: &Context, model: &Model, durable: &DurableText) {
+        self.send.show(ctx, model, durable);
+    }
+
+    pub(super) fn send_notice(&self, chat: u64) -> Option<&'static str> {
+        self.send.notice(chat)
+    }
+
+    pub(super) fn revoke_send_view(&mut self, ctx: &Context) {
+        if self.send.is_open() {
+            self.send.hide(ctx);
+        }
+    }
+
+    pub(super) fn observed_inbox_available(&self) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.stars.is_open()
+            && !self.picker.is_open()
+            && self.observed_inbox.available(self.session.as_ref())
+    }
+
+    pub(super) fn begin_observed_inbox(&mut self, ctx: &Context, durable: &DurableText) {
+        if self.observed_inbox_available() {
+            self.observed_inbox
+                .open(ctx, durable, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn observed_inbox_open(&self) -> bool {
+        self.observed_inbox.is_open()
+    }
+
+    pub(super) fn show_observed_inbox(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+    ) -> Option<u64> {
+        self.observed_inbox
+            .show(ctx, durable, self.session.as_ref())
+    }
+
+    pub(super) fn can_open_group_info(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.send.busy()
+            && !self.picker.is_open()
+            && !self.download.is_open()
+            && !self.own_action.is_open()
+            && !self.reaction_action.is_open()
+            && !self.star_action.is_open()
+            && !self.stars.is_open()
+            && !self.observed_inbox_open()
+            && !self.linked_notifications_open()
+            && self
+                .group_info
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_group_info(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        if self.can_open_group_info(durable, model.active) {
+            self.group_info
+                .open(ctx, model, durable, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn group_info_open(&self) -> bool {
+        self.group_info.is_open()
+    }
+
+    pub(super) fn show_group_info(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        self.group_info
+            .show(ctx, model, durable, self.session.as_ref());
+    }
+
+    pub(super) fn can_change_linked_own(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.stars.is_open()
+            && !self.star_action.is_open()
+            && !self.reaction_action.is_open()
+            && !self.own_action.is_open()
+            && !self.picker.is_open()
+            && !self.observed_inbox_open()
+            && !self.linked_notifications_open()
+            && self
+                .own_action
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_linked_own(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        id: u64,
+        delete: bool,
+    ) {
+        use wasabi_backend::whatsapp_text::own_mutations::Kind;
+        if self.can_change_linked_own(durable, model.active) {
+            let kind = if delete {
+                Kind::DeleteForEveryone
+            } else {
+                Kind::Edit
+            };
+            self.own_action
+                .open(ctx, model, durable, self.session.as_ref(), (id, kind));
+        }
+    }
+
+    pub(super) fn linked_own_open(&self) -> bool {
+        self.own_action.is_open()
+    }
+
+    pub(super) fn show_linked_own(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        self.own_action
+            .show(ctx, model, durable, self.session.as_ref());
+    }
+
+    pub(super) fn can_share_read_receipt(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.send.busy()
+            && !self.picker.is_open()
+            && !self.download.is_open()
+            && !self.own_action.is_open()
+            && !self.group_info.is_open()
+            && !self.reaction_action.is_open()
+            && !self.star_action.is_open()
+            && !self.stars.is_open()
+            && !self.observed_inbox_open()
+            && !self.linked_notifications_open()
+            && self
+                .read_receipt
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_read_receipt(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        id: u64,
+    ) {
+        if self.can_share_read_receipt(durable, model.active) {
+            self.read_receipt
+                .open(ctx, model, durable, self.session.as_ref(), id);
+        }
+    }
+
+    pub(super) fn read_receipt_open(&self) -> bool {
+        self.read_receipt.is_open()
+    }
+
+    pub(super) fn show_read_receipt(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.read_receipt
+            .show(ctx, model, durable, self.session.as_ref());
+    }
+
+    pub(super) fn can_send_linked_reaction(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.stars.is_open()
+            && !self.star_action.is_open()
+            && !self.picker.is_open()
+            && !self.observed_inbox_open()
+            && self
+                .reaction_action
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_linked_reaction(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if self.can_send_linked_reaction(durable, model.active) {
+            self.reaction_action
+                .open(ctx, durable, model, self.session.as_ref(), message);
+        }
+    }
+
+    pub(super) fn linked_reaction_open(&self) -> bool {
+        self.reaction_action.is_open()
+    }
+
+    pub(super) fn show_linked_reaction(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.reaction_action
+            .show(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn can_change_linked_star(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.stars.is_open()
+            && !self.picker.is_open()
+            && !self.observed_inbox_open()
+            && self
+                .star_action
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_linked_star_action(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if self.can_change_linked_star(durable, model.active) {
+            self.star_action.open(
+                ctx,
+                durable,
+                model,
+                self.session.as_ref(),
+                message,
+                self.stars.revision(),
+            );
+        }
+    }
+
+    pub(super) fn linked_star_action_open(&self) -> bool {
+        self.star_action.is_open()
+    }
+
+    pub(super) fn show_linked_star_action(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.star_action.show(
+            ctx,
+            durable,
+            model,
+            self.session.as_ref(),
+            self.stars.revision(),
+        );
+    }
+
+    pub(super) fn can_open_linked_stars(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && self.stars.can_open(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn open_linked_stars(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        if self.can_open_linked_stars(durable, model.active) {
+            self.stars.open(ctx, durable, model, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn linked_stars_open(&self) -> bool {
+        self.stars.is_open()
+    }
+
+    pub(super) fn show_linked_stars(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.stars.show(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn linked_notifications_available(&self) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.stars.is_open()
+            && !self.picker.is_open()
+            && !self.observed_inbox_open()
+            && self.notifications.available()
+    }
+
+    pub(super) fn begin_linked_notifications(&mut self, ctx: &Context) {
+        if self.linked_notifications_available() {
+            self.notifications.open(ctx);
+        }
+    }
+
+    pub(super) fn linked_notification_count(&self) -> usize {
+        self.notifications.count()
+    }
+
+    pub(super) fn linked_notifications_open(&self) -> bool {
+        self.notifications.is_open()
+    }
+
+    pub(super) fn show_linked_notifications(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) -> Option<u64> {
+        self.notifications
+            .show(ctx, durable, model, self.session.as_ref())
+    }
+
+    pub(super) fn reset_linked_notifications(&mut self, ctx: &Context) {
+        self.notifications.stop(ctx);
+    }
+
+    pub(super) fn pump(&mut self, ctx: &Context, durable: &mut DurableText, model: &mut Model) {
+        self.notifications.sync(ctx, durable, self.session.as_ref());
+        self.poll_intake(ctx, durable, model);
+        self.send.poll(ctx, self.session.as_mut(), durable, model);
+        self.picker.poll(ctx, self.session.as_mut(), durable);
+        self.poll_groups(ctx, durable, model);
+        self.poll_receipts(ctx, durable);
+        self.stars.poll(ctx, self.session.as_ref(), durable);
+        self.star_action.poll(ctx, self.session.as_ref());
+        self.reaction_action.poll(ctx, self.session.as_ref());
+        self.read_receipt.poll(ctx, self.session.as_ref());
+        self.own_action.poll(ctx, self.session.as_ref());
+        self.group_info
+            .poll(ctx, model, durable, self.session.as_ref());
+        self.observed_inbox
+            .poll(ctx, self.session.as_ref(), durable);
+    }
+
+    fn poll_receipts(&mut self, ctx: &Context, durable: &mut DurableText) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if self
+            .observing_receipts
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch != session.epoch)
+        {
+            self.observing_receipts = None;
+        }
+        if let Some((_, ticket)) = &self.observing_receipts {
+            let Some(result) = ticket.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(45));
+                return;
+            };
+            self.observing_receipts = None;
+            if let Ok(chats) = result {
+                if !chats.is_empty() {
+                    self.stars.invalidate();
+                    self.observed_inbox.invalidate();
+                }
+                for chat in chats {
+                    durable.refresh_whatsapp_history(chat as u64);
+                }
+                ctx.request_repaint();
+            }
+        }
+        if let Ok(batch) = session.receipt_rows.try_recv()
+            && matches!(session.status(),Status::Linked(scope) if scope==batch.scope)
+            && let Ok(ticket) = durable.apply_whatsapp_receipts(batch.scope, batch.rows)
+        {
+            self.observing_receipts = Some((session.epoch, ticket));
+            ctx.request_repaint_after(Duration::from_millis(45));
+        }
+    }
+
+    fn poll_groups(&mut self, ctx: &Context, durable: &mut DurableText, model: &mut Model) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let Status::Linked(scope) = session.status() else {
+            return;
+        };
+        if self
+            .observing_groups
+            .as_ref()
+            .is_some_and(|(epoch, _, _)| *epoch != session.epoch)
+        {
+            self.observing_groups = None;
+        }
+        if let Some((_, batch, ticket)) = &self.observing_groups {
+            let Some(result) = ticket.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(45));
+                return;
+            };
+            let batch = *batch;
+            self.observing_groups = None;
+            let stored = match result {
+                Ok(rows) => {
+                    if !rows.is_empty() {
+                        self.observed_inbox.invalidate();
+                    }
+                    durable.project_whatsapp_group_facts(model, rows);
+                    true
+                }
+                Err(_) => false,
+            };
+            if !session.reply(Control::SavedGroups { batch, stored }) {
+                session.stop();
+            }
+            ctx.request_repaint();
+        }
+        if let Ok(batch) = session.group_rows.try_recv() {
+            let sequence = batch.sequence;
+            if batch.scope == scope
+                && let Ok(ticket) = durable.ingest_whatsapp_group_facts(scope, batch.rows)
+            {
+                self.observing_groups = Some((session.epoch, sequence, ticket));
+            } else if !session.reply(Control::SavedGroups {
+                batch: sequence,
+                stored: false,
+            }) {
+                session.stop();
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn directory_available(&self) -> bool {
+        !self.send.busy() && self.picker.available(self.session.as_ref())
+    }
+
+    pub(super) fn begin_directory(&mut self, ctx: &Context) {
+        if self.directory_available() {
+            self.picker.open(ctx, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn directory_open(&self) -> bool {
+        self.picker.is_open()
+    }
+
+    pub(super) fn show_directory(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+    ) -> Option<LinkedChat> {
+        self.picker.show(ctx, self.session.as_ref(), durable)
+    }
+
+    pub(super) fn revoke_directory(&mut self, ctx: &Context) {
+        if self.picker.is_open() {
+            self.picker.close(ctx);
+        }
+    }
+
+    fn poll_intake(&mut self, ctx: &Context, durable: &mut DurableText, model: &mut Model) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if let Some((batch, ticket, notify)) = &self.importing {
+            let Some(result) = ticket.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                return;
+            };
+            let batch = *batch;
+            let notify = *notify;
+            self.importing = None;
+            let (stored, new_media) = if let Ok(committed) = result {
+                if !committed.chats.is_empty() || !committed.lifecycle.is_empty() {
+                    self.stars.invalidate();
+                }
+                if !committed.chats.is_empty() {
+                    self.observed_inbox.invalidate();
+                }
+                durable.project_whatsapp_changes(model, committed.chats);
+                for chat in committed.reaction_chats {
+                    durable.refresh_whatsapp_reactions(chat as u64);
+                }
+                for change in &committed.lifecycle {
+                    if matches!(
+                        &change.change,
+                        wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
+                    ) {
+                        self.notifications.revoke(ctx, change.chat, change.message);
+                    }
+                    self.download
+                        .revoke_message(change.chat as u64, change.message as u64);
+                    self.send
+                        .revoke_quote(change.chat as u64, change.message as u64);
+                    self.star_action
+                        .revoke(change.chat as u64, change.message as u64);
+                    self.reaction_action
+                        .revoke(change.chat as u64, change.message as u64);
+                    self.read_receipt
+                        .revoke(change.chat as u64, change.message as u64);
+                    self.own_action
+                        .changed(change.chat as u64, change.message as u64);
+                }
+                durable.project_whatsapp_lifecycle(model, committed.lifecycle);
+                if let Some(notify) = notify {
+                    self.notifications
+                        .committed(ctx, durable, session, notify, committed.arrivals);
+                }
+                (true, committed.new_media)
+            } else {
+                (false, Vec::new())
+            };
+            if !session.reply(Control::Committed {
+                batch,
+                stored,
+                new_media,
+            }) {
+                session.stop();
+            }
+            ctx.request_repaint();
+        }
+        let Ok(received) = session.batches.try_recv() else {
+            return;
+        };
+        if !matches!(session.status(), Status::Linked(current) | Status::Capturing(current) if current == received.scope)
+        {
+            return;
+        }
+        let lifecycle = !received.events.is_empty();
+        let affects_star = self
+            .star_action
+            .affected_by_lifecycle(received.scope, &received.events);
+        let affects_reaction = self
+            .reaction_action
+            .affected_by_lifecycle(received.scope, &received.events);
+        let affect_own = self.own_action.affected(received.scope, &received.events);
+        let affect_receipt = self.read_receipt.affected(received.scope, &received.events);
+        let notify = self
+            .notifications
+            .admission(ctx, durable, session, received.scope);
+        match durable.admit_whatsapp_text(
+            received.scope,
+            received.rows,
+            received.reactions,
+            received.events,
+            notify.map(|stamp| stamp.window),
+        ) {
+            Ok(ticket) => {
+                if lifecycle {
+                    self.stars.invalidate();
+                }
+                if affects_star {
+                    self.star_action.close();
+                }
+                if affects_reaction {
+                    self.reaction_action.close();
+                }
+                if affect_receipt {
+                    self.read_receipt.close();
+                }
+                if affect_own {
+                    self.own_action.close();
+                }
+                self.importing = Some((received.batch, ticket, notify));
+            }
+            Err(_) => {
+                if !session.reply(Control::Committed {
+                    batch: received.batch,
+                    stored: false,
+                    new_media: Vec::new(),
+                }) {
+                    session.stop();
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn unlink_target(&self, ctx: &Context) -> Option<UnlinkReview> {
+        let session = self.session.as_ref()?;
+        if self.root.is_none()
+            || self.importing.is_some()
+            || self.send.busy()
+            || self.download.is_open()
+            || self.group_info.is_open()
+            || self.read_receipt.is_open()
+            || self.own_action.is_open()
+            || self.star_action.is_open()
+            || self.reaction_action.is_open()
+            || ctx.input(|i| i.viewport().close_requested())
+        {
+            return None;
+        }
+        let (scope, ticket) = session.unlink_target()?;
+        Some(UnlinkReview {
+            window: crate::shell::view_session_id(ctx),
+            epoch: session.epoch,
+            scope,
+            ticket,
+        })
+    }
+
+    fn show_unlink_review(&mut self, ctx: &Context, review: UnlinkReview) {
+        let current = self.unlink_target(ctx).is_some_and(|target| {
+            (target.window, target.epoch, target.scope, target.ticket)
+                == (review.window, review.epoch, review.scope, review.ticket)
+        });
+        let dialog=egui::Modal::new(Id::new(("whatsapp-unlink-review",review.window,review.epoch))).show(ctx,|ui|{
+            ui.set_width(420.0);
+            ui.heading("Unlink this device from WhatsApp?");
+            ui.label("This asks WhatsApp to remove only this connected Wasabi device from Linked Devices and stop its session.");
+            ui.weak("Saved chats, drafts and local protocol files won’t be deleted. This is different from Stop locally.");
+            if !current {ui.label("This exact companion is not available for unlinking right now.");}
+            let cancel=ui.button("Keep this device linked").clicked();
+            let confirm=ui.add_enabled(self.armed&&current,egui::Button::new("Confirm unlink on WhatsApp"));
+            (cancel,star_action::fresh_activation(ctx,&confirm))
+        });
+        if dialog.should_close() || dialog.inner.0 {
+            self.unlink_review = None;
+            self.armed = false;
+            ctx.request_repaint();
+        } else if dialog.inner.1 && current {
+            self.unlink_review = None;
+            self.armed = false;
+            if !self.session.as_ref().is_some_and(|session| {
+                session.epoch == review.epoch && session.unlink(review.scope, review.ticket)
+            }) {
+                self.unlink_result = Some(UnlinkOutcome::NotStarted);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn review_fresh_link(&mut self, ctx: &Context, record: ConfirmedUnlink) {
+        if self.session.is_none() && self.link_store == Some(LinkStoreState::Unlinked(record)) {
+            self.fresh_review = Some(FreshReview {
+                window: crate::shell::view_session_id(ctx),
+                record,
+            });
+            self.unlink_result = None;
+            self.armed = false;
+            self.fresh_failed = false;
+            ctx.request_repaint();
+        }
+    }
+
+    fn show_fresh_review(&mut self, ctx: &Context, review: FreshReview) {
+        let owned = self.session.is_none()
+            && crate::shell::view_session_id(ctx) == review.window
+            && self.link_store == Some(LinkStoreState::Unlinked(review.record))
+            && !ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
+        let dialog=egui::Modal::new(Id::new(("whatsapp-fresh-link",review.window))).show(ctx,|ui|{
+            ui.set_width(420.0);
+            ui.heading("Prepare a fresh WhatsApp link?");
+            if let Ok(at)=jiff::Timestamp::from_millisecond(review.record.confirmed_ms()){
+                ui.weak(format!("WhatsApp unlink confirmation saved at {at} (UTC)."));
+            }
+            ui.label("The old private protocol store will be preserved under a separate local name and won’t be reused. This does not delete any saved chats, messages or drafts.");
+            ui.label("The fresh link has its own protocol identity. Previous linked chats stay local and aren’t automatically attached to it.");
+            ui.weak("This does not contact WhatsApp. You can start QR linking separately afterward.");
+            let cancel=ui.button("Keep the existing store in place").clicked();
+            let button=ui.add_enabled(self.armed&&owned,egui::Button::new("Preserve old store and continue"));
+            (cancel,star_action::fresh_activation(ctx,&button))
+        });
+        if dialog.should_close() || dialog.inner.0 || !owned {
+            self.fresh_review = None;
+            self.armed = false;
+            ctx.request_repaint();
+            return;
+        }
+        if dialog.inner.1 {
+            self.fresh_review = None;
+            self.armed = false;
+            let saved = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.archive_confirmed(review.record).is_ok());
+            self.refresh_link_store();
+            // This branch only changes the local store name. Pair remains a
+            // separate deliberate command from the normal connection panel.
+            self.fresh_prepared =
+                saved && self.link_store == Some(LinkStoreState::Ready) && !self.has_store;
+            self.fresh_failed = !self.fresh_prepared;
+            ctx.request_repaint();
+        }
+    }
+
+    fn show_unlink_result(
+        &mut self,
+        ctx: &Context,
+        outcome: Option<UnlinkOutcome>,
+        finished: bool,
+    ) {
+        let dialog=egui::Modal::new(Id::new("whatsapp-unlink-result")).show(ctx,|ui|{
+            ui.set_width(420.0);
+            ui.heading("WhatsApp device unlink");
+            match outcome {
+                Some(UnlinkOutcome::Confirmed)=>{
+                    ui.label("WhatsApp confirmed removal of this device.");
+                    ui.weak("Saved chats, drafts and local protocol files were not deleted.");
+                }
+                Some(UnlinkOutcome::ConfirmedNotRecorded)=>{
+                    ui.label("WhatsApp confirmed removal, but Wasabi could not save the local confirmation.");
+                    ui.weak("This slot will not be reused or rotated without the saved confirmation.");
+                }
+                Some(UnlinkOutcome::NotStarted)=>{
+                    ui.label("No server unlink request was started.");
+                    ui.weak("On your phone, open WhatsApp → Linked Devices to manage this device.");
+                }
+                Some(UnlinkOutcome::Unknown)=>{
+                    ui.label("Couldn’t confirm whether WhatsApp removed this device. Wasabi won’t retry the request.");
+                    ui.weak("Check WhatsApp → Linked Devices on your phone.");
+                }
+                None=>{ui.spinner();ui.label("Waiting for WhatsApp’s unlink result…");}
+            }
+            if finished {
+                let mut fresh=None;
+                if let Some(LinkStoreState::Unlinked(record))=self.link_store
+                    && self.session.is_none() {
+                    let button=ui.add_enabled(self.armed,egui::Button::new("Review a fresh link…"));
+                    if star_action::fresh_activation(ctx,&button){fresh=Some(record);}
+                }
+                (ui.button("Done").clicked(),fresh)
+            }else{
+                ctx.request_repaint_after(Duration::from_millis(80));
+                ui.weak("Stopping locally now would not confirm unlink.");
+                (ui.button("Stop locally").clicked(),None)
+            }
+        });
+        if dialog.inner.0 || (finished && dialog.should_close()) {
+            if finished {
+                self.unlink_result = None;
+                // A command that never entered the pipe leaves the linked
+                // connection intact and returns to its ordinary controls.
+                if self.session.is_some() {
+                    self.armed = false;
+                } else {
+                    self.open = false;
+                }
+            } else {
+                self.close();
+            }
+            ctx.request_repaint();
+        } else if let Some(record) = dialog.inner.1 {
+            self.review_fresh_link(ctx, record);
+        }
+    }
+
+    pub(crate) fn show(&mut self, ctx: &Context) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.unlink_requested() && session.monitor.is_finished())
+        {
+            self.reap_finished();
+        }
+        let status = self.session.as_ref().map(Session::status);
+        if !self.armed
+            && ctx.input(|i| {
+                i.raw.events.is_empty()
+                    && !i.pointer.any_down()
+                    && !i.key_down(Key::Enter)
+                    && !i.key_down(Key::Space)
+            })
+        {
+            self.armed = true;
+            ctx.request_repaint();
+        }
+        if let Some(review) = self.fresh_review {
+            self.show_fresh_review(ctx, review);
+            return;
+        }
+        if let Some(review) = self.unlink_review {
+            self.show_unlink_review(ctx, review);
+            return;
+        }
+        match status {
+            Some(Status::UnlinkDone(outcome)) => {
+                self.show_unlink_result(ctx, Some(outcome), false);
+                return;
+            }
+            Some(Status::Unlinking) => {
+                self.show_unlink_result(ctx, None, false);
+                return;
+            }
+            _ => {}
+        }
+        if let Some(result) = self.unlink_result {
+            self.show_unlink_result(ctx, Some(result), true);
+            return;
+        }
+        enum Action {
+            None,
+            Stop,
+            Return,
+            OpenSaved,
+            Start(LinkIntent),
+            ReviewUnlink(UnlinkReview),
+            ReviewFresh(ConfirmedUnlink),
+        }
+        let dialog = egui::Modal::new(Id::new("whatsapp-connection-review")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("WhatsApp connection");
+            match &status {
+                None => {
+                    ui.label("Wasabi is unofficial. WhatsApp may restrict accounts linked to unofficial apps.");
+                    ui.label("Explicitly link or reconnect. This workspace never reconnects by itself or sends its local queue.");
+                    ui.weak("Use Linked Devices on your phone to manage the account connection. Stopping here does not unlink it.");
+                    match self.link_store {
+                        Some(LinkStoreState::Unlinked(_))=>{ui.label("This device’s unlink is confirmed. Review preserving the old local protocol store before creating a fresh link.");}
+                        Some(LinkStoreState::UnlinkPending)=>{ui.label("A previous unlink was not saved as confirmed. This store won’t be reused or rotated. Check WhatsApp → Linked Devices on your phone.");}
+                        None=>{ui.label("The local protocol store could not be verified. No link will start from it.");}
+                        _=>{}
+                    }
+                    if self.fresh_prepared {
+                        ui.weak("The previous store was preserved. Start QR linking only when you’re ready to connect again.");
+                    }
+                    if self.fresh_failed {
+                        ui.label("Couldn’t confirm the local store move. No connection was started. Close and reopen this panel to recheck the store.");
+                    }
+                    if self.launch_failed {
+                        ui.label("Couldn’t open this workspace’s private protocol store or start its companion process.");
+                    }
+                }
+                Some(Status::Starting) => {
+                    ui.label(if self.session.as_ref().is_some_and(|s| s.intent == LinkIntent::Reconnect) {
+                        "Opening the saved link…"
+                    } else { "Starting the local QR session…" });
+                    ui.spinner();
+                }
+                Some(Status::Qr { side, expires, pixels }) => {
+                    if let Some(remaining) = expires.checked_duration_since(Instant::now()) {
+                        ui.label("On your phone, open WhatsApp → Linked Devices and scan this QR code.");
+                        paint_qr(ui, *side, pixels);
+                        ctx.request_repaint_after(remaining);
+                    } else {
+                        ui.label("This code expired. Waiting for WhatsApp to supply a new one.");
+                    }
+                }
+                Some(Status::Authenticating) => { ui.label("Approved on your phone. Waiting for the authenticated connection…"); }
+                Some(Status::Capturing(_)) => { ui.label("Authenticated. Saving supported incoming messages while the connection opens…"); }
+                Some(Status::Linked(_)) => {
+                    ui.label("Connected. Your link is saved in this workspace.");
+                    ui.weak("Open a saved direct or supported group chat to review a text send. Opening a chat alone does not send a message. Wasabi does not request history.");
+                }
+                Some(Status::Failed) => { ui.label("Couldn’t confirm the connection."); }
+                Some(Status::TimedOut) => { ui.label("The connection did not finish in time."); }
+                Some(Status::NoSavedLink) => { ui.label("This workspace has no saved authenticated link."); }
+                Some(Status::SavedLinkExists) => { ui.label("This workspace already has a saved link. Close this panel and choose Reconnect saved link."); }
+                Some(Status::ReconnectRefused) => { ui.label("The saved link could not be resumed. Check Linked Devices on your phone."); }
+                Some(Status::Ended) => { ui.label("The local connection ended."); }
+                Some(Status::Unlinking | Status::UnlinkDone(_)) => unreachable!("unlink owns its panel"),
+                Some(Status::StoragePaused) => { ui.label("Couldn’t save incoming messages locally. The connection stopped without acknowledging that batch."); }
+                Some(Status::Stopping) => {
+                    ui.label("Stopping the local connection…");
+                    ctx.request_repaint_after(Duration::from_millis(75));
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(if status.is_some() { "Stop locally" } else { "Cancel" }).clicked() {
+                    return Action::Stop;
+                }
+                if matches!(status, Some(Status::Linked(_))) {
+                    if ui.button("Back to workspace").clicked() {
+                        return Action::Return;
+                    }
+                    if let Some(target)=self.unlink_target(ctx) {
+                        let unlink=ui.add_enabled(self.armed,egui::Button::new("Unlink this device…"));
+                        if star_action::fresh_activation(ctx,&unlink){return Action::ReviewUnlink(target);}
+                    } else {
+                        ui.weak("Use Linked Devices on your phone to remove this device if unlink here is unavailable.");
+                    }
+                    if ui.button("New WhatsApp chat").clicked() {
+                        return Action::OpenSaved;
+                    }
+                }
+                if status.is_none() && let Some(LinkStoreState::Unlinked(record))=self.link_store{
+                    let review=ui.add_enabled(self.armed&&!self.fresh_failed,egui::Button::new("Review a fresh link…"));
+                    if star_action::fresh_activation(ctx,&review){return Action::ReviewFresh(record);}
+                }
+                if status.is_none() && self.link_store==Some(LinkStoreState::Ready) && !self.fresh_failed {
+                    let pair = ui.add_enabled(self.armed, egui::Button::new("Start QR linking"));
+                    if star_action::fresh_activation(ctx, &pair) {
+                        return Action::Start(LinkIntent::Pair);
+                    }
+                    if self.has_store {
+                        let resume = ui.add_enabled(self.armed, egui::Button::new("Reconnect saved link"));
+                        if star_action::fresh_activation(ctx, &resume) {
+                            return Action::Start(LinkIntent::Reconnect);
+                        }
+                    }
+                }
+                Action::None
+            }).inner
+        });
+        if dialog.should_close() {
+            self.close();
+            return;
+        }
+        match dialog.inner {
+            Action::Stop => self.close(),
+            Action::ReviewUnlink(target) => {
+                self.unlink_review = Some(target);
+                self.armed = false;
+                ctx.request_repaint();
+            }
+            Action::ReviewFresh(record) => self.review_fresh_link(ctx, record),
+            Action::Return => self.open = false,
+            Action::OpenSaved => {
+                self.open = false;
+                self.begin_directory(ctx);
+            }
+            Action::Start(intent)
+                if self.session.is_none()
+                    && self.link_store == Some(LinkStoreState::Ready)
+                    && !self.fresh_failed
+                    && self.armed
+                    && !ctx.input(|i| i.viewport().close_requested()) =>
+            {
+                self.armed = false;
+                self.launch_failed = false;
+                if let Some(root) = &self.root {
+                    match root
+                        .acquire(intent)
+                        .and_then(|grant| Session::spawn(ctx, intent, grant))
+                    {
+                        Ok(session) => {
+                            self.has_store = true;
+                            self.session = Some(session);
+                        }
+                        Err(_) => {
+                            self.refresh_link_store();
+                            self.launch_failed = true;
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn paint_qr(ui: &mut Ui, side: u16, pixels: &[u8]) {
+    let side = usize::from(side);
+    if pixels.len() != side * side || !(21..=177).contains(&side) {
+        return;
+    }
+    // An integral square and four quiet modules, never a temporary file or
+    // text payload displayed/copied by Studio.
+    let step = (354.0 / (side + 8) as f32).floor();
+    let (area, _) = ui.allocate_exact_size(
+        vec2(step * (side + 8) as f32, step * (side + 8) as f32),
+        Sense::hover(),
+    );
+    let inner = area.min + vec2(step * 4.0, step * 4.0);
+    ui.painter().rect_filled(area, 0.0, Color32::WHITE);
+    for (offset, pixel) in pixels.iter().enumerate() {
+        if *pixel == 1 {
+            let min = inner + vec2(step * (offset % side) as f32, step * (offset / side) as f32);
+            ui.painter().rect_filled(
+                Rect::from_min_size(min, vec2(step, step)),
+                0.0,
+                Color32::BLACK,
+            );
+        }
+    }
+}

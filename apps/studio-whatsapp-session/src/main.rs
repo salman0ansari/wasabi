@@ -1,0 +1,1059 @@
+//! One explicitly started Linux companion session. Workspace commits cross
+//! its private pipe; the worker cannot open the Studio database.
+#![forbid(unsafe_code)]
+
+mod activity;
+mod chat_settings;
+mod contacts;
+mod group_details;
+mod groups;
+mod inbox_settings;
+mod lifecycle;
+mod media;
+mod message_star;
+mod own_send;
+#[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
+mod protocol_store;
+mod reaction_send;
+mod read_receipt;
+mod receipts;
+mod relations;
+mod stars;
+mod text;
+mod unlink;
+#[path = "../../studio/src/whatsapp_link/wire.rs"]
+mod wire;
+
+use qrcode::{Color, QrCode};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::{
+    io::{self, BufReader, BufWriter, IsTerminal},
+    process::ExitCode,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use whatsapp_rust::{
+    ConnectAdmission,
+    bot::Bot,
+    features::PresencePolicy,
+    prelude::{Client, Event, EventHandler, EventInterest, EventKind},
+    store::{SqliteDatabase, SqliteDatabaseConfig},
+};
+
+use protocol_store::WorkerStore;
+use wire::{Control, Frame, LinkIntent, Start};
+
+const DATABASE_URI: &str = "file:protocol.sqlite3?mode=rw";
+const LINK_TIMEOUT: Duration = Duration::from_secs(180);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+const PAIR_READY: u8 = 1;
+const PAIR_ACTIVE: u8 = 2;
+const APPROVED: u8 = 3;
+const REAUTH: u8 = 4;
+const RESUME_READY: u8 = 5;
+const RESUME: u8 = 6;
+const LINKED: u8 = 7;
+
+struct DialGate(AtomicU8, AtomicBool);
+
+impl DialGate {
+    fn new(intent: LinkIntent) -> Self {
+        let next = match intent {
+            LinkIntent::Pair => PAIR_READY,
+            LinkIntent::Reconnect => RESUME_READY,
+        };
+        Self(AtomicU8::new(next), AtomicBool::new(false))
+    }
+
+    fn advance(&self, from: u8, to: u8) -> bool {
+        self.0.compare_exchange(from, to, SeqCst, SeqCst).is_ok()
+    }
+}
+
+impl ConnectAdmission for DialGate {
+    fn delay(&self) -> Duration {
+        let allowed = match self.0.load(SeqCst) {
+            PAIR_READY => self.advance(PAIR_READY, PAIR_ACTIVE),
+            APPROVED => self.advance(APPROVED, REAUTH),
+            RESUME_READY => self.advance(RESUME_READY, RESUME),
+            _ => false,
+        };
+        self.1.store(allowed, SeqCst);
+        self.recheck()
+    }
+
+    fn recheck(&self) -> Duration {
+        if self.1.load(SeqCst) {
+            Duration::ZERO
+        } else {
+            // This doesn't make a new reservation. Only the exact
+            // PairSuccess transition may authorize the standard 515 handoff.
+            LINK_TIMEOUT
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Update {
+    Starting,
+    Authenticating,
+    Qr {
+        side: u16,
+        deadline: Instant,
+        pixels: Vec<u8>,
+    },
+    Linked,
+    ReconnectRefused,
+    Failed,
+}
+
+impl Update {
+    fn frame(&self) -> Option<Frame> {
+        match self {
+            Self::Starting => None,
+            Self::Authenticating => Some(Frame::Authenticating),
+            Self::Linked => None, // Emitted only after the saved identity check.
+            Self::ReconnectRefused => Some(Frame::ReconnectRefused),
+            Self::Qr {
+                side,
+                deadline,
+                pixels,
+            } => {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                let valid_ms =
+                    u32::try_from(left.as_millis().min(u128::from(wire::MAX_QR_MS))).ok()?;
+                (valid_ms > 0).then(|| Frame::Qr {
+                    side: *side,
+                    valid_ms,
+                    pixels: pixels.clone(),
+                })
+            }
+            Self::Failed => Some(Frame::Failed),
+        }
+    }
+}
+
+struct Lifecycle {
+    gate: Arc<DialGate>,
+    client: Weak<Client>,
+    updates: watch::Sender<Update>,
+}
+
+impl EventHandler for Lifecycle {
+    fn interest(&self) -> EventInterest {
+        EventInterest::of(&[
+            EventKind::PairSuccess,
+            EventKind::PairError,
+            EventKind::Connected,
+            EventKind::LoggedOut,
+        ])
+    }
+
+    fn handle_event(&self, event: Arc<Event>) {
+        let Some(client) = self.client.upgrade() else {
+            return;
+        };
+        match &*event {
+            Event::PairSuccess(_) if self.gate.advance(PAIR_ACTIVE, APPROVED) => {
+                self.updates.send_replace(Update::Authenticating);
+            }
+            Event::Connected(_) if client.is_logged_in() && client.is_socket_connected() => {
+                if self.gate.advance(REAUTH, LINKED)
+                    || self.gate.advance(RESUME, LINKED)
+                    || self.gate.advance(APPROVED, LINKED)
+                {
+                    client.set_auto_reconnect(false);
+                    self.updates.send_replace(Update::Linked);
+                }
+            }
+            Event::PairError(_) | Event::LoggedOut(_) => {
+                let second = self.gate.0.swap(0, SeqCst) == RESUME;
+                self.gate.1.store(false, SeqCst);
+                client.set_auto_reconnect(false);
+                self.updates.send_replace(if second {
+                    Update::ReconnectRefused
+                } else {
+                    Update::Failed
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn qr(payload: &str, timeout: Duration) -> Option<Update> {
+    if !(1..=4096).contains(&payload.len()) {
+        return None;
+    }
+    let code = QrCode::new(payload.as_bytes()).ok()?;
+    let side = u16::try_from(code.width()).ok()?;
+    if !(21..=177).contains(&side) || timeout.is_zero() {
+        return None;
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout.min(Duration::from_millis(u64::from(wire::MAX_QR_MS))))?;
+    let pixels = code
+        .to_colors()
+        .iter()
+        .map(|color| u8::from(*color == Color::Dark))
+        .collect();
+    Some(Update::Qr {
+        side,
+        deadline,
+        pixels,
+    })
+}
+
+struct SelectedStore {
+    database: SqliteDatabase,
+    id: i32,
+}
+
+async fn saved_link(
+    store: &SelectedStore,
+    client: &Client,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let devices = store.database.list_devices().await?;
+    let own = client.pn().and_then(|jid| text::direct(&jid));
+    Ok(
+        matches!(devices.as_slice(), [saved] if saved.id == store.id && saved.linked
+        && own.is_some() && saved.pn.as_ref().and_then(text::direct) == own),
+    )
+}
+
+async fn run(
+    held: &WorkerStore,
+    intent: LinkIntent,
+    mut closed: oneshot::Receiver<()>,
+    mut controls: mpsc::Receiver<Control>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gate = Arc::new(DialGate::new(intent));
+    let (updates, mut events) = watch::channel(Update::Starting);
+    let key = held.text_key(|bytes| {
+        SystemRandom::new()
+            .fill(bytes)
+            .map_err(|_| io::Error::other("routing key unavailable"))
+    })?;
+    let routes = Arc::new(text::Routes::new(key)?);
+    let mut account_scope = None;
+    let (batches, mut intake) = mpsc::channel(1);
+    let hook = text::Intake::new(routes.clone(), batches);
+    let building = async {
+        held.verify_cwd()?;
+        let config = SqliteDatabaseConfig {
+            pool_size: 1,
+            read_pool_size: 0,
+            synchronous: whatsapp_rust::store::Synchronous::Full,
+            ..Default::default()
+        };
+        let database = SqliteDatabase::open(DATABASE_URI, config).await?;
+        let devices = database.list_devices().await?;
+        let backend = match (intent, devices.as_slice()) {
+            (LinkIntent::Pair, []) => database.create_device().await?,
+            (LinkIntent::Pair, [row]) if !row.linked && row.pn.is_none() && row.lid.is_none() => {
+                database.store(row.id)
+            }
+            (LinkIntent::Reconnect, [row])
+                if row.linked && row.pn.as_ref().and_then(text::direct).is_some() =>
+            {
+                database.store(row.id)
+            }
+            (LinkIntent::Reconnect, []) => return Ok(Err(Frame::NoSavedLink)),
+            (LinkIntent::Reconnect, [row]) if !row.linked && row.pn.is_none() => {
+                return Ok(Err(Frame::NoSavedLink));
+            }
+            (LinkIntent::Pair, [_]) => return Ok(Err(Frame::SavedLinkExists)),
+            _ => return Err(io::Error::other("ambiguous protocol store").into()),
+        };
+        let store = SelectedStore {
+            database,
+            id: backend.device_id(),
+        };
+        let gate_for_qr = gate.clone();
+        let qr_updates = updates.clone();
+        let bot = Bot::builder()
+            .with_backend(backend)
+            .with_connect_admission_arc(gate.clone())
+            .with_event_delivery(whatsapp_rust::bot::EventDelivery::Ordered { capacity: 4 })
+            .skip_history_sync()
+            .with_presence_policy(PresencePolicy::Manual)
+            .with_inbound_durability_hook(hook)
+            .on_qr_code(move |payload, timeout| {
+                let gate = gate_for_qr.clone();
+                let updates = qr_updates.clone();
+                async move {
+                    match gate.0.load(SeqCst) {
+                        PAIR_ACTIVE => {
+                            if let Some(update) = qr(&payload, timeout) {
+                                // PairSuccess may have won while constructing the bitmap.
+                                updates.send_if_modified(|slot| {
+                                    if gate.0.load(SeqCst) == PAIR_ACTIVE {
+                                        *slot = update;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
+                        }
+                        RESUME => {
+                            if gate.advance(RESUME, 0) {
+                                gate.1.store(false, SeqCst);
+                                updates.send_replace(Update::ReconnectRefused);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .build()
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(Ok((bot, store)))
+    };
+    let deadline = tokio::time::sleep(LINK_TIMEOUT);
+    tokio::pin!(deadline);
+    let prepared = tokio::select! {
+        biased;
+        _ = &mut closed => return Ok(()),
+        _ = &mut deadline => return Ok(Frame::TimedOut.write(&mut io::stdout().lock())?),
+        found = building => found?,
+    };
+    let (bot, store) = match prepared {
+        Ok(pair) => pair,
+        Err(message) => return Ok(message.write(&mut io::stdout().lock())?),
+    };
+    held.verify_cwd()?;
+    let client = bot.client();
+    // Pairing alone can authorize the standard transition to an authenticated
+    // socket. Resume has one attempt; the admission gate denies any extra dial.
+    client.set_auto_reconnect(intent == LinkIntent::Pair);
+    let _lifecycle = client.subscribe_handler(Arc::new(Lifecycle {
+        gate: gate.clone(),
+        client: Arc::downgrade(&client),
+        updates,
+    }));
+
+    let (changes, mut contacts) = mpsc::channel(contacts::CAPACITY);
+    let (gap, mut contact_gap) = watch::channel(false);
+    let _observe_contacts = client.subscribe_handler(Arc::new(contacts::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        changes,
+        gap,
+    }));
+
+    let (group_updates, mut observations) = mpsc::channel(256);
+    let _observe_groups = client.subscribe_handler(Arc::new(groups::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        updates: group_updates,
+    }));
+
+    let (receipt_updates, mut receipts) = mpsc::channel(256);
+    let _observe_receipts = client.subscribe_handler(Arc::new(receipts::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        updates: receipt_updates,
+    }));
+
+    let (inbox_changes, mut inbox_observations) = mpsc::channel(256);
+    let (gap, mut inbox_gap) = watch::channel(false);
+    let _observe_inbox = client.subscribe_handler(Arc::new(inbox_settings::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        changes: inbox_changes,
+        gap,
+    }));
+
+    let (star_changes, mut star_observations) = mpsc::channel(256);
+    let (gap, mut star_gap) = watch::channel(false);
+    let _observe_stars = client.subscribe_handler(Arc::new(stars::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        changes: star_changes,
+        gap,
+    }));
+
+    let (activity, mut chat_activity) = watch::channel(activity::Snapshot::default());
+    let _observe_chat_activity = client.subscribe_handler(Arc::new(activity::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        latest: activity,
+    }));
+    let mut activity_tick = tokio::time::interval(Duration::from_millis(100));
+    activity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // No path, credential, local app database or endpoint is accepted on the pipe.
+    if !matches!(
+        closed.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ) {
+        return Ok(());
+    }
+    let mut worker = bot.spawn();
+    let mut linked = false;
+    let mut unlink_offer = None;
+    let mut batch_number = 0_u64;
+    let mut send_sequence = 0_u64;
+    let mut setting_sequence = 0_u64;
+    let mut modifying_setting: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
+    let mut star_action_sequence = 0_u64;
+    let mut modifying_star: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
+    let mut receipt_sequence = 0_u64;
+    let mut shared_reads = std::collections::BTreeSet::new();
+    let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    let mut reaction_sequence = 0_u64;
+    let mut outbound_reaction: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    let mut group_info_sequence = 0_u64;
+    let mut reading_group: Option<(
+        u64,
+        wire::Scope,
+        tokio::task::JoinHandle<Option<wire::GroupInfoData>>,
+    )> = None;
+    let mut group_description_sequence = 0_u64;
+    let mut described_revisions = std::collections::BTreeSet::new();
+    let mut describing_group: Option<(
+        u64,
+        wire::Scope,
+        tokio::task::JoinHandle<wire::GroupDescriptionOutcome>,
+    )> = None;
+    let mut own_sequence = 0_u64;
+    let mut mutating_own: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    let mut prepared_text: Option<text::PreparedText> = None;
+    let mut contact_sequence = 0_u64;
+    let mut contacts_waiting = None;
+    let mut groups_waiting = None;
+    let mut group_facts_disabled = false;
+    let mut groups_sequence = 0_u64;
+    let mut contacts_disabled = false;
+    let mut stars_waiting = None;
+    let mut stars_sequence = 0_u64;
+    let mut stars_disabled = false;
+    let mut inbox_waiting = None;
+    let mut inbox_sequence = 0_u64;
+    let mut inbox_disabled = false;
+    let mut sending: Option<(wire::Attempt, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    let mut awaiting_store = None;
+    let mut media_cache = media::Cache::default();
+    let mut media_prune = tokio::time::interval(Duration::from_secs(30));
+    media_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut media_request = 0_u64;
+    let mut reviewed_media = None;
+    let mut fetching: Option<(u64, tokio::task::JoinHandle<Option<Vec<u8>>>)> = None;
+    let output = io::stdout();
+    let mut output = BufWriter::new(output);
+    let (finished, terminal) = loop {
+        tokio::select! {
+            biased;
+            _ = &mut closed => break (false, None),
+            _ = &mut worker => {
+                let terminal = if linked {
+                    None
+                } else if matches!(&*events.borrow(), Update::ReconnectRefused) {
+                    Some(Frame::ReconnectRefused)
+                } else {
+                    Some(Frame::Failed)
+                };
+                break (true, terminal);
+            },
+            _ = &mut deadline, if !linked => break (false, Some(Frame::TimedOut)),
+            control = controls.recv() => match control {
+                Some(Control::Unlink {scope,ticket})=>{
+                    if !linked || account_scope!=Some(scope) || gate.0.load(SeqCst)!=LINKED {
+                        break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
+                    }
+                    let Some(offer)=unlink_offer.take().filter(|offer:&unlink::Offer|offer.ticket==ticket)
+                    else {break(false,None);};
+                    // Do not start an account operation over another admitted
+                    // action or an unacknowledged local inbound commit.
+                    if sending.is_some() || prepared_text.is_some() || awaiting_store.is_some()
+                        || modifying_setting.is_some() || modifying_star.is_some()
+                        || mutating_own.is_some() || outbound_reaction.is_some() || sharing_read.is_some()
+                        || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
+                        || held.verify_cwd().is_err() {
+                        break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
+                    }
+                    gate.0.store(0,SeqCst);
+                    gate.1.store(false,SeqCst);
+                    client.set_auto_reconnect(false);
+                    // Wait for the typed logout result, not the SDK's
+                    // unconditional LoggedOut event or end of its run loop.
+                    let outcome=tokio::select!{
+                        biased;
+                        _=&mut closed=>wire::UnlinkOutcome::Unknown,
+                        result=offer.request(&client,&routes,scope,&store,held)=>result,
+                    };
+                    break(false,Some(Frame::UnlinkResult{ticket,outcome}));
+                }
+                Some(Control::Committed { batch, stored, new_media }) => {
+                    let Some((expected, reply, candidates)) = awaiting_store.take() else {
+                        break (false, None);
+                    };
+                    if batch != expected {
+                        break (false, None);
+                    }
+                    if stored {
+                        media_cache.commit(candidates, &new_media);
+                    }
+                    let reply: oneshot::Sender<bool> = reply;
+                    let _ = reply.send(stored);
+                    if !stored {
+                        break (false, Some(Frame::StoragePaused));
+                    }
+                }
+                Some(Control::SavedContacts { batch, stored }) => {
+                    if contacts_waiting.take() != Some(batch) || !linked {
+                        break (false,None);
+                    }
+                    if !stored && !contacts_disabled {
+                        contacts_disabled = true;
+                        if Frame::ContactsIncomplete.write(&mut output).is_err() {
+                            break (false,None);
+                        }
+                    }
+                }
+                Some(Control::SavedInboxObservation { batch, stored }) => {
+                    if inbox_waiting.take() != Some(batch) || !linked {
+                        break (false, None);
+                    }
+                    if !stored && !inbox_disabled {
+                        inbox_disabled = true;
+                        if Frame::ObservedInboxIncomplete.write(&mut output).is_err() {
+                            break (false, None);
+                        }
+                    }
+                }
+                Some(Control::SavedStars { batch, stored }) => {
+                    if stars_waiting.take() != Some(batch) || !linked {
+                        break (false, None);
+                    }
+                    if !stored && !stars_disabled {
+                        stars_disabled = true;
+                        if Frame::StarsIncomplete.write(&mut output).is_err() {
+                            break (false, None);
+                        }
+                    }
+                }
+                Some(Control::SavedGroups{batch,stored})=>{
+                    if groups_waiting.take()!=Some(batch)||!linked {break(false,None);}
+                    if !stored {group_facts_disabled=true;}
+                }
+                Some(Control::ReadGroupInfo(command)) => {
+                    let Some(account)=account_scope else {break(false,None);};
+                    if !linked || reading_group.is_some() || describing_group.is_some()
+                        || group_info_sequence.checked_add(1)!=Some(command.sequence) {
+                        break(false,None);
+                    }
+                    group_info_sequence=command.sequence;
+                    reading_group=Some((command.sequence,command.peer,
+                        tokio::spawn(group_details::load(client.clone(),routes.clone(),account,command))));
+                }
+                Some(Control::ChangeGroupDescription(command)) => {
+                    let Some(account)=account_scope else {break(false,None);};
+                    if !linked || describing_group.is_some() || reading_group.is_some()
+                        || group_description_sequence.checked_add(1)!=Some(command.target.sequence) {
+                        break(false,None);
+                    }
+                    group_description_sequence=command.target.sequence;
+                    // A transport-unknown request never opens a retry path for
+                    // that reviewed revision on this worker.
+                    if described_revisions.len()>=64
+                        || !described_revisions.insert((command.target.peer,command.revision)) {
+                        if (Frame::GroupDescriptionResult{
+                            sequence:command.target.sequence,peer:command.target.peer,
+                            outcome:wire::GroupDescriptionOutcome::NotStarted
+                        }).write(&mut output).is_err(){break(false,None);}
+                        continue;
+                    }
+                    describing_group=Some((command.target.sequence,command.target.peer,
+                        tokio::spawn(group_details::change_description(client.clone(),routes.clone(),account,command))));
+                }
+                Some(Control::MutateOwnMessage(command)) => {
+                    let Some(account) = account_scope else { break (false,None); };
+                    if !linked || mutating_own.is_some()
+                        || own_sequence.checked_add(1) != Some(command.sequence) {
+                        break (false,None);
+                    }
+                    own_sequence = command.sequence;
+                    mutating_own = Some((command.sequence, tokio::spawn(
+                        own_send::submit(client.clone(), routes.clone(), account, command),
+                    )));
+                }
+                Some(Control::SendReadReceipt(command)) => {
+                    let Some(account) = account_scope else { break(false,None); };
+                    if !linked || sharing_read.is_some()
+                        || receipt_sequence.checked_add(1)!=Some(command.sequence) {
+                        break(false,None);
+                    }
+                    receipt_sequence=command.sequence;
+                    if shared_reads.len()>=128 || !shared_reads.insert((command.peer,command.proof.identity)) {
+                        if (Frame::ReadReceiptResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
+                            .write(&mut output).is_err(){
+                            break(false,None);
+                        }
+                        continue;
+                    }
+                    sharing_read=Some((command.sequence,tokio::spawn(
+                        read_receipt::submit(client.clone(),routes.clone(),account,command))));
+                }
+                Some(Control::ReactToMessage(command)) => {
+                    let Some(account) = account_scope else { break (false,None); };
+                    if !linked || outbound_reaction.is_some()
+                        || reaction_sequence.checked_add(1) != Some(command.sequence)
+                    {
+                        break (false,None);
+                    }
+                    reaction_sequence = command.sequence;
+                    outbound_reaction = Some((
+                        command.sequence,
+                        tokio::spawn(reaction_send::submit(client.clone(), routes.clone(), account, command)),
+                    ));
+                }
+                Some(Control::SetMessageStar(command)) => {
+                    let Some(account) = account_scope else { break (false,None); };
+                    if !linked || modifying_star.is_some()
+                        || star_action_sequence.checked_add(1) != Some(command.sequence)
+                    {
+                        break (false,None);
+                    }
+                    star_action_sequence = command.sequence;
+                    modifying_star = Some((
+                        command.sequence,
+                        tokio::spawn(message_star::submit(client.clone(), routes.clone(), account, command)),
+                    ));
+                }
+                Some(Control::SetChat(command)) => {
+                    let Some(account) = account_scope else { break (false,None); };
+                    if !linked || modifying_setting.is_some()
+                        || setting_sequence.checked_add(1) != Some(command.sequence)
+                    {
+                        break (false,None);
+                    }
+                    setting_sequence = command.sequence;
+                    modifying_setting = Some((
+                        command.sequence,
+                        tokio::spawn(chat_settings::submit(client.clone(), routes.clone(), account, command)),
+                    ));
+                }
+                Some(Control::Send(send)) => {
+                    let Some(account)=account_scope else{break(false,None);};
+                    if !linked||sending.is_some()||prepared_text.is_some()
+                        ||send_sequence.checked_add(1)!=Some(send.sequence) {break(false,None);}
+                    send_sequence=send.sequence;
+                    let attempt=send.attempt;
+                    if let Some(proof)=routes.prepare(account,&client,send) {
+                        let frame=Frame::SendPrepared{attempt,peer:proof.peer,key:proof.key,capsule:proof.capsule.clone()};
+                        if frame.write(&mut output).is_err(){break(false,None);}
+                        prepared_text=Some(proof);
+                    } else if (Frame::SendResult{attempt,outcome:wire::SendOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::Dispatch{attempt,key})=>{
+                    let Some(proof)=prepared_text.take() else{break(false,None);};
+                    if !linked||sending.is_some()||attempt!=proof.attempt||key!=proof.key{
+                        break(false,None);
+                    }
+                    let routes=routes.clone();
+                    let client=client.clone();
+                    sending=Some((attempt,tokio::spawn(async move{routes.submit(client,proof).await})));
+                }
+                Some(Control::Discard{attempt})=>{
+                    if prepared_text.as_ref().is_some_and(|held|held.attempt==attempt) {
+                        prepared_text=None;
+                    }
+                }
+                Some(Control::ReviewMedia {request, media}) => {
+                    let Some(account) = account_scope else { break (false,None); };
+                    if !linked || media_request.checked_add(1) != Some(request) {
+                        break (false,None);
+                    }
+                    media_request = request;
+                    let available = fetching.is_none() && client.is_logged_in()
+                        && client.is_socket_connected() && routes.account_scope(&client) == Some(account)
+                        && media_cache.has(account, media);
+                    reviewed_media = available.then_some((request, account, media));
+                    if (Frame::MediaReady{request,available}).write(&mut output).is_err() {
+                        break (false,None);
+                    }
+                }
+                Some(Control::FetchMedia {request}) => {
+                    let Some((expected, account, media)) = reviewed_media.take() else {
+                        break (false,None);
+                    };
+                    if !linked || request != expected || fetching.is_some() {
+                        break (false,None);
+                    }
+                    if let Some(capability) = media_cache.take(account, media) {
+                        fetching = Some((request, tokio::spawn(capability.fetch(client.clone(), routes.clone()))));
+                    } else if (Frame::MediaData{request,data:None}).write(&mut output).is_err() {
+                        break (false,None);
+                    }
+                }
+                None => break (false, None),
+            },
+            done = async { (&mut describing_group.as_mut().expect("armed group description").2).await }, if describing_group.is_some() => {
+                let (sequence,peer,_)=describing_group.take().expect("completed group description");
+                let outcome=done.unwrap_or(wire::GroupDescriptionOutcome::Unknown);
+                if (Frame::GroupDescriptionResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
+            },
+            done = async { (&mut reading_group.as_mut().expect("armed group detail").2).await }, if reading_group.is_some() => {
+                let (sequence,peer,_)=reading_group.take().expect("completed group detail");
+                let view=done.ok().flatten();
+                if (Frame::GroupInfo{sequence,peer,view}).write(&mut output).is_err(){break(false,None);}
+            },
+            done = async { (&mut mutating_own.as_mut().expect("armed mutation").1).await },
+                if mutating_own.is_some() => {
+                let (sequence, _) = mutating_own.take().expect("completed mutation");
+                let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
+                if (Frame::OwnMutationResult { sequence, outcome }).write(&mut output).is_err() {
+                    break (false,None);
+                }
+            },
+            done=async { (&mut sharing_read.as_mut().expect("armed read receipt").1).await },
+                if sharing_read.is_some() => {
+                let (sequence,_)=sharing_read.take().expect("completed read receipt");
+                let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
+                if (Frame::ReadReceiptResult{sequence,outcome}).write(&mut output).is_err(){
+                    break(false,None);
+                }
+            },
+            done = async { (&mut outbound_reaction.as_mut().expect("armed reaction").1).await },
+                if outbound_reaction.is_some() => {
+                let (sequence, _) = outbound_reaction.take().expect("completed reaction");
+                let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
+                if (Frame::MessageReactionResult { sequence, outcome }).write(&mut output).is_err() {
+                    break (false,None);
+                }
+            },
+            done = async { (&mut modifying_star.as_mut().expect("armed star").1).await },
+                if modifying_star.is_some() => {
+                let (sequence, _) = modifying_star.take().expect("completed star");
+                let outcome = done.unwrap_or(wire::SettingOutcome::Unknown);
+                if (Frame::MessageStarResult { sequence, outcome }).write(&mut output).is_err() {
+                    break (false,None);
+                }
+            },
+            done = async { (&mut modifying_setting.as_mut().expect("armed setting").1).await },
+                if modifying_setting.is_some() => {
+                let (sequence, _) = modifying_setting.take().expect("completed setting");
+                let outcome = done.unwrap_or(wire::SettingOutcome::Unknown);
+                if (Frame::SettingResult { sequence, outcome }).write(&mut output).is_err() {
+                    break (false,None);
+                }
+            },
+            done = async { (&mut sending.as_mut().expect("armed send").1).await }, if sending.is_some() => {
+                let (attempt, _) = sending.take().expect("completed send");
+                let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
+                if (Frame::SendResult { attempt, outcome }).write(&mut output).is_err() {
+                    break (false, None);
+                }
+            },
+            done = async { (&mut fetching.as_mut().expect("armed download").1).await }, if fetching.is_some() => {
+                let (request, _) = fetching.take().expect("completed download");
+                let data = done.ok().flatten();
+                if (Frame::MediaData{request,data}).write(&mut output).is_err() {
+                    break (false,None);
+                }
+            },
+            _ = media_prune.tick() => media_cache.prune(),
+            _ = activity_tick.tick(), if linked => {
+                if matches!(chat_activity.has_changed(), Ok(true))
+                    && let Some(scope) = account_scope
+                    && let Some(now) = wire::boot_ns()
+                {
+                    let rows = chat_activity.borrow_and_update().live(scope,now);
+                    if (Frame::Activity{scope,rows}).write(&mut output).is_err() { break (false,None); }
+                }
+            },
+            changed = contact_gap.changed(), if linked && !contacts_disabled => {
+                if changed.is_err() || *contact_gap.borrow_and_update() {
+                    contacts_disabled = true;
+                    if Frame::ContactsIncomplete.write(&mut output).is_err() {
+                        break (false,None);
+                    }
+                }
+            },
+            next = contacts.recv(), if linked && !contacts_disabled && contacts_waiting.is_none() => {
+                let Some(scope) = account_scope else { break (false,None); };
+                let Some(next) = next else { break (false,None); };
+                if next.scope != scope {
+                    contacts_disabled = true;
+                    if Frame::ContactsIncomplete.write(&mut output).is_err() { break (false,None); }
+                    continue;
+                }
+                let mut rows = vec![next.contact];
+                while rows.len() < wire::MAX_CONTACT_CHANGES {
+                    let Ok(next) = contacts.try_recv() else { break; };
+                    if next.scope != scope {
+                        contacts_disabled = true;
+                        break;
+                    }
+                    rows.push(next.contact);
+                }
+                if contacts_disabled {
+                    if Frame::ContactsIncomplete.write(&mut output).is_err() { break (false,None); }
+                    continue;
+                }
+                let Some(batch) = contact_sequence.checked_add(1) else { break (false,None); };
+                contact_sequence = batch;
+                if (Frame::ContactBatch { batch, rows }).write(&mut output).is_err() {
+                    break (false,None);
+                }
+                contacts_waiting = Some(batch);
+            },
+            changed = inbox_gap.changed(), if linked && !inbox_disabled => {
+                if changed.is_err() || *inbox_gap.borrow_and_update() {
+                    inbox_disabled = true;
+                    if Frame::ObservedInboxIncomplete.write(&mut output).is_err() {
+                        break (false, None);
+                    }
+                }
+            },
+            next = inbox_observations.recv(), if linked && !inbox_disabled && inbox_waiting.is_none() => {
+                let Some(scope) = account_scope else { break (false, None); };
+                let Some(first) = next else { break (false, None); };
+                let mut rows = vec![first.change];
+                inbox_disabled = first.scope != scope;
+                while !inbox_disabled && rows.len() < wire::MAX_INBOX_CHANGES {
+                    let Ok(item) = inbox_observations.try_recv() else { break; };
+                    inbox_disabled = item.scope != scope;
+                    rows.push(item.change);
+                }
+                if inbox_disabled {
+                    if Frame::ObservedInboxIncomplete.write(&mut output).is_err() { break (false, None); }
+                    continue;
+                }
+                let Some(batch) = inbox_sequence.checked_add(1) else { break (false, None); };
+                inbox_sequence = batch;
+                if (Frame::ObservedInboxBatch { batch, rows }).write(&mut output).is_err() {
+                    break (false, None);
+                }
+                inbox_waiting = Some(batch);
+            },
+            changed = star_gap.changed(), if linked && !stars_disabled => {
+                if changed.is_err() || *star_gap.borrow_and_update() {
+                    stars_disabled = true;
+                    if Frame::StarsIncomplete.write(&mut output).is_err() {
+                        break (false, None);
+                    }
+                }
+            },
+            next = star_observations.recv(), if linked && !stars_disabled && stars_waiting.is_none() => {
+                let Some(scope) = account_scope else { break (false, None); };
+                let Some(first) = next else { break (false, None); };
+                let mut rows = vec![first.change];
+                stars_disabled = first.scope != scope;
+                while !stars_disabled && rows.len() < wire::MAX_STAR_CHANGES {
+                    let Ok(item) = star_observations.try_recv() else { break; };
+                    stars_disabled = item.scope != scope;
+                    rows.push(item.change);
+                }
+                if stars_disabled {
+                    if Frame::StarsIncomplete.write(&mut output).is_err() { break (false, None); }
+                    continue;
+                }
+                let Some(batch) = stars_sequence.checked_add(1) else { break (false, None); };
+                stars_sequence = batch;
+                if (Frame::StarBatch { batch, rows }).write(&mut output).is_err() {
+                    break (false, None);
+                }
+                stars_waiting = Some(batch);
+            },
+            next=observations.recv(), if linked && !group_facts_disabled && groups_waiting.is_none()=>{
+                let Some(scope)=account_scope else {break(false,None);};
+                let Some(first)=next else {break(false,None);};
+                if first.scope!=scope {continue;}
+                let mut rows=vec![first.change];
+                while rows.len()<wire::MAX_GROUP_CHANGES {
+                    let Ok(item)=observations.try_recv() else {break;};
+                    if item.scope==scope {rows.push(item.change);}
+                }
+                let Some(batch)=groups_sequence.checked_add(1) else {break(false,None);};
+                groups_sequence=batch;
+                if (Frame::GroupBatch{batch,rows}).write(&mut output).is_err(){break(false,None);}
+                groups_waiting=Some(batch);
+            },
+            next=receipts.recv(), if linked=>{
+                let Some(scope)=account_scope else{break(false,None);};
+                let Some(next)=next else{break(false,None);};
+                if next.scope!=scope {continue;}
+                let mut rows=vec![next.receipt];
+                while rows.len()<wire::MAX_RECEIPTS {
+                    let Ok(update)=receipts.try_recv() else{break;};
+                    if update.scope==scope{rows.push(update.receipt);}
+                }
+                if Frame::Receipts(rows).write(&mut output).is_err(){break(false,None);}
+            },
+            pending = intake.recv(), if awaiting_store.is_none() => {
+                let Some(text::PendingBatch { account, rows, reactions, events, candidates, durable }) = pending else {
+                    break (false, Some(Frame::StoragePaused));
+                };
+                if durable.is_closed() { continue; }
+                if !matches!(gate.0.load(SeqCst), REAUTH | RESUME | LINKED)
+                    || !client.is_logged_in() || !client.is_socket_connected()
+                    || routes.account_scope(&client) != Some(account)
+                    || account_scope.is_some_and(|known| known != account)
+                {
+                    let _ = durable.send(false);
+                    break (false, Some(Frame::Failed));
+                }
+                if account_scope.is_none() {
+                    // Do not flush or wait for full SDK readiness before
+                    // accepting the batch on which its own readiness depends.
+                    let recorded = tokio::select! {
+                        biased;
+                        _ = &mut closed => break (false, None),
+                        _ = &mut deadline => break (false, Some(Frame::TimedOut)),
+                        result = saved_link(&store, &client) => matches!(result, Ok(true)),
+                    };
+                    if !recorded || held.verify_cwd().is_err()
+                        || routes.account_scope(&client) != Some(account)
+                        || !client.is_logged_in() || !client.is_socket_connected()
+                    {
+                        let _ = durable.send(false);
+                        break (false, Some(Frame::Failed));
+                    }
+                    if Frame::Capturing(account).write(&mut output).is_err() {
+                        break (false, None);
+                    }
+                    account_scope = Some(account);
+                }
+                let Some(next) = batch_number.checked_add(1) else {
+                    break (false, Some(Frame::StoragePaused));
+                };
+                batch_number = next;
+                if (Frame::Inbound { batch: next, rows, reactions, events }).write(&mut output).is_err() {
+                    break (false, None);
+                }
+                awaiting_store = Some((next, durable, candidates));
+            },
+            event = events.changed() => {
+                if event.is_err() {
+                    break (false, Some(Frame::Failed));
+                }
+                let update = events.borrow_and_update().clone();
+                if matches!(update, Update::Linked) {
+                    let verify = async {
+                        client.persistence_manager().flush().await?;
+                        held.verify_cwd()?;
+                        saved_link(&store, &client).await
+                    };
+                    let persisted = tokio::select! {
+                        biased;
+                        _ = &mut closed => break (false, None),
+                        _ = &mut deadline => break (false, Some(Frame::TimedOut)),
+                        result = verify => matches!(result, Ok(true)),
+                    };
+                    if !persisted || !client.is_logged_in() || !client.is_socket_connected() {
+                        break (false, Some(Frame::Failed));
+                    }
+                    let Some(account) = routes.account_scope(&client) else {
+                        break (false, Some(Frame::Failed));
+                    };
+                    if account_scope.is_some_and(|known| known != account) {
+                        break (false, Some(Frame::Failed));
+                    }
+                    unlink_offer=unlink::Offer::current(&client);
+                    if (Frame::Linked{
+                        scope:account,
+                        unlink_ticket:unlink_offer.as_ref().map(|offer|offer.ticket),
+                    }).write(&mut output).is_err() {
+                        break (false, None);
+                    }
+                    account_scope = Some(account);
+                    linked = true;
+                } else if let Some(frame) = update.frame() {
+                    if matches!(frame, Frame::ReconnectRefused | Frame::Failed) {
+                        break (false, Some(frame));
+                    }
+                    if frame.write(&mut output).is_err() {
+                        break (false, None);
+                    }
+                }
+            },
+        }
+    };
+    drop(awaiting_store);
+    if let Some((_, send)) = sending {
+        send.abort();
+    }
+    if let Some((_, task)) = modifying_setting {
+        task.abort();
+    }
+    if let Some((_, task)) = modifying_star {
+        task.abort();
+    }
+    if let Some((_, _, task)) = describing_group {
+        task.abort();
+    }
+    if let Some((_, _, task)) = reading_group {
+        task.abort();
+    }
+    if let Some((_, task)) = mutating_own {
+        task.abort();
+    }
+    if let Some((_, task)) = sharing_read {
+        task.abort();
+    }
+    if let Some((_, task)) = outbound_reaction {
+        task.abort();
+    }
+    if let Some((_, fetch)) = fetching {
+        fetch.abort();
+    }
+    if finished {
+        drop(worker);
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
+    } else {
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, worker.shutdown()).await;
+    }
+    if let Some(frame) = terminal {
+        frame.write(&mut output)?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        // SDK and OS failures never log identifiers, QR payloads or paths.
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn execute() -> Result<(), Box<dyn std::error::Error>> {
+    let input = io::stdin();
+    if std::env::args_os().len() != 1 || input.is_terminal() || io::stdout().is_terminal() {
+        return Err(io::Error::other("private Studio pipe required").into());
+    }
+    let Start { intent, binding } = Start::read(&mut input.lock())?;
+    let held = WorkerStore::receive(io::stderr(), binding)?;
+    held.enter()?;
+
+    let (stop, closed) = oneshot::channel();
+    let (write, controls) = mpsc::channel(2);
+    // EOF or invalid input closes the explicit session; there is no retry.
+    std::thread::Builder::new()
+        .name("studio-link-control".into())
+        .spawn(move || {
+            let mut input = BufReader::new(input);
+            while let Ok(control) = Control::read(&mut input) {
+                if write.blocking_send(control).is_err() {
+                    break;
+                }
+            }
+            let _ = stop.send(());
+        })?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run(&held, intent, closed, controls));
+    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+    result
+}

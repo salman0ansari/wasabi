@@ -137,6 +137,7 @@ pub fn header(
     durable: Option<&mut crate::durable_text::DurableText>,
     input_owned: bool,
     ordinary_visible: bool,
+    activity: Option<&str>,
 ) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
@@ -179,7 +180,9 @@ pub fn header(
     let x = face.x + 32.;
     let max = lens.x - x - 20.;
     caption(ui, pos2(x, y - 19.), max, &chat.name, 16., p.ink);
-    caption(ui, pos2(x, y + 3.), max, &chat.about, 13., p.muted);
+    let (subtitle, color) =
+        activity.map_or((chat.about.as_str(), p.muted), |note| (note, p.accent));
+    caption(ui, pos2(x, y + 3.), max, subtitle, 13., color);
     let search = control(ui, lens, "Find in this chat (Ctrl+F)", &p);
     let pen = Stroke::new(1.7_f32, p.ink);
     ui.painter().circle_stroke(lens - vec2(2., 2.), 6., pen);
@@ -408,6 +411,7 @@ const QUOTE: f32 = 47.;
 const NAME: f32 = 19.;
 const IMAGE_LINE: f32 = 33.;
 const FORWARD_LINE: f32 = 17.;
+const REACTION_LINE: f32 = 21.;
 
 struct Row<'a> {
     message: &'a Message,
@@ -418,6 +422,7 @@ struct Row<'a> {
     corners: CornerRadius,
     body: std::sync::Arc<egui::Galley>,
     meta: std::sync::Arc<egui::Galley>,
+    reactions: Option<std::sync::Arc<egui::Galley>>,
     size: egui::Vec2,
 }
 
@@ -427,6 +432,7 @@ struct RowDecor<'a> {
     starred: bool,
     forwarded: bool,
     local_edit: bool,
+    separate_author: bool,
 }
 
 impl<'a> Row<'a> {
@@ -444,13 +450,15 @@ impl<'a> Row<'a> {
             starred,
             forwarded,
             local_edit,
+            separate_author,
         } = decor;
         let m = &chat.messages[index];
-        let linked = index > 0 && grouped(&chat.messages[index - 1], m);
-        let next = chat
-            .messages
-            .get(index + 1)
-            .is_some_and(|next| grouped(m, next));
+        let linked = !separate_author && index > 0 && grouped(&chat.messages[index - 1], m);
+        let next = !separate_author
+            && chat
+                .messages
+                .get(index + 1)
+                .is_some_and(|next| grouped(m, next));
         let show_name = !m.mine && chat.group && !linked;
         let mut corners = CornerRadius::same(15);
         let top = if linked { 4 } else { 15 };
@@ -468,6 +476,10 @@ impl<'a> Row<'a> {
         let body = ui
             .painter()
             .layout(m.text.clone(), FontId::proportional(15.), p.ink, max_width);
+        let reactions = linked_reaction_summary(m).map(|text| {
+            ui.painter()
+                .layout(text, FontId::proportional(13.), p.ink, max_width)
+        });
         let star = if starred { "★  " } else { "" };
         let stamp = if let Some(status) = status {
             let edit = if local_edit { "Edited locally · " } else { "" };
@@ -497,7 +509,7 @@ impl<'a> Row<'a> {
             height += NAME;
             width = width.max(90.);
         }
-        if quote.is_some() {
+        if quote.is_some() || m.linked_quote.is_some() {
             height += QUOTE;
             width = width.max(248.);
         }
@@ -509,6 +521,13 @@ impl<'a> Row<'a> {
             height += FORWARD_LINE;
             width = width.max(112.);
         }
+        if let Some(display) = &reactions {
+            height += display.size().y.max(REACTION_LINE);
+            if inline <= max_width {
+                height += meta.size().y + 2.;
+            }
+            width = width.max(display.size().x);
+        }
         let size = vec2(width.min(max_width) + PAD * 2., height);
         Self {
             message: m,
@@ -519,6 +538,7 @@ impl<'a> Row<'a> {
             corners,
             body,
             meta,
+            reactions,
             size,
         }
     }
@@ -552,7 +572,18 @@ impl<'a> Row<'a> {
         // Register the general message target first, so quote and preview
         // controls receive clicks within their own smaller, topmost hit areas.
         let mut action = actions(ui, p, bubble, m, menu);
-        let quoted = self.quote.map(|q| {
+        let quote = self
+            .quote
+            .map(|q| (q.id, q.author.as_str(), q.text.as_str(), false))
+            .or_else(|| {
+                Some((
+                    m.reply_to?,
+                    "Quoted saved message",
+                    m.linked_quote.as_deref()?,
+                    true,
+                ))
+            });
+        let quoted = quote.map(|(id, author, text, older)| {
             let rect = Rect::from_min_size(pos, vec2(width, QUOTE - 6.));
             paint.rect_filled(rect, 7, p.accent.gamma_multiply(0.08));
             paint.rect_filled(
@@ -560,17 +591,10 @@ impl<'a> Row<'a> {
                 2,
                 p.accent,
             );
-            caption(
-                ui,
-                pos + vec2(10., 4.),
-                width - 18.,
-                &q.author,
-                12.,
-                p.accent,
-            );
-            caption(ui, pos + vec2(10., 20.), width - 18., &q.text, 13., p.ink);
+            caption(ui, pos + vec2(10., 4.), width - 18., author, 12., p.accent);
+            caption(ui, pos + vec2(10., 20.), width - 18., text, 13., p.ink);
             pos.y += QUOTE;
-            (rect, q.id)
+            (rect, id, older)
         });
         let view_png = if self.image {
             let area = Rect::from_min_size(pos, vec2(width, IMAGE_LINE - 4.));
@@ -607,6 +631,17 @@ impl<'a> Row<'a> {
             false
         };
         paint.galley(pos, self.body.clone(), p.ink);
+        if let Some(display) = &self.reactions {
+            let line = pos + vec2(0., self.body.size().y + 3.);
+            let rect = Rect::from_min_size(line, display.size());
+            paint.galley(line, display.clone(), p.ink);
+            ui.interact(
+                rect,
+                ui.make_persistent_id(("linked-reactions", m.id)),
+                Sense::hover(),
+            )
+            .on_hover_text("Observed WhatsApp reactions");
+        }
         paint.galley(
             bubble.max - vec2(PAD, 7.) - self.meta.size(),
             self.meta.clone(),
@@ -616,13 +651,17 @@ impl<'a> Row<'a> {
         if view_png {
             action = Some(Action::ImagePreview(m.id));
         }
-        if let Some((rect, id)) = quoted {
+        if let Some((rect, id, older)) = quoted {
             let response = ui
                 .interact(rect, ui.make_persistent_id(("quote", m.id)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("Jump to message");
             if response.clicked() {
-                action = Some(Action::Jump(id));
+                action = Some(if older {
+                    Action::LinkedQuoteJump(id)
+                } else {
+                    Action::Jump(id)
+                });
             }
         }
         if let ActionMenu::Durable(&DurableActionMenu {
@@ -690,10 +729,16 @@ struct DurableActionMenu {
     workspace_pin_target: Option<workspace_pin_set::Target>,
     message_info_target: Option<message_info::Target>,
     forward_batch_target: Option<forward_batch::Target>,
+    linked_download: bool,
+    linked_reply: bool,
+    linked_star: bool,
+    linked_react: bool,
+    linked_read_receipt: bool,
+    linked_own: (bool, bool),
     reaction_badge: Option<wasabi_backend::message_reactions::LocalReaction>,
     chat: u64,
     selection: u64,
-    star: StarMenu,
+    star: Option<StarMenu>,
     notice: Option<&'static str>,
 }
 
@@ -706,6 +751,12 @@ struct DurableMessageMenu {
     workspace_pin_target: Option<workspace_pin_set::Target>,
     message_info_target: Option<message_info::Target>,
     forward_batch_target: Option<forward_batch::Target>,
+    linked_download: Option<u64>,
+    linked_reply: Option<u64>,
+    linked_star: Option<u64>,
+    linked_react: Option<u64>,
+    linked_read_receipt: Option<u64>,
+    linked_own: Option<(u64, (bool, bool))>,
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
@@ -732,6 +783,13 @@ pub(crate) enum DurableMessageIntent {
     WorkspacePin(workspace_pin_set::Target),
     MessageInfo(message_info::Target),
     ForwardBatch(forward_batch::Target),
+    LinkedDownload(u64),
+    LinkedReply(u64),
+    LinkedStar(u64),
+    LinkedReact(u64),
+    LinkedReadReceipt(u64),
+    LinkedOwn(u64, bool),
+    LinkedQuoteJump(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -748,9 +806,41 @@ enum Action {
     WorkspacePin(workspace_pin_set::Target),
     MessageInfo(message_info::Target),
     ForwardBatch(forward_batch::Target),
+    LinkedDownload(u64),
+    LinkedReply(u64),
+    LinkedStar(u64),
+    LinkedReact(u64),
+    LinkedReadReceipt(u64),
+    LinkedOwn(u64, bool),
+    LinkedQuoteJump(u64),
     Edit(u64),
     Delete(u64),
     ImagePreview(u64),
+}
+
+fn linked_reaction_summary(message: &Message) -> Option<String> {
+    let mut text = String::new();
+    for (glyph, count) in ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥"]
+        .into_iter()
+        .zip(message.linked_reactions)
+    {
+        if count == 0 {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str("   ");
+        }
+        text.push_str(glyph);
+        if count > 1 {
+            use std::fmt::Write;
+            if count > 99 {
+                text.push_str(" 99+");
+            } else {
+                let _ = write!(text, " {count}");
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
@@ -804,6 +894,12 @@ fn actions(
             workspace_pin_target,
             message_info_target,
             forward_batch_target,
+            linked_download,
+            linked_reply,
+            linked_star,
+            linked_react,
+            linked_read_receipt,
+            linked_own,
             ..
         }) = menu
     {
@@ -819,6 +915,12 @@ fn actions(
                     workspace_pin_target,
                     message_info_target,
                     forward_batch_target,
+                    linked_download: linked_download.then_some(m.id),
+                    linked_reply: linked_reply.then_some(m.id),
+                    linked_star: linked_star.then_some(m.id),
+                    linked_react: linked_react.then_some(m.id),
+                    linked_read_receipt: linked_read_receipt.then_some(m.id),
+                    linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
                 },
             );
         });
@@ -853,6 +955,14 @@ fn actions(
                 workspace_pin_target,
                 message_info_target,
                 forward_batch_target,
+                linked_download,
+                linked_reply,
+                linked_star,
+                linked_react,
+                linked_read_receipt,
+                linked_own,
+                chat,
+                selection,
                 star,
                 notice,
                 ..
@@ -861,7 +971,7 @@ fn actions(
                 if reply && menu_row(ui, "Reply", p) {
                     action = Some(Action::Reply(m.id));
                 }
-                if menu_row(ui, "Copy text", p) {
+                if !m.revoked_on_whatsapp && menu_row(ui, "Copy text", p) {
                     ui.ctx().copy_text(m.text.clone());
                 }
                 if forward && menu_row(ui, "Forward text…", p) {
@@ -878,6 +988,146 @@ fn actions(
                         let button = menu_response(ui, target.label(), p);
                         if !opened && local_reactions::menu_activated(ui, button) {
                             action = Some(Action::ForwardBatch(target));
+                        }
+                    }
+                }
+                if linked_reply {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_reply == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "Reply on WhatsApp…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedReply(m.id));
+                        }
+                    }
+                }
+                if linked_own != (false, false) {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_own == Some((m.id, linked_own))
+                        });
+                    if scoped {
+                        for (visible, delete, label) in [
+                            (linked_own.0, false, "Edit on WhatsApp…"),
+                            (linked_own.1, true, "Delete for everyone on WhatsApp…"),
+                        ] {
+                            if !visible {
+                                continue;
+                            }
+                            let button = menu_response(ui, label, p);
+                            if !opened && local_reactions::menu_activated(ui, button) {
+                                ui.memory_mut(|memory| {
+                                    if memory.is_popup_open(popup) {
+                                        memory.close_popup();
+                                    }
+                                });
+                                action = Some(Action::LinkedOwn(m.id, delete));
+                            }
+                        }
+                    }
+                }
+                if linked_react {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_react == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "React on WhatsApp…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedReact(m.id));
+                        }
+                    }
+                }
+                if linked_read_receipt {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_read_receipt == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "Send WhatsApp read receipt…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedReadReceipt(m.id));
+                        }
+                    }
+                }
+                if linked_star {
+                    let owner = message_menu_id(ui.ctx());
+                    let scoped = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|state| {
+                            state.chat == chat
+                                && state.selection == selection
+                                && state.popup == popup
+                                && state.linked_star == Some(m.id)
+                        });
+                    if scoped {
+                        let button = menu_response(ui, "WhatsApp star…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedStar(m.id));
+                        }
+                    }
+                }
+                if linked_download {
+                    let owner = message_menu_id(ui.ctx());
+                    let owned = ui
+                        .data(|data| data.get_temp::<DurableMessageMenu>(owner))
+                        .is_some_and(|scope| {
+                            scope.chat == chat
+                                && scope.selection == selection
+                                && scope.popup == popup
+                                && scope.linked_download == Some(m.id)
+                        });
+                    if owned {
+                        let button = menu_response(ui, "Download attachment…", p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(Action::LinkedDownload(m.id));
                         }
                     }
                 }
@@ -929,31 +1179,33 @@ fn actions(
                         }
                     }
                 }
-                ui.separator();
-                match if opened { StarMenu::Checking } else { star } {
-                    StarMenu::Ready(starred) => {
-                        let label = if starred { "Unstar" } else { "Star" };
-                        if menu_row(ui, label, p) {
-                            action = Some(Action::DurableStar(StarIntent::Set(m.id, !starred)));
+                if let Some(star) = star {
+                    ui.separator();
+                    match if opened { StarMenu::Checking } else { star } {
+                        StarMenu::Ready(starred) => {
+                            let label = if starred { "Unstar" } else { "Star" };
+                            if menu_row(ui, label, p) {
+                                action = Some(Action::DurableStar(StarIntent::Set(m.id, !starred)));
+                            }
+                        }
+                        StarMenu::Check | StarMenu::Retry => {
+                            if menu_row(ui, "Check star status", p) {
+                                action = Some(Action::DurableStar(StarIntent::Probe(m.id)));
+                            }
+                        }
+                        StarMenu::Checking => {
+                            ui.weak("Checking star…");
+                        }
+                        StarMenu::Saving => {
+                            ui.weak("Saving star…");
                         }
                     }
-                    StarMenu::Check | StarMenu::Retry => {
-                        if menu_row(ui, "Check star status", p) {
-                            action = Some(Action::DurableStar(StarIntent::Probe(m.id)));
-                        }
+                    if !opened && let Some(notice) = notice {
+                        ui.weak(notice);
                     }
-                    StarMenu::Checking => {
-                        ui.weak("Checking star…");
+                    if menu_row(ui, "Saved stars…", p) {
+                        action = Some(Action::DurableStar(StarIntent::OpenSaved));
                     }
-                    StarMenu::Saving => {
-                        ui.weak("Saving star…");
-                    }
-                }
-                if !opened && let Some(notice) = notice {
-                    ui.weak(notice);
-                }
-                if menu_row(ui, "Saved stars…", p) {
-                    action = Some(Action::DurableStar(StarIntent::OpenSaved));
                 }
                 return action;
             }
@@ -1055,6 +1307,12 @@ pub(crate) struct TimelineOptions {
     pub(crate) workspace_pin_visit: Option<PinVisit>,
     pub(crate) message_info_visit: Option<message_info::Visit>,
     pub(crate) forward_batch_visit: Option<forward_batch::Visit>,
+    pub(crate) linked_download: bool,
+    pub(crate) linked_reply: bool,
+    pub(crate) linked_star: bool,
+    pub(crate) linked_react: bool,
+    pub(crate) linked_read_receipt: bool,
+    pub(crate) linked_own: bool,
 }
 
 #[derive(Default)]
@@ -1098,6 +1356,12 @@ fn draw_timeline(
         workspace_pin_visit,
         message_info_visit,
         forward_batch_visit,
+        linked_download,
+        linked_reply,
+        linked_star,
+        linked_react,
+        linked_read_receipt,
+        linked_own,
     } = options;
     let area = ui.available_rect_before_wrap();
     let p = palette(model.dark);
@@ -1205,19 +1469,29 @@ fn draw_timeline(
             let inset = (width * 0.045).clamp(14., 38.);
             let max_body = ((width - 2. * inset) * 0.77 - 2. * PAD).clamp(96., 540.);
             ui.add_space(5.);
+            let separate_author = durable.is_some_and(|d| d.is_whatsapp_group(chat.id));
             for (index, m) in chat.messages.iter().enumerate() {
                 let previous = index.checked_sub(1).map(|i| &chat.messages[i]);
                 if previous.is_none_or(|prev| prev.day != m.day) {
                     day_marker(ui, &m.day, &p);
                 } else {
-                    ui.add_space(if previous.is_some_and(|prev| grouped(prev, m)) {
-                        4.
-                    } else {
-                        14.
-                    });
+                    ui.add_space(
+                        if !separate_author && previous.is_some_and(|prev| grouped(prev, m)) {
+                            4.
+                        } else {
+                            14.
+                        },
+                    );
                 }
                 let decor = RowDecor {
-                    status: durable.and_then(|store| store.status(m.id)),
+                    status: if m.revoked_on_whatsapp {
+                        None
+                    } else if m.edited_on_whatsapp {
+                        Some("Edited on WhatsApp")
+                    } else {
+                        durable.and_then(|store| store.status(m.id))
+                    },
+                    separate_author,
                     image: durable.is_some_and(|store| store.is_image(m.id)),
                     forwarded: durable.is_some() && m.forwarded_locally,
                     local_edit: durable.is_some() && m.edited,
@@ -1264,29 +1538,74 @@ fn draw_timeline(
                 }
                 if ui.is_rect_visible(bubble.expand(18.)) {
                     let durable_menu = durable.map(|session| {
-                        let (star, notice) = session.message_star_menu(chat.id, selection, m.id);
+                        let linked = session.is_whatsapp_chat(chat.id);
+                        let (star, notice) = if linked {
+                            (None, None)
+                        } else {
+                            let (star, notice) =
+                                session.message_star_menu(chat.id, selection, m.id);
+                            (Some(star), notice)
+                        };
                         let (reaction_target, reaction_badge) = reaction_rows
                             .as_mut()
+                            .filter(|_| !linked)
                             .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
                         DurableActionMenu {
                             reaction_target: reaction_target.filter(|_| reactions_allowed),
                             workspace_pin_target: workspace_pin_visit
+                                .filter(|_| !linked)
                                 .and_then(|visit| session.workspace_pin_target(visit, chat.id, m)),
                             message_info_target: message_info_visit
-                                .filter(|_| ui.is_rect_visible(bubble))
+                                .filter(|_| !linked && ui.is_rect_visible(bubble))
                                 .and_then(|visit| {
                                     session.message_info_target(visit, chat.id, m.id)
                                 }),
                             forward_batch_target: forward_batch_visit
-                                .filter(|_| ui.is_rect_visible(bubble))
+                                .filter(|_| !linked && ui.is_rect_visible(bubble))
                                 .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
+                            linked_reply: linked
+                                && !m.revoked_on_whatsapp
+                                && !m.edited_on_whatsapp
+                                && linked_reply
+                                && session.is_linked_incoming_text(m.id)
+                                && ui.is_rect_visible(bubble),
+                            linked_own: if linked && linked_own && ui.is_rect_visible(bubble) {
+                                session.linked_own_actions(m)
+                            } else {
+                                (false, false)
+                            },
+                            linked_react: linked
+                                && !m.revoked_on_whatsapp
+                                && !m.edited_on_whatsapp
+                                && linked_react
+                                && session.is_linked_incoming_text(m.id)
+                                && ui.is_rect_visible(bubble),
+                            linked_read_receipt: linked
+                                && !m.revoked_on_whatsapp
+                                && !m.edited_on_whatsapp
+                                && linked_read_receipt
+                                && session.is_linked_incoming_text(m.id)
+                                && ui.is_rect_visible(bubble),
+                            linked_star: linked
+                                && !m.revoked_on_whatsapp
+                                && !m.edited_on_whatsapp
+                                && linked_star
+                                && session.is_linked_incoming_text(m.id)
+                                && ui.is_rect_visible(bubble),
+                            linked_download: linked
+                                && !m.revoked_on_whatsapp
+                                && linked_download
+                                && session.is_linked_attachment(m.id)
+                                && ui.is_rect_visible(bubble),
                             reaction_badge,
-                            reply: allow_reply,
+                            reply: allow_reply && !linked,
                             forward: allow_forward
+                                && !linked
                                 && !row.image
                                 && !m.text.trim().is_empty()
                                 && !session.is_canceled_locally(m.id),
                             queued_text_actions: allow_queued_text_actions
+                                && !linked
                                 && session.is_queued_text_candidate(m),
                             chat: chat.id,
                             selection,
@@ -1438,6 +1757,27 @@ fn draw_timeline(
         Some(Action::ForwardBatch(target)) => {
             intent = Some(DurableMessageIntent::ForwardBatch(target))
         }
+        Some(Action::LinkedQuoteJump(message)) => {
+            intent = Some(DurableMessageIntent::LinkedQuoteJump(message))
+        }
+        Some(Action::LinkedReply(message)) => {
+            intent = Some(DurableMessageIntent::LinkedReply(message))
+        }
+        Some(Action::LinkedStar(message)) => {
+            intent = Some(DurableMessageIntent::LinkedStar(message))
+        }
+        Some(Action::LinkedReact(message)) => {
+            intent = Some(DurableMessageIntent::LinkedReact(message))
+        }
+        Some(Action::LinkedReadReceipt(message)) => {
+            intent = Some(DurableMessageIntent::LinkedReadReceipt(message))
+        }
+        Some(Action::LinkedOwn(message, delete)) => {
+            intent = Some(DurableMessageIntent::LinkedOwn(message, delete))
+        }
+        Some(Action::LinkedDownload(message)) => {
+            intent = Some(DurableMessageIntent::LinkedDownload(message))
+        }
         Some(Action::Edit(id)) => message_dialog::open(ui, model, id, false),
         Some(Action::Delete(id)) => message_dialog::open(ui, model, id, true),
         Some(Action::ImagePreview(id)) => {
@@ -1505,7 +1845,7 @@ mod tests {
                 .show(ctx, |ui| {
                     let (top, body) = ui.max_rect().split_top_bottom_at_y(68.);
                     let mut bar = ui.new_child(UiBuilder::new().max_rect(top));
-                    header(&mut bar, model, None, false, true);
+                    header(&mut bar, model, None, false, true, None);
                     let mut pane = ui.new_child(UiBuilder::new().max_rect(body));
                     pane.set_clip_rect(body);
                     let id = pane.make_persistent_id(Id::new(("conversation", model.active)));

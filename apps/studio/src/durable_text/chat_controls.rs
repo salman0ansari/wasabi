@@ -148,7 +148,7 @@ impl ChatControls {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn invalidate_closed_inbound_summary(&mut self, id: u64) {
+    pub(super) fn invalidate_incoming_summary(&mut self, id: u64) {
         if self.is_favourite(id) {
             // Sorting by latest means even unchanged preferences require the
             // open Favourites controller to discard its older page/cursor.

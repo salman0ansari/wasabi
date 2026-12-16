@@ -1,0 +1,665 @@
+//! Ownership of one protocol store under a genuine Studio Workspace.
+//! The lock coordinates Wasabi processes. An active same-UID process with
+//! authority to modify private files is not an isolation boundary.
+use super::wire::{Binding, LinkIntent, Scope};
+use rustix::fs::{self, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Stat};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    os::fd::{AsFd, OwnedFd},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const DIRECTORY: &str = "whatsapp-protocol-v1";
+pub(crate) const STAGING: &str = ".whatsapp-protocol-v1-init";
+const MARKER: &str = ".studio-owner";
+const UNLINKED: &str = ".studio-unlink-receipt";
+const UNLINK_PENDING: &str = ".studio-unlink-pending";
+const UNLINK_STAGE: &str = ".studio-unlink-confirming";
+const INTENT_MAGIC: &[u8] = b"wasabi-studio-unlink-intent/1\n";
+const INTENT_LEN: usize = INTENT_MAGIC.len() + Binding::LEN + 32 + 8;
+const UNLINK_MAGIC: &[u8] = b"wasabi-studio-authenticated-unlink/1\n";
+const UNLINK_LEN: usize = UNLINK_MAGIC.len() + Binding::LEN + 32 + 8;
+const RETIRED_PREFIX: &str = "whatsapp-protocol-retired-v1-";
+const MAGIC: &[u8] = b"wasabi-studio-protocol-store/1\n";
+const DB: &str = "protocol.sqlite3";
+const KEY: &str = ".studio-text-key";
+const SIDECARS: &[&[u8]] = &[
+    b"protocol.sqlite3-wal",
+    b"protocol.sqlite3-shm",
+    b"protocol.sqlite3-journal",
+];
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+const FILE_NEW: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::CLOEXEC);
+const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity([u8; 16]);
+
+impl Identity {
+    fn from(stat: &Stat) -> Self {
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&stat.st_dev.to_be_bytes());
+        out[8..].copy_from_slice(&stat.st_ino.to_be_bytes());
+        Self(out)
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unverified Studio protocol store",
+    )
+}
+
+fn private_dir(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        && stat.st_uid == rustix::process::geteuid().as_raw()
+        && stat.st_mode & 0o7777 == 0o700
+}
+
+fn private_file(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        && stat.st_uid == rustix::process::geteuid().as_raw()
+        && stat.st_mode & 0o7777 == 0o600
+        && stat.st_nlink == 1
+}
+
+fn child(dir: impl AsFd, name: &std::ffi::CStr, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
+    Ok(fs::openat2(dir, name, flags, mode, RESOLVE)?)
+}
+
+fn directory(fd: impl AsFd) -> io::Result<Identity> {
+    let stat = fs::fstat(fd)?;
+    if !private_dir(&stat) {
+        return Err(invalid());
+    }
+    Ok(Identity::from(&stat))
+}
+
+fn checked_file(fd: impl AsFd) -> io::Result<Stat> {
+    let stat = fs::fstat(fd)?;
+    if !private_file(&stat) {
+        return Err(invalid());
+    }
+    Ok(stat)
+}
+
+fn binding(workspace: Identity, protocol: Identity, database: Identity) -> Binding {
+    let mut bytes = Binding::default();
+    bytes.0[..16].copy_from_slice(&workspace.0);
+    bytes.0[16..32].copy_from_slice(&protocol.0);
+    bytes.0[32..].copy_from_slice(&database.0);
+    bytes
+}
+
+fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
+    let protocol = directory(dir)?;
+    let mut entries = fs::Dir::read_from(dir)?;
+    let mut db = None;
+    let mut marker = None;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        if bytes != DB.as_bytes()
+            && bytes != MARKER.as_bytes()
+            && bytes != KEY.as_bytes()
+            && bytes != UNLINKED.as_bytes()
+            && bytes != UNLINK_PENDING.as_bytes()
+            && bytes != UNLINK_STAGE.as_bytes()
+            && !SIDECARS.contains(&bytes)
+        {
+            return Err(invalid());
+        }
+        let meta = child(dir, name, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+        let stat = checked_file(&meta)?;
+        if bytes == DB.as_bytes() {
+            db = Some(Identity::from(&stat));
+        } else if (bytes == KEY.as_bytes() && stat.st_size != 32)
+            || (bytes == UNLINKED.as_bytes() && stat.st_size != UNLINK_LEN as i64)
+            || (bytes == UNLINK_PENDING.as_bytes()
+                && !(0..=INTENT_LEN as i64).contains(&stat.st_size))
+            || (bytes == UNLINK_STAGE.as_bytes()
+                && !(0..=UNLINK_LEN as i64).contains(&stat.st_size))
+        {
+            return Err(invalid());
+        } else if bytes == MARKER.as_bytes() {
+            if stat.st_size != (MAGIC.len() + Binding::LEN) as i64 {
+                return Err(invalid());
+            }
+            marker = Some(Identity::from(&stat));
+        }
+    }
+    let expected = binding(workspace, protocol, db.ok_or_else(invalid)?);
+    let opened = child(
+        dir,
+        c".studio-owner",
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    if Identity::from(&checked_file(&opened)?) != marker.ok_or_else(invalid)? {
+        return Err(invalid());
+    }
+    let mut actual = [0u8; MAGIC.len() + Binding::LEN + 1];
+    let len = MAGIC.len() + Binding::LEN;
+    let mut file = File::from(opened);
+    file.read_exact(&mut actual[..len])?;
+    if file.read(&mut actual[len..])? != 0
+        || &actual[..MAGIC.len()] != MAGIC
+        || actual[MAGIC.len()..len] != expected.0
+    {
+        return Err(invalid());
+    }
+    Ok(expected)
+}
+
+/// Only a completed, held marker can authorize any rotation. The opaque
+/// device commitment never contains an address or credentials.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfirmedUnlink {
+    binding: Binding,
+    device: Scope,
+    at_ms: i64,
+}
+
+fn unlink_entry_exists(dir: &OwnedFd, leaf: &std::ffi::CStr) -> io::Result<bool> {
+    match child(dir, leaf, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(file) => {
+            checked_file(&file)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn blocked_unlink(dir: &OwnedFd) -> io::Result<bool> {
+    Ok(unlink_entry_exists(dir, c".studio-unlink-pending")?
+        || unlink_entry_exists(dir, c".studio-unlink-receipt")?
+        || unlink_entry_exists(dir, c".studio-unlink-confirming")?)
+}
+
+fn read_unlink_record<const LEN: usize>(
+    dir: &OwnedFd,
+    binding: Binding,
+    leaf: &std::ffi::CStr,
+    magic: &[u8],
+) -> io::Result<Option<ConfirmedUnlink>> {
+    let marker = match child(dir, leaf, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let pinned = checked_file(&marker)?;
+    let ready = child(
+        dir,
+        leaf,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let received = checked_file(&ready)?;
+    if pinned.st_size != LEN as i64
+        || received.st_size != pinned.st_size
+        || Identity::from(&received) != Identity::from(&pinned)
+    {
+        return Err(invalid());
+    }
+    let mut file = File::from(ready);
+    let mut bytes = [0; LEN];
+    file.read_exact(&mut bytes)?;
+    let mut payload = bytes
+        .strip_prefix(magic)
+        .and_then(|rest| rest.strip_prefix(binding.0.as_slice()))
+        .ok_or_else(invalid)?;
+    let mut device = [0; 32];
+    payload.read_exact(&mut device)?;
+    let mut time = [0; 8];
+    payload.read_exact(&mut time)?;
+    let at_ms = i64::from_be_bytes(time);
+    if device == [0; 32] || at_ms <= 0 || !payload.is_empty() || file.read(&mut [0])? != 0 {
+        return Err(invalid());
+    }
+    Ok(Some(ConfirmedUnlink {
+        binding,
+        device,
+        at_ms,
+    }))
+}
+
+fn read_unlink(dir: &OwnedFd, binding: Binding) -> io::Result<Option<ConfirmedUnlink>> {
+    let Some(confirmed) =
+        read_unlink_record::<UNLINK_LEN>(dir, binding, c".studio-unlink-receipt", UNLINK_MAGIC)?
+    else {
+        return Ok(None);
+    };
+    let pending =
+        read_unlink_record::<INTENT_LEN>(dir, binding, c".studio-unlink-pending", INTENT_MAGIC)?
+            .ok_or_else(invalid)?;
+    if pending.device != confirmed.device {
+        return Err(invalid());
+    }
+    Ok(Some(confirmed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkStoreState {
+    Ready,
+    UnlinkPending,
+    Unlinked(ConfirmedUnlink),
+}
+
+#[allow(
+    dead_code,
+    reason = "only Studio recognizes held archived protocol store entries"
+)]
+pub(crate) fn retired_leaf(name: &[u8]) -> bool {
+    name.strip_prefix(RETIRED_PREFIX.as_bytes())
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        })
+}
+
+impl ConfirmedUnlink {
+    #[allow(dead_code, reason = "only Studio displays the confirmed unlink time")]
+    pub(crate) fn confirmed_ms(self) -> i64 {
+        self.at_ms
+    }
+
+    fn retired_name(self) -> String {
+        use std::fmt::Write as _;
+        let mut name = String::from(RETIRED_PREFIX);
+        for byte in self.device {
+            let _ = write!(&mut name, "{byte:02x}");
+        }
+        name
+    }
+}
+
+pub(crate) struct WorkspaceRoot {
+    directory: OwnedFd,
+    identity: Identity,
+}
+
+pub(crate) struct Grant {
+    pub(crate) directory: OwnedFd,
+    pub(crate) binding: Binding,
+}
+
+impl WorkspaceRoot {
+    #[allow(dead_code, reason = "the Studio side alone can mint a Workspace root")]
+    pub(crate) fn from_verified(directory_fd: OwnedFd) -> io::Result<Self> {
+        let identity = directory(&directory_fd)?;
+        Ok(Self {
+            directory: directory_fd,
+            identity,
+        })
+    }
+
+    fn named(&self) -> io::Result<OwnedFd> {
+        child(
+            &self.directory,
+            c"whatsapp-protocol-v1",
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        )
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the Studio side alone presents the reconnect action"
+    )]
+    pub(crate) fn has_store(&self) -> bool {
+        self.named()
+            .and_then(|fd| verify(&fd, self.identity))
+            .is_ok()
+    }
+
+    #[allow(dead_code, reason = "only Studio offers explicit fresh-store review")]
+    pub(crate) fn link_state(&self) -> io::Result<LinkStoreState> {
+        if directory(&self.directory)? != self.identity {
+            return Err(invalid());
+        }
+        let dir = match self.named() {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LinkStoreState::Ready);
+            }
+            Err(error) => return Err(error),
+        };
+        let binding = verify(&dir, self.identity)?;
+        if let Some(confirmed) = read_unlink(&dir, binding)? {
+            Ok(LinkStoreState::Unlinked(confirmed))
+        } else if blocked_unlink(&dir)? {
+            Ok(LinkStoreState::UnlinkPending)
+        } else {
+            Ok(LinkStoreState::Ready)
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only Studio may archive a confirmed store after explicit review"
+    )]
+    pub(crate) fn archive_confirmed(&self, expected: ConfirmedUnlink) -> io::Result<()> {
+        if directory(&self.directory)? != self.identity {
+            return Err(invalid());
+        }
+        // Never overwrite or repurpose interrupted new-store staging.
+        match child(
+            &self.directory,
+            c".whatsapp-protocol-v1-init",
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(invalid()),
+        }
+        let old = self.named()?;
+        fs::flock(&old, FlockOperation::NonBlockingLockExclusive)?;
+        let bound = verify(&old, self.identity)?;
+        if bound != expected.binding
+            || read_unlink(&old, bound)? != Some(expected)
+            || directory(self.named()?)? != directory(&old)?
+        {
+            return Err(invalid());
+        }
+        // Keep every byte of the old credentials/keys and history in place
+        // within its original inode. A no-clobber rename on the held parent
+        // only moves its active name. Never start a worker from this branch.
+        fs::fsync(&old)?;
+        let retired = expected.retired_name();
+        fs::renameat_with(
+            &self.directory,
+            DIRECTORY,
+            &self.directory,
+            retired.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        let saved = child(
+            &self.directory,
+            std::ffi::CString::new(retired)
+                .map_err(|_| invalid())?
+                .as_c_str(),
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        )?;
+        if directory(&saved)? != directory(&old)? || verify(&saved, self.identity)? != bound {
+            return Err(invalid());
+        }
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the Studio side checks the held Workspace before starting a worker"
+    )]
+    pub(crate) fn acquire(&self, intent: LinkIntent) -> io::Result<Grant> {
+        if directory(&self.directory)? != self.identity {
+            return Err(invalid());
+        }
+        let dir = match self.named() {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && intent == LinkIntent::Pair => {
+                self.create()?;
+                self.named()?
+            }
+            Err(error) => return Err(error),
+        };
+        fs::flock(&dir, FlockOperation::NonBlockingLockExclusive)?;
+        let binding = verify(&dir, self.identity)?;
+        if blocked_unlink(&dir)? {
+            return Err(invalid());
+        }
+        Ok(Grant {
+            directory: dir,
+            binding,
+        })
+    }
+
+    fn create(&self) -> io::Result<()> {
+        // The Workspace already holds its directory lock. Do not adopt an
+        // orphaned staging directory or replace another attempt's final entry.
+        fs::mkdirat(
+            &self.directory,
+            STAGING,
+            Mode::RUSR | Mode::WUSR | Mode::XUSR,
+        )?;
+        let dir = child(
+            &self.directory,
+            c".whatsapp-protocol-v1-init",
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        )?;
+        let protocol = directory(&dir)?;
+        let db = child(&dir, c"protocol.sqlite3", FILE_NEW, Mode::RUSR | Mode::WUSR)?;
+        let database = Identity::from(&checked_file(&db)?);
+        fs::fsync(&db)?;
+        let owner = child(&dir, c".studio-owner", FILE_NEW, Mode::RUSR | Mode::WUSR)?;
+        checked_file(&owner)?;
+        let mut owner = File::from(owner);
+        owner.write_all(MAGIC)?;
+        owner.write_all(&binding(self.identity, protocol, database).0)?;
+        owner.sync_all()?;
+        verify(&dir, self.identity)?;
+        fs::fsync(&dir)?;
+        if directory(child(
+            &self.directory,
+            c".whatsapp-protocol-v1-init",
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        )?)? != protocol
+        {
+            return Err(invalid());
+        }
+        fs::renameat_with(
+            &self.directory,
+            STAGING,
+            &self.directory,
+            DIRECTORY,
+            RenameFlags::NOREPLACE,
+        )?;
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+}
+
+pub(crate) struct WorkerStore {
+    directory: OwnedFd,
+    binding: Binding,
+}
+
+impl WorkerStore {
+    /// Stderr is deliberately an inherited directory capability, not a logging
+    /// stream. Duplicate the same file description so its flock remains held.
+    #[allow(
+        dead_code,
+        reason = "only the isolated worker receives a directory capability"
+    )]
+    pub(crate) fn receive(authority: impl AsFd, binding: Binding) -> io::Result<Self> {
+        let directory = authority.as_fd().try_clone_to_owned()?;
+        fs::flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
+        let out = Self { directory, binding };
+        out.verify()?;
+        if blocked_unlink(&out.directory)? {
+            return Err(invalid());
+        }
+        Ok(out)
+    }
+
+    fn write_unlink_record(
+        &self,
+        leaf: &std::ffi::CStr,
+        magic: &[u8],
+        device: Scope,
+    ) -> io::Result<()> {
+        let at_ms = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| invalid())?
+                .as_millis(),
+        )
+        .map_err(|_| invalid())?;
+        if device == [0; 32] || at_ms <= 0 {
+            return Err(invalid());
+        }
+        let file = child(&self.directory, leaf, FILE_NEW, Mode::RUSR | Mode::WUSR)?;
+        checked_file(&file)?;
+        let mut file = File::from(file);
+        file.write_all(magic)?;
+        file.write_all(&self.binding.0)?;
+        file.write_all(&device)?;
+        file.write_all(&at_ms.to_be_bytes())?;
+        file.sync_all()
+    }
+
+    /// Written and fsynced before allowing the SDK call to start. Neither
+    /// an unconfirmed effect nor a cancellation clears this exact-slot fence.
+    #[allow(dead_code, reason = "only the worker can admit the verified unlink")]
+    pub(crate) fn fence_unlink(&self, device: Scope) -> io::Result<()> {
+        self.verify_cwd()?;
+        if blocked_unlink(&self.directory)? {
+            return Err(invalid());
+        }
+        self.write_unlink_record(c".studio-unlink-pending", INTENT_MAGIC, device)?;
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+
+    /// Only called on the typed server-confirmed removal branch. Partial
+    /// writes are never a permission to rotate. No store files are removed.
+    #[allow(
+        dead_code,
+        reason = "the worker alone receives the actual unlink outcome"
+    )]
+    pub(crate) fn record_confirmed_unlink(&self, device: Scope) -> io::Result<()> {
+        self.verify_cwd()?;
+        let pending = read_unlink_record::<INTENT_LEN>(
+            &self.directory,
+            self.binding,
+            c".studio-unlink-pending",
+            INTENT_MAGIC,
+        )?
+        .ok_or_else(invalid)?;
+        if device != pending.device || read_unlink(&self.directory, self.binding)?.is_some() {
+            return Err(invalid());
+        }
+        self.write_unlink_record(c".studio-unlink-confirming", UNLINK_MAGIC, device)?;
+        fs::renameat_with(
+            &self.directory,
+            UNLINK_STAGE,
+            &self.directory,
+            UNLINKED,
+            RenameFlags::NOREPLACE,
+        )?;
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+
+    /// Used only under the existing exclusive grant. A half-written key
+    /// (even after a process abort) is refused, never silently overwritten:
+    /// older local route capsules must not be used by another key holder.
+    #[allow(dead_code, reason = "only the worker owns the text routing key")]
+    pub(crate) fn text_key(
+        &self,
+        fill: impl FnOnce(&mut [u8; 32]) -> io::Result<()>,
+    ) -> io::Result<[u8; 32]> {
+        self.verify()?;
+        let pinned = match child(
+            &self.directory,
+            c".studio-text-key",
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let mut key = [0; 32];
+                fill(&mut key)?;
+                let fd = child(
+                    &self.directory,
+                    c".studio-text-key",
+                    FILE_NEW,
+                    Mode::RUSR | Mode::WUSR,
+                )?;
+                checked_file(&fd)?;
+                let mut file = File::from(fd);
+                file.write_all(&key)?;
+                file.sync_all()?;
+                fs::fsync(&self.directory)?;
+                return Ok(key);
+            }
+            Err(err) => return Err(err),
+        };
+        let metadata = checked_file(&pinned)?;
+        if metadata.st_size != 32 {
+            return Err(invalid());
+        }
+        let read = child(
+            &self.directory,
+            c".studio-text-key",
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let received = checked_file(&read)?;
+        if Identity::from(&received) != Identity::from(&metadata) || received.st_size != 32 {
+            return Err(invalid());
+        }
+        let mut read = File::from(read);
+        let mut key = [0; 32];
+        read.read_exact(&mut key)?;
+        if key == [0; 32] || read.read(&mut [0])? != 0 {
+            return Err(invalid());
+        }
+        Ok(key)
+    }
+
+    /// Called only inside the single-purpose process before its Tokio runtime.
+    #[allow(
+        dead_code,
+        reason = "only the isolated worker sets its process working directory"
+    )]
+    pub(crate) fn enter(&self) -> io::Result<()> {
+        self.verify()?;
+        rustix::process::fchdir(&self.directory)?;
+        self.verify_cwd()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker checks its process working directory"
+    )]
+    pub(crate) fn verify_cwd(&self) -> io::Result<()> {
+        let here = fs::open(c".", DIRECTORY_FLAGS, Mode::empty())?;
+        if directory(&here)? != directory(&self.directory)? {
+            return Err(invalid());
+        }
+        self.verify()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the worker verifies just before SDK open and dialing"
+    )]
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        let scope = Identity(self.binding.0[..16].try_into().map_err(|_| invalid())?);
+        if verify(&self.directory, scope)? != self.binding {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}

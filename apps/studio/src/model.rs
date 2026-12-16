@@ -21,6 +21,14 @@ pub struct Message {
     pub starred: bool,
     pub edited: bool,
     pub reaction: Option<String>,
+    #[serde(skip)]
+    pub(crate) linked_quote: Option<String>,
+    #[serde(skip)]
+    pub(crate) linked_reactions: [u32; 7],
+    #[serde(skip)]
+    pub(crate) edited_on_whatsapp: bool,
+    #[serde(skip)]
+    pub(crate) revoked_on_whatsapp: bool,
     pub reply_to: Option<u64>,
 }
 
@@ -214,6 +222,10 @@ impl Model {
             starred: false,
             edited: false,
             reaction: None,
+            linked_quote: None,
+            linked_reactions: [0; 7],
+            edited_on_whatsapp: false,
+            revoked_on_whatsapp: false,
             reply_to,
         });
         // Keep any pinned rows first and retain the relative order of other
@@ -254,6 +266,10 @@ impl Default for Model {
                         created_ms: None,
                         forwarded_locally: false,
                         reaction: None,
+                        linked_quote: None,
+                        linked_reactions: [0; 7],
+                        edited_on_whatsapp: false,
+                        revoked_on_whatsapp: false,
                         starred: false,
                         edited: false,
                         reply_to: None,

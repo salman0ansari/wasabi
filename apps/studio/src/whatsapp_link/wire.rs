@@ -1,0 +1,2382 @@
+//! Bounded private pipe protocol. A QR bitmap and opaque routing keys cross
+//! this pipe, never a registration secret or a readable account/address.
+use std::io::{self, Read, Write};
+
+#[path = "wire_group_info.rs"]
+mod wire_group_info;
+pub(crate) use wire_group_info::{
+    GroupDescriptionChange, GroupDescriptionOutcome, GroupDescriptionRequest, GroupInfoData,
+    GroupInfoRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole,
+    valid_group_description,
+};
+
+const START: &[u8] = b"wasabi-studio-link/26\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkIntent {
+    Pair,
+    Reconnect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Binding(pub(crate) [u8; 48]);
+
+impl Binding {
+    pub(crate) const LEN: usize = 48;
+}
+
+impl Default for Binding {
+    fn default() -> Self {
+        Self([0; Self::LEN])
+    }
+}
+
+pub(crate) struct Start {
+    pub(crate) intent: LinkIntent,
+    pub(crate) binding: Binding,
+}
+
+impl Start {
+    #[allow(
+        dead_code,
+        reason = "Studio produces the startup record; only the isolated worker reads it"
+    )]
+    pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut prefix = [0; START.len()];
+        input.read_exact(&mut prefix)?;
+        if prefix != START {
+            return Err(invalid());
+        }
+        let intent = match array::<1>(input)?[0] {
+            1 => LinkIntent::Pair,
+            2 => LinkIntent::Reconnect,
+            _ => return Err(invalid()),
+        };
+        let binding = Binding(array(input)?);
+        if binding.0 == [0; Binding::LEN] {
+            return Err(invalid());
+        }
+        Ok(Self { intent, binding })
+    }
+
+    #[allow(dead_code, reason = "only Studio writes the startup record")]
+    pub(crate) fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        if self.binding.0 == [0; Binding::LEN] {
+            return Err(invalid());
+        }
+        output.write_all(START)?;
+        output.write_all(&[match self.intent {
+            LinkIntent::Pair => 1,
+            LinkIntent::Reconnect => 2,
+        }])?;
+        output.write_all(&self.binding.0)?;
+        output.flush()
+    }
+}
+pub(crate) const MAX_QR_MS: u32 = 120_000;
+pub(crate) const MAX_TEXT: usize = 16_384;
+pub(crate) const MAX_BATCH: usize = 400;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) type Scope = [u8; 32];
+
+#[derive(Clone)]
+pub(crate) struct GroupAuthor {
+    pub(crate) actor: Scope,
+    pub(crate) label: Option<String>,
+}
+
+pub(crate) const MAX_DECLARED_MEDIA: u64 = 2_147_483_648;
+pub(crate) const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
+pub(crate) type MediaKey = (Scope, Scope);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum MediaKind {
+    ImageJpeg = 1,
+    ImagePng = 2,
+    Pdf = 3,
+}
+
+impl MediaKind {
+    fn read(value: u8) -> io::Result<Self> {
+        match value {
+            1 => Ok(Self::ImageJpeg),
+            2 => Ok(Self::ImagePng),
+            3 => Ok(Self::Pdf),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MediaLookup {
+    pub(crate) key: MediaKey,
+    pub(crate) kind: MediaKind,
+    pub(crate) bytes: u64,
+}
+
+impl MediaLookup {
+    fn valid(self) -> bool {
+        valid_media_key(&self.key) && (1..=MAX_DOWNLOAD as u64).contains(&self.bytes)
+    }
+}
+
+fn valid_media_key((peer, event): &MediaKey) -> bool {
+    *peer != [0; 32] && *event != [0; 32]
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DeclaredMedia {
+    pub(crate) kind: MediaKind,
+    pub(crate) byte_size: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Target {
+    pub(crate) outgoing: bool,
+    pub(crate) key: Scope,
+}
+
+pub(crate) const MAX_STAR_CHANGES: usize = 64;
+
+#[derive(Clone, Copy)]
+pub(crate) struct StarChange {
+    pub(crate) peer: Scope,
+    pub(crate) target: Target,
+    pub(crate) version_ms: i64,
+    pub(crate) starred: bool,
+}
+
+impl StarChange {
+    fn valid(&self) -> bool {
+        self.peer != [0; 32] && self.target.key != [0; 32] && self.version_ms > 0
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let row = Self {
+            peer: array(input)?,
+            target: read_target(input)?.ok_or_else(invalid)?,
+            version_ms: i64::from_be_bytes(array(input)?),
+            starred: match array::<1>(input)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid()),
+            },
+        };
+        if !row.valid() {
+            return Err(invalid());
+        }
+        Ok(row)
+    }
+
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.peer)?;
+        write_target(output, Some(self.target))?;
+        output.write_all(&self.version_ms.to_be_bytes())?;
+        output.write_all(&[u8::from(self.starred)])
+    }
+}
+
+pub(crate) const MAX_INBOX_CHANGES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ObservedField {
+    Archive = 1,
+    Pin = 2,
+    Mute = 3,
+    Read = 4,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InboxObservation {
+    pub(crate) peer: Scope,
+    pub(crate) group: bool,
+    pub(crate) field: ObservedField,
+    pub(crate) version_ms: i64,
+    pub(crate) enabled: bool,
+    pub(crate) mute_until_ms: Option<i64>,
+}
+
+impl InboxObservation {
+    fn valid(&self) -> bool {
+        self.peer != [0; 32]
+            && self.version_ms > 0
+            && self.mute_until_ms.is_none_or(|until| {
+                self.field == ObservedField::Mute && self.enabled && (until == -1 || until > 0)
+            })
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let peer = array(input)?;
+        let [group, field, enabled] = array(input)?;
+        let field = match field {
+            1 => ObservedField::Archive,
+            2 => ObservedField::Pin,
+            3 => ObservedField::Mute,
+            4 => ObservedField::Read,
+            _ => return Err(invalid()),
+        };
+        let version_ms = i64::from_be_bytes(array(input)?);
+        let until = i64::from_be_bytes(array(input)?);
+        let row = Self {
+            peer,
+            group: group == 1,
+            field,
+            version_ms,
+            enabled: enabled == 1,
+            mute_until_ms: (until != 0).then_some(until),
+        };
+        if group > 1 || enabled > 1 || !row.valid() {
+            return Err(invalid());
+        }
+        Ok(row)
+    }
+
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.peer)?;
+        output.write_all(&[
+            u8::from(self.group),
+            self.field as u8,
+            u8::from(self.enabled),
+        ])?;
+        output.write_all(&self.version_ms.to_be_bytes())?;
+        output.write_all(&self.mute_until_ms.unwrap_or(0).to_be_bytes())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Reference {
+    pub(crate) identity: Scope,
+    pub(crate) quote: Option<Target>,
+    pub(crate) reply_capsule: Option<Vec<u8>>,
+    pub(crate) forwarded: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct Reaction {
+    pub(crate) peer: Scope,
+    pub(crate) event: Scope,
+    pub(crate) group: bool,
+    pub(crate) actor: Scope,
+    pub(crate) target: Target,
+    pub(crate) server_ms: i64,
+    pub(crate) authored_ms: i64,
+    pub(crate) glyph: u8,
+}
+
+pub(crate) const REACTION_CHARGE: usize = 160;
+
+fn read_target(input: &mut impl Read) -> io::Result<Option<Target>> {
+    let kind = array::<1>(input)?[0];
+    match kind {
+        0 => Ok(None),
+        1 | 2 => {
+            let key = array(input)?;
+            if key == [0; 32] {
+                return Err(invalid());
+            }
+            Ok(Some(Target {
+                outgoing: kind == 2,
+                key,
+            }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn write_target(output: &mut impl Write, target: Option<Target>) -> io::Result<()> {
+    if let Some(target) = target {
+        if target.key == [0; 32] {
+            return Err(invalid());
+        }
+        output.write_all(&[if target.outgoing { 2 } else { 1 }])?;
+        output.write_all(&target.key)
+    } else {
+        output.write_all(&[0])
+    }
+}
+
+fn read_reference(input: &mut impl Read, budget: &mut usize) -> io::Result<Option<Reference>> {
+    match array::<1>(input)?[0] {
+        0 => Ok(None),
+        1 => {
+            *budget = budget.checked_sub(69).ok_or_else(invalid)?;
+            let identity = array(input)?;
+            let forwarded = match array::<1>(input)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid()),
+            };
+            let quote = read_target(input)?;
+            let cap = bytes(input, 0, 156, budget)?;
+            if identity == [0; 32] || (!cap.is_empty() && cap.len() < 29) {
+                return Err(invalid());
+            }
+            Ok(Some(Reference {
+                identity,
+                quote,
+                reply_capsule: (!cap.is_empty()).then_some(cap),
+                forwarded,
+            }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn write_reference(output: &mut impl Write, reference: Option<&Reference>) -> io::Result<()> {
+    if let Some(reference) = reference {
+        if reference.identity == [0; 32]
+            || reference
+                .reply_capsule
+                .as_ref()
+                .is_some_and(|cap| !(29..=156).contains(&cap.len()))
+        {
+            return Err(invalid());
+        }
+        output.write_all(&[1])?;
+        output.write_all(&reference.identity)?;
+        output.write_all(&[u8::from(reference.forwarded)])?;
+        write_target(output, reference.quote)?;
+        write_bytes(
+            output,
+            reference.reply_capsule.as_deref().unwrap_or_default(),
+        )
+    } else {
+        output.write_all(&[0])
+    }
+}
+
+impl Reaction {
+    fn valid(&self) -> bool {
+        self.peer != [0; 32]
+            && self.event != [0; 32]
+            && self.actor != [0; 32]
+            && self.target.key != [0; 32]
+            && self.server_ms > 0
+            && self.authored_ms > 0
+            && self.glyph <= 8
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let peer = array(input)?;
+        let event = array(input)?;
+        let group = match array::<1>(input)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        let actor = array(input)?;
+        let target = read_target(input)?.ok_or_else(invalid)?;
+        let server_ms = i64::from_be_bytes(array(input)?);
+        let authored_ms = i64::from_be_bytes(array(input)?);
+        let glyph = array::<1>(input)?[0];
+        let reaction = Self {
+            peer,
+            event,
+            group,
+            actor,
+            target,
+            server_ms,
+            authored_ms,
+            glyph,
+        };
+        if !reaction.valid() {
+            return Err(invalid());
+        }
+        Ok(reaction)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.peer)?;
+        output.write_all(&self.event)?;
+        output.write_all(&[u8::from(self.group)])?;
+        output.write_all(&self.actor)?;
+        write_target(output, Some(self.target))?;
+        output.write_all(&self.server_ms.to_be_bytes())?;
+        output.write_all(&self.authored_ms.to_be_bytes())?;
+        output.write_all(&[self.glyph])
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum MutationAction {
+    Edit(String),
+    Revoke,
+}
+
+#[derive(Clone)]
+pub(crate) struct Mutation {
+    pub(crate) peer: Scope,
+    pub(crate) key: Scope,
+    pub(crate) target: Scope,
+    pub(crate) group: bool,
+    pub(crate) own: bool,
+    pub(crate) server_ms: i64,
+    pub(crate) authored_ms: i64,
+    pub(crate) action: MutationAction,
+}
+
+const MUTATION_CHARGE: usize = 120;
+
+impl Mutation {
+    pub(crate) fn charge(&self) -> usize {
+        MUTATION_CHARGE
+            + match &self.action {
+                MutationAction::Edit(body) => body.len(),
+                MutationAction::Revoke => 0,
+            }
+    }
+
+    fn valid(&self) -> bool {
+        self.peer != [0; 32]
+            && self.key != [0; 32]
+            && self.target != [0; 32]
+            && (!self.own || !self.group)
+            && self.server_ms > 0
+            && self.authored_ms > 0
+            && self.authored_ms <= self.server_ms.saturating_add(600_000)
+            && match &self.action {
+                MutationAction::Edit(text) => valid_text(text),
+                MutationAction::Revoke => true,
+            }
+    }
+
+    fn read(input: &mut impl Read, budget: &mut usize) -> io::Result<Self> {
+        *budget = budget.checked_sub(MUTATION_CHARGE).ok_or_else(invalid)?;
+        let peer = array(input)?;
+        let key = array(input)?;
+        let target = array(input)?;
+        let group = match array::<1>(input)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        let own = match array::<1>(input)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        let server_ms = i64::from_be_bytes(array(input)?);
+        let authored_ms = i64::from_be_bytes(array(input)?);
+        let action = match array::<1>(input)?[0] {
+            1 => MutationAction::Edit(
+                String::from_utf8(bytes(input, 1, MAX_TEXT, budget)?).map_err(|_| invalid())?,
+            ),
+            2 => MutationAction::Revoke,
+            _ => return Err(invalid()),
+        };
+        let event = Self {
+            peer,
+            key,
+            target,
+            group,
+            own,
+            server_ms,
+            authored_ms,
+            action,
+        };
+        if !event.valid() {
+            return Err(invalid());
+        }
+        Ok(event)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.peer)?;
+        output.write_all(&self.key)?;
+        output.write_all(&self.target)?;
+        output.write_all(&[u8::from(self.group), u8::from(self.own)])?;
+        output.write_all(&self.server_ms.to_be_bytes())?;
+        output.write_all(&self.authored_ms.to_be_bytes())?;
+        match &self.action {
+            MutationAction::Edit(text) => {
+                output.write_all(&[1])?;
+                write_bytes(output, text.as_bytes())
+            }
+            MutationAction::Revoke => output.write_all(&[2]),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Text {
+    pub(crate) peer: Scope,
+    pub(crate) event: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) label: String,
+    pub(crate) group_author: Option<GroupAuthor>,
+    pub(crate) attachment: Option<DeclaredMedia>,
+    pub(crate) reference: Option<Reference>,
+    pub(crate) at_ms: i64,
+    pub(crate) body: String,
+}
+
+impl Text {
+    pub(crate) fn charge(&self) -> usize {
+        let author = self
+            .group_author
+            .as_ref()
+            .map_or(0, |a| 32 + a.label.as_ref().map_or(0, String::len));
+        let reference = self
+            .reference
+            .as_ref()
+            .map_or(0, |r| 69 + r.reply_capsule.as_ref().map_or(0, Vec::len));
+        self.route.len() + self.label.len() + self.body.len() + 96 + author + reference
+    }
+}
+
+pub(crate) type Attempt = [u8; 16];
+
+#[derive(Clone, Copy)]
+pub(crate) enum SendOutcome {
+    Unknown,
+    HandedToConnection,
+    NotStarted,
+}
+
+impl SendOutcome {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::HandedToConnection => 1,
+            Self::NotStarted => 2,
+        }
+    }
+    fn read(tag: u8) -> io::Result<Self> {
+        match tag {
+            0 => Ok(Self::Unknown),
+            1 => Ok(Self::HandedToConnection),
+            2 => Ok(Self::NotStarted),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) struct OutQuote {
+    pub(crate) identity: Scope,
+    pub(crate) capsule: Vec<u8>,
+    pub(crate) body: String,
+}
+
+impl OutQuote {
+    fn valid(&self) -> bool {
+        self.identity != [0; 32]
+            && (29..=156).contains(&self.capsule.len())
+            && valid_text(&self.body)
+    }
+}
+
+pub(crate) struct GroupDestination {
+    pub(crate) observed_subject: Option<String>,
+}
+
+impl GroupDestination {
+    fn valid(&self) -> bool {
+        self.observed_subject.as_ref().is_none_or(|s| {
+            (1..=120).contains(&s.len()) && s.trim() == s && !s.chars().any(|c| c.is_control())
+        })
+    }
+}
+
+pub(crate) struct SendText {
+    pub(crate) sequence: u64,
+    pub(crate) attempt: Attempt,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) body: String,
+    pub(crate) quote: Option<OutQuote>,
+    pub(crate) group: Option<GroupDestination>,
+}
+
+pub(crate) const MAX_CONTACT_CHANGES: usize = 64;
+
+#[derive(Clone)]
+pub(crate) struct SavedContact {
+    pub(crate) label: String,
+    pub(crate) ending: String,
+    pub(crate) route: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Contact {
+    pub(crate) peer: Scope,
+    pub(crate) version_ms: i64,
+    pub(crate) saved: Option<SavedContact>,
+}
+
+fn read_contacts(input: &mut impl Read) -> io::Result<Frame> {
+    let batch = u64::from_be_bytes(array(input)?);
+    let count = usize::from(u16::from_be_bytes(array(input)?));
+    if batch == 0 || !(1..=MAX_CONTACT_CHANGES).contains(&count) {
+        return Err(invalid());
+    }
+    let mut budget = MAX_CONTACT_CHANGES * 216;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let peer = array(input)?;
+        let version_ms = i64::from_be_bytes(array(input)?);
+        if peer == [0; 32] || version_ms <= 0 {
+            return Err(invalid());
+        }
+        let saved = match array::<1>(input)?[0] {
+            0 => None,
+            1 => {
+                let ending = array::<4>(input)?;
+                if !ending.iter().all(u8::is_ascii_digit) {
+                    return Err(invalid());
+                }
+                let ending = String::from_utf8(ending.to_vec()).map_err(|_| invalid())?;
+                let label =
+                    String::from_utf8(bytes(input, 1, 120, &mut budget)?).map_err(|_| invalid())?;
+                let route = bytes(input, 29, 96, &mut budget)?;
+                Some(SavedContact {
+                    label,
+                    ending,
+                    route,
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        rows.push(Contact {
+            peer,
+            version_ms,
+            saved,
+        });
+    }
+    Ok(Frame::ContactBatch { batch, rows })
+}
+
+fn write_contacts(out: &mut impl Write, batch: u64, rows: &[Contact]) -> io::Result<()> {
+    if batch == 0
+        || !(1..=MAX_CONTACT_CHANGES).contains(&rows.len())
+        || rows.iter().any(|c| {
+            c.peer == [0; 32]
+                || c.version_ms <= 0
+                || c.saved.as_ref().is_some_and(|r| {
+                    !(1..=120).contains(&r.label.len())
+                        || r.ending.len() != 4
+                        || !r.ending.bytes().all(|b| b.is_ascii_digit())
+                        || !(29..=96).contains(&r.route.len())
+                })
+        })
+    {
+        return Err(invalid());
+    }
+    out.write_all(&[13])?;
+    out.write_all(&batch.to_be_bytes())?;
+    out.write_all(&(rows.len() as u16).to_be_bytes())?;
+    for row in rows {
+        out.write_all(&row.peer)?;
+        out.write_all(&row.version_ms.to_be_bytes())?;
+        if let Some(saved) = &row.saved {
+            out.write_all(&[1])?;
+            out.write_all(saved.ending.as_bytes())?;
+            write_bytes(out, saved.label.as_bytes())?;
+            write_bytes(out, &saved.route)?;
+        } else {
+            out.write_all(&[0])?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) enum GroupFact {
+    Subject(String),
+    AdminPosting(bool),
+    Disappearing(u32),
+}
+
+#[derive(Clone)]
+pub(crate) struct GroupChange {
+    pub(crate) peer: Scope,
+    pub(crate) at_ms: i64,
+    pub(crate) fact: GroupFact,
+}
+
+pub(crate) const MAX_GROUP_CHANGES: usize = 64;
+
+fn read_groups(input: &mut impl Read) -> io::Result<Frame> {
+    let batch = u64::from_be_bytes(array(input)?);
+    let count = usize::from(u16::from_be_bytes(array(input)?));
+    if batch == 0 || !(1..=MAX_GROUP_CHANGES).contains(&count) {
+        return Err(invalid());
+    }
+    let mut budget = MAX_GROUP_CHANGES * 120;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let peer = array(input)?;
+        let at_ms = i64::from_be_bytes(array(input)?);
+        if peer == [0; 32] || at_ms <= 0 {
+            return Err(invalid());
+        }
+        let fact = match array::<1>(input)?[0] {
+            1 => GroupFact::Subject(
+                String::from_utf8(bytes(input, 1, 120, &mut budget)?).map_err(|_| invalid())?,
+            ),
+            2 => match array::<1>(input)?[0] {
+                0 => GroupFact::AdminPosting(false),
+                1 => GroupFact::AdminPosting(true),
+                _ => return Err(invalid()),
+            },
+            3 => {
+                let n = u32::from_be_bytes(array(input)?);
+                if n > 31_536_000 {
+                    return Err(invalid());
+                }
+                GroupFact::Disappearing(n)
+            }
+            _ => return Err(invalid()),
+        };
+        rows.push(GroupChange { peer, at_ms, fact });
+    }
+    Ok(Frame::GroupBatch { batch, rows })
+}
+
+fn write_groups(out: &mut impl Write, batch: u64, rows: &[GroupChange]) -> io::Result<()> {
+    if batch == 0 || !(1..=MAX_GROUP_CHANGES).contains(&rows.len()) {
+        return Err(invalid());
+    }
+    out.write_all(&[15])?;
+    out.write_all(&batch.to_be_bytes())?;
+    out.write_all(&(rows.len() as u16).to_be_bytes())?;
+    for row in rows {
+        out.write_all(&row.peer)?;
+        out.write_all(&row.at_ms.to_be_bytes())?;
+        match &row.fact {
+            GroupFact::Subject(subject) => {
+                out.write_all(&[1])?;
+                write_bytes(out, subject.as_bytes())?;
+            }
+            GroupFact::AdminPosting(value) => out.write_all(&[2, u8::from(*value)])?,
+            GroupFact::Disappearing(n) => {
+                out.write_all(&[3])?;
+                out.write_all(&n.to_be_bytes())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) const MAX_RECEIPTS: usize = 64;
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub(crate) enum Evidence {
+    Sent = 1,
+    Delivered = 2,
+    Read = 3,
+}
+
+#[derive(Clone)]
+pub(crate) struct Receipt {
+    pub(crate) peer: Scope,
+    pub(crate) key: Scope,
+    pub(crate) evidence: Evidence,
+}
+
+fn read_receipts(input: &mut impl Read) -> io::Result<Frame> {
+    let n = usize::from(array::<1>(input)?[0]);
+    if !(1..=MAX_RECEIPTS).contains(&n) {
+        return Err(invalid());
+    }
+    let mut rows = Vec::with_capacity(n);
+    for _ in 0..n {
+        let peer = array(input)?;
+        let key = array(input)?;
+        if peer == [0; 32] || key == [0; 32] {
+            return Err(invalid());
+        }
+        let evidence = match array::<1>(input)?[0] {
+            1 => Evidence::Sent,
+            2 => Evidence::Delivered,
+            3 => Evidence::Read,
+            _ => return Err(invalid()),
+        };
+        rows.push(Receipt {
+            peer,
+            key,
+            evidence,
+        });
+    }
+    Ok(Frame::Receipts(rows))
+}
+
+// Shared Linux boot time keeps ephemeral data stale across pipe delays,
+// scheduling and suspend, regardless of a user's wall-clock changes.
+pub(crate) fn boot_ns() -> Option<u64> {
+    use rustix::time::{DynamicClockId, clock_gettime_dynamic};
+    let started = clock_gettime_dynamic(DynamicClockId::Boottime).ok()?;
+    u64::try_from(started.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(started.tv_nsec).ok()?)
+}
+
+pub(crate) const MAX_ACTIVITY: usize = 32;
+pub(crate) const ACTIVITY_LIFE_NS: u64 = 7_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ChatActivity {
+    Composing = 1,
+    Recording = 2,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveChat {
+    pub(crate) peer: Scope,
+    pub(crate) actor: Scope,
+    pub(crate) group: bool,
+    pub(crate) kind: ChatActivity,
+    pub(crate) until_ns: u64,
+}
+
+impl ActiveChat {
+    fn valid(&self) -> bool {
+        self.peer != [0; 32]
+            && self.actor != [0; 32]
+            && self.until_ns != 0
+            && (self.group || self.peer == self.actor)
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let peer = array(input)?;
+        let actor = array(input)?;
+        let group = match array::<1>(input)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid()),
+        };
+        let kind = match array::<1>(input)?[0] {
+            1 => ChatActivity::Composing,
+            2 => ChatActivity::Recording,
+            _ => return Err(invalid()),
+        };
+        let until_ns = u64::from_be_bytes(array(input)?);
+        let active = Self {
+            peer,
+            actor,
+            group,
+            kind,
+            until_ns,
+        };
+        if !active.valid() {
+            return Err(invalid());
+        }
+        Ok(active)
+    }
+
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.peer)?;
+        output.write_all(&self.actor)?;
+        output.write_all(&[u8::from(self.group), self.kind as u8])?;
+        output.write_all(&self.until_ns.to_be_bytes())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Setting {
+    Archive(bool),
+    Pin(bool),
+    MuteUntil(i64),
+    MuteIndefinitely,
+    Unmute,
+    Read(bool),
+}
+
+impl Setting {
+    fn read(tag: u8, expiry: i64) -> io::Result<Self> {
+        match (tag, expiry) {
+            (1, 0) => Ok(Self::Archive(true)),
+            (2, 0) => Ok(Self::Archive(false)),
+            (3, 0) => Ok(Self::Pin(true)),
+            (4, 0) => Ok(Self::Pin(false)),
+            (5, until) if until > 0 => Ok(Self::MuteUntil(until)),
+            (6, 0) => Ok(Self::MuteIndefinitely),
+            (7, 0) => Ok(Self::Unmute),
+            (8, 0) => Ok(Self::Read(true)),
+            (9, 0) => Ok(Self::Read(false)),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn parts(self) -> (u8, i64) {
+        match self {
+            Self::Archive(true) => (1, 0),
+            Self::Archive(false) => (2, 0),
+            Self::Pin(true) => (3, 0),
+            Self::Pin(false) => (4, 0),
+            Self::MuteUntil(until) => (5, until),
+            Self::MuteIndefinitely => (6, 0),
+            Self::Unmute => (7, 0),
+            Self::Read(true) => (8, 0),
+            Self::Read(false) => (9, 0),
+        }
+    }
+
+    fn valid(self) -> bool {
+        !matches!(self, Self::MuteUntil(until) if until <= 0)
+    }
+}
+
+pub(crate) struct SetChat {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) group: bool,
+    pub(crate) route: Vec<u8>,
+    pub(crate) setting: Setting,
+}
+
+impl SetChat {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.setting.valid()
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let peer = array(input)?;
+        let [group, tag] = array(input)?;
+        let setting = Setting::read(tag, i64::from_be_bytes(array(input)?))?;
+        let mut budget = 96;
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let action = Self {
+            sequence,
+            peer,
+            group: group == 1,
+            route,
+            setting,
+        };
+        if group > 1 || !action.valid() {
+            return Err(invalid());
+        }
+        Ok(action)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        let (tag, expiry) = self.setting.parts();
+        output.write_all(&[u8::from(self.group), tag])?;
+        output.write_all(&expiry.to_be_bytes())?;
+        write_bytes(output, &self.route)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum SettingOutcome {
+    NotStarted = 1,
+    AwaitObservation = 2,
+    Unknown = 3,
+}
+
+impl SettingOutcome {
+    fn read(tag: u8) -> io::Result<Self> {
+        match tag {
+            1 => Ok(Self::NotStarted),
+            2 => Ok(Self::AwaitObservation),
+            3 => Ok(Self::Unknown),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) struct StarCommand {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) proof: OutQuote,
+    pub(crate) starred: bool,
+}
+
+impl StarCommand {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.proof.valid()
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let peer = array(input)?;
+        let starred = array::<1>(input)?[0];
+        let mut budget = 96 + 156 + MAX_TEXT;
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let proof = OutQuote {
+            identity: array(input)?,
+            capsule: bytes(input, 29, 156, &mut budget)?,
+            body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                .map_err(|_| invalid())?,
+        };
+        let command = Self {
+            sequence,
+            peer,
+            route,
+            proof,
+            starred: starred == 1,
+        };
+        if starred > 1 || !command.valid() {
+            return Err(invalid());
+        }
+        Ok(command)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        output.write_all(&[u8::from(self.starred)])?;
+        write_bytes(output, &self.route)?;
+        output.write_all(&self.proof.identity)?;
+        write_bytes(output, &self.proof.capsule)?;
+        write_bytes(output, self.proof.body.as_bytes())
+    }
+}
+
+pub(crate) struct ReadReceiptCommand {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) proof: OutQuote,
+}
+
+impl ReadReceiptCommand {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.proof.valid()
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut budget = 96 + 156 + MAX_TEXT;
+        let command = Self {
+            sequence: u64::from_be_bytes(array(input)?),
+            peer: array(input)?,
+            route: bytes(input, 29, 96, &mut budget)?,
+            proof: OutQuote {
+                identity: array(input)?,
+                capsule: bytes(input, 29, 156, &mut budget)?,
+                body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                    .map_err(|_| invalid())?,
+            },
+        };
+        command.valid().then_some(command).ok_or_else(invalid)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        write_bytes(output, &self.route)?;
+        output.write_all(&self.proof.identity)?;
+        write_bytes(output, &self.proof.capsule)?;
+        write_bytes(output, self.proof.body.as_bytes())
+    }
+}
+
+pub(crate) struct ReactCommand {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) proof: OutQuote,
+    pub(crate) glyph: u8,
+}
+
+impl ReactCommand {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.proof.valid()
+            && self.glyph <= 7
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let peer = array(input)?;
+        let glyph = array::<1>(input)?[0];
+        let mut budget = 96 + 156 + MAX_TEXT;
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let proof = OutQuote {
+            identity: array(input)?,
+            capsule: bytes(input, 29, 156, &mut budget)?,
+            body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                .map_err(|_| invalid())?,
+        };
+        let command = Self {
+            sequence,
+            peer,
+            route,
+            proof,
+            glyph,
+        };
+        if !command.valid() {
+            return Err(invalid());
+        }
+        Ok(command)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.peer)?;
+        output.write_all(&[self.glyph])?;
+        write_bytes(output, &self.route)?;
+        output.write_all(&self.proof.identity)?;
+        write_bytes(output, &self.proof.capsule)?;
+        write_bytes(output, self.proof.body.as_bytes())
+    }
+}
+
+pub(crate) struct OwnCommand {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) key: Scope,
+    pub(crate) route: Vec<u8>,
+    pub(crate) capsule: Vec<u8>,
+    pub(crate) created_ms: i64,
+    pub(crate) action: MutationAction,
+}
+
+impl OwnCommand {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.peer != [0; 32]
+            && self.key != [0; 32]
+            && self.created_ms > 0
+            && (29..=96).contains(&self.route.len())
+            && (29..=156).contains(&self.capsule.len())
+            && match &self.action {
+                MutationAction::Edit(body) => valid_text(body),
+                MutationAction::Revoke => true,
+            }
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let mut budget = 96 + 156 + MAX_TEXT;
+        let sequence = u64::from_be_bytes(array(input)?);
+        let peer = array(input)?;
+        let key = array(input)?;
+        let created_ms = i64::from_be_bytes(array(input)?);
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let capsule = bytes(input, 29, 156, &mut budget)?;
+        let action = match array::<1>(input)?[0] {
+            1 => MutationAction::Edit(
+                String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                    .map_err(|_| invalid())?,
+            ),
+            2 => MutationAction::Revoke,
+            _ => return Err(invalid()),
+        };
+        let command = Self {
+            sequence,
+            peer,
+            key,
+            route,
+            capsule,
+            created_ms,
+            action,
+        };
+        if !command.valid() {
+            return Err(invalid());
+        }
+        Ok(command)
+    }
+
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.sequence.to_be_bytes())?;
+        out.write_all(&self.peer)?;
+        out.write_all(&self.key)?;
+        out.write_all(&self.created_ms.to_be_bytes())?;
+        write_bytes(out, &self.route)?;
+        write_bytes(out, &self.capsule)?;
+        match &self.action {
+            MutationAction::Edit(text) => {
+                out.write_all(&[1])?;
+                write_bytes(out, text.as_bytes())
+            }
+            MutationAction::Revoke => out.write_all(&[2]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum UnlinkOutcome {
+    NotStarted = 1,
+    Confirmed = 2,
+    Unknown = 3,
+    ConfirmedNotRecorded = 4,
+}
+
+impl UnlinkOutcome {
+    fn read(tag: u8) -> io::Result<Self> {
+        match tag {
+            1 => Ok(Self::NotStarted),
+            2 => Ok(Self::Confirmed),
+            3 => Ok(Self::Unknown),
+            4 => Ok(Self::ConfirmedNotRecorded),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) enum Control {
+    Unlink {
+        scope: Scope,
+        ticket: Scope,
+    },
+    Committed {
+        batch: u64,
+        stored: bool,
+        new_media: Vec<MediaKey>,
+    },
+    Send(SendText),
+    SetChat(SetChat),
+    SetMessageStar(StarCommand),
+    ReactToMessage(ReactCommand),
+    SendReadReceipt(ReadReceiptCommand),
+    MutateOwnMessage(OwnCommand),
+    ReadGroupInfo(GroupInfoRequest),
+    ChangeGroupDescription(GroupDescriptionRequest),
+    Dispatch {
+        attempt: Attempt,
+        key: Scope,
+    },
+    Discard {
+        attempt: Attempt,
+    },
+    SavedContacts {
+        batch: u64,
+        stored: bool,
+    },
+    SavedGroups {
+        batch: u64,
+        stored: bool,
+    },
+    SavedStars {
+        batch: u64,
+        stored: bool,
+    },
+    SavedInboxObservation {
+        batch: u64,
+        stored: bool,
+    },
+    ReviewMedia {
+        request: u64,
+        media: MediaLookup,
+    },
+    FetchMedia {
+        request: u64,
+    },
+}
+
+impl Control {
+    pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
+        match array::<1>(input)?[0] {
+            1 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let stored = array::<1>(input)?[0];
+                let count = usize::from(u16::from_be_bytes(array(input)?));
+                if batch == 0 || stored > 1 || count > MAX_BATCH || (stored == 0 && count != 0) {
+                    return Err(invalid());
+                }
+                let mut new_media = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let key = (array(input)?, array(input)?);
+                    if !valid_media_key(&key) {
+                        return Err(invalid());
+                    }
+                    new_media.push(key);
+                }
+                Ok(Self::Committed {
+                    batch,
+                    stored: stored == 1,
+                    new_media,
+                })
+            }
+            2 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let attempt = array(input)?;
+                let peer = array(input)?;
+                if sequence == 0 || attempt == [0; 16] || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                let mut budget = MAX_TEXT * 2 + 96 + 156 + 120;
+                let route = bytes(input, 29, 96, &mut budget)?;
+                let group = match array::<1>(input)?[0] {
+                    0 => None,
+                    1 => Some(GroupDestination {
+                        observed_subject: None,
+                    }),
+                    2 => {
+                        let subject = String::from_utf8(bytes(input, 1, 120, &mut budget)?)
+                            .map_err(|_| invalid())?;
+                        let group = GroupDestination {
+                            observed_subject: Some(subject),
+                        };
+                        if !group.valid() {
+                            return Err(invalid());
+                        }
+                        Some(group)
+                    }
+                    _ => return Err(invalid()),
+                };
+                let body = String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                    .map_err(|_| invalid())?;
+                if !valid_text(&body) {
+                    return Err(invalid());
+                }
+                let quote = match array::<1>(input)?[0] {
+                    0 => None,
+                    1 => {
+                        let identity = array(input)?;
+                        let capsule = bytes(input, 29, 156, &mut budget)?;
+                        let body = String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                            .map_err(|_| invalid())?;
+                        let quoted = OutQuote {
+                            identity,
+                            capsule,
+                            body,
+                        };
+                        if !quoted.valid() {
+                            return Err(invalid());
+                        }
+                        Some(quoted)
+                    }
+                    _ => return Err(invalid()),
+                };
+                if group.is_some() && quote.is_some() {
+                    return Err(invalid());
+                }
+                Ok(Self::Send(SendText {
+                    sequence,
+                    attempt,
+                    peer,
+                    route,
+                    body,
+                    quote,
+                    group,
+                }))
+            }
+            3 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let stored = array::<1>(input)?[0];
+                if batch == 0 || stored > 1 {
+                    return Err(invalid());
+                }
+                Ok(Self::SavedContacts {
+                    batch,
+                    stored: stored == 1,
+                })
+            }
+            4 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let ok = array::<1>(input)?[0];
+                if batch == 0 || ok > 1 {
+                    return Err(invalid());
+                }
+                Ok(Self::SavedGroups {
+                    batch,
+                    stored: ok == 1,
+                })
+            }
+            5 => {
+                let attempt = array(input)?;
+                let key = array(input)?;
+                if attempt == [0; 16] || key == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::Dispatch { attempt, key })
+            }
+            6 => {
+                let attempt = array(input)?;
+                if attempt == [0; 16] {
+                    return Err(invalid());
+                }
+                Ok(Self::Discard { attempt })
+            }
+            7 => {
+                let request = u64::from_be_bytes(array(input)?);
+                let media = MediaLookup {
+                    key: (array(input)?, array(input)?),
+                    kind: MediaKind::read(array::<1>(input)?[0])?,
+                    bytes: u64::from_be_bytes(array(input)?),
+                };
+                if request == 0 || !media.valid() {
+                    return Err(invalid());
+                }
+                Ok(Self::ReviewMedia { request, media })
+            }
+            8 => {
+                let request = u64::from_be_bytes(array(input)?);
+                if request == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::FetchMedia { request })
+            }
+            9 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let stored = array::<1>(input)?[0];
+                if batch == 0 || stored > 1 {
+                    return Err(invalid());
+                }
+                Ok(Self::SavedStars {
+                    batch,
+                    stored: stored == 1,
+                })
+            }
+            10 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let stored = array::<1>(input)?[0];
+                if batch == 0 || stored > 1 {
+                    return Err(invalid());
+                }
+                Ok(Self::SavedInboxObservation {
+                    batch,
+                    stored: stored == 1,
+                })
+            }
+            11 => Ok(Self::SetChat(SetChat::read(input)?)),
+            12 => Ok(Self::SetMessageStar(StarCommand::read(input)?)),
+            13 => Ok(Self::ReactToMessage(ReactCommand::read(input)?)),
+            14 => Ok(Self::MutateOwnMessage(OwnCommand::read(input)?)),
+            15 => Ok(Self::ReadGroupInfo(GroupInfoRequest::read(input)?)),
+            17 => Ok(Self::SendReadReceipt(ReadReceiptCommand::read(input)?)),
+            18 => {
+                let scope = array(input)?;
+                let ticket = array(input)?;
+                if scope == [0; 32] || ticket == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::Unlink { scope, ticket })
+            }
+            16 => Ok(Self::ChangeGroupDescription(GroupDescriptionRequest::read(
+                input,
+            )?)),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(crate) fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Committed {
+                batch,
+                stored,
+                new_media,
+            } if *batch != 0
+                && new_media.len() <= MAX_BATCH
+                && (*stored || new_media.is_empty())
+                && new_media.iter().all(valid_media_key) =>
+            {
+                output.write_all(&[1])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[u8::from(*stored)])?;
+                output.write_all(&(new_media.len() as u16).to_be_bytes())?;
+                for (peer, event) in new_media {
+                    output.write_all(peer)?;
+                    output.write_all(event)?;
+                }
+            }
+            Self::ReviewMedia { request, media } if *request != 0 && media.valid() => {
+                output.write_all(&[7])?;
+                output.write_all(&request.to_be_bytes())?;
+                output.write_all(&media.key.0)?;
+                output.write_all(&media.key.1)?;
+                output.write_all(&[media.kind as u8])?;
+                output.write_all(&media.bytes.to_be_bytes())?;
+            }
+            Self::FetchMedia { request } if *request != 0 => {
+                output.write_all(&[8])?;
+                output.write_all(&request.to_be_bytes())?;
+            }
+            Self::Dispatch { attempt, key } if *attempt != [0; 16] && *key != [0; 32] => {
+                output.write_all(&[5])?;
+                output.write_all(attempt)?;
+                output.write_all(key)?;
+            }
+            Self::Discard { attempt } if *attempt != [0; 16] => {
+                output.write_all(&[6])?;
+                output.write_all(attempt)?;
+            }
+            Self::SavedGroups { batch, stored } if *batch != 0 => {
+                output.write_all(&[4])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[u8::from(*stored)])?;
+            }
+            Self::Unlink { scope, ticket } if *scope != [0; 32] && *ticket != [0; 32] => {
+                output.write_all(&[18])?;
+                output.write_all(scope)?;
+                output.write_all(ticket)?;
+            }
+            Self::SendReadReceipt(request) if request.valid() => {
+                output.write_all(&[17])?;
+                request.write(output)?;
+            }
+            Self::ChangeGroupDescription(request) if request.valid() => {
+                output.write_all(&[16])?;
+                request.write(output)?;
+            }
+            Self::ReadGroupInfo(request) if request.valid() => {
+                output.write_all(&[15])?;
+                request.write(output)?;
+            }
+            Self::MutateOwnMessage(command) if command.valid() => {
+                output.write_all(&[14])?;
+                command.write(output)?;
+            }
+            Self::ReactToMessage(command) if command.valid() => {
+                output.write_all(&[13])?;
+                command.write(output)?;
+            }
+            Self::SetMessageStar(command) if command.valid() => {
+                output.write_all(&[12])?;
+                command.write(output)?;
+            }
+            Self::SetChat(command) if command.valid() => {
+                output.write_all(&[11])?;
+                command.write(output)?;
+            }
+            Self::SavedInboxObservation { batch, stored } if *batch != 0 => {
+                output.write_all(&[10])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[u8::from(*stored)])?;
+            }
+            Self::SavedStars { batch, stored } if *batch != 0 => {
+                output.write_all(&[9])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[u8::from(*stored)])?;
+            }
+            Self::SavedContacts { batch, stored } if *batch != 0 => {
+                output.write_all(&[3])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[u8::from(*stored)])?;
+            }
+            Self::Send(send)
+                if send.sequence != 0
+                    && send.attempt != [0; 16]
+                    && send.peer != [0; 32]
+                    && (29..=96).contains(&send.route.len())
+                    && valid_text(&send.body)
+                    && send.quote.as_ref().is_none_or(OutQuote::valid)
+                    && (send.group.is_none() || send.quote.is_none())
+                    && send.group.as_ref().is_none_or(GroupDestination::valid) =>
+            {
+                output.write_all(&[2])?;
+                output.write_all(&send.sequence.to_be_bytes())?;
+                output.write_all(&send.attempt)?;
+                output.write_all(&send.peer)?;
+                write_bytes(output, &send.route)?;
+                match &send.group {
+                    None => output.write_all(&[0])?,
+                    Some(GroupDestination {
+                        observed_subject: None,
+                    }) => output.write_all(&[1])?,
+                    Some(GroupDestination {
+                        observed_subject: Some(subject),
+                    }) => {
+                        output.write_all(&[2])?;
+                        write_bytes(output, subject.as_bytes())?;
+                    }
+                }
+                write_bytes(output, send.body.as_bytes())?;
+                if let Some(quote) = &send.quote {
+                    output.write_all(&[1])?;
+                    output.write_all(&quote.identity)?;
+                    write_bytes(output, &quote.capsule)?;
+                    write_bytes(output, quote.body.as_bytes())?;
+                } else {
+                    output.write_all(&[0])?;
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        output.flush()
+    }
+}
+
+fn array<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn bytes(input: &mut impl Read, min: usize, max: usize, budget: &mut usize) -> io::Result<Vec<u8>> {
+    let len = usize::from(u16::from_be_bytes(array(input)?));
+    if !(min..=max).contains(&len) || len > *budget {
+        return Err(invalid());
+    }
+    *budget -= len;
+    let mut out = vec![0; len];
+    input.read_exact(&mut out)?;
+    Ok(out)
+}
+
+fn write_bytes(output: &mut impl Write, value: &[u8]) -> io::Result<()> {
+    output.write_all(
+        &u16::try_from(value.len())
+            .map_err(|_| invalid())?
+            .to_be_bytes(),
+    )?;
+    output.write_all(value)
+}
+
+pub(crate) fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= MAX_TEXT && !text.contains('\0')
+}
+
+fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
+    let batch = u64::from_be_bytes(array(input)?);
+    let count = usize::from(u16::from_be_bytes(array(input)?));
+    if batch == 0 || count > MAX_BATCH {
+        return Err(invalid());
+    }
+    let mut rows = Vec::with_capacity(count);
+    let mut budget = MAX_BYTES - count * 96;
+    for _ in 0..count {
+        let peer = array(input)?;
+        let event = array(input)?;
+        let at_ms = i64::from_be_bytes(array(input)?);
+        let route = bytes(input, 29, 96, &mut budget)?;
+        let label = String::from_utf8(bytes(input, 0, 120, &mut budget)?).map_err(|_| invalid())?;
+        let body =
+            String::from_utf8(bytes(input, 0, MAX_TEXT, &mut budget)?).map_err(|_| invalid())?;
+        if peer == [0; 32] || event == [0; 32] || at_ms <= 0 {
+            return Err(invalid());
+        }
+        let group_author = match array::<1>(input)?[0] {
+            0 => None,
+            1 => {
+                if budget < 32 {
+                    return Err(invalid());
+                }
+                budget -= 32;
+                let actor = array(input)?;
+                if actor == [0; 32] || !label.is_empty() {
+                    return Err(invalid());
+                }
+                let name =
+                    String::from_utf8(bytes(input, 0, 120, &mut budget)?).map_err(|_| invalid())?;
+                Some(GroupAuthor {
+                    actor,
+                    label: (!name.is_empty()).then_some(name),
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        let attachment = match array::<1>(input)?[0] {
+            0 => None,
+            tag @ 1..=3 => {
+                let kind = MediaKind::read(tag)?;
+                let n = u64::from_be_bytes(array(input)?);
+                if n > MAX_DECLARED_MEDIA {
+                    return Err(invalid());
+                }
+                Some(DeclaredMedia {
+                    kind,
+                    byte_size: (n > 0).then_some(n),
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        let reference = read_reference(input, &mut budget)?;
+        if !(valid_text(&body) || attachment.is_some() && body.is_empty()) {
+            return Err(invalid());
+        }
+        rows.push(Text {
+            peer,
+            event,
+            route,
+            label,
+            group_author,
+            attachment,
+            reference,
+            at_ms,
+            body,
+        });
+    }
+    let reaction_count = usize::from(u16::from_be_bytes(array(input)?));
+    if reaction_count > MAX_BATCH
+        || count + reaction_count > MAX_BATCH
+        || reaction_count * REACTION_CHARGE > budget
+    {
+        return Err(invalid());
+    }
+    budget -= reaction_count * REACTION_CHARGE;
+    let mut reactions = Vec::with_capacity(reaction_count);
+    for _ in 0..reaction_count {
+        reactions.push(Reaction::read(input)?);
+    }
+    let count_events = usize::from(u16::from_be_bytes(array(input)?));
+    if count_events > MAX_BATCH
+        || !(1..=MAX_BATCH).contains(&(count + reaction_count + count_events))
+    {
+        return Err(invalid());
+    }
+    let mut events = Vec::with_capacity(count_events);
+    for _ in 0..count_events {
+        events.push(Mutation::read(input, &mut budget)?);
+    }
+    Ok(Frame::Inbound {
+        batch,
+        rows,
+        reactions,
+        events,
+    })
+}
+
+fn write_batch(
+    output: &mut impl Write,
+    batch: u64,
+    rows: &[Text],
+    reactions: &[Reaction],
+    events: &[Mutation],
+) -> io::Result<()> {
+    if batch == 0
+        || rows.len() > MAX_BATCH
+        || reactions.len() > MAX_BATCH
+        || events.len() > MAX_BATCH
+        || !(1..=MAX_BATCH).contains(&(rows.len() + reactions.len() + events.len()))
+        || rows.iter().map(Text::charge).sum::<usize>()
+            + reactions.len() * REACTION_CHARGE
+            + events.iter().map(Mutation::charge).sum::<usize>()
+            > MAX_BYTES
+        || !reactions.iter().all(Reaction::valid)
+        || !events.iter().all(Mutation::valid)
+        || rows.iter().any(|row| {
+            !(valid_text(&row.body) || row.attachment.is_some() && row.body.is_empty())
+                || row
+                    .attachment
+                    .and_then(|media| media.byte_size)
+                    .is_some_and(|n| !(1..=MAX_DECLARED_MEDIA).contains(&n))
+                || row.label.len() > 120
+                || row.at_ms <= 0
+                || !(29..=96).contains(&row.route.len())
+                || row.group_author.as_ref().is_some_and(|a| {
+                    a.actor == [0; 32]
+                        || !row.label.is_empty()
+                        || a.label
+                            .as_ref()
+                            .is_some_and(|name| !(1..=120).contains(&name.len()))
+                })
+        })
+    {
+        return Err(invalid());
+    }
+    output.write_all(&[9])?;
+    output.write_all(&batch.to_be_bytes())?;
+    output.write_all(&(rows.len() as u16).to_be_bytes())?;
+    for row in rows {
+        output.write_all(&row.peer)?;
+        output.write_all(&row.event)?;
+        output.write_all(&row.at_ms.to_be_bytes())?;
+        write_bytes(output, &row.route)?;
+        write_bytes(output, row.label.as_bytes())?;
+        write_bytes(output, row.body.as_bytes())?;
+        if let Some(author) = &row.group_author {
+            output.write_all(&[1])?;
+            output.write_all(&author.actor)?;
+            write_bytes(
+                output,
+                author.label.as_deref().unwrap_or_default().as_bytes(),
+            )?;
+        } else {
+            output.write_all(&[0])?;
+        }
+        if let Some(media) = row.attachment {
+            output.write_all(&[media.kind as u8])?;
+            output.write_all(&media.byte_size.unwrap_or(0).to_be_bytes())?;
+        } else {
+            output.write_all(&[0])?;
+        }
+        write_reference(output, row.reference.as_ref())?;
+    }
+    output.write_all(&(reactions.len() as u16).to_be_bytes())?;
+    for reaction in reactions {
+        reaction.write(output)?;
+    }
+    output.write_all(&(events.len() as u16).to_be_bytes())?;
+    for event in events {
+        event.write(output)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) enum Frame {
+    Qr {
+        side: u16,
+        valid_ms: u32,
+        pixels: Vec<u8>,
+    },
+    Authenticating,
+    Linked {
+        scope: Scope,
+        unlink_ticket: Option<Scope>,
+    },
+    UnlinkResult {
+        ticket: Scope,
+        outcome: UnlinkOutcome,
+    },
+    Failed,
+    TimedOut,
+    NoSavedLink,
+    SavedLinkExists,
+    ReconnectRefused,
+    Inbound {
+        batch: u64,
+        rows: Vec<Text>,
+        reactions: Vec<Reaction>,
+        events: Vec<Mutation>,
+    },
+    StoragePaused,
+    Capturing(Scope),
+    ContactBatch {
+        batch: u64,
+        rows: Vec<Contact>,
+    },
+    ContactsIncomplete,
+    StarBatch {
+        batch: u64,
+        rows: Vec<StarChange>,
+    },
+    StarsIncomplete,
+    ObservedInboxBatch {
+        batch: u64,
+        rows: Vec<InboxObservation>,
+    },
+    ObservedInboxIncomplete,
+    SettingResult {
+        sequence: u64,
+        outcome: SettingOutcome,
+    },
+    MessageStarResult {
+        sequence: u64,
+        outcome: SettingOutcome,
+    },
+    MessageReactionResult {
+        sequence: u64,
+        outcome: SendOutcome,
+    },
+    ReadReceiptResult {
+        sequence: u64,
+        outcome: SendOutcome,
+    },
+    GroupInfo {
+        sequence: u64,
+        peer: Scope,
+        view: Option<GroupInfoData>,
+    },
+    GroupDescriptionResult {
+        sequence: u64,
+        peer: Scope,
+        outcome: GroupDescriptionOutcome,
+    },
+    OwnMutationResult {
+        sequence: u64,
+        outcome: SendOutcome,
+    },
+    SendPrepared {
+        attempt: Attempt,
+        peer: Scope,
+        key: Scope,
+        capsule: Vec<u8>,
+    },
+    Receipts(Vec<Receipt>),
+    Activity {
+        scope: Scope,
+        rows: Vec<ActiveChat>,
+    },
+    MediaReady {
+        request: u64,
+        available: bool,
+    },
+    MediaData {
+        request: u64,
+        data: Option<Vec<u8>>,
+    },
+    GroupBatch {
+        batch: u64,
+        rows: Vec<GroupChange>,
+    },
+    SendResult {
+        attempt: Attempt,
+        outcome: SendOutcome,
+    },
+}
+
+fn pixels_len(side: u16, valid_ms: u32) -> io::Result<usize> {
+    if !(21..=177).contains(&side) || (side - 21) % 4 != 0 || !(1..=MAX_QR_MS).contains(&valid_ms) {
+        return Err(invalid());
+    }
+    Ok(usize::from(side) * usize::from(side))
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid Studio session record")
+}
+
+impl Frame {
+    #[allow(dead_code, reason = "only Studio receives frame records")]
+    pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
+        match array::<1>(input)?[0] {
+            1 => {
+                let side = u16::from_be_bytes(array(input)?);
+                let valid_ms = u32::from_be_bytes(array(input)?);
+                let mut pixels = vec![0; pixels_len(side, valid_ms)?];
+                input.read_exact(&mut pixels)?;
+                if pixels.iter().any(|p| *p > 1) {
+                    return Err(invalid());
+                }
+                Ok(Self::Qr {
+                    side,
+                    valid_ms,
+                    pixels,
+                })
+            }
+            2 => Ok(Self::Authenticating),
+            3 => {
+                let scope = array(input)?;
+                if scope == [0; 32] {
+                    return Err(invalid());
+                }
+                let ticket: Scope = array(input)?;
+                Ok(Self::Linked {
+                    scope,
+                    unlink_ticket: (ticket != [0; 32]).then_some(ticket),
+                })
+            }
+            4 => Ok(Self::Failed),
+            5 => Ok(Self::TimedOut),
+            6 => Ok(Self::NoSavedLink),
+            7 => Ok(Self::SavedLinkExists),
+            8 => Ok(Self::ReconnectRefused),
+            9 => read_batch(input),
+            10 => Ok(Self::StoragePaused),
+            13 => read_contacts(input),
+            14 => Ok(Self::ContactsIncomplete),
+            15 => read_groups(input),
+            16 => {
+                let attempt = array(input)?;
+                let peer = array(input)?;
+                let key = array(input)?;
+                if attempt == [0; 16] || peer == [0; 32] || key == [0; 32] {
+                    return Err(invalid());
+                }
+                let mut budget = 156;
+                let capsule = bytes(input, 0, 156, &mut budget)?;
+                if !capsule.is_empty() && capsule.len() < 29 {
+                    return Err(invalid());
+                }
+                Ok(Self::SendPrepared {
+                    attempt,
+                    peer,
+                    key,
+                    capsule,
+                })
+            }
+            17 => read_receipts(input),
+            12 => {
+                let scope = array(input)?;
+                if scope == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::Capturing(scope))
+            }
+            11 => {
+                let attempt = array(input)?;
+                if attempt == [0; 16] {
+                    return Err(invalid());
+                }
+                Ok(Self::SendResult {
+                    attempt,
+                    outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            18 => {
+                let request = u64::from_be_bytes(array(input)?);
+                let available = array::<1>(input)?[0];
+                if request == 0 || available > 1 {
+                    return Err(invalid());
+                }
+                Ok(Self::MediaReady {
+                    request,
+                    available: available == 1,
+                })
+            }
+            19 => {
+                let request = u64::from_be_bytes(array(input)?);
+                let len = u32::from_be_bytes(array(input)?) as usize;
+                if request == 0 || len > MAX_DOWNLOAD {
+                    return Err(invalid());
+                }
+                let data = if len == 0 {
+                    None
+                } else {
+                    let mut bounded = vec![0; len];
+                    input.read_exact(&mut bounded)?;
+                    Some(bounded)
+                };
+                Ok(Self::MediaData { request, data })
+            }
+            20 => {
+                let scope = array(input)?;
+                let count = usize::from(array::<1>(input)?[0]);
+                if scope == [0; 32] || count > MAX_ACTIVITY {
+                    return Err(invalid());
+                }
+                let mut rows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    rows.push(ActiveChat::read(input)?);
+                }
+                Ok(Self::Activity { scope, rows })
+            }
+            21 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let count = usize::from(array::<1>(input)?[0]);
+                if batch == 0 || !(1..=MAX_STAR_CHANGES).contains(&count) {
+                    return Err(invalid());
+                }
+                let mut rows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    rows.push(StarChange::read(input)?);
+                }
+                Ok(Self::StarBatch { batch, rows })
+            }
+            22 => Ok(Self::StarsIncomplete),
+            23 => {
+                let batch = u64::from_be_bytes(array(input)?);
+                let count = usize::from(array::<1>(input)?[0]);
+                if batch == 0 || !(1..=MAX_INBOX_CHANGES).contains(&count) {
+                    return Err(invalid());
+                }
+                let mut rows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    rows.push(InboxObservation::read(input)?);
+                }
+                Ok(Self::ObservedInboxBatch { batch, rows })
+            }
+            24 => Ok(Self::ObservedInboxIncomplete),
+            25 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                if sequence == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::SettingResult {
+                    sequence,
+                    outcome: SettingOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            26 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                if sequence == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::MessageStarResult {
+                    sequence,
+                    outcome: SettingOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            27 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                if sequence == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::MessageReactionResult {
+                    sequence,
+                    outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            32 => {
+                let ticket = array(input)?;
+                if ticket == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::UnlinkResult {
+                    ticket,
+                    outcome: UnlinkOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            31 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                if sequence == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::ReadReceiptResult {
+                    sequence,
+                    outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            30 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let peer = array(input)?;
+                if sequence == 0 || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::GroupDescriptionResult {
+                    sequence,
+                    peer,
+                    outcome: GroupDescriptionOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            29 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let peer = array(input)?;
+                if sequence == 0 || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                let view = match array::<1>(input)?[0] {
+                    0 => None,
+                    1 => Some(GroupInfoData::read(input)?),
+                    _ => return Err(invalid()),
+                };
+                Ok(Self::GroupInfo {
+                    sequence,
+                    peer,
+                    view,
+                })
+            }
+            28 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                if sequence == 0 {
+                    return Err(invalid());
+                }
+                Ok(Self::OwnMutationResult {
+                    sequence,
+                    outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    #[allow(dead_code, reason = "only the isolated worker writes frame records")]
+    pub(crate) fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Qr {
+                side,
+                valid_ms,
+                pixels,
+            } => {
+                if pixels.len() != pixels_len(*side, *valid_ms)? || pixels.iter().any(|p| *p > 1) {
+                    return Err(invalid());
+                }
+                output.write_all(&[1])?;
+                output.write_all(&side.to_be_bytes())?;
+                output.write_all(&valid_ms.to_be_bytes())?;
+                output.write_all(pixels)?;
+            }
+            Self::Authenticating => output.write_all(&[2])?,
+            Self::Linked {
+                scope,
+                unlink_ticket,
+            } => {
+                if *scope == [0; 32] || *unlink_ticket == Some([0; 32]) {
+                    return Err(invalid());
+                }
+                output.write_all(&[3])?;
+                output.write_all(scope)?;
+                output.write_all(&unlink_ticket.unwrap_or([0; 32]))?;
+            }
+            Self::UnlinkResult { ticket, outcome } => {
+                if *ticket == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[32])?;
+                output.write_all(ticket)?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::Failed => output.write_all(&[4])?,
+            Self::TimedOut => output.write_all(&[5])?,
+            Self::NoSavedLink => output.write_all(&[6])?,
+            Self::SavedLinkExists => output.write_all(&[7])?,
+            Self::ReconnectRefused => output.write_all(&[8])?,
+            Self::Inbound {
+                batch,
+                rows,
+                reactions,
+                events,
+            } => write_batch(output, *batch, rows, reactions, events)?,
+            Self::StoragePaused => output.write_all(&[10])?,
+            Self::ContactBatch { batch, rows } => write_contacts(output, *batch, rows)?,
+            Self::ContactsIncomplete => output.write_all(&[14])?,
+            Self::StarBatch { batch, rows } => {
+                if *batch == 0
+                    || !(1..=MAX_STAR_CHANGES).contains(&rows.len())
+                    || !rows.iter().all(StarChange::valid)
+                {
+                    return Err(invalid());
+                }
+                output.write_all(&[21])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[rows.len() as u8])?;
+                for row in rows {
+                    row.write(output)?;
+                }
+            }
+            Self::StarsIncomplete => output.write_all(&[22])?,
+            Self::ObservedInboxBatch { batch, rows } => {
+                if *batch == 0
+                    || !(1..=MAX_INBOX_CHANGES).contains(&rows.len())
+                    || !rows.iter().all(InboxObservation::valid)
+                {
+                    return Err(invalid());
+                }
+                output.write_all(&[23])?;
+                output.write_all(&batch.to_be_bytes())?;
+                output.write_all(&[rows.len() as u8])?;
+                for row in rows {
+                    row.write(output)?;
+                }
+            }
+            Self::ObservedInboxIncomplete => output.write_all(&[24])?,
+            Self::MessageReactionResult { sequence, outcome } => {
+                if *sequence == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[27])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::MessageStarResult { sequence, outcome } => {
+                if *sequence == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[26])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::SettingResult { sequence, outcome } => {
+                if *sequence == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[25])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::ReadReceiptResult { sequence, outcome } => {
+                if *sequence == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[31])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::GroupDescriptionResult {
+                sequence,
+                peer,
+                outcome,
+            } => {
+                if *sequence == 0 || *peer == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[30])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(peer)?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::GroupInfo {
+                sequence,
+                peer,
+                view,
+            } => {
+                if *sequence == 0 || *peer == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[29])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(peer)?;
+                output.write_all(&[u8::from(view.is_some())])?;
+                if let Some(view) = view {
+                    view.write(output)?;
+                }
+            }
+            Self::OwnMutationResult { sequence, outcome } => {
+                if *sequence == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[28])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(&[*outcome as u8])?;
+            }
+            Self::SendPrepared {
+                attempt,
+                peer,
+                key,
+                capsule,
+            } => {
+                if !capsule.is_empty() && !(29..=156).contains(&capsule.len()) {
+                    return Err(invalid());
+                }
+                output.write_all(&[16])?;
+                output.write_all(attempt)?;
+                output.write_all(peer)?;
+                output.write_all(key)?;
+                write_bytes(output, capsule)?;
+            }
+            Self::Activity { scope, rows } => {
+                if *scope == [0; 32]
+                    || rows.len() > MAX_ACTIVITY
+                    || !rows.iter().all(ActiveChat::valid)
+                {
+                    return Err(invalid());
+                }
+                output.write_all(&[20])?;
+                output.write_all(scope)?;
+                output.write_all(&[rows.len() as u8])?;
+                for row in rows {
+                    row.write(output)?;
+                }
+            }
+            Self::MediaReady { request, available } => {
+                if *request == 0 {
+                    return Err(invalid());
+                }
+                output.write_all(&[18])?;
+                output.write_all(&request.to_be_bytes())?;
+                output.write_all(&[u8::from(*available)])?;
+            }
+            Self::MediaData { request, data } => {
+                if *request == 0
+                    || data
+                        .as_ref()
+                        .is_some_and(|b| !(1..=MAX_DOWNLOAD).contains(&b.len()))
+                {
+                    return Err(invalid());
+                }
+                output.write_all(&[19])?;
+                output.write_all(&request.to_be_bytes())?;
+                output.write_all(&(data.as_ref().map_or(0, Vec::len) as u32).to_be_bytes())?;
+                if let Some(bytes) = data {
+                    output.write_all(bytes)?;
+                }
+            }
+            Self::Receipts(rows) => {
+                if !(1..=MAX_RECEIPTS).contains(&rows.len()) {
+                    return Err(invalid());
+                }
+                output.write_all(&[17, rows.len() as u8])?;
+                for row in rows {
+                    output.write_all(&row.peer)?;
+                    output.write_all(&row.key)?;
+                    output.write_all(&[row.evidence as u8])?;
+                }
+            }
+            Self::GroupBatch { batch, rows } => write_groups(output, *batch, rows)?,
+            Self::Capturing(scope) => {
+                output.write_all(&[12])?;
+                output.write_all(scope)?;
+            }
+            Self::SendResult { attempt, outcome } => {
+                output.write_all(&[11])?;
+                output.write_all(attempt)?;
+                output.write_all(&[outcome.tag()])?;
+            }
+        }
+        output.flush()
+    }
+}

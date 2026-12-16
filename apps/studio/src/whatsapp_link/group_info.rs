@@ -1,0 +1,571 @@
+//! Deliberately loaded live group details. Snapshot, current role and roster
+//! never move to another selection, actor, session or Workspace.
+use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
+
+use eframe::egui::{self, Context, Id, Key};
+use wasabi_backend::{application::Ticket, whatsapp_text::group_details::Target};
+
+use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
+
+use super::{
+    Session, Status,
+    star_action::fresh_activation,
+    wire::{
+        GroupDescriptionChange, GroupDescriptionOutcome, GroupInfoData, MAX_GROUP_DESCRIPTION,
+        RosterRole, Scope, valid_group_description,
+    },
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Visit {
+    epoch: u64,
+    actor: u128,
+    window: u64,
+    selection: u64,
+    chat: u64,
+    account: Scope,
+    peer: Scope,
+}
+
+impl Visit {
+    fn capture(
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: &Session,
+    ) -> Option<Self> {
+        let chat = model.active_id()?;
+        let route = durable.whatsapp_chat_route(chat)?;
+        let visit = Self {
+            epoch: worker.epoch,
+            actor: durable.reading_scope_nonce(),
+            window: shell::view_session_id(ctx),
+            selection: shell::selection_generation(ctx),
+            chat,
+            account: route.account,
+            peer: route.peer,
+        };
+        visit.current(ctx, model, durable, worker).then_some(visit)
+    }
+
+    fn current(
+        self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: &Session,
+    ) -> bool {
+        self.epoch == worker.epoch
+            && worker.live.load(Ordering::Acquire)
+            && matches!(worker.status(),Status::Linked(scope) if scope==self.account)
+            && self.actor == durable.reading_scope_nonce()
+            && self.window == shell::view_session_id(ctx)
+            && self.selection == shell::selection_generation(ctx)
+            && model.active_id() == Some(self.chat)
+            && model.query.trim().is_empty()
+            && inbox::ordinary_all_route(ctx)
+            && !timeline::find_open(ctx, self.chat)
+            && durable.context_chat(self.chat).is_none()
+            && !durable.history_pending(self.chat)
+            && !durable.archived_locally(self.chat)
+            && durable.whatsapp_chat_route(self.chat).is_some_and(|route| {
+                route.group && route.account == self.account && route.peer == self.peer
+            })
+            && !closing(ctx)
+    }
+}
+
+enum Stage {
+    Review,
+    Authorize(Ticket<Target>),
+    Waiting,
+    Names(GroupInfoData, Ticket<Vec<Option<String>>>),
+    Show(Loaded),
+    Edit(Loaded, String),
+    Confirm(Loaded, GroupDescriptionChange),
+    AuthorizeDescription(Scope, GroupDescriptionChange, Ticket<Target>),
+    WaitingDescription,
+    DescriptionResult(GroupDescriptionOutcome),
+    Unavailable,
+}
+
+struct Loaded {
+    snapshot: GroupInfoData,
+    names: Vec<Option<String>>,
+}
+
+impl Loaded {
+    fn new(snapshot: GroupInfoData, names: Vec<Option<String>>) -> Self {
+        Self { snapshot, names }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Action {
+    #[default]
+    None,
+    Load,
+    Edit,
+    Remove,
+    Review,
+    Confirm,
+    Cancel,
+}
+
+struct View {
+    visit: Visit,
+    stage: Stage,
+    armed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    view: Option<View>,
+    pending: Option<(Visit, u64)>,
+    pending_description: Option<(Visit, u64)>,
+    used_revisions: BTreeSet<(Scope, Scope)>,
+    editor: Option<(Context, Id)>,
+    epoch: Option<u64>,
+}
+
+const MAX_DESCRIPTION_ATTEMPTS: usize = 64;
+
+fn closing(ctx: &Context) -> bool {
+    ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+}
+
+impl Panel {
+    pub(super) fn available(
+        &self,
+        worker: Option<&Session>,
+        durable: &DurableText,
+        chat: u64,
+    ) -> bool {
+        self.view.is_none() && self.pending.is_none() && self.pending_description.is_none()
+            && !durable.archived_locally(chat) && worker.is_some_and(|worker|
+                worker.live.load(Ordering::Acquire) && matches!(worker.status(),Status::Linked(account)
+                    if durable.whatsapp_chat_route(chat).is_some_and(|route|route.group && route.account==account)))
+    }
+
+    pub(super) fn open(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: Option<&Session>,
+    ) {
+        let Some(worker) = worker else {
+            return;
+        };
+        let Some(visit) = Visit::capture(ctx, model, durable, worker) else {
+            return;
+        };
+        if self.available(Some(worker), durable, visit.chat) {
+            self.view = Some(View {
+                visit,
+                stage: Stage::Review,
+                armed: false,
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    fn clear_editor(&mut self) {
+        if let Some((ctx, id)) = self.editor.take() {
+            egui::text_edit::TextEditState::default().store(&ctx, id);
+            ctx.memory_mut(|memory| memory.surrender_focus(id));
+        }
+    }
+
+    pub(super) fn close(&mut self) {
+        self.view = None;
+        self.clear_editor();
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.view.is_some()
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: Option<&Session>,
+    ) {
+        let epoch = worker.map(|worker| worker.epoch);
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.close();
+            self.pending = None;
+            self.pending_description = None;
+            self.used_revisions.clear();
+        }
+        let Some(worker) = worker else {
+            return;
+        };
+        if self
+            .view
+            .as_ref()
+            .is_some_and(|view| !view.visit.current(ctx, model, durable, worker))
+        {
+            self.close();
+        }
+        if let Some((visit, seq)) = self.pending {
+            let response = match worker.group_info_results.try_recv() {
+                Ok((got, peer, result)) if seq == got && peer == visit.peer => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if worker.live.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                _ => Some(None),
+            };
+            if let Some(response) = response {
+                self.pending = None;
+                if let Some(view) = self.view.as_mut()
+                    && view.visit == visit
+                    && matches!(view.stage, Stage::Waiting)
+                {
+                    view.stage = match response {
+                        Some(snapshot) => {
+                            let names = durable.known_group_names(
+                                visit.chat,
+                                visit.account,
+                                visit.peer,
+                                snapshot
+                                    .roster
+                                    .iter()
+                                    .map(|member| member.directory_peer)
+                                    .collect(),
+                            );
+                            match names {
+                                Ok(ticket) => Stage::Names(snapshot, ticket),
+                                Err(_) => Stage::Show(Loaded::new(snapshot, Vec::new())),
+                            }
+                        }
+                        None => Stage::Unavailable,
+                    };
+                }
+                ctx.request_repaint();
+            }
+        }
+        if let Some((visit, sequence)) = self.pending_description {
+            let response = match worker.group_description_results.try_recv() {
+                Ok((got, peer, outcome)) if sequence == got && peer == visit.peer => Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if worker.live.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                _ => Some(GroupDescriptionOutcome::Unknown),
+            };
+            if let Some(outcome) = response {
+                self.pending_description = None;
+                if let Some(view) = self.view.as_mut()
+                    && view.visit == visit
+                    && matches!(view.stage, Stage::WaitingDescription)
+                {
+                    view.stage = Stage::DescriptionResult(outcome);
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.pending.is_some() || self.pending_description.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn can_change(&self, peer: Scope, snapshot: &GroupInfoData) -> bool {
+        self.pending.is_none()
+            && self.pending_description.is_none()
+            && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
+            && snapshot
+                .description_revision
+                .is_some_and(|revision| !self.used_revisions.contains(&(peer, revision)))
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: Option<&Session>,
+    ) {
+        let (Some(mut view), Some(worker)) = (self.view.take(), worker) else {
+            return;
+        };
+        if !view.visit.current(ctx, model, durable, worker) {
+            self.clear_editor();
+            return;
+        }
+        let visit = view.visit;
+        let editor = Id::new((
+            "linked-group-description",
+            visit.window,
+            visit.selection,
+            visit.epoch,
+        ));
+        let dialog=egui::Modal::new(Id::new(("linked-group-info",visit.window,visit.chat))).show(ctx,|ui|{
+            ui.set_width(465.0);
+            ui.heading("WhatsApp group info");
+            ui.label(&model.selected().name);
+            ui.weak(format!("Saved WhatsApp group #{}",visit.chat));
+            let mut action=Action::None;
+            match &mut view.stage {
+                Stage::Review=>{
+                    ui.label("Load details from WhatsApp for this saved group. Nothing refreshes in the background, and this won’t change the group.");
+                    let button=ui.add_enabled(view.armed && self.pending.is_none(),egui::Button::new("Load group info"));
+                    if fresh_activation(ctx,&button) {action=Action::Load;}
+                }
+                Stage::Authorize(_)|Stage::Waiting|Stage::Names(..)|
+                Stage::AuthorizeDescription(..)|Stage::WaitingDescription=>{
+                    ui.spinner();
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+                Stage::Show(loaded)=>{
+                    roster(ui,&loaded.snapshot,&loaded.names);
+                    if self.can_change(visit.peer,&loaded.snapshot) {
+                        ui.horizontal_wrapped(|ui|{
+                            let edit=ui.add_enabled(view.armed,egui::Button::new("Edit group description…"));
+                            if fresh_activation(ctx,&edit) {action=Action::Edit;}
+                            if loaded.snapshot.description.is_some() {
+                                let clear=ui.add_enabled(view.armed,egui::Button::new("Remove description…"));
+                                if fresh_activation(ctx,&clear) {action=Action::Remove;}
+                            }
+                        });
+                    } else if loaded.snapshot.description_revision.is_some() {
+                        ui.weak("This version already has an attempted change in this connection, or its action limit was reached.");
+                    }
+                }
+                Stage::Edit(loaded,body)=>{
+                    ui.label("Proposed description");
+                    ui.add(egui::TextEdit::multiline(body)
+                        .id(editor).desired_rows(4).desired_width(420.0).char_limit(MAX_GROUP_DESCRIPTION));
+                    let text=body.trim();
+                    ui.weak(format!("{} / {} bytes",text.len(),MAX_GROUP_DESCRIPTION));
+                    let valid=valid_group_description(text)&&loaded.snapshot.description.as_deref()!=Some(text);
+                    if fresh_activation(ctx,&ui.add_enabled(view.armed&&valid,egui::Button::new("Review change…"))) {
+                        action=Action::Review;
+                    }
+                    if ui.button("Cancel edit").clicked(){action=Action::Cancel;}
+                }
+                Stage::Confirm(loaded,change)=>{
+                    ui.strong(if matches!(change,GroupDescriptionChange::Clear) {"Remove description on WhatsApp?"}
+                        else {"Change description on WhatsApp?"});
+                    ui.weak("WhatsApp must still report the reviewed description and verify your permission. This changes the group for its members.");
+                    egui::ScrollArea::vertical().id_salt("linked-description-review").max_height(210.0).show(ui,|ui|{
+                        ui.label("Previously loaded");
+                        ui.label(loaded.snapshot.description.as_deref().unwrap_or("(No description)"));
+                        ui.separator();
+                        ui.label("Proposed");
+                        match change {
+                            GroupDescriptionChange::Set(text)=>{ui.label(text.as_str());}
+                            GroupDescriptionChange::Clear=>{ui.label("(No description)");}
+                        }
+                    });
+                    let label=if matches!(change,GroupDescriptionChange::Clear) {"Confirm removal on WhatsApp"}
+                        else {"Confirm change on WhatsApp"};
+                    let control=ui.add_enabled(view.armed&&self.can_change(visit.peer,&loaded.snapshot),egui::Button::new(label));
+                    if fresh_activation(ctx,&control){action=Action::Confirm;}
+                    if ui.button("Cancel change").clicked(){action=Action::Cancel;}
+                }
+                Stage::DescriptionResult(outcome)=>{
+                    ui.label(match outcome {
+                        GroupDescriptionOutcome::NotStarted=>"The change wasn’t sent because the group, permission, or connection couldn’t be verified.",
+                        GroupDescriptionOutcome::Acknowledged=>"WhatsApp acknowledged the request. To see the current description, close and load group info again.",
+                        GroupDescriptionOutcome::ChangedElsewhere=>"The description changed after your review. Nothing was reapplied. Load group info again before editing.",
+                        GroupDescriptionOutcome::Unknown=>"Couldn’t confirm whether WhatsApp changed the description. Nothing will be retried. Close and check group info before deciding what to do.",
+                    });
+                }
+                Stage::Unavailable=>{ui.label("Couldn’t verify current membership or load details for this exact group.");}
+            }
+            (ui.button("Close").clicked(),action)
+        });
+        if dialog.should_close() || dialog.inner.0 {
+            self.clear_editor();
+            return;
+        }
+        let action = dialog.inner.1;
+        if !matches!(action, Action::None) {
+            view.armed = false;
+            ctx.request_repaint();
+        }
+        view.stage = match (action, view.stage) {
+            (Action::Load, Stage::Review) => {
+                match durable.reviewed_group_route(visit.chat, visit.account, visit.peer) {
+                    Ok(ticket) => Stage::Authorize(ticket),
+                    Err(_) => Stage::Unavailable,
+                }
+            }
+            (_, Stage::Authorize(ticket)) => match ticket.poll() {
+                None => Stage::Authorize(ticket),
+                Some(Ok(target))
+                    if target.peer == visit.peer
+                        && self.pending.is_none()
+                        && visit.current(ctx, model, durable, worker) =>
+                {
+                    match worker.read_group_info(target) {
+                        Some(sequence) => {
+                            self.pending = Some((visit, sequence));
+                            Stage::Waiting
+                        }
+                        None => Stage::Unavailable,
+                    }
+                }
+                _ => Stage::Unavailable,
+            },
+            (_, Stage::Names(snapshot, ticket)) => match ticket.poll() {
+                None => Stage::Names(snapshot, ticket),
+                Some(result) => Stage::Show(Loaded::new(snapshot, result.unwrap_or_default())),
+            },
+            (Action::Edit, Stage::Show(loaded)) => {
+                self.clear_editor();
+                self.editor = Some((ctx.clone(), editor));
+                let text = loaded.snapshot.description.clone().unwrap_or_default();
+                Stage::Edit(loaded, text)
+            }
+            (Action::Remove, Stage::Show(loaded)) => {
+                Stage::Confirm(loaded, GroupDescriptionChange::Clear)
+            }
+            (Action::Cancel, Stage::Edit(loaded, _) | Stage::Confirm(loaded, _)) => {
+                self.clear_editor();
+                Stage::Show(loaded)
+            }
+            (Action::Review, Stage::Edit(loaded, body)) => {
+                self.clear_editor();
+                Stage::Confirm(loaded, GroupDescriptionChange::Set(body.trim().to_owned()))
+            }
+            (Action::Confirm, Stage::Confirm(loaded, change)) => {
+                let revision = loaded.snapshot.description_revision;
+                match revision.and_then(|revision| {
+                    durable
+                        .reviewed_group_route(visit.chat, visit.account, visit.peer)
+                        .ok()
+                        .map(|ticket| (revision, ticket))
+                }) {
+                    Some((revision, ticket)) => {
+                        Stage::AuthorizeDescription(revision, change, ticket)
+                    }
+                    None => Stage::DescriptionResult(GroupDescriptionOutcome::NotStarted),
+                }
+            }
+            (_, Stage::AuthorizeDescription(revision, change, ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeDescription(revision, change, ticket),
+                Some(Ok(target))
+                    if target.peer == visit.peer
+                        && self.pending_description.is_none()
+                        && self.pending.is_none()
+                        && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
+                        && !self.used_revisions.contains(&(visit.peer, revision))
+                        && visit.current(ctx, model, durable, worker) =>
+                {
+                    if let Some(sequence) =
+                        worker.change_group_description(target, revision, change)
+                    {
+                        self.used_revisions.insert((visit.peer, revision));
+                        self.pending_description = Some((visit, sequence));
+                        Stage::WaitingDescription
+                    } else {
+                        Stage::DescriptionResult(GroupDescriptionOutcome::NotStarted)
+                    }
+                }
+                _ => Stage::DescriptionResult(GroupDescriptionOutcome::NotStarted),
+            },
+            (_, stage) => stage,
+        };
+        if !view.armed
+            && ctx.input(|i| {
+                i.raw.events.is_empty()
+                    && !i.pointer.any_down()
+                    && !i.key_down(Key::Enter)
+                    && !i.key_down(Key::Space)
+            })
+        {
+            view.armed = true;
+            ctx.request_repaint();
+        }
+        self.view = Some(view);
+    }
+}
+
+fn roster(ui: &mut egui::Ui, snapshot: &GroupInfoData, names: &[Option<String>]) {
+    if let Ok(time) = jiff::Timestamp::from_millisecond(snapshot.fetched_ms) {
+        ui.weak(format!(
+            "Read from WhatsApp at {time} (UTC). Not automatically refreshed."
+        ));
+    } else {
+        ui.weak("Read from WhatsApp. Not automatically refreshed.");
+    }
+    if let Some(subject) = &snapshot.subject {
+        ui.strong(subject);
+    }
+    if let Some(description) = &snapshot.description {
+        ui.label(if snapshot.excerpt {
+            "Description excerpt"
+        } else {
+            "Description"
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("linked-description")
+            .max_height(90.0)
+            .show(ui, |ui| {
+                ui.label(description);
+            });
+    }
+    ui.weak(if snapshot.admin_posting {
+        "Only admins can post"
+    } else {
+        "Members can post"
+    });
+    if let Some(seconds) = snapshot.disappearing_seconds {
+        if seconds == 0 {
+            ui.weak("Disappearing messages off");
+        } else {
+            ui.weak(format!("Disappearing timer: {seconds} seconds"));
+        }
+    }
+    if let Some(reported) = snapshot.reported {
+        ui.weak(format!("WhatsApp reports {reported} participants."));
+    }
+    ui.separator();
+    ui.strong(format!("Roster · {} shown", snapshot.roster.len()));
+    if usize::from(snapshot.returned) > snapshot.roster.len() {
+        ui.weak(format!(
+            "WhatsApp returned {} rows. The visible roster is bounded.",
+            snapshot.returned
+        ));
+    }
+    ui.weak("Names appear only when saved in this workspace’s linked contacts.");
+    egui::ScrollArea::vertical()
+        .id_salt("linked-group-roster")
+        .max_height(230.0)
+        .show(ui, |ui| {
+            for (i, member) in snapshot.roster.iter().enumerate() {
+                let name = if member.mine {
+                    "You"
+                } else {
+                    names
+                        .get(i)
+                        .and_then(Option::as_deref)
+                        .unwrap_or("Unnamed member")
+                };
+                let role = match member.role {
+                    RosterRole::Member => "Member",
+                    RosterRole::Admin => "Admin",
+                    RosterRole::SuperAdmin => "Super admin",
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(name);
+                    ui.weak(role);
+                });
+            }
+        });
+    if snapshot
+        .roster
+        .iter()
+        .any(|member| member.mine && member.role.can_edit_group())
+    {
+        ui.weak("You’re an admin in the roster WhatsApp returned.");
+    }
+}

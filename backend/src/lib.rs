@@ -53,6 +53,8 @@ pub mod queued_text_edit;
 pub mod reading_positions;
 pub mod receipts;
 mod search;
+#[cfg(target_os = "linux")]
+pub mod whatsapp_text;
 pub mod workspace_message_pins;
 pub use inbound::{InboundReceipt, InboundText};
 pub use message_context::MessageContext;
@@ -62,7 +64,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 23;
+const SCHEMA: i64 = 35;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -175,6 +177,16 @@ pub enum Delivery {
     Received = 6,
     /// Local terminal state before the first claim; not a stored phase or remote outcome.
     CanceledLocally = 7,
+    WhatsAppReceived = 8,
+    WhatsAppSubmissionUnknown = 9,
+    WhatsAppSubmitted = 10,
+    WhatsAppNotStarted = 11,
+    WhatsAppGroupReceived = 12,
+    WhatsAppSent = 13,
+    WhatsAppDelivered = 14,
+    WhatsAppRead = 15,
+    WhatsAppMediaReceived = 16,
+    WhatsAppGroupMediaReceived = 17,
 }
 
 impl Delivery {
@@ -188,6 +200,16 @@ impl Delivery {
             5 => Ok(Self::Rejected),
             6 => Ok(Self::Received),
             7 => Ok(Self::CanceledLocally),
+            8 => Ok(Self::WhatsAppReceived),
+            9 => Ok(Self::WhatsAppSubmissionUnknown),
+            10 => Ok(Self::WhatsAppSubmitted),
+            11 => Ok(Self::WhatsAppNotStarted),
+            12 => Ok(Self::WhatsAppGroupReceived),
+            13 => Ok(Self::WhatsAppSent),
+            14 => Ok(Self::WhatsAppDelivered),
+            15 => Ok(Self::WhatsAppRead),
+            16 => Ok(Self::WhatsAppMediaReceived),
+            17 => Ok(Self::WhatsAppGroupMediaReceived),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
         }
     }
@@ -201,6 +223,18 @@ pub struct Message {
     pub reply_to: Option<MessageId>,
     pub created_ms: i64,
     pub delivery: Delivery,
+    #[cfg(target_os = "linux")]
+    pub group_author: Option<whatsapp_text::GroupAuthor>,
+    #[cfg(target_os = "linux")]
+    pub received_media: Option<whatsapp_text::media::ReceivedMedia>,
+    #[cfg(target_os = "linux")]
+    pub linked_quote: Option<whatsapp_text::relations::QuoteSnippet>,
+    #[cfg(target_os = "linux")]
+    pub linked_reactions: [u32; 7],
+    #[cfg(target_os = "linux")]
+    pub edited_on_whatsapp: bool,
+    #[cfg(target_os = "linux")]
+    pub revoked_on_whatsapp: bool,
     /// This local row was produced by explicit text forwarding. It carries
     /// no origin identity, original quote, or remote delivery information.
     pub forwarded_locally: bool,
@@ -437,7 +471,25 @@ impl Store {
         let through = before.map_or(i64::MAX, |id| id - 1);
         let mut stmt = self.conn.prepare(project_message_sql!(
             "",
-            "CASE WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
+            "CASE WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/0' THEN 9
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/1' THEN 10
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/2' THEN 11
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/3' THEN 13
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/4' THEN 14
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-out/v1/*/5' THEN 15
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/attachment' THEN 17
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key GLOB '*/attachment' THEN 16
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL THEN 12
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL THEN 8
+                      WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
                       WHEN i.message_id IS NULL AND typeof(o.phase)='integer' AND o.phase=0
                            AND typeof(o.attempt)='integer' AND o.attempt=0
                            AND o.leased_ms IS NULL AND o.deadline_ms IS NULL
@@ -456,7 +508,9 @@ impl Store {
             params![conversation, through, limit as i64],
             decode_message_with_image,
         )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
+        decorate_whatsapp_metadata(&self.conn, &mut rows)?;
+        Ok(rows)
     }
 
     /// A timed-out lease may already have submitted the effect. Keep it
@@ -638,11 +692,38 @@ fn decode_message(row: &Row<'_>, forwarded_at: usize) -> rusqlite::Result<Messag
         reply_to: row.get(3)?,
         created_ms: row.get(4)?,
         delivery: Delivery::parse(row, 5)?,
+        #[cfg(target_os = "linux")]
+        group_author: None,
+        #[cfg(target_os = "linux")]
+        received_media: None,
+        #[cfg(target_os = "linux")]
+        linked_quote: None,
+        #[cfg(target_os = "linux")]
+        linked_reactions: [0; 7],
+        #[cfg(target_os = "linux")]
+        edited_on_whatsapp: false,
+        #[cfg(target_os = "linux")]
+        revoked_on_whatsapp: false,
         forwarded_locally: row.get(forwarded_at)?,
         edited_locally: row.get(forwarded_at + 1)?,
         #[cfg(target_os = "linux")]
         image: None,
     })
+}
+
+pub(crate) fn decorate_whatsapp_metadata(conn: &Connection, rows: &mut [Message]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        whatsapp_text::groups::decorate_authors(conn, rows)?;
+        whatsapp_text::media::decorate(conn, rows)?;
+        whatsapp_text::relations::decorate(conn, rows)?;
+        whatsapp_text::lifecycle::decorate(conn, rows)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (conn, rows);
+        Ok(())
+    }
 }
 
 fn decode_message_with_image(row: &Row<'_>) -> rusqlite::Result<Message> {
@@ -864,6 +945,86 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if current == 22 {
         tx.execute_batch(include_str!("../migrations/0023-local-pdfs.sql"))?;
         tx.pragma_update(None, "user_version", 23)?;
+        current = 23;
+    }
+    if current == 23 {
+        tx.execute_batch(include_str!("../migrations/0024-linked-whatsapp-text.sql"))?;
+        tx.pragma_update(None, "user_version", 24)?;
+        current = 24;
+    }
+    if current == 24 {
+        tx.execute_batch(include_str!(
+            "../migrations/0025-linked-whatsapp-attempts.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 25)?;
+        current = 25;
+    }
+    if current == 25 {
+        tx.execute_batch(include_str!(
+            "../migrations/0026-linked-contact-directory.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 26)?;
+        current = 26;
+    }
+    if current == 26 {
+        tx.execute_batch(include_str!(
+            "../migrations/0027-linked-whatsapp-groups.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 27)?;
+        current = 27;
+    }
+    if current == 27 {
+        tx.execute_batch(include_str!(
+            "../migrations/0028-linked-whatsapp-receipts.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 28)?;
+        current = 28;
+    }
+    if current == 28 {
+        tx.execute_batch(include_str!(
+            "../migrations/0029-linked-whatsapp-attachment-metadata.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 29)?;
+        current = 29;
+    }
+    if current == 29 {
+        tx.execute_batch(include_str!(
+            "../migrations/0030-linked-whatsapp-relations.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 30)?;
+        current = 30;
+    }
+    if current == 30 {
+        tx.execute_batch(include_str!(
+            "../migrations/0031-linked-whatsapp-lifecycle.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 31)?;
+        current = 31;
+    }
+    if current == 31 {
+        tx.execute_batch(include_str!("../migrations/0032-linked-whatsapp-stars.sql"))?;
+        tx.pragma_update(None, "user_version", 32)?;
+        current = 32;
+    }
+    if current == 32 {
+        tx.execute_batch(include_str!(
+            "../migrations/0033-linked-whatsapp-inbox-settings.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 33)?;
+        current = 33;
+    }
+    if current == 33 {
+        tx.execute_batch(include_str!(
+            "../migrations/0034-linked-whatsapp-read-marks.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 34)?;
+        current = 34;
+    }
+    if current == 34 {
+        tx.execute_batch(include_str!(
+            "../migrations/0035-linked-whatsapp-own-targets.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 35)?;
     }
     tx.commit()?;
     Ok(())

@@ -36,6 +36,18 @@ fn saved(chat: ConversationId, id: MessageId, body: &str, delivery: Delivery) ->
         edited_locally: false,
         #[cfg(target_os = "linux")]
         image: None,
+        #[cfg(target_os = "linux")]
+        group_author: None,
+        #[cfg(target_os = "linux")]
+        received_media: None,
+        #[cfg(target_os = "linux")]
+        linked_quote: None,
+        #[cfg(target_os = "linux")]
+        linked_reactions: [0; 7],
+        #[cfg(target_os = "linux")]
+        edited_on_whatsapp: false,
+        #[cfg(target_os = "linux")]
+        revoked_on_whatsapp: false,
     }
 }
 

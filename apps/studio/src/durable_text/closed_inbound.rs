@@ -224,7 +224,7 @@ impl DurableText {
             state.read_failed = false;
             state.refresh = true;
         }
-        self.controls.invalidate_closed_inbound_summary(chat);
+        self.controls.invalidate_incoming_summary(chat);
         self.search.invalidate_after_text_write(Instant::now());
         Ok(())
     }

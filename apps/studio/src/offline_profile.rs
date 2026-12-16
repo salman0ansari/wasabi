@@ -194,6 +194,19 @@ fn verify_contents(dir: &OwnedFd, directory: Identity, user: u32) -> Result<Iden
         if matches!(bytes, b"." | b"..") {
             continue;
         }
+        if bytes == crate::whatsapp_link::protocol_store::DIRECTORY.as_bytes()
+            || bytes == crate::whatsapp_link::protocol_store::STAGING.as_bytes()
+            || crate::whatsapp_link::protocol_store::retired_leaf(bytes)
+        {
+            // The link worker verifies its entire protocol store separately,
+            // including ownership, same mount and the physical database ID.
+            let info = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| OpenError::UnsafeEntry)?;
+            if !strict_leaf(&info, user) {
+                return Err(OpenError::UnsafeEntry);
+            }
+            continue;
+        }
         if bytes != MARKER.as_bytes()
             && bytes != DB.as_bytes()
             && bytes != CACHE.as_bytes()
@@ -497,6 +510,16 @@ impl OwnedOfflineProfile {
             profile.pdf_copy = PdfCopyRoot::from_workspace_fds(parent, workspace, leaf).ok();
         }
         Ok(profile)
+    }
+
+    pub(crate) fn whatsapp_root(
+        &self,
+    ) -> Option<crate::whatsapp_link::protocol_store::WorkspaceRoot> {
+        self.verified_path().ok()?;
+        crate::whatsapp_link::protocol_store::WorkspaceRoot::from_verified(
+            self.dir.try_clone().ok()?,
+        )
+        .ok()
     }
 
     pub(crate) fn pdf_input_root(&self) -> Option<PdfRoot> {

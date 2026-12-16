@@ -14,8 +14,8 @@ use crate::{
 
 mod format;
 mod pdf_copy;
-pub(crate) use pdf_copy::publish_pdf_copy;
 pub use pdf_copy::{PdfCopyOutcome, PdfCopyRoot, PdfCopyUnavailable};
+pub(crate) use pdf_copy::{publish_linked_copy, publish_pdf_copy};
 
 pub const MAX_PDF_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PDF_RECORDS: usize = 64;

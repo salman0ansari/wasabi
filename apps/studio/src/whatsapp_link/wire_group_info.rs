@@ -1,0 +1,299 @@
+//! Group snapshots travel only after a user-requested read. JIDs never
+//! cross the pipe; optional directory hashes only match already saved names.
+use std::io::{self, Read, Write};
+
+use super::{Scope, array, bytes, invalid, write_bytes};
+
+pub(crate) const MAX_GROUP_ROSTER: usize = 64;
+pub(crate) const MAX_GROUP_DESCRIPTION: usize = 1024;
+pub(crate) const MAX_GROUP_SUBJECT: usize = 120;
+const DESC_BUDGET: usize = MAX_GROUP_DESCRIPTION + MAX_GROUP_SUBJECT;
+
+pub(crate) struct GroupInfoRequest {
+    pub(crate) sequence: u64,
+    pub(crate) peer: Scope,
+    pub(crate) route: Vec<u8>,
+}
+
+impl GroupInfoRequest {
+    pub(super) fn valid(&self) -> bool {
+        self.sequence != 0 && self.peer != [0; 32] && (29..=96).contains(&self.route.len())
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let request = Self {
+            sequence: u64::from_be_bytes(array(input)?),
+            peer: array(input)?,
+            route: bytes(input, 29, 96, &mut 96)?,
+        };
+        request.valid().then_some(request).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.sequence.to_be_bytes())?;
+        out.write_all(&self.peer)?;
+        write_bytes(out, &self.route)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RosterRole {
+    Member = 1,
+    Admin = 2,
+    SuperAdmin = 3,
+}
+
+impl RosterRole {
+    fn read(value: u8) -> io::Result<Self> {
+        match value {
+            1 => Ok(Self::Member),
+            2 => Ok(Self::Admin),
+            3 => Ok(Self::SuperAdmin),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(crate) const fn can_edit_group(self) -> bool {
+        matches!(self, Self::Admin | Self::SuperAdmin)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RosterMember {
+    pub(crate) directory_peer: Option<Scope>,
+    pub(crate) mine: bool,
+    pub(crate) role: RosterRole,
+}
+
+#[derive(Clone)]
+pub(crate) struct GroupInfoData {
+    pub(crate) fetched_ms: i64,
+    pub(crate) subject: Option<String>,
+    pub(crate) subject_version_ms: Option<i64>,
+    pub(crate) description: Option<String>,
+    pub(crate) description_revision: Option<Scope>,
+    pub(crate) excerpt: bool,
+    pub(crate) admin_posting: bool,
+    pub(crate) disappearing_seconds: Option<u32>,
+    pub(crate) returned: u16,
+    pub(crate) reported: Option<u32>,
+    pub(crate) roster: Vec<RosterMember>,
+}
+
+pub(super) fn subject_valid(value: &str) -> bool {
+    (1..=MAX_GROUP_SUBJECT).contains(&value.len()) && value.trim()==value
+        && !value.chars().any(|c| c.is_control() || matches!(c,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+pub(crate) fn valid_group_description(value: &str) -> bool {
+    (1..=MAX_GROUP_DESCRIPTION).contains(&value.len())
+        && value.trim() == value
+        && !value.chars().any(|c| (c.is_control() && c!='\n' && c!='\t') || matches!(c,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn optional_text(
+    input: &mut impl Read,
+    max: usize,
+    budget: &mut usize,
+) -> io::Result<Option<String>> {
+    let raw = bytes(input, 0, max, budget)?;
+    if raw.is_empty() {
+        Ok(None)
+    } else {
+        String::from_utf8(raw).map(Some).map_err(|_| invalid())
+    }
+}
+
+impl GroupInfoData {
+    pub(super) fn valid(&self) -> bool {
+        self.fetched_ms > 0
+            && self.subject.as_deref().is_none_or(subject_valid)
+            && self
+                .subject_version_ms
+                .is_none_or(|time| time > 0 && self.subject.is_some())
+            && self
+                .description
+                .as_deref()
+                .is_none_or(valid_group_description)
+            && self.description_revision.is_none_or(|revision| {
+                revision != [0; 32]
+                    && !self.excerpt
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.mine && row.role.can_edit_group())
+            })
+            && (!self.excerpt || self.description.is_some())
+            && self
+                .disappearing_seconds
+                .is_none_or(|seconds| seconds <= 31_536_000)
+            && (1..=1024).contains(&self.returned)
+            && self
+                .reported
+                .is_none_or(|total| (1..=100_000).contains(&total))
+            && (1..=MAX_GROUP_ROSTER).contains(&self.roster.len())
+            && self.roster.len() <= usize::from(self.returned)
+            && self.roster.iter().filter(|row| row.mine).count() == 1
+            && self.roster.iter().all(|row| {
+                row.directory_peer != Some([0; 32]) && (!row.mine || row.directory_peer.is_none())
+            })
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let fetched_ms = i64::from_be_bytes(array(input)?);
+        let flags = array::<1>(input)?[0];
+        if flags > 3 {
+            return Err(invalid());
+        }
+        let expiration = u32::from_be_bytes(array(input)?);
+        let returned = u16::from_be_bytes(array(input)?);
+        let total = u32::from_be_bytes(array(input)?);
+        let version = i64::from_be_bytes(array(input)?);
+        let description_revision: Scope = array(input)?;
+        let mut budget = DESC_BUDGET;
+        let subject = optional_text(input, MAX_GROUP_SUBJECT, &mut budget)?;
+        let description = optional_text(input, MAX_GROUP_DESCRIPTION, &mut budget)?;
+        let count = usize::from(array::<1>(input)?[0]);
+        if !(1..=MAX_GROUP_ROSTER).contains(&count) {
+            return Err(invalid());
+        }
+        let mut roster = Vec::with_capacity(count);
+        for _ in 0..count {
+            let tag = array::<1>(input)?[0];
+            let role = RosterRole::read(array::<1>(input)?[0])?;
+            let (mine, directory_peer) = match tag {
+                0 => (false, None),
+                1 => (true, None),
+                2 => (false, Some(array(input)?)),
+                _ => return Err(invalid()),
+            };
+            roster.push(RosterMember {
+                directory_peer,
+                mine,
+                role,
+            });
+        }
+        let snapshot = Self {
+            fetched_ms,
+            subject,
+            subject_version_ms: (version != 0).then_some(version),
+            description,
+            description_revision: (description_revision != [0; 32]).then_some(description_revision),
+            excerpt: flags & 2 != 0,
+            admin_posting: flags & 1 != 0,
+            disappearing_seconds: (expiration != u32::MAX).then_some(expiration),
+            returned,
+            reported: (total != 0).then_some(total),
+            roster,
+        };
+        snapshot.valid().then_some(snapshot).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.valid() {
+            return Err(invalid());
+        }
+        out.write_all(&self.fetched_ms.to_be_bytes())?;
+        out.write_all(&[u8::from(self.admin_posting) | (u8::from(self.excerpt) << 1)])?;
+        out.write_all(&self.disappearing_seconds.unwrap_or(u32::MAX).to_be_bytes())?;
+        out.write_all(&self.returned.to_be_bytes())?;
+        out.write_all(&self.reported.unwrap_or(0).to_be_bytes())?;
+        out.write_all(&self.subject_version_ms.unwrap_or(0).to_be_bytes())?;
+        out.write_all(&self.description_revision.unwrap_or([0; 32]))?;
+        write_bytes(out, self.subject.as_deref().unwrap_or("").as_bytes())?;
+        write_bytes(out, self.description.as_deref().unwrap_or("").as_bytes())?;
+        out.write_all(&[self.roster.len() as u8])?;
+        for row in &self.roster {
+            let tag = if row.mine {
+                1
+            } else if row.directory_peer.is_some() {
+                2
+            } else {
+                0
+            };
+            out.write_all(&[tag, row.role as u8])?;
+            if let Some(key) = row.directory_peer {
+                out.write_all(&key)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum GroupDescriptionChange {
+    Set(String),
+    Clear,
+}
+
+pub(crate) struct GroupDescriptionRequest {
+    pub(crate) target: GroupInfoRequest,
+    pub(crate) revision: Scope,
+    pub(crate) change: GroupDescriptionChange,
+}
+
+impl GroupDescriptionRequest {
+    pub(super) fn valid(&self) -> bool {
+        self.target.valid()
+            && self.revision != [0; 32]
+            && match &self.change {
+                GroupDescriptionChange::Set(text) => valid_group_description(text),
+                GroupDescriptionChange::Clear => true,
+            }
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let target = GroupInfoRequest::read(input)?;
+        let revision = array(input)?;
+        let mut budget = MAX_GROUP_DESCRIPTION;
+        let change = match array::<1>(input)?[0] {
+            1 => GroupDescriptionChange::Set(
+                String::from_utf8(bytes(input, 1, MAX_GROUP_DESCRIPTION, &mut budget)?)
+                    .map_err(|_| invalid())?,
+            ),
+            2 => GroupDescriptionChange::Clear,
+            _ => return Err(invalid()),
+        };
+        let command = Self {
+            target,
+            revision,
+            change,
+        };
+        command.valid().then_some(command).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.target.write(out)?;
+        out.write_all(&self.revision)?;
+        match &self.change {
+            GroupDescriptionChange::Set(text) => {
+                out.write_all(&[1])?;
+                write_bytes(out, text.as_bytes())
+            }
+            GroupDescriptionChange::Clear => out.write_all(&[2]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum GroupDescriptionOutcome {
+    NotStarted = 1,
+    Acknowledged = 2,
+    ChangedElsewhere = 3,
+    Unknown = 4,
+}
+
+impl GroupDescriptionOutcome {
+    pub(super) fn read(tag: u8) -> io::Result<Self> {
+        match tag {
+            1 => Ok(Self::NotStarted),
+            2 => Ok(Self::Acknowledged),
+            3 => Ok(Self::ChangedElsewhere),
+            4 => Ok(Self::Unknown),
+            _ => Err(invalid()),
+        }
+    }
+}

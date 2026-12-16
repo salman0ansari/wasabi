@@ -18,6 +18,8 @@ mod model;
 mod offline_profile;
 mod shell;
 mod timeline;
+#[cfg(target_os = "linux")]
+mod whatsapp_link;
 
 use eframe::egui;
 use std::{ffi::OsString, path::PathBuf};

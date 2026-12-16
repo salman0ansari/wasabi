@@ -1,0 +1,264 @@
+use super::{LinkedChat, Scope, label_valid, persist_route};
+use crate::{ConversationId, Error, Result, Store};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeMap;
+
+pub const MAX_CHANGES: usize = 64;
+const MAX_RECORDS: usize = 4096;
+
+pub struct SavedContact {
+    pub label: String,
+    pub ending: String,
+    pub route: Vec<u8>,
+}
+
+pub struct ContactChange {
+    pub peer: Scope,
+    pub version_ms: i64,
+    pub saved: Option<SavedContact>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Contact(i64),
+    Chat(ConversationId),
+}
+
+/// Exact displayed row, not a phone number or a routable capability.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ContactChoice {
+    scope: Scope,
+    profile: [u8; 16],
+    peer: Scope,
+    source: Source,
+}
+
+pub struct ContactRow {
+    pub choice: ContactChoice,
+    pub caption: String,
+    pub phone_ending: Option<String>,
+    pub existing_chat: bool,
+}
+
+pub struct LinkedDirectory {
+    pub rows: Vec<ContactRow>,
+    pub contacts_incomplete: bool,
+}
+
+pub(crate) fn validate(scope: Scope, changes: &[ContactChange]) -> Result<()> {
+    if scope == [0; 32] || !(1..=MAX_CHANGES).contains(&changes.len()) {
+        return Err(Error::Invalid("linked contact batch"));
+    }
+    if changes.iter().any(|change| {
+        change.peer == [0; 32]
+            || change.version_ms <= 0
+            || change.saved.as_ref().is_some_and(|saved| {
+                saved.label.is_empty()
+                    || !label_valid(&saved.label)
+                    || saved.ending.len() != 4
+                    || !saved.ending.bytes().all(|b| b.is_ascii_digit())
+                    || !(29..=96).contains(&saved.route.len())
+            })
+    }) {
+        return Err(Error::Invalid("linked contact update"));
+    }
+    Ok(())
+}
+
+fn incomplete(db: &Connection, scope: Scope) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM whatsapp_contact_catalog_gaps WHERE account_scope=?1)",
+        [scope],
+        |r| r.get(0),
+    )?)
+}
+
+impl Store {
+    pub(crate) fn update_whatsapp_contacts(
+        &mut self,
+        scope: Scope,
+        changes: Vec<ContactChange>,
+    ) -> Result<()> {
+        validate(scope, &changes)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if incomplete(&tx, scope)? {
+            return Ok(()); // A partial delta cannot restore missing revisions.
+        }
+        for change in changes {
+            let saved = change.saved.as_ref();
+            tx.execute(
+                "INSERT INTO whatsapp_contact_directory(account_scope,peer,version_ms,label,ending,route)
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(account_scope,peer) DO UPDATE SET version_ms=excluded.version_ms,
+                       label=excluded.label, ending=excluded.ending, route=excluded.route
+                 WHERE excluded.version_ms>version_ms
+                    OR (excluded.version_ms=version_ms AND excluded.label IS NULL AND label IS NOT NULL)",
+                params![scope,change.peer,change.version_ms,saved.map(|s| &s.label),
+                    saved.map(|s| &s.ending),saved.map(|s| &s.route)],
+            )?;
+        }
+        let count = tx.query_row("SELECT count(*) FROM whatsapp_contact_directory", [], |r| {
+            r.get::<_, usize>(0)
+        })?;
+        if count > MAX_RECORDS {
+            return Err(Error::Invalid("linked contact catalogue limit"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_whatsapp_contacts_incomplete(&mut self, scope: Scope) -> Result<()> {
+        if scope == [0; 32] {
+            return Err(Error::MissingReference);
+        }
+        self.conn.execute(
+            "INSERT INTO whatsapp_contact_catalog_gaps VALUES(?1) ON CONFLICT DO NOTHING",
+            [scope],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn whatsapp_directory(&self, scope: Scope) -> Result<LinkedDirectory> {
+        if scope == [0; 32] {
+            return Err(Error::MissingReference);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let contacts_incomplete = incomplete(&tx, scope)?;
+        let mut contacts = BTreeMap::new();
+        if !contacts_incomplete {
+            let mut stmt = tx.prepare(
+                "SELECT peer,version_ms,label,ending FROM whatsapp_contact_directory
+                 WHERE account_scope=?1 AND route IS NOT NULL LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(params![scope, MAX_RECORDS + 1])?;
+            while let Some(row) = rows.next()? {
+                let peer: Scope = row.get(0)?;
+                contacts.insert(
+                    peer,
+                    ContactRow {
+                        choice: ContactChoice {
+                            scope,
+                            profile: self.profile,
+                            peer,
+                            source: Source::Contact(row.get(1)?),
+                        },
+                        caption: row.get(2)?,
+                        phone_ending: Some(row.get(3)?),
+                        existing_chat: false,
+                    },
+                );
+                if contacts.len() > MAX_RECORDS {
+                    return Err(Error::Invalid("linked contact catalogue limit"));
+                }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT r.peer,c.id,c.label,coalesce(p.archived,0) FROM whatsapp_text_routes r
+                 JOIN conversations c ON c.id=r.conversation_id
+                 LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+                 WHERE r.account_scope=?1 AND r.kind=0",
+            )?;
+            let mut rows = stmt.query([scope])?;
+            while let Some(row) = rows.next()? {
+                let peer: Scope = row.get(0)?;
+                if row.get::<_, bool>(3)? {
+                    contacts.remove(&peer);
+                    continue;
+                }
+                let id = row.get::<_, ConversationId>(1)?;
+                if let Some(contact) = contacts.get_mut(&peer) {
+                    contact.choice.source = Source::Chat(id);
+                    contact.existing_chat = true;
+                } else {
+                    contacts.insert(
+                        peer,
+                        ContactRow {
+                            choice: ContactChoice {
+                                scope,
+                                profile: self.profile,
+                                peer,
+                                source: Source::Chat(id),
+                            },
+                            caption: row.get(2)?,
+                            phone_ending: None,
+                            existing_chat: true,
+                        },
+                    );
+                }
+            }
+        }
+        tx.commit()?;
+        let mut rows: Vec<_> = contacts.into_values().collect();
+        rows.sort_by_cached_key(|row| (row.caption.to_lowercase(), row.choice.peer));
+        Ok(LinkedDirectory {
+            rows,
+            contacts_incomplete,
+        })
+    }
+
+    pub(crate) fn open_whatsapp_contact(
+        &mut self,
+        scope: Scope,
+        choice: ContactChoice,
+    ) -> Result<LinkedChat> {
+        if choice.profile != self.profile || scope != choice.scope || scope == [0; 32] {
+            return Err(Error::MissingReference);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx.query_row(
+            "SELECT r.account_scope,c.id,c.label,coalesce(p.archived,0) FROM whatsapp_text_routes r
+             JOIN conversations c ON c.id=r.conversation_id
+             LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+             WHERE r.peer=?1 AND r.kind=0",
+            [choice.peer], |r| Ok((r.get::<_,Scope>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?)),
+        ).optional()?;
+        match choice.source {
+            Source::Chat(id) => {
+                let (_, _, label, _) = existing
+                    .filter(|(owner, chat, _, archived)| {
+                        *owner == scope && *chat == id && !archived
+                    })
+                    .ok_or(Error::MissingReference)?;
+                tx.commit()?;
+                Ok(LinkedChat {
+                    conversation: id,
+                    scope,
+                    peer: choice.peer,
+                    label,
+                    group: None,
+                })
+            }
+            Source::Contact(version) => {
+                if incomplete(&tx, scope)? {
+                    return Err(Error::MissingReference);
+                }
+                let (label, capsule) = tx
+                    .query_row(
+                        "SELECT label,route FROM whatsapp_contact_directory
+                     WHERE account_scope=?1 AND peer=?2 AND version_ms=?3 AND route IS NOT NULL",
+                        params![scope, choice.peer, version],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()?
+                    .ok_or(Error::MissingReference)?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|(account, _, _, archived)| *archived || *account != scope)
+                    || !label_valid(&label)
+                    || label.is_empty()
+                    || !(29..=96).contains(&capsule.len())
+                {
+                    return Err(Error::MissingReference);
+                }
+                let chat = persist_route(&tx, &scope, &choice.peer, &label, &capsule, false)?;
+                tx.commit()?;
+                Ok(chat)
+            }
+        }
+    }
+}

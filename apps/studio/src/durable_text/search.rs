@@ -350,6 +350,29 @@ impl TimelineRead {
 }
 
 impl DurableText {
+    #[cfg(target_os = "linux")]
+    pub(super) fn project_linked_history_change(
+        &mut self,
+        delta: &wasabi_backend::whatsapp_text::lifecycle::Delta,
+    ) {
+        let chat = delta.chat as u64;
+        if let Some(view) = &mut self.navigation.view
+            && view.chat.id == chat
+        {
+            super::whatsapp_text::update_linked_rows(&mut view.chat.messages, delta);
+        }
+        if self
+            .navigation
+            .pending
+            .as_ref()
+            .is_some_and(|read| read.chat() == chat)
+        {
+            // No ordered old reply may put changed content back on screen.
+            // Keep whatever view is already open, including its scroll owner.
+            self.navigation.pending = None;
+        }
+    }
+
     pub(crate) fn update_search(
         &mut self,
         query: &str,

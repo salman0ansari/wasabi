@@ -1,0 +1,790 @@
+use std::time::Instant;
+use wasabi_backend::whatsapp_text::inbox_settings as observed_inbox;
+use wasabi_backend::whatsapp_text::lifecycle::{self, Change, Delta};
+use wasabi_backend::whatsapp_text::media::{DeclaredMedia, LinkedMediaReference, MediaKind};
+use wasabi_backend::whatsapp_text::outgoing_reactions as outgoing;
+use wasabi_backend::whatsapp_text::own_mutations as own;
+use wasabi_backend::whatsapp_text::receipts::{Evidence, Receipt};
+use wasabi_backend::whatsapp_text::relations::{
+    QuoteChoice, QuoteReview, Reaction, Reference, Target, TargetKind,
+};
+use wasabi_backend::whatsapp_text::stars::{
+    AuthorizedStar, Choice, Cursor, Observation, Page, StarChoice, StarReview,
+};
+use wasabi_backend::whatsapp_text::{
+    GroupAuthor,
+    groups::{Fact, GroupChange, GroupFacts},
+};
+
+use wasabi_backend::{
+    Error as StoreError,
+    application::{Error, Ticket},
+    whatsapp_text::{
+        Attempt, AuthorizeText, AuthorizedText, LinkedChat, LinkedCommit, LinkedText, Scope,
+        SendTarget, Submission,
+    },
+};
+
+use wasabi_backend::whatsapp_text::contacts::{
+    ContactChange, ContactChoice, LinkedDirectory, SavedContact,
+};
+
+use crate::{
+    model::{Chat, Model},
+    whatsapp_link::wire::{self, Text},
+};
+
+use super::DurableText;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkedRoute {
+    pub(crate) account: Scope,
+    pub(crate) peer: Scope,
+    pub(crate) group: bool,
+}
+
+fn project_target(wire: wire::Target) -> Target {
+    Target {
+        kind: if wire.outgoing {
+            TargetKind::Outgoing
+        } else {
+            TargetKind::Incoming
+        },
+        key: wire.key,
+    }
+}
+
+impl DurableText {
+    pub(super) fn initialize_whatsapp_chats(&mut self, model: &mut Model) -> Result<(), Error> {
+        for chat in self.app.linked_whatsapp_chats()?.wait()? {
+            self.attach_whatsapp_chat(model, chat);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_whatsapp_text(
+        &self,
+        account: Scope,
+        rows: Vec<Text>,
+        reactions: Vec<wire::Reaction>,
+        events: Vec<wire::Mutation>,
+        notices: Option<wasabi_backend::whatsapp_text::notifications::Window>,
+    ) -> Result<Ticket<LinkedCommit>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        let rows = rows
+            .into_iter()
+            .map(|row| LinkedText {
+                peer: row.peer,
+                event: row.event,
+                route: row.route,
+                label: row.label,
+                group_author: row.group_author.map(|a| GroupAuthor {
+                    actor: a.actor,
+                    label: a.label,
+                }),
+                attachment: row.attachment.map(|media| DeclaredMedia {
+                    kind: match media.kind {
+                        crate::whatsapp_link::wire::MediaKind::ImageJpeg => MediaKind::ImageJpeg,
+                        crate::whatsapp_link::wire::MediaKind::ImagePng => MediaKind::ImagePng,
+                        crate::whatsapp_link::wire::MediaKind::Pdf => MediaKind::Pdf,
+                    },
+                    byte_size: media.byte_size,
+                }),
+                reference: row.reference.map(|r| Reference {
+                    identity: r.identity,
+                    quote: r.quote.map(project_target),
+                    reply_capsule: r.reply_capsule,
+                    forwarded: r.forwarded,
+                }),
+                at_ms: row.at_ms,
+                body: row.body,
+            })
+            .collect();
+        let reactions = reactions
+            .into_iter()
+            .map(|r| Reaction {
+                peer: r.peer,
+                event: r.event,
+                group: r.group,
+                actor: r.actor,
+                target: project_target(r.target),
+                server_ms: r.server_ms,
+                authored_ms: r.authored_ms,
+                glyph: r.glyph,
+            })
+            .collect();
+        let events = events
+            .into_iter()
+            .map(|event| lifecycle::Event {
+                peer: event.peer,
+                key: event.key,
+                target: event.target,
+                group: event.group,
+                own: event.own,
+                server_ms: event.server_ms,
+                authored_ms: event.authored_ms,
+                action: match event.action {
+                    wire::MutationAction::Edit(text) => lifecycle::Action::Edit(text),
+                    wire::MutationAction::Revoke => lifecycle::Action::Revoke,
+                },
+            })
+            .collect();
+        self.app
+            .ingest_whatsapp_text(account, rows, reactions, events, notices)
+    }
+
+    pub(crate) fn admit_observed_inbox(
+        &self,
+        account: Scope,
+        rows: Vec<wire::InboxObservation>,
+    ) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.store_whatsapp_inbox_settings(
+            account,
+            rows.into_iter()
+                .map(|row| observed_inbox::Observation {
+                    peer: row.peer,
+                    group: row.group,
+                    field: match row.field {
+                        wire::ObservedField::Archive => observed_inbox::Field::Archive,
+                        wire::ObservedField::Pin => observed_inbox::Field::Pin,
+                        wire::ObservedField::Mute => observed_inbox::Field::Mute,
+                        wire::ObservedField::Read => observed_inbox::Field::Read,
+                    },
+                    version_ms: row.version_ms,
+                    enabled: row.enabled,
+                    mute_until_ms: row.mute_until_ms,
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn mark_observed_inbox_gap(&self, account: Scope) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.mark_whatsapp_inbox_gap(account)
+    }
+
+    pub(crate) fn authorize_linked_setting(
+        &self,
+        account: Scope,
+        chat: u64,
+        choice: observed_inbox::SettingChoice,
+        title: String,
+        setting: observed_inbox::Setting,
+    ) -> Result<Ticket<observed_inbox::AuthorizedSetting>, Error> {
+        if !self.is_workspace() || self.broken || self.whatsapp_chat_scope(chat) != Some(account) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
+        self.app
+            .authorize_whatsapp_setting(account, chat, choice, title, setting)
+    }
+
+    pub(crate) fn observed_inbox_page(
+        &self,
+        account: Scope,
+        filter: observed_inbox::Filter,
+        before: Option<observed_inbox::Cursor>,
+        suppress: bool,
+    ) -> Result<Ticket<observed_inbox::Page>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app
+            .whatsapp_inbox_settings(account, filter, before, suppress)
+    }
+
+    pub(crate) fn admit_whatsapp_stars(
+        &self,
+        account: Scope,
+        rows: Vec<wire::StarChange>,
+    ) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.store_whatsapp_stars(
+            account,
+            rows.into_iter()
+                .map(|row| Observation {
+                    peer: row.peer,
+                    target: project_target(row.target),
+                    version_ms: row.version_ms,
+                    starred: row.starred,
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn mark_whatsapp_star_gap(&self, account: Scope) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.mark_whatsapp_star_gap(account)
+    }
+
+    pub(crate) fn review_linked_own(
+        &self,
+        scope: Scope,
+        chat: u64,
+        message: u64,
+        kind: own::Kind,
+    ) -> Result<Ticket<own::Review>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.is_whatsapp_group(chat)
+            || self.whatsapp_chat_scope(chat) != Some(scope)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app
+            .review_whatsapp_own(scope, chat as i64, message, kind)
+    }
+
+    pub(crate) fn authorize_linked_own(
+        &self,
+        scope: Scope,
+        chat: u64,
+        choice: own::Choice,
+        action: own::Action,
+    ) -> Result<Ticket<own::Authorized>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.is_whatsapp_group(chat)
+            || self.whatsapp_chat_scope(chat) != Some(scope)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app
+            .authorize_whatsapp_own(scope, chat as i64, choice, action)
+    }
+
+    pub(crate) fn review_linked_read_receipt(
+        &self,
+        account: Scope,
+        peer: Scope,
+        chat: u64,
+        message: u64,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::read_receipt::Review>, Error> {
+        let chat = self.star_chat(account, chat)?;
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app
+            .review_whatsapp_read_receipt(account, peer, chat, message)
+    }
+
+    pub(crate) fn authorize_linked_read_receipt(
+        &self,
+        account: Scope,
+        peer: Scope,
+        chat: u64,
+        choice: wasabi_backend::whatsapp_text::read_receipt::Choice,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::read_receipt::Authorized>, Error> {
+        self.app.authorize_whatsapp_read_receipt(
+            account,
+            peer,
+            self.star_chat(account, chat)?,
+            choice,
+        )
+    }
+
+    pub(crate) fn review_linked_reaction(
+        &self,
+        account: Scope,
+        chat: u64,
+        message: u64,
+    ) -> Result<Ticket<outgoing::ReactionReview>, Error> {
+        let chat = self.star_chat(account, chat)?;
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app.review_whatsapp_reaction(account, chat, message)
+    }
+
+    pub(crate) fn authorize_linked_reaction(
+        &self,
+        account: Scope,
+        chat: u64,
+        choice: outgoing::ReactionChoice,
+        emoji: outgoing::Emoji,
+    ) -> Result<Ticket<outgoing::AuthorizedReaction>, Error> {
+        self.app
+            .authorize_whatsapp_reaction(account, self.star_chat(account, chat)?, choice, emoji)
+    }
+
+    pub(crate) fn review_linked_star(
+        &self,
+        account: Scope,
+        chat: u64,
+        message: u64,
+    ) -> Result<Ticket<StarReview>, Error> {
+        let chat = self.star_chat(account, chat)?;
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app.review_whatsapp_star(account, chat, message)
+    }
+
+    pub(crate) fn authorize_linked_star(
+        &self,
+        account: Scope,
+        chat: u64,
+        choice: StarChoice,
+        starred: bool,
+    ) -> Result<Ticket<AuthorizedStar>, Error> {
+        self.app
+            .authorize_whatsapp_star(account, self.star_chat(account, chat)?, choice, starred)
+    }
+
+    pub(crate) fn whatsapp_stars(
+        &self,
+        account: Scope,
+        chat: u64,
+        before: Option<Cursor>,
+    ) -> Result<Ticket<Page>, Error> {
+        self.app
+            .whatsapp_stars(account, self.star_chat(account, chat)?, before)
+    }
+
+    pub(crate) fn view_whatsapp_star(
+        &self,
+        account: Scope,
+        chat: u64,
+        choice: Choice,
+    ) -> Result<Ticket<wasabi_backend::MessageContext>, Error> {
+        self.app
+            .view_whatsapp_star(account, self.star_chat(account, chat)?, choice)
+    }
+
+    fn star_chat(&self, account: Scope, chat: u64) -> Result<i64, Error> {
+        if !self.is_workspace() || self.broken || self.whatsapp_chat_scope(chat) != Some(account) {
+            return Err(StoreError::MissingReference.into());
+        }
+        i64::try_from(chat).map_err(|_| StoreError::MissingReference.into())
+    }
+
+    pub(crate) fn linked_media_reference(
+        &self,
+        account: Scope,
+        chat: u64,
+        message: u64,
+    ) -> Result<Ticket<LinkedMediaReference>, Error> {
+        if !self.is_workspace() || self.broken || self.whatsapp_chat_scope(chat) != Some(account) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app.linked_media_reference(account, chat, message)
+    }
+
+    pub(crate) fn ingest_whatsapp_contacts(
+        &self,
+        scope: Scope,
+        rows: Vec<crate::whatsapp_link::wire::Contact>,
+    ) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.update_whatsapp_contacts(
+            scope,
+            rows.into_iter()
+                .map(|r| ContactChange {
+                    peer: r.peer,
+                    version_ms: r.version_ms,
+                    saved: r.saved.map(|p| SavedContact {
+                        label: p.label,
+                        ending: p.ending,
+                        route: p.route,
+                    }),
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn mark_whatsapp_contacts_incomplete(
+        &self,
+        scope: Scope,
+    ) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.mark_whatsapp_contacts_incomplete(scope)
+    }
+
+    pub(crate) fn whatsapp_directory(
+        &self,
+        scope: Scope,
+    ) -> Result<Ticket<LinkedDirectory>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_directory(scope)
+    }
+
+    pub(crate) fn open_whatsapp_contact(
+        &self,
+        scope: Scope,
+        choice: ContactChoice,
+    ) -> Result<Ticket<LinkedChat>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.open_whatsapp_contact(scope, choice)
+    }
+
+    pub(crate) fn attach_opened_whatsapp_contact(
+        &mut self,
+        model: &mut Model,
+        chat: LinkedChat,
+    ) -> u64 {
+        let id = chat.conversation as u64;
+        self.attach_whatsapp_chat(model, chat);
+        id
+    }
+
+    pub(crate) fn reviewed_group_route(
+        &self,
+        chat: u64,
+        scope: Scope,
+        peer: Scope,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::group_details::Target>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.archived_locally(chat)
+            || self.whatsapp_chat_route(chat)
+                != Some(LinkedRoute {
+                    account: scope,
+                    peer,
+                    group: true,
+                })
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
+        self.app.whatsapp_group_details_target(scope, chat, peer)
+    }
+
+    pub(crate) fn known_group_names(
+        &self,
+        chat: u64,
+        scope: Scope,
+        peer: Scope,
+        keys: Vec<Option<Scope>>,
+    ) -> Result<Ticket<Vec<Option<String>>>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.archived_locally(chat)
+            || self.whatsapp_chat_route(chat)
+                != Some(LinkedRoute {
+                    account: scope,
+                    peer,
+                    group: true,
+                })
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
+        self.app
+            .whatsapp_group_details_names(scope, chat, peer, keys)
+    }
+
+    pub(crate) fn whatsapp_chat_scope(&self, chat: u64) -> Option<Scope> {
+        self.whatsapp_chat_route(chat).map(|route| route.account)
+    }
+
+    pub(crate) fn whatsapp_chat_route(&self, chat: u64) -> Option<LinkedRoute> {
+        self.whatsapp_chats.get(&chat).copied()
+    }
+
+    pub(crate) fn review_whatsapp_quote(
+        &self,
+        account: Scope,
+        chat: u64,
+        message: u64,
+    ) -> Result<Ticket<QuoteReview>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.whatsapp_chat_scope(chat) != Some(account)
+            || self.is_whatsapp_group(chat)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app.review_whatsapp_quote(account, chat, message)
+    }
+
+    pub(crate) fn authorize_whatsapp_text(
+        &self,
+        chat: u64,
+        account: Scope,
+        attempt: Attempt,
+        body: String,
+        quote: Option<QuoteChoice>,
+        target: SendTarget,
+    ) -> Result<Ticket<AuthorizedText>, Error> {
+        if self.broken
+            || !self.is_workspace()
+            || !self.whatsapp_chat_route(chat).is_some_and(|route| {
+                route.account == account && route.peer == target.peer && route.group == target.group
+            })
+            || self.archived_locally(chat)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        let created_ms = super::now_millis().ok_or(StoreError::Invalid("local clock"))?;
+        self.app.authorize_whatsapp_text(AuthorizeText {
+            account,
+            conversation: chat as i64,
+            target,
+            attempt,
+            body,
+            created_ms,
+            quote,
+        })
+    }
+
+    pub(crate) fn bind_whatsapp_receipt(
+        &self,
+        chat: u64,
+        scope: Scope,
+        attempt: Attempt,
+        peer: Scope,
+        key: Scope,
+        capsule: Vec<u8>,
+    ) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || !self.whatsapp_chat_route(chat).is_some_and(|route| {
+                route.account == scope && route.peer == peer && route.group == capsule.is_empty()
+            })
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app
+            .bind_whatsapp_receipt(scope, chat as i64, attempt, peer, key, capsule)
+    }
+
+    pub(crate) fn apply_whatsapp_receipts(
+        &self,
+        scope: Scope,
+        rows: Vec<crate::whatsapp_link::wire::Receipt>,
+    ) -> Result<Ticket<Vec<i64>>, Error> {
+        use crate::whatsapp_link::wire::Evidence as Wire;
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.apply_whatsapp_receipts(
+            scope,
+            rows.into_iter()
+                .map(|row| Receipt {
+                    peer: row.peer,
+                    message_key: row.key,
+                    evidence: match row.evidence {
+                        Wire::Sent => Evidence::Sent,
+                        Wire::Delivered => Evidence::Delivered,
+                        Wire::Read => Evidence::Read,
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn settle_whatsapp_text(
+        &self,
+        chat: u64,
+        account: Scope,
+        attempt: Attempt,
+        outcome: Submission,
+    ) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.whatsapp_chat_scope(chat) != Some(account) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app
+            .settle_whatsapp_text(account, chat as i64, attempt, outcome)
+    }
+
+    pub(crate) fn refresh_whatsapp_history(&mut self, id: u64) {
+        self.controls.invalidate_incoming_summary(id);
+        if let Some(chat) = self.chats.get_mut(&id) {
+            // Nothing here selects, scrolls, clears a draft, or marks read.
+            chat.read = None;
+            chat.read_failed = false;
+            chat.refresh = true;
+        }
+        self.search.invalidate_after_text_write(Instant::now());
+    }
+
+    pub(crate) fn refresh_whatsapp_reactions(&mut self, id: u64) {
+        if let Some(chat) = self.chats.get_mut(&id) {
+            chat.read = None;
+            chat.read_failed = false;
+            chat.refresh = true;
+        }
+    }
+
+    pub(crate) fn project_whatsapp_lifecycle(&mut self, model: &mut Model, changes: Vec<Delta>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut chats = std::collections::BTreeSet::new();
+        for delta in &changes {
+            let chat = delta.chat as u64;
+            chats.insert(chat);
+            if let Some(current) = model.chats.iter_mut().find(|row| row.id == chat) {
+                update_linked_rows(&mut current.messages, delta);
+            }
+            self.project_linked_history_change(delta);
+        }
+        for chat in chats {
+            self.refresh_whatsapp_reactions(chat);
+            self.refresh_linked_read_restore(chat);
+        }
+        self.search.invalidate_after_text_write(Instant::now());
+    }
+
+    pub(crate) fn project_whatsapp_changes(&mut self, model: &mut Model, rows: Vec<LinkedChat>) {
+        if rows.is_empty() {
+            return;
+        }
+        for row in rows {
+            let id = row.conversation as u64;
+            self.attach_whatsapp_chat(model, row);
+            self.refresh_whatsapp_history(id);
+        }
+    }
+
+    pub(crate) fn ingest_whatsapp_group_facts(
+        &self,
+        scope: Scope,
+        rows: Vec<crate::whatsapp_link::wire::GroupChange>,
+    ) -> Result<Ticket<Vec<LinkedChat>>, Error> {
+        use crate::whatsapp_link::wire::GroupFact;
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.update_whatsapp_groups(
+            scope,
+            rows.into_iter()
+                .map(|r| GroupChange {
+                    peer: r.peer,
+                    at_ms: r.at_ms,
+                    fact: match r.fact {
+                        GroupFact::Subject(s) => Fact::Subject(s),
+                        GroupFact::AdminPosting(b) => Fact::AdminPosting(b),
+                        GroupFact::Disappearing(n) => Fact::Disappearing(n),
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn project_whatsapp_group_facts(
+        &mut self,
+        model: &mut Model,
+        rows: Vec<LinkedChat>,
+    ) {
+        for row in rows {
+            self.attach_whatsapp_chat(model, row);
+        }
+    }
+
+    fn attach_whatsapp_chat(&mut self, model: &mut Model, chat: LinkedChat) {
+        let id = chat.conversation as u64;
+        let group = chat.group.is_some();
+        let route = LinkedRoute {
+            account: chat.scope,
+            peer: chat.peer,
+            group,
+        };
+        if route.account == [0; 32] || route.peer == [0; 32] {
+            return;
+        }
+        if let Some(existing_route) = self.whatsapp_chats.get(&id) {
+            if *existing_route == route
+                && route.group
+                && let Some(facts) = chat.group
+                && let Some(existing) = model.chats.iter_mut().find(|row| row.id == id)
+            {
+                existing.name = chat.label;
+                existing.about = group_caption(&facts);
+            }
+            return;
+        }
+        if model.chats.iter().any(|row| row.id == id) {
+            return;
+        }
+        self.whatsapp_chats.insert(id, route);
+        model.chats.push(Chat {
+            id,
+            name: chat.label,
+            initials: if group { "WG" } else { "W" }.into(),
+            about: chat
+                .group
+                .as_ref()
+                .map_or_else(|| "WhatsApp · Direct text".to_owned(), group_caption),
+            group,
+            unread: 0,
+            pinned: false,
+            muted: false,
+            messages: Vec::new(),
+            draft: String::new(),
+            reply_to: None,
+        });
+        self.chats.entry(id).or_default().refresh = true;
+        self.controls.track_discovered_direct(id);
+        self.controls.mark_inbox_dirty();
+    }
+}
+
+fn group_caption(group: &GroupFacts) -> String {
+    let mut rows = vec!["WhatsApp group"];
+    if group.admin_posting.is_some() || group.disappearing_secs.is_some() {
+        rows.push("Last observed:");
+    }
+    if let Some(admin) = group.admin_posting {
+        rows.push(if admin {
+            "Admin-only posting"
+        } else {
+            "Admin-only posting off"
+        });
+    }
+    if let Some(expiration) = group.disappearing_secs {
+        rows.push(if expiration == 0 {
+            "Disappearing off"
+        } else {
+            "Disappearing on"
+        });
+    }
+    rows.join(" · ")
+}
+
+pub(super) fn update_linked_rows(rows: &mut [crate::model::Message], delta: &Delta) {
+    let id = delta.message as u64;
+    let replacement = match &delta.change {
+        Change::Edited(text) => text.as_str(),
+        Change::Revoked => lifecycle::REVOKED_MESSAGE,
+    };
+    let revoked = matches!(delta.change, Change::Revoked);
+    let mut preview = None;
+    for row in rows {
+        if row.id == id {
+            if row.revoked_on_whatsapp && !revoked {
+                continue;
+            }
+            row.text = replacement.to_owned();
+            row.edited_on_whatsapp = !revoked;
+            row.revoked_on_whatsapp = revoked;
+            if revoked {
+                row.reply_to = None;
+                row.linked_quote = None;
+                row.linked_reactions = [0; 7];
+            }
+        } else if row.reply_to == Some(id) {
+            let snippet =
+                preview.get_or_insert_with(|| replacement.chars().take(180).collect::<String>());
+            row.linked_quote = Some(snippet.clone());
+        }
+    }
+}

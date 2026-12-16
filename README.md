@@ -33,3 +33,7 @@ The previous app and its release history are preserved on the
 [legacy branch](https://github.com/salman0ansari/wasabi/tree/legacy).
 
 [MIT](LICENSE) · Independent and not affiliated with WhatsApp or Meta.
+
+Optional Linux WhatsApp linking is available as separate source in
+[the Studio companion workspace](apps/studio-whatsapp-session/README.md).
+Studio never starts it automatically. Wasabi is unofficial.

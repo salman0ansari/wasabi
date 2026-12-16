@@ -21,6 +21,7 @@ use rustix::{
 
 const CACHE: &str = "attachments-v1";
 const COPIES: &str = "pdf-copies";
+const LINKED_COPIES: &str = "whatsapp-downloads";
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 const TO_CHILD: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_XDEV)
@@ -309,6 +310,31 @@ impl Drop for Temp<'_> {
     }
 }
 
+// Use the same filesystem boundary as local saved PDFs. Only the strictly
+// typed extension and the exact local message ID can generate a linked name.
+pub(crate) fn publish_linked_copy(
+    root: &PdfCopyRoot,
+    id: i64,
+    kind: crate::whatsapp_text::media::MediaKind,
+    verified_bytes: &[u8],
+    still_requested: impl Fn() -> bool,
+) -> Result<PdfCopyOutcome> {
+    let ext = match kind {
+        crate::whatsapp_text::media::MediaKind::ImageJpeg => "jpg",
+        crate::whatsapp_text::media::MediaKind::ImagePng => "png",
+        crate::whatsapp_text::media::MediaKind::Pdf => "pdf",
+    };
+    publish_copy(
+        root,
+        LINKED_COPIES,
+        &format!("WhatsApp-{id}.{ext}"),
+        id,
+        verified_bytes,
+        still_requested,
+        sync_copy_directory,
+    )
+}
+
 pub(crate) fn publish_pdf_copy(
     root: &PdfCopyRoot,
     id: i64,
@@ -335,24 +361,43 @@ fn publish(
     still_requested: impl Fn() -> bool,
     finish: impl FnOnce(&OwnedFd) -> std::result::Result<(), Errno>,
 ) -> Result<PdfCopyOutcome> {
+    publish_copy(
+        root,
+        COPIES,
+        &format!("PDF-{id}.pdf"),
+        id,
+        verified_bytes,
+        still_requested,
+        finish,
+    )
+}
+
+fn publish_copy(
+    root: &PdfCopyRoot,
+    collection: &str,
+    leaf: &str,
+    id: i64,
+    verified_bytes: &[u8],
+    still_requested: impl Fn() -> bool,
+    finish: impl FnOnce(&OwnedFd) -> std::result::Result<(), Errno>,
+) -> Result<PdfCopyOutcome> {
     if id <= 0 || !(1..=COPY_BYTES_MAX).contains(&verified_bytes.len()) || !still_requested() {
         return Err(PdfCopyUnavailable);
     }
     let root = &root.0;
     root.revalidate()?;
     let cache = Child::ensure(&root.workspace, CACHE, root.owner)?;
-    let copies = Child::ensure(&cache.fd, COPIES, root.owner)?;
+    let copies = Child::ensure(&cache.fd, collection, root.owner)?;
     let revalidate = || {
         root.revalidate()?;
         cache.revalidate(&root.workspace, CACHE, root.owner)?;
-        copies.revalidate(&cache.fd, COPIES, root.owner)
+        copies.revalidate(&cache.fd, collection, root.owner)
     };
     revalidate()?;
     if !still_requested() {
         return Err(PdfCopyUnavailable);
     }
-    let leaf = format!("PDF-{id}.pdf");
-    let relative_path = format!("{CACHE}/{COPIES}/{leaf}");
+    let relative_path = format!("{CACHE}/{collection}/{leaf}");
     let mut temp = Temp::create(&copies.fd, root.owner)?;
     temp.file
         .write_all(verified_bytes)
@@ -367,7 +412,7 @@ fn publish(
         &copies.fd,
         temp.leaf.as_str(),
         &copies.fd,
-        leaf.as_str(),
+        leaf,
         RenameFlags::NOREPLACE,
     ) {
         Ok(()) => temp.published = true,
@@ -380,7 +425,7 @@ fn publish(
     let finalized = (|| {
         copy_io(finish(&copies.fd))?;
         revalidate()?;
-        let output = named(&copies.fd, OsStr::new(&leaf))?;
+        let output = named(&copies.fd, OsStr::new(leaf))?;
         if !private_regular(&output, root.owner)
             || Identity::of(&output) != temp.id
             || output.st_size != verified_bytes.len() as i64
