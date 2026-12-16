@@ -1,6 +1,7 @@
 //! Opt-in desktop control for the separately built WhatsApp session process.
 mod contacts;
 mod download;
+mod group_create;
 mod group_info;
 mod notifications;
 mod observed_inbox;
@@ -124,6 +125,8 @@ struct Session {
     contact_rows: Receiver<contacts::Batch>,
     group_rows: Receiver<GroupFactsBatch>,
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
+    group_create_results: Receiver<(u64, Scope, wire::GroupCreateOutcome)>,
+    group_create_sequence: Cell<u64>,
     group_info_sequence: Cell<u64>,
     group_description_results: Receiver<(u64, Scope, wire::GroupDescriptionOutcome)>,
     group_description_sequence: Cell<u64>,
@@ -203,6 +206,7 @@ impl Session {
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
+        let (group_create_pipe, group_create_results) = sync_channel(1);
         let (group_description_pipe, group_description_results) = sync_channel(1);
         let (group_leave_pipe, group_leave_results) = sync_channel(1);
         let (star_pipe, star_rows) = sync_channel(1);
@@ -341,6 +345,20 @@ impl Session {
                                 *observed_activity.lock().unwrap_or_else(|e| e.into_inner()) = rows;
                                 ctx.request_repaint();
                             }
+                            continue;
+                        }
+                        Frame::GroupCreateResult {
+                            sequence,
+                            scope,
+                            outcome,
+                        } if ready && account == Some(scope) => {
+                            if group_create_pipe
+                                .try_send((sequence, scope, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
                             continue;
                         }
                         Frame::GroupLeaveResult {
@@ -621,6 +639,8 @@ impl Session {
             group_rows,
             group_info_results,
             group_info_sequence: Cell::new(0),
+            group_create_results,
+            group_create_sequence: Cell::new(0),
             group_description_results,
             group_description_sequence: Cell::new(0),
             group_leave_results,
@@ -704,6 +724,37 @@ impl Session {
         self.control
             .as_ref()
             .is_some_and(|writer| writer.try_send(control).is_ok())
+    }
+
+    fn create_group(
+        &self,
+        scope: Scope,
+        title: String,
+        members: Vec<wasabi_backend::whatsapp_text::group_create::MemberRoute>,
+    ) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || self.contacts_incomplete.load(Ordering::Acquire)
+            || !matches!(self.status(),Status::Linked(account) if account==scope)
+        {
+            return None;
+        }
+        let sequence = self.group_create_sequence.get().checked_add(1)?;
+        if !self.reply(Control::CreateGroup(wire::CreateGroupRequest {
+            sequence,
+            scope,
+            title,
+            members: members
+                .into_iter()
+                .map(|m| wire::NewGroupMember {
+                    peer: m.peer,
+                    route: m.route,
+                })
+                .collect(),
+        })) {
+            return None;
+        }
+        self.group_create_sequence.set(sequence);
+        Some(sequence)
     }
 
     fn read_group_info(
@@ -1064,6 +1115,7 @@ impl Link {
         self.reaction_action.close();
         self.read_receipt.close();
         self.picker.retire_phone();
+        self.picker.retire_group_create();
         self.own_action.close();
         self.group_info.close();
         self.observed_inbox.close();
@@ -1743,6 +1795,7 @@ impl Link {
             || self.star_action.is_open()
             || self.reaction_action.is_open()
             || self.picker.phone_pending()
+            || self.picker.group_create_pending()
             || self.group_info.leave_pending()
             || ctx.input(|i| i.viewport().close_requested())
         {

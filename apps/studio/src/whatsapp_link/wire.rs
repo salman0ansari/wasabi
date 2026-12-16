@@ -14,7 +14,14 @@ pub(crate) use wire_group_info::{
 mod wire_phone_lookup;
 pub(crate) use wire_phone_lookup::{PhoneOutcome, PhoneQuery, PhoneRoute, phone_digits};
 
-const START: &[u8] = b"wasabi-studio-link/29\0";
+#[path = "wire_group_create.rs"]
+mod wire_group_create;
+pub(crate) use wire_group_create::{
+    CreateGroupRequest, CreatedGroupRoute, GroupCreateOutcome, MAX_NEW_GROUP_NAME, NewGroupMember,
+    new_group_name_valid,
+};
+
+const START: &[u8] = b"wasabi-studio-link/30\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1270,6 +1277,7 @@ pub(crate) enum Control {
     ReadGroupInfo(GroupInfoRequest),
     ChangeGroupDescription(GroupDescriptionRequest),
     LeaveGroup(GroupLeaveRequest),
+    CreateGroup(CreateGroupRequest),
     Dispatch {
         attempt: Attempt,
         key: Scope,
@@ -1476,6 +1484,7 @@ impl Control {
             17 => Ok(Self::SendReadReceipt(ReadReceiptCommand::read(input)?)),
             19 => Ok(Self::LookupPhone(PhoneQuery::read(input)?)),
             20 => Ok(Self::LeaveGroup(GroupLeaveRequest::read(input)?)),
+            21 => Ok(Self::CreateGroup(CreateGroupRequest::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1548,6 +1557,10 @@ impl Control {
             }
             Self::SendReadReceipt(request) if request.valid() => {
                 output.write_all(&[17])?;
+                request.write(output)?;
+            }
+            Self::CreateGroup(request) if request.valid() => {
+                output.write_all(&[21])?;
                 request.write(output)?;
             }
             Self::LeaveGroup(request) if request.valid() => {
@@ -1848,6 +1861,11 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    GroupCreateResult {
+        sequence: u64,
+        scope: Scope,
+        outcome: GroupCreateOutcome,
+    },
     PhoneLookup {
         sequence: u64,
         scope: Scope,
@@ -2141,6 +2159,18 @@ impl Frame {
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
                 })
             }
+            35 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let scope = array(input)?;
+                if sequence == 0 || scope == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::GroupCreateResult {
+                    sequence,
+                    scope,
+                    outcome: GroupCreateOutcome::read(input)?,
+                })
+            }
             34 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -2352,6 +2382,19 @@ impl Frame {
                 output.write_all(&[31])?;
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::GroupCreateResult {
+                sequence,
+                scope,
+                outcome,
+            } => {
+                if *sequence == 0 || *scope == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[35])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(scope)?;
+                outcome.write(output)?;
             }
             Self::GroupLeaveResult {
                 sequence,

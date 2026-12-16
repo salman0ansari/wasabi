@@ -425,6 +425,28 @@ impl DurableText {
         self.app.whatsapp_directory(scope)
     }
 
+    pub(crate) fn review_group_create(
+        &self,
+        scope: Scope,
+        selected: Vec<wasabi_backend::whatsapp_text::group_create::MemberSelection>,
+    ) -> Result<Ticket<Vec<wasabi_backend::whatsapp_text::group_create::MemberRoute>>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.review_group_create(scope, selected)
+    }
+
+    pub(crate) fn save_created_whatsapp_group(
+        &self,
+        scope: Scope,
+        group: wasabi_backend::whatsapp_text::group_create::CreatedGroup,
+    ) -> Result<Ticket<LinkedChat>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.save_created_whatsapp_group(scope, group)
+    }
+
     pub(crate) fn open_looked_up_direct(
         &self,
         scope: Scope,

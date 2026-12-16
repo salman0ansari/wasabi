@@ -2,7 +2,6 @@ use super::{Command, LocalApplication, Reply, Result, Ticket};
 use crate::whatsapp_text::contacts::{
     self, ContactChange, ContactChoice, LinkedDirectory, LookedUpDirect,
 };
-use crate::whatsapp_text::group_details;
 use crate::whatsapp_text::groups::{self, GroupChange};
 use crate::whatsapp_text::inbox_settings as observed_inbox;
 use crate::whatsapp_text::lifecycle::Event;
@@ -14,6 +13,7 @@ use crate::whatsapp_text::read_receipt as read;
 use crate::whatsapp_text::receipts::{self, Receipt};
 use crate::whatsapp_text::relations::{QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
+use crate::whatsapp_text::{group_create, group_details};
 use crate::{
     ConversationId, Store,
     whatsapp_text::{
@@ -121,6 +121,12 @@ pub(super) enum Request {
     ContactGap(Scope, Reply<()>),
     Directory(Scope, Reply<LinkedDirectory>),
     OpenLookedUpDirect(Scope, LookedUpDirect, Reply<LinkedChat>),
+    ReviewGroupCreate(
+        Scope,
+        Vec<group_create::MemberSelection>,
+        Reply<Vec<group_create::MemberRoute>>,
+    ),
+    SaveCreatedGroup(Scope, group_create::CreatedGroup, Reply<LinkedChat>),
     OpenContact(Scope, ContactChoice, Reply<LinkedChat>),
     Authorize(AuthorizeText, Reply<AuthorizedText>),
     Settle(Scope, ConversationId, Attempt, Submission, Reply<()>),
@@ -147,6 +153,12 @@ impl Request {
             }
             Self::Directory(scope, reply) => {
                 let _ = reply.send(store.whatsapp_directory(scope));
+            }
+            Self::ReviewGroupCreate(scope, selected, reply) => {
+                let _ = reply.send(store.review_group_create(scope, selected));
+            }
+            Self::SaveCreatedGroup(scope, group, reply) => {
+                let _ = reply.send(store.save_created_whatsapp_group(scope, group));
             }
             Self::OpenLookedUpDirect(scope, verified, reply) => {
                 let _ = reply.send(store.open_looked_up_direct(scope, verified));
@@ -310,6 +322,30 @@ impl LocalApplication {
 
     pub fn whatsapp_directory(&self, scope: Scope) -> Result<Ticket<LinkedDirectory>> {
         self.submit(|reply| Command::WhatsAppText(Request::Directory(scope, reply)))
+    }
+
+    pub fn review_group_create(
+        &self,
+        scope: Scope,
+        selected: Vec<group_create::MemberSelection>,
+    ) -> Result<Ticket<Vec<group_create::MemberRoute>>> {
+        if !group_create::valid_members(scope, &selected) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewGroupCreate(scope, selected, reply))
+        })
+    }
+
+    pub fn save_created_whatsapp_group(
+        &self,
+        scope: Scope,
+        group: group_create::CreatedGroup,
+    ) -> Result<Ticket<LinkedChat>> {
+        if !group.valid(scope) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::SaveCreatedGroup(scope, group, reply)))
     }
 
     pub fn open_looked_up_direct(

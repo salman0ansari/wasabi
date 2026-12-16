@@ -33,11 +33,20 @@ pub struct ContactChoice {
     source: Source,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GroupMemberChoice {
+    pub(super) scope: Scope,
+    pub(super) profile: [u8; 16],
+    pub(super) peer: Scope,
+    pub(super) revision: i64,
+}
+
 pub struct ContactRow {
     pub choice: ContactChoice,
     pub caption: String,
     pub phone_ending: Option<String>,
     pub existing_chat: bool,
+    pub group_member: Option<GroupMemberChoice>,
 }
 
 /// Open one already verified route supplied by the currently bound worker
@@ -86,7 +95,7 @@ pub(crate) fn validate(scope: Scope, changes: &[ContactChange]) -> Result<()> {
     Ok(())
 }
 
-fn incomplete(db: &Connection, scope: Scope) -> Result<bool> {
+pub(super) fn incomplete(db: &Connection, scope: Scope) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM whatsapp_contact_catalog_gaps WHERE account_scope=?1)",
         [scope],
@@ -168,6 +177,12 @@ impl Store {
                         caption: row.get(2)?,
                         phone_ending: Some(row.get(3)?),
                         existing_chat: false,
+                        group_member: Some(GroupMemberChoice {
+                            scope,
+                            profile: self.profile,
+                            peer,
+                            revision: row.get(1)?,
+                        }),
                     },
                 );
                 if contacts.len() > MAX_RECORDS {
@@ -206,6 +221,7 @@ impl Store {
                             caption: row.get(2)?,
                             phone_ending: None,
                             existing_chat: true,
+                            group_member: None,
                         },
                     );
                 }

@@ -9,6 +9,7 @@ use crate::{
 };
 
 pub mod contacts;
+pub mod group_create;
 pub mod group_details;
 pub mod groups;
 pub mod inbox_settings;

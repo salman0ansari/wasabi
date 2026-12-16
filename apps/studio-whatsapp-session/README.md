@@ -93,3 +93,9 @@ proof of removal; only a matching authenticated self-removal notification is
 reported as observed. The group’s local history and drafts remain untouched.
 Wasabi will not repeat an admitted leave for that saved group in the same
 protocol store; check WhatsApp if the outcome is uncertain.
+
+**New WhatsApp chat → New WhatsApp group…** reviews an ordinary group name
+and one to eight exact, individually selected saved contacts before sending
+one create request. Wasabi opens only the group returned by WhatsApp; it
+doesn’t assume that every contact joined or send fallback invitations. An
+uncertain request isn’t repeated for that same title and member set.

@@ -10,7 +10,7 @@ use wasabi_backend::{
 };
 
 use super::{
-    Session, Status, phone_lookup,
+    Session, Status, group_create, phone_lookup,
     star_action::fresh_activation,
     wire::{Contact, Control, Scope},
 };
@@ -32,6 +32,7 @@ pub(super) struct Picker {
     generation: u64,
     form: Option<Form>,
     phone: phone_lookup::Panel,
+    group_create: group_create::Panel,
 }
 
 struct Form {
@@ -64,6 +65,7 @@ impl Picker {
         store: &DurableText,
     ) {
         self.phone.poll(ctx, session.as_deref(), store);
+        self.group_create.poll(ctx, store, session.as_deref());
         let Some(session) = session else {
             return;
         };
@@ -152,6 +154,7 @@ impl Picker {
         };
         ctx.memory_mut(|memory| memory.close_popup());
         self.phone.close();
+        self.group_create.close();
         self.form = Some(Form {
             scope,
             epoch: session.epoch,
@@ -176,6 +179,7 @@ impl Picker {
     pub(super) fn close(&mut self, ctx: &Context) {
         self.form = None;
         self.phone.close();
+        self.group_create.close();
         ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
         egui::text_edit::TextEditState::default().store(ctx, query_id());
         ctx.request_repaint();
@@ -189,12 +193,27 @@ impl Picker {
         self.phone.pending()
     }
 
+    pub(super) fn retire_group_create(&mut self) {
+        self.group_create.close();
+    }
+
+    pub(super) fn group_create_pending(&self) -> bool {
+        self.group_create.pending()
+    }
+
     pub(super) fn show(
         &mut self,
         ctx: &Context,
         session: Option<&Session>,
         store: &DurableText,
     ) -> Option<LinkedChat> {
+        if self.group_create.is_open() {
+            let opened = self.group_create.show(ctx, store, session);
+            if opened.is_some() {
+                self.close(ctx);
+            }
+            return opened;
+        }
         if self.phone.is_open() {
             let opened = self.phone.show(ctx, store, session);
             if opened.is_some() {
@@ -321,11 +340,26 @@ impl Picker {
             ui.weak("Choosing a contact opens a blank composer. It does not send anything.");
             let find=ui.add_enabled(!self.phone.pending() && form.opening.is_none(),
                 egui::Button::new("Find by phone number…"));
-            (choice, ui.button("Cancel").clicked(), fresh_activation(ctx,&find))
+            let eligible_group=!self.gap && self.importing.is_none()
+                && form.directory.as_ref().is_some_and(|directory|!directory.contacts_incomplete
+                    && directory.rows.iter().any(|row|row.group_member.is_some()));
+            let create=eligible_group && fresh_activation(ctx,&ui.add_enabled(
+                !self.group_create.pending() && form.opening.is_none(),
+                egui::Button::new("New WhatsApp group…")));
+            (choice, ui.button("Cancel").clicked(), fresh_activation(ctx,&find),create)
         });
-        let (choice, cancel, find_phone) = modal.inner;
+        let (choice, cancel, find_phone, create_group) = modal.inner;
         if cancel || modal.should_close() {
             self.close(ctx);
+            return None;
+        }
+        if create_group {
+            if let Some(worker) = session {
+                ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+                egui::text_edit::TextEditState::default().store(ctx, query_id());
+                self.group_create.open(ctx, store, worker);
+                ctx.request_repaint();
+            }
             return None;
         }
         if find_phone {
