@@ -5,6 +5,8 @@ mod archive;
 mod chat_controls;
 #[cfg(target_os = "linux")]
 pub(crate) mod closed_inbound;
+#[cfg(target_os = "linux")]
+pub(crate) mod closed_outbound;
 mod draft_editor;
 mod favourites;
 pub(crate) mod forward_batch;
@@ -219,6 +221,8 @@ pub(crate) struct DurableText {
     controls: chat_controls::ChatControls,
     #[cfg(target_os = "linux")]
     closed_inbound: closed_inbound::ClosedInbound,
+    #[cfg(target_os = "linux")]
+    closed_outbound: closed_outbound::ClosedOutbound,
     archive: archive::Archive,
     favourites: favourites::Favourites,
     forward_text: forward_text::ForwardDialog,
@@ -326,6 +330,8 @@ impl DurableText {
             controls: chat_controls::ChatControls::default(),
             #[cfg(target_os = "linux")]
             closed_inbound: closed_inbound::ClosedInbound::default(),
+            #[cfg(target_os = "linux")]
+            closed_outbound: closed_outbound::ClosedOutbound::default(),
             archive: archive::Archive::default(),
             favourites: favourites::Favourites::default(),
             forward_text: forward_text::ForwardDialog::new(u128::from_be_bytes(random)),
@@ -655,9 +661,9 @@ impl DurableText {
     /// successful consume is projected by refreshing authoritative history.
     pub(crate) fn poll(&mut self, model: &mut Model, flush_drafts: bool) -> (Vec<u64>, bool) {
         #[cfg(target_os = "linux")]
-        let closed_inbound_pending = self.closed_inbound.poll();
+        let closed_diagnostic_pending = self.closed_inbound.poll() | self.poll_closed_outbound();
         #[cfg(not(target_os = "linux"))]
-        let closed_inbound_pending = false;
+        let closed_diagnostic_pending = false;
         self.activity_zone.refresh(Instant::now());
         self.retain_media_chat(model.active_id());
         let progress =
@@ -736,7 +742,7 @@ impl DurableText {
         let favourites = self.poll_favourites(model);
         (
             reset,
-            repaint || preferences || archive || favourites || closed_inbound_pending,
+            repaint || preferences || archive || favourites || closed_diagnostic_pending,
         )
     }
 

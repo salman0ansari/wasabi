@@ -29,6 +29,7 @@ enum Run {
     FencedPreview,
     FencedCheck,
     ClosedInboundCheck,
+    ClosedOutboundCheck,
     Help,
 }
 
@@ -55,6 +56,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Run, &'static s
         (Some(flag), None, None) if flag == "--fenced-client-preview" => Ok(Run::FencedPreview),
         (Some(flag), None, None) if flag == "--fenced-client-check" => Ok(Run::FencedCheck),
         (Some(flag), None, None) if flag == "--closed-inbound-check" => Ok(Run::ClosedInboundCheck),
+        (Some(flag), None, None) if flag == "--closed-outbound-check" => {
+            Ok(Run::ClosedOutboundCheck)
+        }
         _ => Err(USAGE),
     }
 }
@@ -94,6 +98,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(not(target_os = "linux"))]
         Run::ClosedInboundCheck => {
             return Err("The closed inbound diagnostic requires Linux.".into());
+        }
+        #[cfg(target_os = "linux")]
+        Run::ClosedOutboundCheck => return Ok(shell::closed_inbound_check::run_outbound()?),
+        #[cfg(not(target_os = "linux"))]
+        Run::ClosedOutboundCheck => {
+            return Err("The closed outbound diagnostic requires Linux.".into());
         }
         Run::Help => {
             println!("{USAGE}");

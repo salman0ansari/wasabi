@@ -26,6 +26,10 @@ impl ClosedInboundRoute {
         self.conversation
     }
 
+    pub(crate) fn verify_origin(self, conn: &Connection) -> Result<()> {
+        origin(conn, self.profile, self.conversation, Some(self.origin)).map(|_| ())
+    }
+
     fn stream(self) -> String {
         // Legacy public inbound keys reject '/'. A fixed-width immutable
         // local Direct origin identifies this route within its own profile.
@@ -200,7 +204,7 @@ impl Store {
             .ok_or(Error::MissingReference)
     }
 
-    fn verify_closed_owner(&self, route: ClosedInboundRoute) -> Result<()> {
+    pub(crate) fn verify_closed_owner(&self, route: ClosedInboundRoute) -> Result<()> {
         if route.profile != self.profile || route.directory != self.closed_inbound_directory()? {
             return Err(Error::MissingReference);
         }

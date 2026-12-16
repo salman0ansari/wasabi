@@ -1,5 +1,8 @@
 //! Closed process diagnostic. The real workspace owns both the SQLite
 //! commands and their projections. The script has no real input source.
+mod outbound;
+pub(crate) use outbound::run as run_outbound;
+
 use std::{
     fmt,
     fs::Permissions,
