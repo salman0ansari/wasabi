@@ -96,6 +96,11 @@ macro_rules! linked_saved_row {
                 AND m.request_key GLOB '/whatsapp-self/v1/*' AND length(m.request_key)=82
                 AND substr(m.request_key,19) NOT GLOB '*[^0-9a-f]*'
                 AND substr(m.request_key,19) GLOB '*[1-9a-f]*')
+            OR (i.message_id IS NULL AND :device_echo AND EXISTS(
+                SELECT 1 FROM whatsapp_direct_device_echoes e
+                WHERE e.message_id=m.id AND e.conversation_id=:chat AND e.account_scope=:account
+                  AND :peer IN (e.pn_peer,e.lid_peer)
+                  AND m.request_key=('/whatsapp-device-out/v1/' || lower(hex(e.pn_key)))))
             OR (i.message_id IS NULL AND EXISTS(
                 SELECT 1 FROM whatsapp_text_attempts s
                 WHERE s.conversation_id=:chat AND s.message_id=m.id
@@ -138,6 +143,9 @@ fn linked_row_with_locations(
             ":stream": stream,
             ":locations": locations,
             ":own": !route.group && route.peer == route.account,
+            ":device_echo": !route.group && route.peer != route.account,
+            ":account": route.account,
+            ":peer": route.peer,
         },
         |row| row.get(0),
     )?)
@@ -249,6 +257,9 @@ impl Store {
                     ":stream": stream,
                     ":locations": true,
                     ":own": !route.group && route.peer == route.account,
+                    ":device_echo": !route.group && route.peer != route.account,
+                    ":account": route.account,
+                    ":peer": route.peer,
                 },
                 |row| row.get(0),
             )

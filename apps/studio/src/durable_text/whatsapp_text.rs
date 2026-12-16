@@ -148,6 +148,12 @@ impl DurableText {
                     reply_capsule: r.reply_capsule,
                     forwarded: r.forwarded,
                 }),
+                direct_echo: row.direct_echo.map(|echo| {
+                    wasabi_backend::whatsapp_text::device_echo::DirectEcho {
+                        lid: echo.lid,
+                        other_device: echo.other_device,
+                    }
+                }),
                 at_ms: row.at_ms,
                 body: row.body,
             })
@@ -173,6 +179,7 @@ impl DurableText {
                 target: event.target,
                 group: event.group,
                 own: event.own,
+                device_revoke: event.device_revoke,
                 server_ms: event.server_ms,
                 authored_ms: event.authored_ms,
                 action: match event.action {

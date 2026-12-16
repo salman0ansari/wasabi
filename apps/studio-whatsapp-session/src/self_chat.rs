@@ -195,6 +195,7 @@ impl Routes {
             location: None,
             link_preview: None,
             reference: None,
+            direct_echo: None,
             at_ms,
             body: body.to_owned(),
         }))

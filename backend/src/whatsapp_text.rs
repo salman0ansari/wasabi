@@ -10,6 +10,7 @@ use crate::{
 
 pub mod compose_drafts;
 pub mod contacts;
+pub mod device_echo;
 pub mod find;
 pub mod group_create;
 pub mod group_details;
@@ -59,6 +60,7 @@ pub struct LinkedText {
     pub location: Option<locations::Coordinates>,
     pub link_preview: Option<link_previews::Preview>,
     pub reference: Option<relations::Reference>,
+    pub direct_echo: Option<device_echo::DirectEcho>,
     pub at_ms: i64,
     pub body: String,
 }
@@ -109,9 +111,10 @@ pub(crate) fn validate(
         || !reactions
             .iter()
             .all(|row| row.peer != *account && relations::valid_reaction(row))
-        || !events
-            .iter()
-            .all(|event| event.valid() && (event.peer != *account || (event.own && !event.group)))
+        || !events.iter().all(|event| {
+            event.valid()
+                && (event.peer != *account || (event.own && !event.group && !event.device_revoke))
+        })
     {
         return Err(Error::Invalid("linked text batch"));
     }
@@ -119,7 +122,10 @@ pub(crate) fn validate(
     for row in rows {
         if row.peer == [0; 32]
             || row.event == [0; 32]
-            || !(29..=96).contains(&row.route.len())
+            || row.direct_echo.map_or_else(
+                || !(29..=96).contains(&row.route.len()),
+                |echo| !echo.valid(account, row),
+            )
             || !label_valid(&row.label)
             || (row.peer == *account
                 && (row.label != self_chat::TITLE
@@ -200,7 +206,12 @@ pub(crate) fn validate(
                 row.body.len()
                     + row.route.len()
                     + row.label.len()
-                    + 98
+                    + 99
+                    + if row.direct_echo.is_some_and(|echo| echo.lid.is_some()) {
+                        64
+                    } else {
+                        0
+                    }
                     + author_size
                     + reference_size
                     + row.poll.as_ref().map_or(0, polls::Definition::charge)
@@ -335,6 +346,13 @@ impl Store {
         let mut lifecycle = Vec::new();
         let mut notify = Vec::new();
         for row in rows {
+            if let Some(echo) = row.direct_echo {
+                if let Some((chat, delta)) = device_echo::record(&tx, &account, row, echo)? {
+                    lifecycle.extend(delta);
+                    changed.insert(chat.conversation, chat);
+                }
+                continue; // Never an incoming row, unread or notification.
+            }
             if row.peer == account {
                 if let Some((chat, delta)) = self_chat::record(&tx, &account, row)? {
                     lifecycle.extend(delta);

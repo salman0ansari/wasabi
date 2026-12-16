@@ -64,7 +64,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 44;
+const SCHEMA: i64 = 45;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -192,6 +192,7 @@ pub enum Delivery {
     WhatsAppLocationReceived = 20,
     WhatsAppGroupLocationReceived = 21,
     WhatsAppSelfEcho = 22,
+    WhatsAppOtherDevice = 23,
 }
 
 impl Delivery {
@@ -220,6 +221,7 @@ impl Delivery {
             20 => Ok(Self::WhatsAppLocationReceived),
             21 => Ok(Self::WhatsAppGroupLocationReceived),
             22 => Ok(Self::WhatsAppSelfEcho),
+            23 => Ok(Self::WhatsAppOtherDevice),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
         }
     }
@@ -500,6 +502,11 @@ impl Store {
                            AND length(m.request_key)=82
                            AND substr(m.request_key,19) NOT GLOB '*[^0-9a-f]*'
                            AND substr(m.request_key,19) GLOB '*[1-9a-f]*' THEN 22
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-device-out/v1/*'
+                           AND length(m.request_key)=88
+                           AND substr(m.request_key,25) NOT GLOB '*[^0-9a-f]*'
+                           AND substr(m.request_key,25) GLOB '*[1-9a-f]*' THEN 23
                       WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
                            AND m.request_key GLOB '*/attachment' THEN 17
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
@@ -1112,6 +1119,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "../migrations/0044-linked-saved-date-navigation.sql"
         ))?;
         tx.pragma_update(None, "user_version", 44)?;
+        current = 44;
+    }
+    if current == 44 {
+        tx.execute_batch(include_str!(
+            "../migrations/0045-linked-direct-device-echoes.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 45)?;
     }
     tx.commit()?;
     Ok(())

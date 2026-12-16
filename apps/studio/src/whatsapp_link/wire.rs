@@ -83,7 +83,7 @@ pub(crate) mod link_preview_lexical;
 mod wire_link_preview;
 pub(crate) use wire_link_preview::LinkPreview;
 
-const START: &[u8] = b"wasabi-studio-link/66\0";
+const START: &[u8] = b"wasabi-studio-link/67\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -588,6 +588,7 @@ pub(crate) struct Mutation {
     pub(crate) target: Scope,
     pub(crate) group: bool,
     pub(crate) own: bool,
+    pub(crate) device_revoke: bool,
     pub(crate) server_ms: i64,
     pub(crate) authored_ms: i64,
     pub(crate) action: MutationAction,
@@ -609,6 +610,8 @@ impl Mutation {
             && self.key != [0; 32]
             && self.target != [0; 32]
             && (!self.own || !self.group || matches!(&self.action, MutationAction::Revoke))
+            && (!self.device_revoke
+                || (self.own && !self.group && matches!(&self.action, MutationAction::Revoke)))
             && self.server_ms > 0
             && self.authored_ms > 0
             && self.authored_ms <= self.server_ms.saturating_add(600_000)
@@ -631,9 +634,10 @@ impl Mutation {
             1 => true,
             _ => return Err(invalid()),
         };
-        let own = match array::<1>(input)?[0] {
-            0 => false,
-            1 => true,
+        let (own, device_revoke) = match array::<1>(input)?[0] {
+            0 => (false, false),
+            1 => (true, false),
+            2 => (true, true),
             _ => return Err(invalid()),
         };
         let server_ms = i64::from_be_bytes(array(input)?);
@@ -652,6 +656,7 @@ impl Mutation {
             target,
             group,
             own,
+            device_revoke,
             server_ms,
             authored_ms,
             action,
@@ -666,7 +671,14 @@ impl Mutation {
         output.write_all(&self.peer)?;
         output.write_all(&self.key)?;
         output.write_all(&self.target)?;
-        output.write_all(&[u8::from(self.group), u8::from(self.own)])?;
+        output.write_all(&[
+            u8::from(self.group),
+            if self.device_revoke {
+                2
+            } else {
+                u8::from(self.own)
+            },
+        ])?;
         output.write_all(&self.server_ms.to_be_bytes())?;
         output.write_all(&self.authored_ms.to_be_bytes())?;
         match &self.action {
@@ -773,7 +785,15 @@ impl Location {
     }
 }
 
-const TEXT_CHARGE: usize = 98; // includes location/preview presence bytes
+const TEXT_CHARGE: usize = 99; // includes outgoing echo, location and preview tags
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectEcho {
+    // The Text's primary key is always the exact PN recipient proof.
+    // Only this very stanza can supply its LID alternate.
+    pub(crate) lid: Option<(Scope, Scope)>,
+    pub(crate) other_device: bool,
+}
 
 #[derive(Clone)]
 pub(crate) struct Text {
@@ -787,6 +807,7 @@ pub(crate) struct Text {
     pub(crate) location: Option<Location>,
     pub(crate) link_preview: Option<LinkPreview>,
     pub(crate) reference: Option<Reference>,
+    pub(crate) direct_echo: Option<DirectEcho>,
     pub(crate) at_ms: i64,
     pub(crate) body: String,
 }
@@ -810,9 +831,31 @@ impl Text {
             + self.poll.as_ref().map_or(0, Poll::charge)
             + self.location.map_or(0, |_| 8)
             + self.link_preview.as_ref().map_or(0, LinkPreview::charge)
+            + if self.direct_echo.is_some_and(|echo| echo.lid.is_some()) {
+                64
+            } else {
+                0
+            }
     }
 
     fn content_valid(&self) -> bool {
+        if let Some(echo) = self.direct_echo {
+            return self.route.is_empty()
+                && self.label.is_empty()
+                && self.group_author.is_none()
+                && self.attachment.is_none()
+                && self.poll.is_none()
+                && self.location.is_none()
+                && self.link_preview.is_none()
+                && self.reference.is_none()
+                && valid_text(&self.body)
+                && echo.lid.is_none_or(|(peer, key)| {
+                    peer != [0; 32] && key != [0; 32] && peer != self.peer && key != self.event
+                });
+        }
+        if !(29..=96).contains(&self.route.len()) {
+            return false;
+        }
         if let Some(preview) = &self.link_preview {
             return self.location.is_none()
                 && self.attachment.is_none()
@@ -2621,7 +2664,28 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
         let peer = array(input)?;
         let event = array(input)?;
         let at_ms = i64::from_be_bytes(array(input)?);
-        let route = bytes(input, 29, 96, &mut budget)?;
+        let direct_echo = match array::<1>(input)?[0] {
+            0 => None,
+            tag @ 1..=4 => {
+                let lid = if tag >= 3 {
+                    budget = budget.checked_sub(64).ok_or_else(invalid)?;
+                    Some((array(input)?, array(input)?))
+                } else {
+                    None
+                };
+                Some(DirectEcho {
+                    lid,
+                    other_device: tag % 2 == 0,
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        let (min, max) = if direct_echo.is_some() {
+            (0, 0)
+        } else {
+            (29, 96)
+        };
+        let route = bytes(input, min, max, &mut budget)?;
         let label = String::from_utf8(bytes(input, 0, 120, &mut budget)?).map_err(|_| invalid())?;
         let body =
             String::from_utf8(bytes(input, 0, MAX_TEXT, &mut budget)?).map_err(|_| invalid())?;
@@ -2690,6 +2754,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             location,
             link_preview,
             reference,
+            direct_echo,
             at_ms,
             body,
         };
@@ -2753,7 +2818,6 @@ fn write_batch(
                     .is_some_and(|media| !media.valid(!row.body.is_empty()))
                 || row.label.len() > 120
                 || row.at_ms <= 0
-                || !(29..=96).contains(&row.route.len())
                 || row.group_author.as_ref().is_some_and(|a| {
                     a.actor == [0; 32]
                         || !row.label.is_empty()
@@ -2772,6 +2836,16 @@ fn write_batch(
         output.write_all(&row.peer)?;
         output.write_all(&row.event)?;
         output.write_all(&row.at_ms.to_be_bytes())?;
+        if let Some(echo) = row.direct_echo {
+            let tag = 1 + u8::from(echo.other_device) + if echo.lid.is_some() { 2 } else { 0 };
+            output.write_all(&[tag])?;
+            if let Some((peer, key)) = echo.lid {
+                output.write_all(&peer)?;
+                output.write_all(&key)?;
+            }
+        } else {
+            output.write_all(&[0])?;
+        }
         write_bytes(output, &row.route)?;
         write_bytes(output, row.label.as_bytes())?;
         write_bytes(output, row.body.as_bytes())?;

@@ -10,6 +10,7 @@ mod contact_block;
 mod contact_card;
 mod contacts;
 mod delete_for_me;
+mod device_echo;
 mod group_create;
 mod group_details;
 mod group_editing;
@@ -646,6 +647,7 @@ async fn run(
     )> = None;
     let mut block_sequence = 0_u64;
     let mut blocked_contacts_sequence = 0_u64;
+    let mut echo_blocks = device_echo::BlockVeto::default();
     let mut reading_blocked_contacts: Option<(
         wire::BlockedContactsQuery,
         tokio::task::JoinHandle<wire::BlockedContactsOutcome>,
@@ -1504,6 +1506,7 @@ async fn run(
                         if wire::blocked_contacts_remaining(view.until_ns).is_none()) {
                     outcome=wire::BlockedContactsOutcome::Unavailable;
                 }
+                echo_blocks.observe(&outcome);
                 if Frame::BlockedContacts(wire::BlockedContactsReply{query,outcome})
                     .write(&mut output).is_err(){break(false,None);}
             },
@@ -1511,6 +1514,10 @@ async fn run(
                 if blocking_contact.is_some()=>{
                 let (sequence,peer,action,_)=blocking_contact.take().expect("completed contact privacy request");
                 let outcome=done.unwrap_or(wire::ContactBlockOutcome::Unknown);
+                if matches!(action, wire::ContactBlockAction::Block)
+                    && matches!(outcome, wire::ContactBlockOutcome::Acknowledged) {
+                    echo_blocks.remember(peer);
+                }
                 if (Frame::ContactBlockResult{sequence,peer,action,outcome}).write(&mut output).is_err(){
                     break(false,None);
                 }
@@ -1748,7 +1755,7 @@ async fn run(
                 awaiting_store=Some((next,None,Vec::new(),Vec::new(),Vec::new()));
             },
             pending = intake.recv(), if awaiting_store.is_none() => {
-                let Some(text::PendingBatch { account, rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, durable }) = pending else {
+                let Some(text::PendingBatch { account, mut rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, durable }) = pending else {
                     break (false, Some(Frame::StoragePaused));
                 };
                 if durable.is_closed() { continue; }
@@ -1760,6 +1767,12 @@ async fn run(
                     let _ = durable.send(false);
                     break (false, Some(Frame::Failed));
                 }
+                let pending_block = blocking_contact.as_ref().and_then(|(_, peer, action, _)| {
+                    matches!(action, wire::ContactBlockAction::Block).then_some(*peer)
+                });
+                rows.retain(|row| row.direct_echo.is_none_or(|echo| {
+                    linked && account_scope==Some(account) && !echo_blocks.refuses(row, echo, pending_block)
+                }));
                 // Contact-only data is transient. It neither needs nor causes
                 // any Studio write, transport setup, or background replay.
                 if !linked {

@@ -99,7 +99,9 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if scope == peer && super::self_chat::lookup(&tx, &scope, &key)?.is_some() {
+        if (scope == peer && super::self_chat::lookup(&tx, &scope, &key)?.is_some())
+            || (scope != peer && super::device_echo::lookup(&tx, &scope, &(peer, key))?.is_some())
+        {
             return Err(Error::Conflict);
         }
         let changed=tx.execute(

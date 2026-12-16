@@ -61,6 +61,7 @@ pub struct Event {
     pub target: Scope,
     pub group: bool,
     pub own: bool,
+    pub device_revoke: bool,
     pub server_ms: i64,
     pub authored_ms: i64,
     pub action: Action,
@@ -87,6 +88,8 @@ impl Event {
             && self.key != [0; 32]
             && self.target != [0; 32]
             && (!self.own || !self.group || matches!(&self.action, Action::Revoke))
+            && (!self.device_revoke
+                || (self.own && !self.group && matches!(&self.action, Action::Revoke)))
             && self.server_ms > 0
             && self.authored_ms > 0
             && self.authored_ms <= self.server_ms.saturating_add(600_000)
@@ -201,6 +204,21 @@ fn own_parent(
             key: *key,
             created_ms: echo.created_ms,
             body: echo.body,
+            forwarded: Some(false),
+            media: None,
+        }));
+    }
+    if !group
+        && scope != peer
+        && let Some(identity) = super::device_echo::lookup(tx, scope, &(*peer, *key))?
+    {
+        let original = super::device_echo::original(tx, scope, identity)?;
+        return Ok(Found::Exact(Parent {
+            chat: identity.conversation,
+            message: identity.message,
+            key: original.key,
+            created_ms: original.created_ms,
+            body: original.body,
             forwarded: Some(false),
             media: None,
         }));
@@ -364,7 +382,9 @@ pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> 
         // Ordinary app-authored DMs reserve their exact identity. An own
         // note from another device may arrive only after its exact revoke.
         let own_chat = event.own && !event.group && event.peer == *scope;
-        let pending = (!event.own || own_chat) && revoke && matches!(found, Found::Missing);
+        let pending = (!event.own || own_chat || event.device_revoke)
+            && revoke
+            && matches!(found, Found::Missing);
         if !pending && !matches!(found, Found::Exact(_)) {
             // Do not hold replacement text for an unknown target. No lookup
             // or change is made from an ambiguous saved identity.
@@ -538,6 +558,61 @@ pub(super) fn on_self_arrival(
     Ok(change)
 }
 
+pub(super) fn on_device_echo(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    identity: super::device_echo::Identity,
+) -> Result<Option<Delta>> {
+    let original = super::device_echo::original(tx, scope, identity)?;
+    let parent = Parent {
+        chat: identity.conversation,
+        message: identity.message,
+        key: original.key,
+        created_ms: original.created_ms,
+        body: original.body,
+        forwarded: Some(false),
+        media: None,
+    };
+    let mut approved = None::<Time>;
+    for (peer, key) in std::iter::once(identity.pn).chain(identity.lid) {
+        let prior = tx
+            .query_row(
+                "SELECT server_ms,authored_ms FROM whatsapp_lifecycle_events
+             WHERE account_scope=?1 AND peer=?2 AND target=?3 AND group_chat=0 AND pending=1
+               AND kind=2 AND server_ms>=?4 AND server_ms<=?5 ORDER BY server_ms LIMIT 1",
+                params![
+                    scope,
+                    peer,
+                    key,
+                    parent.created_ms,
+                    parent.created_ms.saturating_add(REVOKE_WINDOW)
+                ],
+                |r| {
+                    Ok(Time {
+                        server: r.get(0)?,
+                        authored: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(time) = prior
+            && approved.is_none_or(|first| time.server < first.server)
+        {
+            approved = Some(time);
+        }
+        tx.execute(
+            "UPDATE whatsapp_lifecycle_events SET pending=0
+             WHERE account_scope=?1 AND peer=?2 AND target=?3 AND group_chat=0 AND pending=1",
+            params![scope, peer, key],
+        )?;
+    }
+    if let Some(time) = approved {
+        change(tx, &parent, time, Action::Revoke)
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) struct Arrival<'a> {
     pub chat: ConversationId,
     pub message: MessageId,
@@ -578,6 +653,7 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
                 | Delivery::WhatsAppDelivered
                 | Delivery::WhatsAppRead
                 | Delivery::WhatsAppSelfEcho
+                | Delivery::WhatsAppOtherDevice
         )
     };
     if !rows.iter().any(linked) {

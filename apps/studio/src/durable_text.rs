@@ -638,8 +638,13 @@ impl DurableText {
                         | Delivery::WhatsAppDelivered
                         | Delivery::WhatsAppRead
                         | Delivery::WhatsAppSelfEcho
+                        | Delivery::WhatsAppOtherDevice
                 )
             )
+    }
+
+    pub(crate) fn is_own_device_history(&self, id: u64) -> bool {
+        self.displayed_delivery(id) == Some(Delivery::WhatsAppOtherDevice)
     }
 
     pub(crate) fn is_linked_incoming_text(&self, id: u64) -> bool {
@@ -741,6 +746,7 @@ impl DurableText {
             Delivery::WhatsAppDelivered => "Delivered",
             Delivery::WhatsAppRead => "Read",
             Delivery::WhatsAppSelfEcho => "Observed on your WhatsApp account",
+            Delivery::WhatsAppOtherDevice => "Observed from another linked device",
             Delivery::WhatsAppMediaReceived | Delivery::WhatsAppGroupMediaReceived => {
                 "WhatsApp attachment"
             }

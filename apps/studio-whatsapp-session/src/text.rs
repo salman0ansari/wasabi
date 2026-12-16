@@ -523,7 +523,8 @@ impl Routes {
             return Ok(None);
         }
         if src.is_from_me {
-            return self.project_self_text(client, account, incoming);
+            let own_chat = self.project_self_text(client, account, incoming)?;
+            return Ok(own_chat.or_else(|| self.project_direct_echo(client, account, incoming)));
         }
         let Some(sender) = direct(&src.sender) else {
             return Ok(None);
@@ -648,6 +649,7 @@ impl Routes {
             location,
             link_preview,
             reference,
+            direct_echo: None,
             at_ms,
             body: body.to_owned(),
         }))

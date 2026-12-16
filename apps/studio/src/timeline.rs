@@ -952,6 +952,7 @@ struct DurableActionMenu {
     message_info_target: Option<message_info::Target>,
     forward_batch_target: Option<forward_batch::Target>,
     linked_chat: bool,
+    own_device_history: bool,
     linked_quote_jump: bool,
     linked_preview: bool,
     linked_download: bool,
@@ -1105,6 +1106,9 @@ fn actions(
     m: &Message,
     menu: ActionMenu<'_>,
 ) -> Option<Action> {
+    if matches!(&menu, ActionMenu::Durable(menu) if menu.own_device_history) {
+        return None; // An observed copy is history, not permission for actions.
+    }
     let x = if m.mine {
         bubble.left() - 17.
     } else {
@@ -1943,6 +1947,7 @@ fn draw_timeline(
                                 .filter(|_| !linked && ui.is_rect_visible(bubble))
                                 .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
                             linked_chat: linked,
+                            own_device_history: linked && session.is_own_device_history(m.id),
                             linked_quote_jump: linked_quote_jump && !m.revoked_on_whatsapp,
                             linked_preview: linked
                                 && linked_preview
