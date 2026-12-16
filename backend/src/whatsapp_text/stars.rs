@@ -5,7 +5,7 @@ pub mod account;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{
-    Scope, lifecycle,
+    Attempt, Scope, lifecycle, message_marker,
     relations::{self, AuthorizedQuote, Target, TargetKind},
 };
 use crate::{ConversationId, Error, MessageContext, MessageId, Result, Store};
@@ -21,6 +21,7 @@ pub struct Observation {
     pub target: Target,
     pub version_ms: i64,
     pub starred: bool,
+    pub group_own: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ struct Stamp {
     account: Scope,
     chat: ConversationId,
     peer: Scope,
+    group: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,9 +94,12 @@ pub struct Page {
 pub(crate) fn valid(scope: Scope, observations: &[Observation]) -> Result<()> {
     if scope != [0; 32]
         && (1..=MAX_BATCH).contains(&observations.len())
-        && observations
-            .iter()
-            .all(|o| o.peer != [0; 32] && o.target.key != [0; 32] && o.version_ms > 0)
+        && observations.iter().all(|o| {
+            o.peer != [0; 32]
+                && o.target.key != [0; 32]
+                && o.version_ms > 0
+                && (!o.group_own || o.target.kind == TargetKind::Outgoing)
+        })
     {
         Ok(())
     } else {
@@ -108,20 +113,21 @@ fn stamp(
     account: Scope,
     chat: ConversationId,
 ) -> Result<Stamp> {
-    let peer = conn
+    let (peer, group) = conn
         .query_row(
-            "SELECT peer FROM whatsapp_text_routes WHERE account_scope=?1 AND conversation_id=?2",
+            "SELECT peer,kind FROM whatsapp_text_routes WHERE account_scope=?1 AND conversation_id=?2",
             params![account, chat],
-            |r| r.get::<_, Scope>(0),
+            |row| Ok((row.get::<_, Scope>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?
-        .filter(|peer| *peer != [0; 32])
+        .filter(|(peer, _)| *peer != [0; 32])
         .ok_or(Error::MissingReference)?;
     Ok(Stamp {
         profile,
         account,
         chat,
         peer,
+        group,
     })
 }
 
@@ -143,6 +149,87 @@ fn target(kind: i64, key: Scope) -> Result<Target> {
         _ => return Err(Error::InboundLedger),
     };
     Ok(Target { kind, key })
+}
+
+struct GroupOwn {
+    chat: ConversationId,
+    message: MessageId,
+    visible: bool,
+}
+
+fn own_group_target(
+    conn: &Connection,
+    account: Scope,
+    peer: Scope,
+    key: Scope,
+) -> Result<Option<GroupOwn>> {
+    // The native text attempt reserved this opaque group+stanza key before
+    // its handoff. Retain exact unstars that arrive before acknowledgment;
+    // app-state never supplies delivery evidence or resolves body matches.
+    let row = conn.query_row(
+        "SELECT r.conversation_id,m.id,s.attempt,m.request_key,s.state,b.evidence,
+                coalesce(p.archived,0)=0 AND coalesce(g.expiration,0)=0
+                    AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
+                        WHERE l.conversation_id=m.conversation_id AND l.message_id=m.id)
+         FROM whatsapp_receipt_bindings b
+         JOIN whatsapp_text_attempts s ON s.attempt=b.attempt
+         JOIN whatsapp_own_targets t ON t.attempt=b.attempt
+         JOIN whatsapp_text_routes r ON r.conversation_id=s.conversation_id
+            AND r.account_scope=b.account_scope AND r.peer=b.peer AND r.kind=1
+         JOIN messages m ON m.conversation_id=r.conversation_id AND m.id=s.message_id
+         LEFT JOIN conversation_preferences p ON p.conversation_id=r.conversation_id
+         LEFT JOIN whatsapp_group_observations g ON g.account_scope=r.account_scope AND g.peer=r.peer
+         WHERE b.account_scope=?1 AND b.peer=?2 AND b.message_key=?3
+           AND r.peer<>r.account_scope AND length(r.route) BETWEEN 29 AND 96
+           AND s.state IN (0,1) AND b.evidence IN (0,1)
+           AND m.created_ms>0 AND m.reply_message_id IS NULL
+           AND length(m.request_key)<=82 AND length(CAST(m.body AS BLOB)) BETWEEN 1 AND 16384
+           AND NOT EXISTS(SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_group_device_echoes e WHERE e.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments a WHERE a.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_polls q WHERE q.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_locations l WHERE l.message_id=m.id)",
+        params![account, peer, key],
+        |row| Ok((
+            row.get::<_, ConversationId>(0)?, row.get::<_, MessageId>(1)?,
+            row.get::<_, Attempt>(2)?, row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?, row.get::<_, i64>(5)?, row.get::<_, bool>(6)?,
+        )),
+    ).optional()?;
+    let Some((chat, message, attempt, marker, state, evidence, allowed)) = row else {
+        return Ok(None);
+    };
+    if attempt == [0; 16]
+        || marker != message_marker(&attempt, if evidence == 0 { state } else { 3 })
+    {
+        return Ok(None);
+    }
+    // The original group preflight rejects expiring sends. A later positive
+    // disappearing-mode observation is a veto, not a current-state claim.
+    Ok(Some(GroupOwn {
+        chat,
+        message,
+        visible: allowed && evidence == 1,
+    }))
+}
+
+// Keep the additional lookup private to the observed-star read paths. The
+// generic quote, reaction, receipt and mutation resolvers are unchanged.
+fn resolve_star(
+    conn: &Connection,
+    account: Scope,
+    chat: ConversationId,
+    peer: Scope,
+    group: bool,
+    target: Target,
+) -> Result<Option<MessageId>> {
+    if group && target.kind == TargetKind::Outgoing {
+        return Ok(own_group_target(conn, account, peer, target.key)?
+            .filter(|row| row.chat == chat && row.visible)
+            .map(|row| row.message));
+    }
+    relations::resolve(conn, chat, &account, target)
 }
 
 fn review_exact(
@@ -250,6 +337,23 @@ impl Store {
             return Err(Error::MissingReference);
         }
         for item in observations {
+            if item.target.kind == TargetKind::Outgoing {
+                if item.group_own {
+                    // Ignore unknown groups and IDs before using any of the
+                    // bounded observed-star ledger.
+                    if own_group_target(&tx, scope, item.peer, item.target.key)?.is_none() {
+                        continue;
+                    }
+                } else if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM whatsapp_text_routes
+                     WHERE account_scope=?1 AND peer=?2 AND kind=1)",
+                    params![scope, item.peer],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    // Do not grant new group visibility to a direct proof.
+                    continue;
+                }
+            }
             tx.execute(
                 "INSERT INTO whatsapp_star_observations
                     (account_scope,peer,target_kind,target,version_ms,starred)
@@ -342,7 +446,9 @@ impl Store {
                     target: target(mark.get(1)?, mark.get(2)?)?,
                 };
                 after = Some(cursor);
-                let Some(id) = relations::resolve(&tx, chat, &scope, cursor.target)? else {
+                let Some(id) =
+                    resolve_star(&tx, scope, chat, stamp.peer, stamp.group, cursor.target)?
+                else {
                     continue;
                 };
                 if lifecycle::revoked(&tx, chat, id)? {
@@ -395,7 +501,8 @@ impl Store {
             )
             .optional()?;
         if version != Some(wanted.version_ms)
-            || relations::resolve(&tx, chat, &scope, wanted.target)? != Some(choice.message)
+            || resolve_star(&tx, scope, chat, current.peer, current.group, wanted.target)?
+                != Some(choice.message)
             || lifecycle::revoked(&tx, chat, choice.message)?
         {
             return Err(Error::MissingReference);

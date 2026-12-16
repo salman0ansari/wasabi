@@ -278,6 +278,7 @@ impl DurableText {
                     target: project_target(row.target),
                     version_ms: row.version_ms,
                     starred: row.starred,
+                    group_own: row.group_own,
                 })
                 .collect(),
         )

@@ -62,8 +62,13 @@ impl EventHandler for Observer {
             return;
         }
         let peer = self.routes.peer(&scope, &chat.to_string());
+        let group_own = group && update.from_me;
         let key = match (group, update.from_me, update.participant_jid.as_ref()) {
-            (false, true, None) => self.routes.receipt_key(&scope, &peer, &update.message_id),
+            // The pin's app-state index uses participant "0" for a message
+            // authored by this account, including groups. Resolve this same
+            // group+stanza digest only in the star ledger, never as a quote or
+            // as a receipt. No fallback to a participant or alias.
+            (_, true, None) => self.routes.receipt_key(&scope, &peer, &update.message_id),
             (false, false, None) => {
                 self.routes
                     .message_reference(&scope, &peer, &chat, &update.message_id)
@@ -76,7 +81,7 @@ impl EventHandler for Observer {
                 self.routes
                     .message_reference(&scope, &peer, &author, &update.message_id)
             }
-            // No group-outgoing binding or guessed participant/JID alias.
+            // Conflicting own/participant evidence or unsupported shape.
             _ => return,
         };
         let Some(version_ms) = update
@@ -101,6 +106,7 @@ impl EventHandler for Observer {
                 },
                 version_ms,
                 starred,
+                group_own,
             },
         };
         if self.changes.try_send(observed).is_err() {

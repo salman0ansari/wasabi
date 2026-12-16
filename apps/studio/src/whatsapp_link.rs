@@ -3436,9 +3436,16 @@ impl Link {
         };
         if let Ok(batch) = session.group_rows.try_recv() {
             let sequence = batch.sequence;
+            let may_change_stars = batch
+                .rows
+                .iter()
+                .any(|row| matches!(&row.fact, wire::GroupFact::Disappearing(_)));
             if batch.scope == scope
                 && let Ok(ticket) = durable.ingest_whatsapp_group_facts(scope, batch.rows)
             {
+                if may_change_stars {
+                    self.stars.invalidate();
+                }
                 self.observing_groups = Some((session.epoch, sequence, ticket));
             } else if !session.reply(Control::SavedGroups {
                 batch: sequence,

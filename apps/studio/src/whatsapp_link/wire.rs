@@ -93,7 +93,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/79\0";
+const START: &[u8] = b"wasabi-studio-link/80\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -348,23 +348,31 @@ pub(crate) struct StarChange {
     pub(crate) target: Target,
     pub(crate) version_ms: i64,
     pub(crate) starred: bool,
+    pub(crate) group_own: bool,
 }
 
 impl StarChange {
     fn valid(&self) -> bool {
-        self.peer != [0; 32] && self.target.key != [0; 32] && self.version_ms > 0
+        self.peer != [0; 32]
+            && self.target.key != [0; 32]
+            && self.version_ms > 0
+            && (!self.group_own || self.target.outgoing)
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
+        let peer = array(input)?;
+        let target = read_target(input)?.ok_or_else(invalid)?;
+        let version_ms = i64::from_be_bytes(array(input)?);
+        let flags = array::<1>(input)?[0];
+        if flags & !3 != 0 {
+            return Err(invalid());
+        }
         let row = Self {
-            peer: array(input)?,
-            target: read_target(input)?.ok_or_else(invalid)?,
-            version_ms: i64::from_be_bytes(array(input)?),
-            starred: match array::<1>(input)?[0] {
-                0 => false,
-                1 => true,
-                _ => return Err(invalid()),
-            },
+            peer,
+            target,
+            version_ms,
+            starred: flags & 1 != 0,
+            group_own: flags & 2 != 0,
         };
         if !row.valid() {
             return Err(invalid());
@@ -376,7 +384,7 @@ impl StarChange {
         output.write_all(&self.peer)?;
         write_target(output, Some(self.target))?;
         output.write_all(&self.version_ms.to_be_bytes())?;
-        output.write_all(&[u8::from(self.starred)])
+        output.write_all(&[u8::from(self.starred) | (u8::from(self.group_own) << 1)])
     }
 }
 

@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-use super::{MAX_ACCOUNT_MARKS, PAGE, RADIUS, SCAN, incomplete, target};
+use super::{MAX_ACCOUNT_MARKS, PAGE, RADIUS, SCAN, incomplete, resolve_star, target};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ScopeStamp {
@@ -35,6 +35,7 @@ pub struct Choice {
 
 pub struct ChatCaption {
     pub chat: ConversationId,
+    peer: Scope,
     pub title: String,
     pub group: bool,
     pub archived: bool,
@@ -99,6 +100,7 @@ fn caption(conn: &Connection, account: Scope, peer: Scope) -> Result<Option<Chat
         };
         ChatCaption {
             chat,
+            peer,
             title,
             group,
             archived,
@@ -127,7 +129,8 @@ fn exact_saved_target(
     chat: &ChatCaption,
     target: Target,
 ) -> Result<Option<MessageId>> {
-    let Some(message) = relations::resolve(conn, chat.chat, &account, target)? else {
+    let Some(message) = resolve_star(conn, account, chat.chat, chat.peer, chat.group, target)?
+    else {
         return Ok(None);
     };
     if lifecycle::revoked(conn, chat.chat, message)? {
