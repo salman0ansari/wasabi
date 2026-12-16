@@ -47,7 +47,7 @@ impl Event {
         self.peer != [0; 32]
             && self.key != [0; 32]
             && self.target != [0; 32]
-            && (!self.own || !self.group)
+            && (!self.own || !self.group || matches!(&self.action, Action::Revoke))
             && self.server_ms > 0
             && self.authored_ms > 0
             && self.authored_ms <= self.server_ms.saturating_add(600_000)
@@ -136,18 +136,26 @@ fn parent(
     })
 }
 
-fn own_parent(tx: &Transaction<'_>, scope: &Scope, peer: &Scope, key: &Scope) -> Result<Found> {
+fn own_parent(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    peer: &Scope,
+    group: bool,
+    key: &Scope,
+) -> Result<Found> {
     let found = tx.query_row(
         "SELECT m.conversation_id,m.id,m.created_ms,m.body,s.attempt,m.request_key,s.state,b.evidence
          FROM whatsapp_receipt_bindings b
          JOIN whatsapp_text_attempts s ON s.attempt=b.attempt
          JOIN whatsapp_text_routes r ON r.conversation_id=s.conversation_id
-              AND r.account_scope=b.account_scope AND r.peer=b.peer AND r.kind=0
+              AND r.account_scope=b.account_scope AND r.peer=b.peer AND r.kind=?4
          JOIN messages m ON m.id=s.message_id AND m.conversation_id=s.conversation_id
          WHERE b.account_scope=?1 AND b.peer=?2 AND b.message_key=?3 AND s.state IN (0,1)
+            AND (r.kind=0 OR (r.kind=1 AND b.evidence<=1
+                 AND EXISTS(SELECT 1 FROM whatsapp_own_targets t WHERE t.attempt=b.attempt)))
             AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=m.id)
             AND NOT EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)",
-          params![scope,peer,key], |r| {
+          params![scope,peer,key,group], |r| {
               Ok((
                  Parent{chat:r.get(0)?,message:r.get(1)?,created_ms:r.get(2)?,body:r.get(3)?,
                      key:*key,forwarded:Some(false),media:None},
@@ -276,7 +284,7 @@ pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> 
             authored: event.authored_ms,
         };
         let found = if event.own {
-            own_parent(tx, scope, &event.peer, &event.target)?
+            own_parent(tx, scope, &event.peer, event.group, &event.target)?
         } else {
             parent(tx, scope, &event.peer, event.group, &event.target)?
         };

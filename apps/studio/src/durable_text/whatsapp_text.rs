@@ -635,9 +635,9 @@ impl DurableText {
     ) -> Result<Ticket<()>, Error> {
         if !self.is_workspace()
             || self.broken
-            || !self.whatsapp_chat_route(chat).is_some_and(|route| {
-                route.account == scope && route.peer == peer && route.group == capsule.is_empty()
-            })
+            || !self
+                .whatsapp_chat_route(chat)
+                .is_some_and(|route| route.account == scope && route.peer == peer)
         {
             return Err(StoreError::MissingReference.into());
         }
@@ -664,6 +664,7 @@ impl DurableText {
                         Wire::Sent => Evidence::Sent,
                         Wire::Delivered => Evidence::Delivered,
                         Wire::Read => Evidence::Read,
+                        Wire::GroupAcknowledged => Evidence::GroupAcknowledged,
                     },
                 })
                 .collect(),

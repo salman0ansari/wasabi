@@ -606,7 +606,7 @@ impl LocalApplication {
         key: Scope,
         capsule: Vec<u8>,
     ) -> Result<Ticket<()>> {
-        if !capsule.is_empty() && !(29..=156).contains(&capsule.len()) {
+        if !(29..=156).contains(&capsule.len()) {
             return Err(crate::Error::Invalid("linked outgoing target").into());
         }
         self.submit(|reply| {

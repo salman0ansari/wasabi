@@ -22,8 +22,7 @@ impl Routes {
         use wa::message::protocol_message::Type::{MESSAGE_EDIT, REVOKE};
         let info = &incoming.info;
         let source = &info.source;
-        if (source.is_from_me && source.is_group)
-            || info.is_status_stanza
+        if info.is_status_stanza
             || info.unavailable_request_id.is_some()
             || incoming.ephemeral_expiration.is_some_and(|n| n > 0)
             || incoming.comment_target.is_some()
@@ -79,7 +78,8 @@ impl Routes {
         let server_ms = info.timestamp.as_millis();
         let (action, authored_ms) = match protocol.r#type? {
             MESSAGE_EDIT
-                if matches!(info.edit, EditAttribute::Empty | EditAttribute::MessageEdit)
+                if !(source.is_from_me && source.is_group)
+                    && matches!(info.edit, EditAttribute::Empty | EditAttribute::MessageEdit)
                     && matches!(
                         incoming.edit_origin,
                         Some(MessageEditOrigin::Legacy | MessageEditOrigin::SecretValidated)

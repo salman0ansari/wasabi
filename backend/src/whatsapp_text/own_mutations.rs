@@ -1,5 +1,5 @@
 //! Authority for explicit mutations of exact, server-observed, app-authored
-//! direct text. This Store never receives an SDK address or readable ID.
+//! text. Groups allow sender revoke only. No SDK address or readable ID.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,12 +57,18 @@ pub struct Choice {
     peer: Scope,
     key: Scope,
     revision: (i64, i64),
+    group: bool,
+    group_marks: [Option<i64>; 3],
     kind: Kind,
 }
 
 impl Choice {
     pub fn target(self) -> Scope {
         self.key
+    }
+
+    pub fn is_group(self) -> bool {
+        self.group
     }
 }
 
@@ -78,6 +84,8 @@ pub struct Authorized {
     pub key: Scope,
     pub capsule: Vec<u8>,
     pub created_ms: i64,
+    pub group: bool,
+    pub group_subject: Option<String>,
     pub action: Action,
 }
 
@@ -87,6 +95,7 @@ struct Found {
     route: Vec<u8>,
     capsule: Vec<u8>,
     created_ms: i64,
+    group_subject: Option<String>,
 }
 
 fn clock() -> Result<i64> {
@@ -111,17 +120,22 @@ fn read(
     let found = conn.query_row(
         "SELECT s.attempt,r.peer,r.route,b.message_key,t.capsule,
                 m.created_ms,m.body,m.request_key,b.evidence,m.reply_message_id IS NOT NULL,
-                l.kind,l.body,l.target,l.server_ms,l.authored_ms,t.held_server_ms,t.held_authored_ms
+                l.kind,l.body,l.target,l.server_ms,l.authored_ms,t.held_server_ms,t.held_authored_ms,
+                r.kind,g.subject,g.subject_ms,g.posting_ms,g.expiration_ms
          FROM whatsapp_text_attempts s
          JOIN whatsapp_receipt_bindings b ON b.attempt=s.attempt
          JOIN whatsapp_own_targets t ON t.attempt=b.attempt
          JOIN whatsapp_text_routes r ON r.conversation_id=s.conversation_id
-              AND r.account_scope=b.account_scope AND r.peer=b.peer AND r.kind=0
+              AND r.account_scope=b.account_scope AND r.peer=b.peer
          JOIN messages m ON m.conversation_id=s.conversation_id AND m.id=s.message_id
          LEFT JOIN conversation_preferences p ON p.conversation_id=m.conversation_id
+         LEFT JOIN whatsapp_group_observations g
+              ON r.kind=1 AND g.account_scope=r.account_scope AND g.peer=r.peer
          LEFT JOIN whatsapp_message_lifecycle l ON l.conversation_id=m.conversation_id AND l.message_id=m.id
          WHERE r.account_scope=?1 AND m.conversation_id=?2 AND m.id=?3
             AND s.state IN (0,1) AND b.evidence BETWEEN 1 AND 3 AND coalesce(p.archived,0)=0
+            AND (r.kind=0 OR (r.kind=1 AND b.evidence=1
+                 AND coalesce(g.posting,0)=0 AND coalesce(g.expiration,0)=0))
             AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=m.id)
             AND NOT EXISTS (SELECT 1 FROM inbound_events i WHERE i.message_id=m.id)",
          params![account,chat,message], |row| {
@@ -141,7 +155,11 @@ fn read(
             let server=row.get::<_,Option<i64>>(13)?;
             let authored=row.get::<_,Option<i64>>(14)?;
             let held=(row.get::<_,i64>(15)?,row.get::<_,i64>(16)?);
-            Ok((attempt,peer,route,key,capsule,created_ms,original,marker,evidence,quoted,prior,body,target,server,authored,held))
+            let group=row.get::<_,bool>(17)?;
+            let subject=row.get::<_,Option<String>>(18)?;
+            let group_marks=[row.get(19)?,row.get(20)?,row.get(21)?];
+            Ok((attempt,peer,route,key,capsule,created_ms,original,marker,evidence,quoted,prior,body,target,server,authored,held,
+                group,subject,group_marks))
         },
     ).optional()?.ok_or(Error::MissingReference)?;
     let (
@@ -161,6 +179,9 @@ fn read(
         server,
         authored,
         held,
+        group,
+        group_subject,
+        group_marks,
     ) = found;
     if !kind.permits(created_ms, now)
         || attempt == [0; 16]
@@ -169,7 +190,10 @@ fn read(
         || !(29..=96).contains(&route.len())
         || !(29..=156).contains(&capsule.len())
         || marker != message_marker(&attempt, evidence + 2)
-        || (quoted && kind == Kind::Edit)
+        || ((quoted || group) && kind == Kind::Edit)
+        || group_subject
+            .as_ref()
+            .is_some_and(|subject| !super::label_valid(subject))
     {
         return Err(Error::MissingReference);
     }
@@ -199,12 +223,15 @@ fn read(
             peer,
             key,
             revision,
+            group,
+            group_marks,
             kind,
         },
         body,
         route,
         capsule,
         created_ms,
+        group_subject,
     })
 }
 
@@ -257,6 +284,8 @@ impl Store {
             key: reviewed.key,
             capsule: row.capsule,
             created_ms: row.created_ms,
+            group: reviewed.group,
+            group_subject: row.group_subject,
             action,
         })
     }

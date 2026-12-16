@@ -893,6 +893,9 @@ impl Session {
             key: plan.key,
             capsule: plan.capsule,
             created_ms: plan.created_ms,
+            group: plan.group.then_some(wire::GroupDestination {
+                observed_subject: plan.group_subject,
+            }),
             action: match plan.action {
                 Action::Edit(body) => wire::MutationAction::Edit(body),
                 Action::DeleteForEveryone => wire::MutationAction::Revoke,

@@ -21,7 +21,7 @@ const MAX_PENDING: usize = 64;
 #[derive(Clone, Copy)]
 enum Kind {
     ReceivedDirect,
-    OwnDirect,
+    Own { group: bool },
     GroupReaction,
 }
 
@@ -56,7 +56,8 @@ impl Visit {
         worker: &Session,
         message: u64,
     ) -> Option<Self> {
-        Self::capture_kind(ctx, model, durable, worker, message, Kind::OwnDirect)
+        let group = durable.is_whatsapp_group(model.active_id()?);
+        Self::capture_kind(ctx, model, durable, worker, message, Kind::Own { group })
     }
 
     pub(super) fn capture_reaction(
@@ -75,7 +76,7 @@ impl Visit {
     }
 
     pub(super) fn group(self) -> bool {
-        matches!(self.kind, Kind::GroupReaction)
+        matches!(self.kind, Kind::GroupReaction | Kind::Own { group: true })
     }
 
     fn capture_kind(
@@ -122,7 +123,7 @@ impl Visit {
             && !durable.archived_locally(self.chat)
             && durable.context_chat(self.chat).is_none()
             && match self.kind {
-                Kind::OwnDirect => {
+                Kind::Own { .. } => {
                     !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
                 }
                 Kind::ReceivedDirect => durable.is_linked_incoming_text(self.message),

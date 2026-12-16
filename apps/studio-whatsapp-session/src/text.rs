@@ -10,7 +10,7 @@ use ring::{
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use whatsapp_rust::{
-    Client, InboundDurabilityHook, Jid, MessageId, SendOptions, SendRequest,
+    Client, InboundDurabilityHook, Jid, MessageId, NodeFilter, SendOptions, SendRequest,
     cache::Freshness,
     prelude::{InboundMessage, MessageBuilderExt, MessageExt, ProtoMessage, wa},
     types::message::EditAttribute,
@@ -157,11 +157,23 @@ impl Routes {
         self.digest(b"outgoing-receipt", &[scope, peer, id.as_bytes()])
     }
 
-    fn own_aad(&self, scope: &Scope, peer: &Scope, receipt: &Scope) -> Scope {
-        self.digest(b"own-id-capsule", &[scope, peer, receipt])
+    fn own_aad(&self, scope: &Scope, peer: &Scope, receipt: &Scope, group: bool) -> Scope {
+        let domain: &[u8] = if group {
+            b"group-own-id-capsule"
+        } else {
+            b"own-id-capsule"
+        };
+        self.digest(domain, &[scope, peer, receipt])
     }
 
-    fn seal_own_id(&self, scope: &Scope, peer: &Scope, key: &Scope, id: &str) -> Option<Vec<u8>> {
+    fn seal_own_id(
+        &self,
+        scope: &Scope,
+        peer: &Scope,
+        key: &Scope,
+        id: &str,
+        group: bool,
+    ) -> Option<Vec<u8>> {
         if !crate::relations::message_id(id) || self.receipt_key(scope, peer, id) != *key {
             return None;
         }
@@ -171,7 +183,7 @@ impl Routes {
         self.own_encryption
             .seal_in_place_append_tag(
                 aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(self.own_aad(scope, peer, key)),
+                aead::Aad::from(self.own_aad(scope, peer, key, group)),
                 &mut encrypted,
             )
             .ok()?;
@@ -185,6 +197,7 @@ impl Routes {
         scope: &Scope,
         peer: &Scope,
         key: &Scope,
+        group: bool,
         mut capsule: Vec<u8>,
     ) -> Option<MessageId> {
         if !(29..=156).contains(&capsule.len()) {
@@ -195,7 +208,7 @@ impl Routes {
             .own_encryption
             .open_in_place(
                 nonce,
-                aead::Aad::from(self.own_aad(scope, peer, key)),
+                aead::Aad::from(self.own_aad(scope, peer, key, group)),
                 &mut capsule[12..],
             )
             .ok()?;
@@ -318,11 +331,8 @@ impl Routes {
             };
         let id = client.generate_message_id();
         let key = self.receipt_key(&scope, &send.peer, id.as_str());
-        let capsule = if send.group.is_some() {
-            Vec::new() // No own edit/revoke authority for groups in this slice.
-        } else {
-            self.seal_own_id(&scope, &send.peer, &key, id.as_str())?
-        };
+        let capsule =
+            self.seal_own_id(&scope, &send.peer, &key, id.as_str(), send.group.is_some())?;
         Some(PreparedText {
             attempt: send.attempt,
             peer: send.peer,
@@ -342,6 +352,7 @@ impl Routes {
         &self,
         client: Arc<Client>,
         send: PreparedText,
+        receipts: &mpsc::Sender<crate::receipts::Observed>,
     ) -> wire::SendOutcome {
         use wire::SendOutcome;
         if !client.is_logged_in()
@@ -375,9 +386,50 @@ impl Routes {
             // devices; Studio never replays this command.
             options = options.with_group_metadata_freshness(Freshness::Refresh);
         }
+        // The pin's general ServerAck projection loses the raw 'code'
+        // rejection attribute. Observe only this exact authenticated ACK
+        // through the public one-shot waiter, never a general raw feed.
+        let group_ack = send.group.as_ref().map(|_| {
+            client.wait_for_node(
+                NodeFilter::tag("ack")
+                    .attr("class", "message")
+                    .attr("id", send.id.as_str())
+                    .from_jid(&send.recipient),
+            )
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let request = SendRequest::new(&send.recipient, message).with_options(options);
-        match tokio::time::timeout(Duration::from_secs(30), client.send(request)).await {
+        match tokio::time::timeout_at(deadline, client.send(request)).await {
             Ok(Ok(result)) if result.message_id == send.id && result.to == send.recipient => {
+                if let Some(waiter) = group_ack
+                    && let Ok(Ok(ack)) = tokio::time::timeout_at(
+                        deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
+                        waiter,
+                    )
+                    .await
+                    && client.is_logged_in()
+                    && client.is_socket_connected()
+                    && self.account_scope(&client) == Some(send.account)
+                {
+                    let node = ack.get();
+                    if node.content.is_none()
+                        && node.get_attr("error").is_none()
+                        && node.get_attr("code").is_none()
+                        && node
+                            .get_attr("t")
+                            .and_then(|value| value.as_str().parse::<i64>().ok())
+                            .is_some_and(|seconds| seconds > 0)
+                    {
+                        let _ = receipts.try_send(crate::receipts::Observed {
+                            scope: send.account,
+                            receipt: wire::Receipt {
+                                peer: send.peer,
+                                key: send.key,
+                                evidence: wire::Evidence::GroupAcknowledged,
+                            },
+                        });
+                    }
+                }
                 SendOutcome::HandedToConnection
             }
             _ => SendOutcome::Unknown,
@@ -493,8 +545,33 @@ pub(crate) async fn group_may_send(
     reviewed_subject: Option<&str>,
     quoted_author: Option<&Jid>,
 ) -> bool {
-    // A full, standard exact-group lookup is permitted only inside the
-    // explicit send. It is never a background roster or history import.
+    group_preflight(
+        client,
+        expected,
+        reviewed_subject,
+        quoted_author,
+        quoted_author.is_some(),
+    )
+    .await
+}
+
+pub(crate) async fn own_group_may_revoke(
+    client: &Client,
+    expected: &Jid,
+    reviewed_subject: Option<&str>,
+) -> bool {
+    group_preflight(client, expected, reviewed_subject, None, true).await
+}
+
+async fn group_preflight(
+    client: &Client,
+    expected: &Jid,
+    reviewed_subject: Option<&str>,
+    quoted_author: Option<&Jid>,
+    require_ordinary: bool,
+) -> bool {
+    // The standard exact-group lookup runs only inside the explicit action.
+    // It is never a background roster or history import.
     let groups = client.groups();
     let Ok(Ok(metadata)) =
         tokio::time::timeout(Duration::from_secs(12), groups.fetch_metadata(expected)).await
@@ -510,7 +587,7 @@ pub(crate) async fn group_may_send(
         || metadata.is_suspended
         || metadata.is_hidden_group
         || metadata.is_incognito
-        || (quoted_author.is_some() && metadata.is_support_group)
+        || (require_ordinary && metadata.is_support_group)
         || metadata.has_missing_participant_identification
         || metadata
             .ephemeral

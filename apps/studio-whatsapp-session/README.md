@@ -16,8 +16,10 @@ Live sends require explicit action. Plain text to an exact saved standalone
 group requires a separate review and
 confirmation. The worker checks current membership and posting settings for
 that group inside the action. It does not send to announcement groups,
-communities, or groups with disappearing messages enabled. The app reports the local handoff or an unknown outcome, not group Sent,
-Delivered, or Read: the pinned public ACK projection omits some rejection codes. The SDK’s
+communities, or groups with disappearing messages enabled. It reports the handoff or an unknown outcome. If a short-lived exact
+message ACK has server time and no rejection attributes, it can additionally
+show “Acknowledged by WhatsApp.” This does not establish any group member’s
+delivery or read state. The SDK’s
 normal same-ID repair only covers previously unaddressed devices of originally
 included group members; Studio never resends the command. It does not send its
 local outbox or request chat history. Scope-checked passive observations are distinct from
@@ -35,6 +37,15 @@ request sooner. Older messages without an exact protected sender ID aren't
 eligible. A local request never updates the saved message optimistically. A
 matching authenticated update changes the visible text/search or stores a
 terminal tombstone. A missing result is not replayed.
+
+For a new own text with an exact saved group reference and matching server
+ACK, **Delete for everyone on WhatsApp…** can review and confirm a sender
+revoke within 48 hours. The worker checks current membership of the same
+ordinary group; it cannot revoke another member’s message. Only a matching
+authenticated self revoke changes the saved message or search. The app never
+replays the request. Group Edit stays unavailable: the pin’s ordinary edit
+resolves current PN/LID rather than accepting the original group author
+namespace. Older group messages have no newly attested operation authority.
 
 In a saved linked group, **WhatsApp group info…** opens a review. Only
 **Load group info** requests current metadata. This view requires exact current

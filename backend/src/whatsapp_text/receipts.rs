@@ -11,6 +11,9 @@ pub enum Evidence {
     Sent = 1,
     Delivered = 2,
     Read = 3,
+    // The exact original group stanza was acknowledged by the server.
+    // Neither participant delivery nor a group-wide read receipt.
+    GroupAcknowledged = 4,
 }
 
 pub struct Receipt {
@@ -46,7 +49,7 @@ impl Store {
             || key == [0; 32]
             || attempt == [0; 16]
             || chat <= 0
-            || (!capsule.is_empty() && !(29..=156).contains(&capsule.len()))
+            || !(29..=156).contains(&capsule.len())
         {
             return Err(Error::Invalid("linked receipt binding"));
         }
@@ -60,22 +63,20 @@ impl Store {
              JOIN messages m ON m.id=s.message_id AND m.conversation_id=s.conversation_id
              LEFT JOIN conversation_preferences p ON p.conversation_id=r.conversation_id
              WHERE s.attempt=?1 AND s.conversation_id=?2 AND s.state=0
-               AND r.account_scope=?3 AND r.peer=?4 AND r.kind=?7 AND coalesce(p.archived,0)=0
+               AND r.account_scope=?3 AND r.peer=?4 AND coalesce(p.archived,0)=0
                AND m.request_key=?6
                AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
                     WHERE l.message_id=m.reply_message_id AND l.conversation_id=m.conversation_id)
              ON CONFLICT DO NOTHING",
-            params![attempt,chat,scope,peer,key,message_marker(&attempt,0),capsule.is_empty()],
+            params![attempt,chat,scope,peer,key,message_marker(&attempt,0)],
         )?;
         if changed != 1 {
             return Err(Error::Conflict);
         }
-        if !capsule.is_empty() {
-            tx.execute(
-                "INSERT INTO whatsapp_own_targets(attempt,capsule) VALUES(?1,?2)",
-                params![attempt, capsule],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO whatsapp_own_targets(attempt,capsule) VALUES(?1,?2)",
+            params![attempt, capsule],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -91,16 +92,18 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = std::collections::BTreeSet::new();
         for row in rows {
-            let next = row.evidence as i64;
+            let group = matches!(row.evidence, Evidence::GroupAcknowledged);
+            let next = if group { 1 } else { row.evidence as i64 };
             let found = tx
                 .query_row(
                     "SELECT s.attempt,s.conversation_id,s.message_id,s.state,b.evidence
                  FROM whatsapp_receipt_bindings b
                  JOIN whatsapp_text_attempts s ON s.attempt=b.attempt
                  JOIN whatsapp_text_routes r ON r.conversation_id=s.conversation_id
-                    AND r.account_scope=b.account_scope AND r.peer=b.peer AND r.kind=0
-                 WHERE b.account_scope=?1 AND b.peer=?2 AND b.message_key=?3 AND s.state IN (0,1)",
-                    params![scope, row.peer, row.message_key],
+                    AND r.account_scope=b.account_scope AND r.peer=b.peer AND r.kind=?4
+                 WHERE b.account_scope=?1 AND b.peer=?2 AND b.message_key=?3 AND s.state IN (0,1)
+                    AND (r.kind=0 OR EXISTS(SELECT 1 FROM whatsapp_own_targets t WHERE t.attempt=b.attempt))",
+                    params![scope, row.peer, row.message_key, group],
                     |r| {
                         Ok((
                             r.get::<_, Attempt>(0)?,

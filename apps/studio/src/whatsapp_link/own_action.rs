@@ -1,4 +1,4 @@
-//! Separate, exact review for mutations of a sent direct message. The
+//! Separate, exact review for edits of own direct text or a sender revoke. The
 //! user's unsent composer draft and saved row are not edited by this view.
 use eframe::egui::{self, Context, Id, Key};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -68,12 +68,13 @@ impl Panel {
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        self.pending.is_none() && worker.is_some_and(|session| {
-            session.live.load(Ordering::Acquire)
-                && !durable.archived_locally(chat)
-                && matches!(session.status(), Status::Linked(owner)
-                    if durable.whatsapp_chat_route(chat).is_some_and(|r| r.account==owner && !r.group))
-        })
+        self.pending.is_none()
+            && worker.is_some_and(|session| {
+                session.live.load(Ordering::Acquire)
+                    && !durable.archived_locally(chat)
+                    && matches!(session.status(), Status::Linked(owner)
+                    if durable.whatsapp_chat_route(chat).is_some_and(|r| r.account==owner))
+            })
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -89,7 +90,10 @@ impl Panel {
             view.visit.account == scope
                 && view.target.is_some_and(|target| {
                     events.iter().any(|event| {
-                        event.own && event.peer == view.visit.peer && event.target == target
+                        event.own
+                            && event.group == view.visit.group()
+                            && event.peer == view.visit.peer
+                            && event.target == target
                     })
                 })
         })
@@ -158,7 +162,10 @@ impl Panel {
         let Some(visit) = Visit::capture_own(ctx, model, durable, worker, id) else {
             return;
         };
-        if self.view.is_some() || !self.available(Some(worker), durable, visit.chat) {
+        if self.view.is_some()
+            || !self.available(Some(worker), durable, visit.chat)
+            || (visit.group() && kind != Kind::DeleteForEveryone)
+        {
             return;
         }
         let phase = match durable.review_linked_own(visit.account, visit.chat, id, kind) {
@@ -197,7 +204,10 @@ impl Panel {
             && let Some(result) = ticket.poll()
         {
             view.phase = match result {
-                Ok(review) if i64::try_from(visit.message).ok() == Some(review.message) => {
+                Ok(review)
+                    if i64::try_from(visit.message).ok() == Some(review.message)
+                        && review.choice.is_group() == visit.group() =>
+                {
                     view.target = Some(review.choice.target());
                     view.armed = false;
                     match view.kind {
@@ -224,7 +234,11 @@ impl Panel {
                 Kind::DeleteForEveryone => "Delete for everyone on WhatsApp",
             });
             ui.label(&model.selected().name);
-            ui.weak(format!("Saved direct message #{}",visit.message));
+            ui.weak(if visit.group() {
+                format!("Saved group message #{}",visit.message)
+            }else{
+                format!("Saved direct message #{}",visit.message)
+            });
             let mut gesture = Gesture::None;
             match &mut view.phase {
                 Phase::Reading(_) | Phase::Authorizing(_) => {
@@ -247,6 +261,7 @@ impl Panel {
                     if let Action::Edit(body) = action { preview(ui,"Replacement text",body); }
                     ui.weak(match kind {
                         Kind::Edit => "This sends a request to change the exact saved message. Closing does not edit the message.",
+                        Kind::DeleteForEveryone if visit.group() => "This asks WhatsApp to remove your message for everyone in this group. It can’t be undone here.",
                         Kind::DeleteForEveryone => "This requests removal for both sides, not just in this workspace. It can’t be undone here.",
                     });
                     let confirm = ui.add_enabled(armed && self.pending.is_none(),egui::Button::new(match kind {
@@ -283,6 +298,7 @@ impl Panel {
                     if visit.current(ctx, model, durable, worker)
                         && self.pending.is_none()
                         && plan.peer == visit.peer
+                        && plan.group == visit.group()
                         && Some(plan.key) == view.target =>
                 {
                     if let Some(sequence) = worker.mutate_own(plan) {

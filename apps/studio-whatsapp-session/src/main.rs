@@ -364,7 +364,7 @@ async fn run(
     let _observe_receipts = client.subscribe_handler(Arc::new(receipts::Observer {
         client: Arc::downgrade(&client),
         routes: routes.clone(),
-        updates: receipt_updates,
+        updates: receipt_updates.clone(),
     }));
 
     let (inbox_changes, mut inbox_observations) = mpsc::channel(256);
@@ -456,7 +456,7 @@ async fn run(
         tokio::task::JoinHandle<wire::GroupDescriptionOutcome>,
     )> = None;
     let mut own_sequence = 0_u64;
-    let mut mutating_own: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
+    let mut mutating_own: Option<(u64, bool, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut prepared_text: Option<text::PreparedText> = None;
     let mut contact_sequence = 0_u64;
     let mut contacts_waiting = None;
@@ -597,7 +597,8 @@ async fn run(
                     if let Some(store)=leave_store.clone().filter(|_| reading_group.is_none()
                         && describing_group.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
-                        && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()){
+                        && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
+                        && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
@@ -637,7 +638,8 @@ async fn run(
                     group_leave_sequence=command.target.sequence;
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
-                        &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()) {
+                        &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
+                        &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
                             client.clone(),routes.clone(),account,command,store,observed_membership.clone()))));
                     }else if (Frame::GroupLeaveResult{sequence,peer,outcome:wire::GroupLeaveOutcome::NotStarted})
@@ -672,7 +674,13 @@ async fn run(
                         break (false,None);
                     }
                     own_sequence = command.sequence;
-                    mutating_own = Some((command.sequence, tokio::spawn(
+                    let group = command.group.is_some();
+                    if group && (leaving_group.is_some() || changing_member.is_some()) {
+                        if (Frame::OwnMutationResult { sequence:command.sequence, outcome:wire::SendOutcome::NotStarted })
+                            .write(&mut output).is_err(){break(false,None);}
+                        continue;
+                    }
+                    mutating_own = Some((command.sequence, group, tokio::spawn(
                         own_send::submit(client.clone(), routes.clone(), account, command),
                     )));
                 }
@@ -758,7 +766,8 @@ async fn run(
                     }
                     let routes=routes.clone();
                     let client=client.clone();
-                    sending=Some((attempt,tokio::spawn(async move{routes.submit(client,proof).await})));
+                    let receipts = receipt_updates.clone();
+                    sending=Some((attempt,tokio::spawn(async move{routes.submit(client,proof,&receipts).await})));
                 }
                 Some(Control::Discard{attempt})=>{
                     if prepared_text.as_ref().is_some_and(|held|held.attempt==attempt) {
@@ -822,9 +831,9 @@ async fn run(
                 let view=done.ok().flatten();
                 if (Frame::GroupInfo{sequence,peer,view}).write(&mut output).is_err(){break(false,None);}
             },
-            done = async { (&mut mutating_own.as_mut().expect("armed mutation").1).await },
+            done = async { (&mut mutating_own.as_mut().expect("armed mutation").2).await },
                 if mutating_own.is_some() => {
-                let (sequence, _) = mutating_own.take().expect("completed mutation");
+                let (sequence, _, _) = mutating_own.take().expect("completed mutation");
                 let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
                 if (Frame::OwnMutationResult { sequence, outcome }).write(&mut output).is_err() {
                     break (false,None);
@@ -1127,7 +1136,7 @@ async fn run(
     if let Some((_, _, task)) = reading_group {
         task.abort();
     }
-    if let Some((_, task)) = mutating_own {
+    if let Some((_, _, task)) = mutating_own {
         task.abort();
     }
     if let Some((_, _, task)) = looking_up_phone {

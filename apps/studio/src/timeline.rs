@@ -1496,7 +1496,7 @@ fn draw_timeline(
                     } else if m.edited_on_whatsapp {
                         Some("Edited on WhatsApp")
                     } else {
-                        durable.and_then(|store| store.status(m.id))
+                        durable.and_then(|store| store.status_in_chat(chat.id, m.id))
                     },
                     separate_author,
                     image: durable.is_some_and(|store| store.is_image(m.id)),
@@ -1575,7 +1575,7 @@ fn draw_timeline(
                                 && session.can_linked_reply(m)
                                 && ui.is_rect_visible(bubble),
                             linked_own: if linked && linked_own && ui.is_rect_visible(bubble) {
-                                session.linked_own_actions(m)
+                                session.linked_own_actions(chat.id, m)
                             } else {
                                 (false, false)
                             },

@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/35\0";
+const START: &[u8] = b"wasabi-studio-link/36\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -467,7 +467,7 @@ impl Mutation {
         self.peer != [0; 32]
             && self.key != [0; 32]
             && self.target != [0; 32]
-            && (!self.own || !self.group)
+            && (!self.own || !self.group || matches!(&self.action, MutationAction::Revoke))
             && self.server_ms > 0
             && self.authored_ms > 0
             && self.authored_ms <= self.server_ms.saturating_add(600_000)
@@ -804,6 +804,7 @@ pub(crate) enum Evidence {
     Sent = 1,
     Delivered = 2,
     Read = 3,
+    GroupAcknowledged = 4,
 }
 
 #[derive(Clone)]
@@ -829,6 +830,7 @@ fn read_receipts(input: &mut impl Read) -> io::Result<Frame> {
             1 => Evidence::Sent,
             2 => Evidence::Delivered,
             3 => Evidence::Read,
+            4 => Evidence::GroupAcknowledged,
             _ => return Err(invalid()),
         };
         rows.push(Receipt {
@@ -1263,6 +1265,7 @@ pub(crate) struct OwnCommand {
     pub(crate) route: Vec<u8>,
     pub(crate) capsule: Vec<u8>,
     pub(crate) created_ms: i64,
+    pub(crate) group: Option<GroupDestination>,
     pub(crate) action: MutationAction,
 }
 
@@ -1274,6 +1277,10 @@ impl OwnCommand {
             && self.created_ms > 0
             && (29..=96).contains(&self.route.len())
             && (29..=156).contains(&self.capsule.len())
+            && self
+                .group
+                .as_ref()
+                .is_none_or(|group| group.valid() && matches!(&self.action, MutationAction::Revoke))
             && match &self.action {
                 MutationAction::Edit(body) => valid_text(body),
                 MutationAction::Revoke => true,
@@ -1281,13 +1288,25 @@ impl OwnCommand {
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
-        let mut budget = 96 + 156 + MAX_TEXT;
+        let mut budget = 96 + 156 + 120 + MAX_TEXT;
         let sequence = u64::from_be_bytes(array(input)?);
         let peer = array(input)?;
         let key = array(input)?;
         let created_ms = i64::from_be_bytes(array(input)?);
         let route = bytes(input, 29, 96, &mut budget)?;
         let capsule = bytes(input, 29, 156, &mut budget)?;
+        let group = match array::<1>(input)?[0] {
+            0 => None,
+            1 => Some(GroupDestination {
+                observed_subject: None,
+            }),
+            2 => Some(GroupDestination {
+                observed_subject: Some(
+                    String::from_utf8(bytes(input, 1, 120, &mut budget)?).map_err(|_| invalid())?,
+                ),
+            }),
+            _ => return Err(invalid()),
+        };
         let action = match array::<1>(input)?[0] {
             1 => MutationAction::Edit(
                 String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
@@ -1303,6 +1322,7 @@ impl OwnCommand {
             route,
             capsule,
             created_ms,
+            group,
             action,
         };
         if !command.valid() {
@@ -1318,6 +1338,17 @@ impl OwnCommand {
         out.write_all(&self.created_ms.to_be_bytes())?;
         write_bytes(out, &self.route)?;
         write_bytes(out, &self.capsule)?;
+        match &self.group {
+            None => out.write_all(&[0])?,
+            Some(group) => {
+                if let Some(subject) = &group.observed_subject {
+                    out.write_all(&[2])?;
+                    write_bytes(out, subject.as_bytes())?;
+                } else {
+                    out.write_all(&[1])?;
+                }
+            }
+        }
         match &self.action {
             MutationAction::Edit(text) => {
                 out.write_all(&[1])?;
@@ -2153,10 +2184,7 @@ impl Frame {
                     return Err(invalid());
                 }
                 let mut budget = 156;
-                let capsule = bytes(input, 0, 156, &mut budget)?;
-                if !capsule.is_empty() && capsule.len() < 29 {
-                    return Err(invalid());
-                }
+                let capsule = bytes(input, 29, 156, &mut budget)?;
                 Ok(Self::SendPrepared {
                     attempt,
                     peer,
@@ -2610,7 +2638,7 @@ impl Frame {
                 key,
                 capsule,
             } => {
-                if !capsule.is_empty() && !(29..=156).contains(&capsule.len()) {
+                if !(29..=156).contains(&capsule.len()) {
                     return Err(invalid());
                 }
                 output.write_all(&[16])?;

@@ -537,7 +537,11 @@ impl DurableText {
         )
     }
 
-    pub(crate) fn linked_own_actions(&self, row: &crate::model::Message) -> (bool, bool) {
+    pub(crate) fn linked_own_actions(
+        &self,
+        chat: u64,
+        row: &crate::model::Message,
+    ) -> (bool, bool) {
         #[cfg(target_os = "linux")]
         if row.mine
             && !row.revoked_on_whatsapp
@@ -545,13 +549,15 @@ impl DurableText {
             && let (Some(created), Some(now)) = (row.created_ms, now_millis())
         {
             use wasabi_backend::whatsapp_text::own_mutations::Kind;
+            let group = self.is_whatsapp_group(chat);
             return (
-                row.reply_to.is_none() && Kind::Edit.permits(created, now),
-                Kind::DeleteForEveryone.permits(created, now),
+                !group && row.reply_to.is_none() && Kind::Edit.permits(created, now),
+                (!group || self.displayed_delivery(row.id) == Some(Delivery::WhatsAppSent))
+                    && Kind::DeleteForEveryone.permits(created, now),
             );
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = row;
+        let _ = (chat, row);
         (false, false)
     }
 
@@ -587,6 +593,15 @@ impl DurableText {
             Delivery::Rejected => "Marked rejected in store",
             Delivery::CanceledLocally => "Canceled locally",
         })
+    }
+
+    pub(crate) fn status_in_chat(&self, chat: u64, id: u64) -> Option<&'static str> {
+        if self.is_whatsapp_group(chat)
+            && self.displayed_delivery(id) == Some(Delivery::WhatsAppSent)
+        {
+            return Some("Acknowledged by WhatsApp");
+        }
+        self.status(id)
     }
 
     pub(crate) fn queued_mutation_open(&self) -> bool {
