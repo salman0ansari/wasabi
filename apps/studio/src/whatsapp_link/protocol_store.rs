@@ -33,6 +33,8 @@ const ROLE_FENCES: &std::ffi::CStr = c"group-role-pending-v1";
 const ROLE_MAGIC: &[u8] = b"wasabi-group-member-role-pending/1\n";
 const POSTING_FENCES: &std::ffi::CStr = c"group-posting-pending-v1";
 const POSTING_MAGIC: &[u8] = b"wasabi-group-posting-pending/1\n";
+const GROUP_NAME_FENCES: &std::ffi::CStr = c"group-name-pending-v1";
+const GROUP_NAME_MAGIC: &[u8] = b"wasabi-group-name-pending/1\n";
 const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
 const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
 const MESSAGE_PIN_FENCES: &str = "message-pin-pending-v1";
@@ -143,6 +145,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             ADD_FENCES.as_bytes(),
             ROLE_FENCES.to_bytes(),
             POSTING_FENCES.to_bytes(),
+            GROUP_NAME_FENCES.to_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
             MESSAGE_PIN_FENCES.as_bytes(),
             CONTACT_BLOCK_FENCES.to_bytes(),
@@ -836,6 +839,36 @@ impl WorkerStore {
         witness[0] = u8::from(admins_only);
         witness[1..].copy_from_slice(&revision);
         self.group_action_record(POSTING_FENCES, POSTING_MAGIC, scope, item, &witness)
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker checks an exact pending group name change"
+    )]
+    pub(crate) fn group_name_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(GROUP_NAME_FENCES) {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker admits an exact group name change"
+    )]
+    pub(crate) fn reserve_group_name(
+        &self,
+        scope: Scope,
+        item: Scope,
+        revision: Scope,
+    ) -> io::Result<GroupActionFence> {
+        if revision == [0; 32] {
+            return Err(invalid());
+        }
+        self.group_action_record(GROUP_NAME_FENCES, GROUP_NAME_MAGIC, scope, item, &revision)
     }
 
     #[allow(

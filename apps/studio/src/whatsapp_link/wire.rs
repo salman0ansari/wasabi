@@ -6,10 +6,10 @@ use std::io::{self, Read, Write};
 mod wire_group_info;
 pub(crate) use wire_group_info::{
     GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupLeaveOutcome, GroupLeaveRequest,
-    GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, GroupPropertyChange,
-    GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
-    MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole, member_review_live,
-    valid_group_description, valid_invite_code,
+    GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, GroupNameEdit, GroupPropertyChange,
+    GroupPropertyKind, GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS,
+    INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember,
+    RosterRole, member_review_live, valid_group_description, valid_invite_code,
 };
 
 #[path = "wire_phone_lookup.rs"]
@@ -29,7 +29,7 @@ pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 mod wire_poll_vote;
 pub(crate) use wire_poll_vote::{PollVoteCommand, PollVoteOutcome, PollVoteReply, PollVoteTarget};
 
-const START: &[u8] = b"wasabi-studio-link/48\0";
+const START: &[u8] = b"wasabi-studio-link/49\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {

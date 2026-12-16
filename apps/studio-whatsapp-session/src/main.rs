@@ -11,6 +11,7 @@ mod group_create;
 mod group_details;
 mod group_leave;
 mod group_member;
+mod group_name;
 mod group_receipts;
 mod groups;
 mod inbox_settings;
@@ -747,7 +748,7 @@ async fn run(
                     // A transport-unknown request never opens a retry path for
                     // that reviewed revision on this worker.
                     if reviewed_group_properties.len()>=64
-                        || (command.change.posting() && (sending.is_some() || prepared_text.is_some()
+                        || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
                             || creating_group.is_some() || outbound_message_action.is_some()
                             || mutating_own.as_ref().is_some_and(|(_, group, _)| *group)))
                         || !reviewed_group_properties.insert((command.target.peer,command.revision)) {

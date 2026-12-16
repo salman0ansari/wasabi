@@ -17,14 +17,16 @@ use whatsapp_rust::{
 use crate::{
     group_leave,
     group_member::RosterProof,
+    group_name,
     protocol_store::WorkerStore,
     relations::local,
     text::{Routes, direct, display_name, group_jid},
     wire::{
         GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupPropertyChange,
-        GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS, INVITE_URL_PREFIX,
-        InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS, RosterMember,
-        RosterRole, Scope, boot_ns, member_review_live, valid_group_description, valid_invite_code,
+        GroupPropertyKind, GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS,
+        INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS,
+        RosterMember, RosterRole, Scope, boot_ns, member_review_live, valid_group_description,
+        valid_invite_code,
     },
 };
 
@@ -220,6 +222,9 @@ pub(crate) async fn load(
         .and_then(|ms| i64::try_from(ms).ok())
         .filter(|ms| *ms > 0);
     let (description, excerpt) = excerpt(metadata.description.as_deref());
+    let name_edit = leave_store
+        .as_ref()
+        .and_then(|store| group_name::offer(&routes, store, scope, command.peer, &metadata, own));
     let membership = leave_store.as_ref().and_then(|store| {
         RosterProof::new(&client, &routes, scope, command.peer, &metadata, own)
             .zip(boot_ns().and_then(|now| now.checked_add(MEMBER_REVIEW_NS)))
@@ -277,6 +282,7 @@ pub(crate) async fn load(
         fetched_ms,
         subject,
         subject_version_ms,
+        name_edit,
         description,
         description_revision,
         posting_revision,
@@ -478,11 +484,20 @@ pub(crate) async fn change_property(
     store: Option<Arc<WorkerStore>>,
 ) -> GroupPropertyOutcome {
     use GroupPropertyOutcome as Outcome;
-    if command.change.posting() {
-        return match store {
-            Some(store) => change_posting(&client, &routes, &store, scope, command).await,
-            None => Outcome::NotStarted,
-        };
+    match command.change.kind() {
+        GroupPropertyKind::Posting => {
+            return match store {
+                Some(store) => change_posting(&client, &routes, &store, scope, command).await,
+                None => Outcome::NotStarted,
+            };
+        }
+        GroupPropertyKind::Name => {
+            return match store {
+                Some(store) => group_name::submit(&client, &routes, &store, scope, command).await,
+                None => Outcome::NotStarted,
+            };
+        }
+        GroupPropertyKind::Description => (),
     }
     let GroupPropertyRequest {
         target,

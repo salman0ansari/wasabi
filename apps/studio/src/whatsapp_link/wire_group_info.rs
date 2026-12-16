@@ -2,7 +2,9 @@
 //! cross the pipe; optional directory hashes only match already saved names.
 use std::io::{self, Read, Write};
 
-use super::{Scope, array, boot_ns, bytes, invalid, write_bytes};
+use super::{
+    MAX_NEW_GROUP_NAME, Scope, array, boot_ns, bytes, invalid, new_group_name_valid, write_bytes,
+};
 
 pub(crate) const MAX_GROUP_ROSTER: usize = 64;
 pub(crate) const MAX_GROUP_DESCRIPTION: usize = 1024;
@@ -157,11 +159,18 @@ pub(crate) struct RosterMember {
     pub(crate) role: RosterRole,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GroupNameEdit {
+    Pending,
+    Review { revision: Scope, until_ns: u64 },
+}
+
 #[derive(Clone)]
 pub(crate) struct GroupInfoData {
     pub(crate) fetched_ms: i64,
     pub(crate) subject: Option<String>,
     pub(crate) subject_version_ms: Option<i64>,
+    pub(crate) name_edit: Option<GroupNameEdit>,
     pub(crate) description: Option<String>,
     pub(crate) description_revision: Option<Scope>,
     pub(crate) posting_revision: Option<Scope>,
@@ -212,6 +221,19 @@ impl GroupInfoData {
             && self
                 .subject_version_ms
                 .is_none_or(|time| time > 0 && self.subject.is_some())
+            && self.name_edit.is_none_or(|action| {
+                self.subject_version_ms.is_some()
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.mine && row.role.can_edit_group())
+                    && match action {
+                        GroupNameEdit::Pending => true,
+                        GroupNameEdit::Review { revision, until_ns } => {
+                            revision != [0; 32] && until_ns != 0
+                        }
+                    }
+            })
             && self
                 .description
                 .as_deref()
@@ -293,6 +315,15 @@ impl GroupInfoData {
         let returned = u16::from_be_bytes(array(input)?);
         let total = u32::from_be_bytes(array(input)?);
         let version = i64::from_be_bytes(array(input)?);
+        let name_edit = match array::<1>(input)?[0] {
+            0 => None,
+            1 => Some(GroupNameEdit::Pending),
+            2 => Some(GroupNameEdit::Review {
+                revision: array(input)?,
+                until_ns: u64::from_be_bytes(array(input)?),
+            }),
+            _ => return Err(invalid()),
+        };
         let description_revision: Scope = array(input)?;
         let posting_revision: Scope = array(input)?;
         let posting_until_ns = u64::from_be_bytes(array(input)?);
@@ -336,6 +367,7 @@ impl GroupInfoData {
             fetched_ms,
             subject,
             subject_version_ms: (version != 0).then_some(version),
+            name_edit,
             description,
             description_revision: (description_revision != [0; 32]).then_some(description_revision),
             leave_revision: (leave_revision != [0; 32]).then_some(leave_revision),
@@ -368,6 +400,15 @@ impl GroupInfoData {
         out.write_all(&self.returned.to_be_bytes())?;
         out.write_all(&self.reported.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.subject_version_ms.unwrap_or(0).to_be_bytes())?;
+        match self.name_edit {
+            None => out.write_all(&[0])?,
+            Some(GroupNameEdit::Pending) => out.write_all(&[1])?,
+            Some(GroupNameEdit::Review { revision, until_ns }) => {
+                out.write_all(&[2])?;
+                out.write_all(&revision)?;
+                out.write_all(&until_ns.to_be_bytes())?;
+            }
+        }
         out.write_all(&self.description_revision.unwrap_or([0; 32]))?;
         out.write_all(&self.posting_revision.unwrap_or([0; 32]))?;
         out.write_all(&self.posting_until_ns.unwrap_or(0).to_be_bytes())?;
@@ -408,11 +449,30 @@ pub(crate) enum GroupPropertyChange {
     SetDescription(String),
     ClearDescription,
     SetPosting { admins_only: bool, until_ns: u64 },
+    SetName { name: String, until_ns: u64 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupPropertyKind {
+    Description,
+    Posting,
+    Name,
 }
 
 impl GroupPropertyChange {
-    pub(crate) const fn posting(&self) -> bool {
-        matches!(self, Self::SetPosting { .. })
+    pub(crate) const fn kind(&self) -> GroupPropertyKind {
+        match self {
+            Self::SetDescription(_) | Self::ClearDescription => GroupPropertyKind::Description,
+            Self::SetPosting { .. } => GroupPropertyKind::Posting,
+            Self::SetName { .. } => GroupPropertyKind::Name,
+        }
+    }
+
+    pub(crate) const fn expires(&self) -> Option<u64> {
+        match self {
+            Self::SetPosting { until_ns, .. } | Self::SetName { until_ns, .. } => Some(*until_ns),
+            _ => None,
+        }
     }
 }
 
@@ -430,6 +490,9 @@ impl GroupPropertyRequest {
                 GroupPropertyChange::SetDescription(text) => valid_group_description(text),
                 GroupPropertyChange::ClearDescription => true,
                 GroupPropertyChange::SetPosting { until_ns, .. } => *until_ns != 0,
+                GroupPropertyChange::SetName { name, until_ns } => {
+                    *until_ns != 0 && new_group_name_valid(name)
+                }
             }
     }
 
@@ -454,6 +517,11 @@ impl GroupPropertyRequest {
                     until_ns: u64::from_be_bytes(array(input)?),
                 }
             }
+            4 => GroupPropertyChange::SetName {
+                until_ns: u64::from_be_bytes(array(input)?),
+                name: String::from_utf8(bytes(input, 1, MAX_NEW_GROUP_NAME, &mut budget)?)
+                    .map_err(|_| invalid())?,
+            },
             _ => return Err(invalid()),
         };
         let command = Self {
@@ -479,6 +547,11 @@ impl GroupPropertyRequest {
             } => {
                 out.write_all(&[3, u8::from(*admins_only)])?;
                 out.write_all(&until_ns.to_be_bytes())
+            }
+            GroupPropertyChange::SetName { name, until_ns } => {
+                out.write_all(&[4])?;
+                out.write_all(&until_ns.to_be_bytes())?;
+                write_bytes(out, name.as_bytes())
             }
         }
     }
