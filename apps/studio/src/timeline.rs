@@ -445,6 +445,7 @@ const QUOTE: f32 = 47.;
 const NAME: f32 = 19.;
 const IMAGE_LINE: f32 = 33.;
 const LOCATION_LINE: f32 = 33.;
+const POLL_ACTION_LINE: f32 = 33.;
 const FORWARD_LINE: f32 = 17.;
 const REACTION_LINE: f32 = 21.;
 
@@ -455,6 +456,7 @@ struct Row<'a> {
     image: bool,
     linked_location: bool,
     view_location: bool,
+    vote_poll: bool,
     forwarded: bool,
     corners: CornerRadius,
     body: std::sync::Arc<egui::Galley>,
@@ -492,10 +494,10 @@ fn message_body(
             );
         }
         let note = if poll.selectable == 1 {
-            "\nOne choice · Voting and results aren’t available here".into()
+            "\nOne choice · Results not shown here".into()
         } else {
             format!(
-                "\nUp to {} choices · Voting and results aren’t available here",
+                "\nUp to {} choices · Results not shown here",
                 poll.selectable
             )
         };
@@ -515,6 +517,7 @@ struct RowDecor<'a> {
     image: bool,
     linked_location: bool,
     view_location: bool,
+    vote_poll: bool,
     starred: bool,
     forwarded: bool,
     local_edit: bool,
@@ -535,6 +538,7 @@ impl<'a> Row<'a> {
             image,
             linked_location,
             view_location,
+            vote_poll,
             starred,
             forwarded,
             local_edit,
@@ -616,6 +620,10 @@ impl<'a> Row<'a> {
             height += LOCATION_LINE;
             width = width.max(180.);
         }
+        if vote_poll {
+            height += POLL_ACTION_LINE;
+            width = width.max(168.);
+        }
         if forwarded {
             height += FORWARD_LINE;
             width = width.max(112.);
@@ -635,6 +643,7 @@ impl<'a> Row<'a> {
             image,
             linked_location,
             view_location,
+            vote_poll,
             forwarded,
             corners,
             body,
@@ -768,6 +777,42 @@ impl<'a> Row<'a> {
             pos.y += LOCATION_LINE;
             if visible && local_reactions::menu_activated(ui, button) {
                 action = Some(Action::LinkedLocation(m.id));
+            }
+        }
+        if self.vote_poll {
+            let area = Rect::from_min_size(pos, vec2(width, POLL_ACTION_LINE - 4.));
+            let text = "Vote on WhatsApp…";
+            let visible = ui.clip_rect().contains_rect(area);
+            let button = ui
+                .interact(
+                    area,
+                    ui.make_persistent_id((
+                        "vote-whatsapp-poll",
+                        crate::shell::view_session_id(ui.ctx()),
+                        m.id,
+                    )),
+                    if visible {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, visible, text));
+            paint.rect_filled(
+                area,
+                8,
+                if button.hovered() || button.has_focus() {
+                    p.hover
+                } else {
+                    p.surface
+                },
+            );
+            caption(ui, pos + vec2(9., 6.), width - 18., text, 13., p.accent);
+            pos.y += POLL_ACTION_LINE;
+            if visible && local_reactions::menu_activated(ui, button) {
+                action = Some(Action::LinkedPollVote(m.id));
             }
         }
         paint.galley(pos, self.body.clone(), p.ink);
@@ -957,6 +1002,7 @@ pub(crate) enum DurableMessageIntent {
     LinkedReact(u64),
     LinkedPin(u64),
     LinkedReadReceipt(u64),
+    LinkedPollVote(u64),
     LinkedOwn(u64, bool),
     LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64, u64),
@@ -983,6 +1029,7 @@ enum Action {
     LinkedReact(u64),
     LinkedPin(u64),
     LinkedReadReceipt(u64),
+    LinkedPollVote(u64),
     LinkedOwn(u64, bool),
     LinkedGroupReceipts(u64),
     LinkedQuoteJump(u64, u64),
@@ -1517,6 +1564,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) linked_star: bool,
     pub(crate) linked_react: bool,
     pub(crate) linked_read_receipt: bool,
+    pub(crate) linked_poll_vote: bool,
     pub(crate) linked_own: bool,
 }
 
@@ -1568,6 +1616,7 @@ fn draw_timeline(
         linked_star,
         linked_react,
         linked_read_receipt,
+        linked_poll_vote,
         linked_own,
     } = options;
     let area = ui.available_rect_before_wrap();
@@ -1700,6 +1749,12 @@ fn draw_timeline(
                         && !m.revoked_on_whatsapp
                         && !m.edited_on_whatsapp
                         && !m.mine,
+                    vote_poll: linked_poll_vote
+                        && m.is_linked_poll()
+                        && !chat.group
+                        && historical.is_none()
+                        && !m.mine
+                        && !m.edited_on_whatsapp,
                     status: if m.revoked_on_whatsapp {
                         None
                     } else if m.edited_on_whatsapp {
@@ -1987,6 +2042,9 @@ fn draw_timeline(
             intent = Some(DurableMessageIntent::LinkedReact(message))
         }
         Some(Action::LinkedPin(message)) => intent = Some(DurableMessageIntent::LinkedPin(message)),
+        Some(Action::LinkedPollVote(message)) => {
+            intent = Some(DurableMessageIntent::LinkedPollVote(message))
+        }
         Some(Action::LinkedReadReceipt(message)) => {
             intent = Some(DurableMessageIntent::LinkedReadReceipt(message))
         }

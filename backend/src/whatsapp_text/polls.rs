@@ -1,4 +1,5 @@
-//! Read-only linked poll definitions, never vote data or protocol secrets.
+//! Saved linked poll definitions and exact read-only voting authority.
+//! No vote data, protocol secrets or provider handles enter SQLite.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::fmt;
 
@@ -28,7 +29,58 @@ impl fmt::Debug for Definition {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub struct VoteReview {
+    pub identity: Scope,
+    pub definition: Definition,
+}
+
 impl Store {
+    pub(crate) fn review_direct_poll_vote(
+        &self,
+        account: Scope,
+        peer: Scope,
+        chat: ConversationId,
+        message: MessageId,
+    ) -> Result<VoteReview> {
+        if account == [0; 32] || peer == [0; 32] || chat <= 0 || message <= 0 {
+            return Err(Error::MissingReference);
+        }
+        let (identity, encoded) = self
+            .conn
+            .query_row(
+                "SELECT x.own_key,d.definition FROM whatsapp_text_routes r
+             JOIN conversations c ON c.id=r.conversation_id
+             JOIN messages m ON m.id=?4 AND m.conversation_id=c.id
+             JOIN inbound_events i ON i.message_id=m.id
+             JOIN whatsapp_message_references x ON x.conversation_id=c.id AND x.message_id=m.id
+             JOIN whatsapp_received_polls d ON d.conversation_id=c.id AND d.message_id=m.id
+             LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+             WHERE r.account_scope=?1 AND r.peer=?2 AND c.id=?3 AND r.kind=0
+               AND coalesce(p.archived,0)=0
+               AND m.created_ms>0 AND m.body='WhatsApp poll' AND m.reply_message_id IS NULL
+               AND i.stream_key='/whatsapp-in/v1/' || lower(hex(r.peer))
+               AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/poll'
+               AND x.forwarded=0 AND x.quote_key IS NULL AND x.reply_capsule IS NULL
+               AND length(d.definition) BETWEEN ?5 AND ?6
+               AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
+               AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments a WHERE a.message_id=m.id)
+               AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle t WHERE t.message_id=m.id)
+               AND NOT EXISTS(SELECT 1 FROM whatsapp_message_references y
+                  WHERE y.conversation_id=c.id AND y.own_key=x.own_key AND y.message_id<>m.id)",
+                params![account, peer, chat, message, MIN_BLOB, MAX_BLOB],
+                |row| Ok((row.get::<_, Scope>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?
+            .filter(|(key, _)| *key != [0; 32])
+            .ok_or(Error::MissingReference)?;
+        let definition = Definition::decode(&encoded).ok_or(Error::InboundLedger)?;
+        Ok(VoteReview {
+            identity,
+            definition,
+        })
+    }
+
     /// Only grant the one reviewed direct route; a poll is not an outbox
     /// row and this authority never creates or updates a message.
     pub(crate) fn whatsapp_direct_poll_destination(

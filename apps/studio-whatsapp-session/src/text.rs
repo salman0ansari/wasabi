@@ -1039,6 +1039,7 @@ pub(crate) struct PendingBatch {
     pub(crate) reactions: Vec<wire::Reaction>,
     pub(crate) events: Vec<wire::Mutation>,
     pub(crate) candidates: Vec<media::Capability>,
+    pub(crate) voting: Vec<crate::poll_vote::Capability>,
     pub(crate) durable: oneshot::Sender<bool>,
 }
 
@@ -1082,6 +1083,7 @@ impl InboundDurabilityHook for Intake {
             let mut charge = 0;
             let mut candidates = Vec::new();
             let mut seen_media = std::collections::HashSet::new();
+            let mut voting = Vec::new();
             for message in batch {
                 if let Some(event) = self.routes.mutation(&client, &account, message) {
                     charge += event.charge();
@@ -1122,6 +1124,12 @@ impl InboundDurabilityHook for Intake {
                     {
                         candidates.push(capability);
                     }
+                    if voting.len() < crate::poll_vote::CAPACITY
+                        && let Some(capability) =
+                            crate::poll_vote::Capability::capture(account, &row, message)
+                    {
+                        voting.push(capability);
+                    }
                     rows.push(row);
                 }
             }
@@ -1136,6 +1144,7 @@ impl InboundDurabilityHook for Intake {
                     reactions,
                     events,
                     candidates,
+                    voting,
                     durable,
                 })
                 .await

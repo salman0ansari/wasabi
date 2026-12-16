@@ -25,7 +25,11 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/47\0";
+#[path = "wire_poll_vote.rs"]
+mod wire_poll_vote;
+pub(crate) use wire_poll_vote::{PollVoteCommand, PollVoteOutcome, PollVoteReply, PollVoteTarget};
+
+const START: &[u8] = b"wasabi-studio-link/48\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1807,6 +1811,7 @@ pub(crate) enum Control {
         batch: u64,
         stored: bool,
         new_media: Vec<MediaKey>,
+        new_direct_polls: Vec<MediaKey>,
     },
     Send(SendText),
     SetChat(SetChat),
@@ -1820,6 +1825,7 @@ pub(crate) enum Control {
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
     SendDirectPoll(DirectPollCommand),
+    VoteDirectPoll(PollVoteCommand),
     ChangeGroupProperty(GroupPropertyRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
@@ -1874,10 +1880,23 @@ impl Control {
                     }
                     new_media.push(key);
                 }
+                let polls = usize::from(u16::from_be_bytes(array(input)?));
+                if polls > MAX_BATCH - count || (stored == 0 && polls != 0) {
+                    return Err(invalid());
+                }
+                let mut new_direct_polls = Vec::with_capacity(polls);
+                for _ in 0..polls {
+                    let key = (array(input)?, array(input)?);
+                    if !valid_media_key(&key) {
+                        return Err(invalid());
+                    }
+                    new_direct_polls.push(key);
+                }
                 Ok(Self::Committed {
                     batch,
                     stored: stored == 1,
                     new_media,
+                    new_direct_polls,
                 })
             }
             2 => {
@@ -2044,6 +2063,7 @@ impl Control {
             25 => Ok(Self::ChangeOwnAbout(AboutCommand::read(input)?)),
             26 => Ok(Self::SendDirectPoll(DirectPollCommand::read(input)?)),
             27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
+            28 => Ok(Self::VoteDirectPoll(PollVoteCommand::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2065,16 +2085,25 @@ impl Control {
                 batch,
                 stored,
                 new_media,
+                new_direct_polls,
             } if *batch != 0
-                && new_media.len() <= MAX_BATCH
-                && (*stored || new_media.is_empty())
-                && new_media.iter().all(valid_media_key) =>
+                && new_media.len().saturating_add(new_direct_polls.len()) <= MAX_BATCH
+                && (*stored || (new_media.is_empty() && new_direct_polls.is_empty()))
+                && new_media
+                    .iter()
+                    .chain(new_direct_polls)
+                    .all(valid_media_key) =>
             {
                 output.write_all(&[1])?;
                 output.write_all(&batch.to_be_bytes())?;
                 output.write_all(&[u8::from(*stored)])?;
                 output.write_all(&(new_media.len() as u16).to_be_bytes())?;
                 for (peer, event) in new_media {
+                    output.write_all(peer)?;
+                    output.write_all(event)?;
+                }
+                output.write_all(&(new_direct_polls.len() as u16).to_be_bytes())?;
+                for (peer, event) in new_direct_polls {
                     output.write_all(peer)?;
                     output.write_all(event)?;
                 }
@@ -2133,6 +2162,10 @@ impl Control {
             Self::ChangeGroupProperty(request) if request.valid() => {
                 output.write_all(&[16])?;
                 request.write(output)?;
+            }
+            Self::VoteDirectPoll(command) if command.valid() => {
+                output.write_all(&[28])?;
+                command.write(output)?;
             }
             Self::SendDirectPoll(command) if command.valid() => {
                 output.write_all(&[26])?;
@@ -2471,6 +2504,7 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    PollVoteResult(PollVoteReply),
     DirectPollResult {
         sequence: u64,
         peer: Scope,
@@ -2814,6 +2848,7 @@ impl Frame {
                     invite: InviteLink::read(input)?,
                 })
             }
+            42 => Ok(Self::PollVoteResult(PollVoteReply::read(input)?)),
             40 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -3193,6 +3228,13 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(peer)?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::PollVoteResult(reply) => {
+                if !reply.valid() {
+                    return Err(invalid());
+                }
+                output.write_all(&[42])?;
+                reply.write(output)?;
             }
             Self::DirectPollResult {
                 sequence,

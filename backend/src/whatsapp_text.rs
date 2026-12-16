@@ -72,6 +72,8 @@ pub struct LinkedCommit {
     // Only newly committed media, never an existing or a replayed message.
     // These opaque keys authorize no network effect by themselves.
     pub new_media: Vec<(Scope, Scope)>,
+    // Newly committed ordinary received direct poll envelopes, not replayed.
+    pub new_direct_polls: Vec<(Scope, Scope)>,
     pub reaction_chats: Vec<ConversationId>,
     pub lifecycle: Vec<lifecycle::Delta>,
     // Bodyless, scoped notices only for newly committed, non-revoked input.
@@ -292,6 +294,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = std::collections::BTreeMap::new();
         let mut new_media = Vec::new();
+        let mut new_polls = Vec::new();
         let mut lifecycle = Vec::new();
         let mut notify = Vec::new();
         for row in rows {
@@ -401,6 +404,9 @@ impl Store {
                 {
                     new_media.push((row.peer, row.event, chat.conversation, message));
                 }
+                if !revoked && !is_group && row.poll.is_some() {
+                    new_polls.push((row.peer, row.event, chat.conversation, message));
+                }
                 if !revoked
                     && row.location.is_none()
                     && notices.is_some_and(|window| window.includes(row.at_ms))
@@ -429,6 +435,12 @@ impl Store {
                 added.push((peer, event));
             }
         }
+        let mut new_direct_polls = Vec::new();
+        for (peer, event, chat, message) in new_polls {
+            if !lifecycle::revoked(&tx, chat, message)? {
+                new_direct_polls.push((peer, event));
+            }
+        }
         let mut arrivals = Vec::new();
         if let Some(window) = notices {
             let mut examined = std::collections::BTreeMap::new();
@@ -452,6 +464,7 @@ impl Store {
         Ok(LinkedCommit {
             chats: changed.into_values().collect(),
             new_media: added,
+            new_direct_polls,
             reaction_chats,
             lifecycle,
             arrivals,

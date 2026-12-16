@@ -843,6 +843,30 @@ impl DurableText {
             .bind_whatsapp_receipt(scope, chat as i64, attempt, peer, key, capsule)
     }
 
+    pub(crate) fn review_direct_poll_vote(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        chat: u64,
+        message: u64,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::polls::VoteReview>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.archived_locally(chat)
+            || !self
+                .whatsapp_chat_route(chat)
+                .is_some_and(|route| route.account == scope && route.peer == peer && !route.group)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.review_direct_poll_vote(
+            scope,
+            peer,
+            i64::try_from(chat).map_err(|_| StoreError::MissingReference)?,
+            i64::try_from(message).map_err(|_| StoreError::MissingReference)?,
+        )
+    }
+
     pub(crate) fn whatsapp_direct_poll_destination(
         &self,
         chat: u64,

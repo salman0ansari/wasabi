@@ -649,6 +649,13 @@ impl Studio {
                             .show_group_info(ctx, durable, &self.model);
                         return;
                     }
+                    if self.whatsapp_link.poll_vote_open() {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
+                            .show(ctx, |_| {});
+                        self.whatsapp_link.show_poll_vote(ctx, durable, &self.model);
+                        return;
+                    }
                     if self.whatsapp_link.read_receipt_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
@@ -1609,6 +1616,19 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_read_receipt = false;
                         #[cfg(target_os = "linux")]
+                        let linked_poll_vote = eligible
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+                            && durable.context_chat(chat).is_none()
+                            && !durable.history_pending(chat)
+                            && !timeline::durable_message_menu_open(ctx, chat, selection)
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
+                            && self.whatsapp_link.can_review_poll_vote(durable, chat);
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_poll_vote = false;
+                        #[cfg(target_os = "linux")]
                         let linked_own = eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
@@ -1656,6 +1676,7 @@ impl Studio {
                                 linked_star,
                                 linked_react,
                                 linked_read_receipt,
+                                linked_poll_vote,
                                 linked_own,
                             },
                         );
@@ -1779,6 +1800,14 @@ impl Studio {
                                     id,
                                     delete,
                                 );
+                                return;
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedPollVote(id))
+                                if linked_poll_vote =>
+                            {
+                                self.whatsapp_link
+                                    .begin_poll_vote(ctx, durable, &self.model, id);
                                 return;
                             }
                             #[cfg(target_os = "linux")]

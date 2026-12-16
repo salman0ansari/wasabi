@@ -20,6 +20,7 @@ mod message_action_send;
 mod message_star;
 mod own_send;
 mod phone_lookup;
+mod poll_vote;
 mod polls;
 #[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
 mod protocol_store;
@@ -431,6 +432,12 @@ async fn run(
     let mut group_info_sequence = 0_u64;
     let mut group_invite_sequence = 0_u64;
     let mut direct_poll_sequence = 0_u64;
+    let mut vote_sequence = 0_u64;
+    let mut reviewed_vote = None;
+    let mut voting: Option<(
+        wire::PollVoteReply,
+        tokio::task::JoinHandle<wire::PollVoteOutcome>,
+    )> = None;
     let mut sending_poll: Option<(u64, wire::Scope, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut about_sequence = 0_u64;
@@ -505,6 +512,7 @@ async fn run(
     let mut sending: Option<(wire::Attempt, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut awaiting_store = None;
     let mut media_cache = media::Cache::default();
+    let mut vote_cache = poll_vote::Cache::default();
     let mut media_prune = tokio::time::interval(Duration::from_secs(30));
     media_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_request = 0_u64;
@@ -545,7 +553,7 @@ async fn run(
                     else {break(false,None);};
                     // Do not start an account operation over another admitted
                     // action or an unacknowledged local inbound commit.
-                    if sending.is_some() || sending_poll.is_some() || prepared_text.is_some() || awaiting_store.is_some()
+                    if sending.is_some() || sending_poll.is_some() || voting.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some()
@@ -566,8 +574,8 @@ async fn run(
                     };
                     break(false,Some(Frame::UnlinkResult{ticket,outcome}));
                 }
-                Some(Control::Committed { batch, stored, new_media }) => {
-                    let Some((expected, reply, candidates)) = awaiting_store.take() else {
+                Some(Control::Committed { batch, stored, new_media, new_direct_polls }) => {
+                    let Some((expected, reply, candidates, vote_candidates)) = awaiting_store.take() else {
                         break (false, None);
                     };
                     if batch != expected {
@@ -575,6 +583,7 @@ async fn run(
                     }
                     if stored {
                         media_cache.commit(candidates, &new_media);
+                        vote_cache.commit(vote_candidates, &new_direct_polls);
                     }
                     let reply: oneshot::Sender<bool> = reply;
                     let _ = reply.send(stored);
@@ -830,13 +839,39 @@ async fn run(
                         tokio::spawn(chat_settings::submit(client.clone(), routes.clone(), account, command)),
                     ));
                 }
+                Some(Control::VoteDirectPoll(command)) => {
+                    use wire::PollVoteOutcome::{Available, Unavailable};
+                    if !linked || account_scope!=Some(command.target.account) || voting.is_some()
+                        || vote_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
+                    vote_sequence=command.sequence;
+                    let mut reply=wire::PollVoteReply{sequence:command.sequence,target:command.target,outcome:Unavailable};
+                    if command.choices==0 {
+                        reviewed_vote=None;
+                        if awaiting_store.is_none() && intake.is_empty()
+                            && let Some(store)=leave_store.as_ref()
+                            && vote_cache.available(&client,&routes,store,&command)
+                        {
+                            reviewed_vote=Some(command.target);
+                            reply.outcome=Available;
+                        }
+                    } else if reviewed_vote.take()==Some(command.target) && awaiting_store.is_none() && intake.is_empty()
+                        && sending.is_none() && sending_poll.is_none() && prepared_text.is_none()
+                        && outbound_message_action.is_none() && mutating_own.is_none()
+                        && let Some(store)=leave_store.clone()
+                        && let Some(capability)=vote_cache.take(&command)
+                    {
+                        voting=Some((reply,tokio::spawn(capability.submit(client.clone(),routes.clone(),store,command))));
+                        continue;
+                    }
+                    if Frame::PollVoteResult(reply).write(&mut output).is_err(){break(false,None);}
+                }
                 Some(Control::SendDirectPoll(command))=>{
                     let Some(scope)=account_scope else{break(false,None);};
                     if !linked || sending_poll.is_some()
                         || direct_poll_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
                     direct_poll_sequence=command.sequence;
                     let (sequence,peer)=(command.sequence,command.peer);
-                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none()){
+                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none() && voting.is_none()){
                         sending_poll=Some((sequence,peer,tokio::spawn(
                             polls::send_direct(client.clone(),routes.clone(),scope,store,command))));
                     }else if (Frame::DirectPollResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
@@ -848,7 +883,7 @@ async fn run(
                         ||send_sequence.checked_add(1)!=Some(send.sequence) {break(false,None);}
                     send_sequence=send.sequence;
                     let attempt=send.attempt;
-                    if sending_poll.is_none() && changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
+                    if sending_poll.is_none() && voting.is_none() && changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
                         let frame=Frame::SendPrepared{attempt,peer:proof.peer,key:proof.key,capsule:proof.capsule.clone()};
                         if frame.write(&mut output).is_err(){break(false,None);}
                         prepared_text=Some(proof);
@@ -1017,7 +1052,16 @@ async fn run(
                     break (false,None);
                 }
             },
-            _ = media_prune.tick() => media_cache.prune(),
+            done=async{(&mut voting.as_mut().expect("armed poll vote").1).await},
+                if voting.is_some()=>{
+                let (mut reply,_)=voting.take().expect("completed poll vote");
+                reply.outcome=done.unwrap_or(wire::PollVoteOutcome::Unknown);
+                if Frame::PollVoteResult(reply).write(&mut output).is_err(){break(false,None);}
+            },
+            _ = media_prune.tick() => {
+                media_cache.prune();
+                vote_cache.prune();
+            },
             _ = activity_tick.tick(), if linked => {
                 if matches!(chat_activity.has_changed(), Ok(true))
                     && let Some(scope) = account_scope
@@ -1147,7 +1191,7 @@ async fn run(
                 if Frame::Receipts(rows).write(&mut output).is_err(){break(false,None);}
             },
             pending = intake.recv(), if awaiting_store.is_none() => {
-                let Some(text::PendingBatch { account, rows, reactions, events, candidates, durable }) = pending else {
+                let Some(text::PendingBatch { account, rows, reactions, events, candidates, voting: mut vote_candidates, durable }) = pending else {
                     break (false, Some(Frame::StoragePaused));
                 };
                 if durable.is_closed() { continue; }
@@ -1184,10 +1228,19 @@ async fn run(
                     break (false, Some(Frame::StoragePaused));
                 };
                 batch_number = next;
+                let revoked = |target| poll_vote::invalidated(target, account, &events);
+                vote_cache.revoke(&revoked);
+                vote_candidates.retain(|item| !revoked(item.target()));
+                if reviewed_vote.is_some_and(&revoked) {
+                    reviewed_vote = None;
+                }
+                if let Some((reply, task)) = voting.as_ref() && revoked(reply.target) {
+                    task.abort(); // even an admitted socket write stays unknown
+                }
                 if (Frame::Inbound { batch: next, rows, reactions, events }).write(&mut output).is_err() {
                     break (false, None);
                 }
-                awaiting_store = Some((next, durable, candidates));
+                awaiting_store = Some((next, durable, candidates, vote_candidates));
             },
             event = events.changed() => {
                 if event.is_err() {
@@ -1261,6 +1314,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, _, task)) = reading_group_invite {
+        task.abort();
+    }
+    if let Some((_, task)) = voting {
         task.abort();
     }
     if let Some((_, _, task)) = sending_poll {

@@ -12,6 +12,7 @@ mod observed_inbox;
 mod own_action;
 mod phone_lookup;
 mod poll_publish;
+mod poll_vote;
 pub(crate) mod protocol_store;
 mod reaction_action;
 mod read_receipt;
@@ -257,6 +258,8 @@ struct Session {
     about_sequence: Cell<u64>,
     direct_poll_results: Receiver<(u64, Scope, SendOutcome)>,
     direct_poll_sequence: Cell<u64>,
+    poll_vote_results: Receiver<wire::PollVoteReply>,
+    poll_vote_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
     group_invite_results: Receiver<GroupInviteReply>,
@@ -325,6 +328,7 @@ impl Session {
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
+        let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_invite_pipe, group_invite_results) = sync_channel(1);
@@ -541,6 +545,15 @@ impl Session {
                                 .try_send((sequence, peer, outcome))
                                 .is_err()
                             {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::PollVoteResult(reply)
+                            if ready && account == Some(reply.target.account) =>
+                        {
+                            if poll_vote_pipe.try_send(reply).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -855,6 +868,8 @@ impl Session {
             about_sequence: Cell::new(0),
             direct_poll_results,
             direct_poll_sequence: Cell::new(0),
+            poll_vote_results,
+            poll_vote_sequence: Cell::new(0),
             group_rows,
             group_info_results,
             group_invite_results,
@@ -1098,6 +1113,31 @@ impl Session {
             return None;
         }
         self.group_property_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn request_poll_vote(
+        &self,
+        target: wire::PollVoteTarget,
+        choices: u16,
+        poll: wire::Poll,
+    ) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account==target.account)
+        {
+            return None;
+        }
+        let sequence = self.poll_vote_sequence.get().checked_add(1)?;
+        let command = wire::PollVoteCommand {
+            sequence,
+            target,
+            choices,
+            poll,
+        };
+        if !command.valid() || !self.reply(Control::VoteDirectPoll(command)) {
+            return None;
+        }
+        self.poll_vote_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1436,6 +1476,7 @@ pub(crate) struct Link {
     observing_receipts: Option<(u64, Ticket<Vec<i64>>)>,
     send: send_text::Compose,
     poll_publish: poll_publish::Panel,
+    poll_vote: poll_vote::Panel,
     picker: contacts::Picker,
     download: download::Download,
     shared_media: shared_media::SharedMedia,
@@ -1606,6 +1647,7 @@ impl Link {
         self.group_receipts.close();
         self.about.close();
         self.poll_publish.close();
+        self.poll_vote.close();
         self.group_info.close();
         self.observed_inbox.close();
         if let Some(session) = &mut self.session {
@@ -1971,6 +2013,41 @@ impl Link {
             .show(ctx, model, durable, self.session.as_ref());
     }
 
+    pub(super) fn can_review_poll_vote(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.open
+            && !self.send.is_open()
+            && !self.send.busy()
+            && !self.poll_publish.pending()
+            && !self.picker.is_open()
+            && !self.download.is_open()
+            && !self.group_info.is_open()
+            && self
+                .poll_vote
+                .available(self.session.as_ref(), durable, chat)
+    }
+
+    pub(super) fn begin_poll_vote(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        if self.can_review_poll_vote(durable, model.active) {
+            self.poll_vote
+                .open(ctx, durable, model, self.session.as_ref(), message);
+        }
+    }
+
+    pub(super) fn poll_vote_open(&self) -> bool {
+        self.poll_vote.is_open()
+    }
+
+    pub(super) fn show_poll_vote(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        self.poll_vote
+            .show(ctx, durable, model, self.session.as_ref());
+    }
+
     pub(super) fn can_share_read_receipt(&self, durable: &DurableText, chat: u64) -> bool {
         !self.open
             && !self.send.is_open()
@@ -2207,6 +2284,7 @@ impl Link {
         self.group_receipts.poll(ctx, self.session.as_ref());
         self.about.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
+        self.poll_vote.poll(ctx, self.session.as_ref());
         self.group_info
             .poll(ctx, model, durable, self.session.as_ref());
         self.observed_inbox
@@ -2343,7 +2421,7 @@ impl Link {
             let batch = *batch;
             let notify = *notify;
             self.importing = None;
-            let (stored, new_media) = if let Ok(committed) = result {
+            let (stored, new_media, new_direct_polls) = if let Ok(committed) = result {
                 if !committed.chats.is_empty() || !committed.lifecycle.is_empty() {
                     self.stars.invalidate();
                 }
@@ -2367,6 +2445,8 @@ impl Link {
                             .attachment_revoked(change.chat as u64, change.message as u64);
                         self.location
                             .revoke(change.chat as u64, change.message as u64);
+                        self.poll_vote
+                            .revoke(change.chat as u64, change.message as u64);
                     }
                     self.download
                         .revoke_message(change.chat as u64, change.message as u64);
@@ -2386,14 +2466,15 @@ impl Link {
                     self.notifications
                         .committed(ctx, durable, session, notify, committed.arrivals);
                 }
-                (true, committed.new_media)
+                (true, committed.new_media, committed.new_direct_polls)
             } else {
-                (false, Vec::new())
+                (false, Vec::new(), Vec::new())
             };
             if !session.reply(Control::Committed {
                 batch,
                 stored,
                 new_media,
+                new_direct_polls,
             }) {
                 session.stop();
             }
@@ -2422,6 +2503,7 @@ impl Link {
             .group_receipts
             .affected(received.scope, &received.events);
         let affect_receipt = self.read_receipt.affected(received.scope, &received.events);
+        let affect_vote = self.poll_vote.affected(received.scope, &received.events);
         let notify = self
             .notifications
             .admission(ctx, durable, session, received.scope);
@@ -2454,6 +2536,9 @@ impl Link {
                 if affect_receipt {
                     self.read_receipt.close();
                 }
+                if affect_vote {
+                    self.poll_vote.close();
+                }
                 if affect_own {
                     self.own_action.close();
                 }
@@ -2467,6 +2552,7 @@ impl Link {
                     batch: received.batch,
                     stored: false,
                     new_media: Vec::new(),
+                    new_direct_polls: Vec::new(),
                 }) {
                     session.stop();
                 }
@@ -2494,6 +2580,8 @@ impl Link {
             || self.about.is_open()
             || self.poll_publish.is_open()
             || self.poll_publish.pending()
+            || self.poll_vote.is_open()
+            || self.poll_vote.pending()
             || self.group_info.leave_pending()
             || self.group_info.member_action_pending()
             || ctx.input(|i| i.viewport().close_requested())

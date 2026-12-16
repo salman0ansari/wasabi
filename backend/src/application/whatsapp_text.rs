@@ -61,6 +61,13 @@ pub(super) enum Request {
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
     DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
+    ReviewDirectPollVote(
+        Scope,
+        Scope,
+        ConversationId,
+        i64,
+        Reply<whatsapp_text::polls::VoteReview>,
+    ),
     BlockContact(
         Scope,
         contacts::BlockContactChoice,
@@ -285,6 +292,9 @@ impl Request {
             }
             Self::GroupFacts(scope, rows, reply) => {
                 let _ = reply.send(store.update_whatsapp_groups(scope, rows));
+            }
+            Self::ReviewDirectPollVote(scope, peer, chat, message, reply) => {
+                let _ = reply.send(store.review_direct_poll_vote(scope, peer, chat, message));
             }
             Self::DirectPollRoute(scope, chat, target, reply) => {
                 let _ = reply.send(store.whatsapp_direct_poll_destination(scope, chat, target));
@@ -859,6 +869,20 @@ impl LocalApplication {
         action.validate()?;
         self.submit(|reply| {
             Command::WhatsAppText(Request::AuthorizeOwn(scope, chat, choice, action, reply))
+        })
+    }
+
+    pub fn review_direct_poll_vote(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        chat: ConversationId,
+        message: i64,
+    ) -> Result<Ticket<whatsapp_text::polls::VoteReview>> {
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewDirectPollVote(
+                scope, peer, chat, message, reply,
+            ))
         })
     }
 
