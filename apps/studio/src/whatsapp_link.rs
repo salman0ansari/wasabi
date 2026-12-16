@@ -1,5 +1,6 @@
 //! Opt-in desktop control for the separately built WhatsApp session process.
 mod about;
+mod blocked_contacts;
 mod companion;
 mod contact_block;
 mod contact_card;
@@ -274,6 +275,8 @@ struct Session {
         wire::ContactBlockOutcome,
     )>,
     contact_block_sequence: Cell<u64>,
+    blocked_contacts_results: Receiver<wire::BlockedContactsReply>,
+    blocked_contacts_sequence: Cell<u64>,
     about_results: Receiver<(u64, Scope, wire::AboutKind, wire::AboutOutcome)>,
     about_sequence: Cell<u64>,
     read_privacy_results: Receiver<wire::ReadPrivacyReply>,
@@ -360,6 +363,7 @@ impl Session {
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
+        let (blocked_contacts_pipe, blocked_contacts_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
@@ -695,6 +699,15 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::BlockedContacts(reply)
+                            if ready && account == Some(reply.query.scope) =>
+                        {
+                            if blocked_contacts_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::OwnReadPrivacy(reply)
                             if ready && account == Some(reply.query.scope) =>
                         {
@@ -1023,6 +1036,8 @@ impl Session {
             contact_rows,
             contact_block_results,
             contact_block_sequence: Cell::new(0),
+            blocked_contacts_results,
+            blocked_contacts_sequence: Cell::new(0),
             about_results,
             about_sequence: Cell::new(0),
             read_privacy_results,
@@ -1432,6 +1447,22 @@ impl Session {
         Some(sequence)
     }
 
+    fn read_blocked_contacts(&self, scope: Scope) -> Option<wire::BlockedContactsQuery> {
+        if !self.live.load(Ordering::Acquire)
+            || self.contacts_incomplete.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(owner) if owner == scope)
+        {
+            return None;
+        }
+        let sequence = self.blocked_contacts_sequence.get().checked_add(1)?;
+        let query = wire::BlockedContactsQuery { scope, sequence };
+        if !self.reply(Control::ReadBlockedContacts(query)) {
+            return None;
+        }
+        self.blocked_contacts_sequence.set(sequence);
+        Some(query)
+    }
+
     fn change_contact_block(
         &self,
         scope: Scope,
@@ -1743,6 +1774,7 @@ pub(crate) struct Link {
     own_action: own_action::Panel,
     group_receipts: group_receipts::Panel,
     about: about::Panel,
+    blocked_contacts: blocked_contacts::Panel,
     read_privacy: read_privacy::Panel,
     group_info: group_info::Panel,
     observed_inbox: observed_inbox::Panel,
@@ -1914,6 +1946,7 @@ impl Link {
         self.own_action.close();
         self.group_receipts.close();
         self.about.close();
+        self.blocked_contacts.close();
         self.read_privacy.close();
         self.poll_publish.close();
         self.poll_vote.close();
@@ -2662,6 +2695,12 @@ impl Link {
         self.poll_intake(ctx, durable, model);
         self.send.poll(ctx, self.session.as_mut(), durable, model);
         self.picker.poll(ctx, self.session.as_mut(), durable);
+        self.blocked_contacts.poll(
+            ctx,
+            durable,
+            self.session.as_ref(),
+            self.picker.catalogue_generation(),
+        );
         self.poll_groups(ctx, durable, model);
         self.poll_receipts(ctx, durable);
         self.stars.poll(ctx, self.session.as_ref(), durable);
@@ -2982,6 +3021,7 @@ impl Link {
             || self.picker.phone_pending()
             || self.picker.group_create_pending()
             || self.picker.blocking_pending()
+            || self.blocked_contacts.pending()
             || self.about.pending()
             || self.about.is_open()
             || self.read_privacy.pending()
@@ -3200,7 +3240,7 @@ impl Link {
         ctx.request_repaint();
     }
 
-    pub(crate) fn show(&mut self, ctx: &Context) {
+    pub(crate) fn show(&mut self, ctx: &Context, store: Option<&DurableText>) {
         let retired = self.reap_finished();
         if retired {
             // A fresh action on a later neutral pass is required even if an
@@ -3209,6 +3249,19 @@ impl Link {
             ctx.request_repaint();
         }
         let status = self.session.as_ref().map(Session::status);
+        if self.blocked_contacts.is_open() {
+            if let Some(store) = store {
+                self.blocked_contacts.show(
+                    ctx,
+                    store,
+                    self.session.as_ref(),
+                    self.picker.catalogue_generation(),
+                );
+            } else {
+                self.blocked_contacts.close();
+            }
+            return;
+        }
         if self.read_privacy.is_open() {
             if self.root.is_some() {
                 self.read_privacy.show(ctx, self.session.as_ref());
@@ -3292,6 +3345,7 @@ impl Link {
             ReviewUnlink(UnlinkReview),
             ReviewFresh(ConfirmedUnlink),
             ReviewAbout,
+            ReviewBlockedContacts,
             ReviewReadPrivacy,
         }
         let dialog = egui::Modal::new(Id::new("whatsapp-connection-review")).show(ctx, |ui| {
@@ -3391,6 +3445,12 @@ impl Link {
                     let privacy=ui.add_enabled(self.armed && self.root.is_some() && !self.read_privacy.pending(),
                         egui::Button::new("Read receipt privacy…"));
                     if star_action::fresh_activation(ctx,&privacy){return Action::ReviewReadPrivacy;}
+                    if store.is_some_and(DurableText::is_workspace)
+                        && self.session.as_ref().is_some_and(|session| !session.contacts_incomplete.load(Ordering::Acquire)) {
+                        let blocked=ui.add_enabled(self.armed && !self.blocked_contacts.pending() && !self.picker.blocking_pending(),
+                            egui::Button::new("Blocked contacts…"));
+                        if star_action::fresh_activation(ctx,&blocked){return Action::ReviewBlockedContacts;}
+                    }
                     if ui.button("New WhatsApp chat").clicked() {
                         return Action::OpenSaved;
                     }
@@ -3466,6 +3526,19 @@ impl Link {
             Action::ReviewAbout if self.root.is_some() => {
                 if let Some(session) = &self.session {
                     self.about.open(ctx, session);
+                }
+            }
+            Action::ReviewBlockedContacts
+                if self.root.is_some() && !self.picker.blocking_pending() =>
+            {
+                if let (Some(store), Some(session)) = (store, self.session.as_ref()) {
+                    self.armed = false;
+                    self.blocked_contacts.open(
+                        ctx,
+                        store,
+                        session,
+                        self.picker.catalogue_generation(),
+                    );
                 }
             }
             Action::ReviewReadPrivacy if self.root.is_some() => {

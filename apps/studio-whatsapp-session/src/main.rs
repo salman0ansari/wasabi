@@ -4,6 +4,7 @@
 
 mod about;
 mod activity;
+mod blocked_contacts;
 mod chat_settings;
 mod contact_block;
 mod contact_card;
@@ -614,6 +615,11 @@ async fn run(
         tokio::task::JoinHandle<wire::AboutOutcome>,
     )> = None;
     let mut block_sequence = 0_u64;
+    let mut blocked_contacts_sequence = 0_u64;
+    let mut reading_blocked_contacts: Option<(
+        wire::BlockedContactsQuery,
+        tokio::task::JoinHandle<wire::BlockedContactsOutcome>,
+    )> = None;
     let mut blocking_contact: Option<(
         u64,
         wire::Scope,
@@ -741,7 +747,8 @@ async fn run(
                         || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some() || removing_for_me.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || reading_group_join_requests.is_some() || changing_member.is_some()
-                        || blocking_contact.is_some() || changing_about.is_some() || reading_privacy.is_some()
+                        || blocking_contact.is_some() || reading_blocked_contacts.is_some()
+                        || changing_about.is_some() || reading_privacy.is_some()
                         || changing_read_privacy.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
@@ -892,6 +899,23 @@ async fn run(
                     }else if (Frame::AboutResult{sequence,scope,kind,outcome:wire::AboutOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
                 }
+                Some(Control::ReadBlockedContacts(query)) => {
+                    if !linked || account_scope!=Some(query.scope) || reading_blocked_contacts.is_some()
+                        || blocked_contacts_sequence.checked_add(1)!=Some(query.sequence) {
+                        break(false,None);
+                    }
+                    blocked_contacts_sequence=query.sequence;
+                    // A linked worker cannot dial a replacement socket. Keep
+                    // this one GET and its display on that authenticated worker.
+                    if gate.0.load(SeqCst)==LINKED && blocking_contact.is_none()
+                        && !contacts_disabled && !*contact_gap.borrow() && held.verify_cwd().is_ok()
+                        && group_details::connected(&client,&routes,query.scope) {
+                        reading_blocked_contacts=Some((query,tokio::spawn(
+                            blocked_contacts::read(client.clone(),routes.clone(),query.scope))));
+                    } else if Frame::BlockedContacts(wire::BlockedContactsReply{
+                        query,outcome:wire::BlockedContactsOutcome::Unavailable,
+                    }).write(&mut output).is_err(){break(false,None);}
+                }
                 Some(Control::ChangeContactBlock(command)) => {
                     let Some(scope)=account_scope else {break(false,None);};
                     if !linked || blocking_contact.is_some()
@@ -899,6 +923,13 @@ async fn run(
                     block_sequence=command.sequence;
                     let (sequence,peer,action)=(command.sequence,command.peer,command.action);
                     if let Some(store)=leave_store.clone().filter(|_|!contacts_disabled && !*contact_gap.borrow()) {
+                        // An independent confirmed mutation wins over a passive view.
+                        if let Some((query, task))=reading_blocked_contacts.take() {
+                            task.abort();
+                            if Frame::BlockedContacts(wire::BlockedContactsReply{
+                                query,outcome:wire::BlockedContactsOutcome::Unavailable,
+                            }).write(&mut output).is_err(){break(false,None);}
+                        }
                         blocking_contact=Some((sequence,peer,action,tokio::spawn(contact_block::submit(
                             client.clone(),routes.clone(),scope,command,store,contact_gap.clone()))));
                     }else if (Frame::ContactBlockResult{sequence,peer,action,outcome:wire::ContactBlockOutcome::NotStarted})
@@ -1306,6 +1337,19 @@ async fn run(
                 let outcome=done.unwrap_or(wire::AboutOutcome::Unknown);
                 if (Frame::AboutResult{sequence,scope,kind,outcome}).write(&mut output).is_err(){break(false,None);}
             },
+            done=async{(&mut reading_blocked_contacts.as_mut().expect("armed blocked contacts read").1).await},
+                if reading_blocked_contacts.is_some()=>{
+                let (query,_)=reading_blocked_contacts.take().expect("completed blocked contacts read");
+                let mut outcome=done.unwrap_or(wire::BlockedContactsOutcome::Unavailable);
+                if gate.0.load(SeqCst)!=LINKED || contacts_disabled || *contact_gap.borrow()
+                    || held.verify_cwd().is_err() || !group_details::connected(&client,&routes,query.scope)
+                    || matches!(&outcome,wire::BlockedContactsOutcome::Observed(view)
+                        if wire::blocked_contacts_remaining(view.until_ns).is_none()) {
+                    outcome=wire::BlockedContactsOutcome::Unavailable;
+                }
+                if Frame::BlockedContacts(wire::BlockedContactsReply{query,outcome})
+                    .write(&mut output).is_err(){break(false,None);}
+            },
             done = async { (&mut blocking_contact.as_mut().expect("armed contact privacy request").3).await },
                 if blocking_contact.is_some()=>{
                 let (sequence,peer,action,_)=blocking_contact.take().expect("completed contact privacy request");
@@ -1707,6 +1751,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {
+        task.abort();
+    }
+    if let Some((_, task)) = reading_blocked_contacts {
         task.abort();
     }
     if let Some((_, _, _, task)) = blocking_contact {

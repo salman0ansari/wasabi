@@ -1,4 +1,4 @@
-//! One saved exact contact at a time. Never query the account blocklist,
+//! One saved exact contact at a time. This action doesn't query the blocklist,
 //! infer current status from a request, or touch local chats and drafts.
 use eframe::egui::{self, Context, Id, Key};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -196,7 +196,7 @@ impl Panel {
                     }
                     Phase::Choose(contact) => {
                         show_contact(ui, contact);
-                        ui.weak("Wasabi doesn’t fetch your blocklist or show the current status.");
+                        ui.weak("This action doesn’t check the current status. The read-only blocklist is separate.");
                         for (action, label) in [
                             (ContactBlockAction::Block, "Review Block…"),
                             (ContactBlockAction::Unblock, "Review Unblock…"),

@@ -793,7 +793,7 @@ impl Studio {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
                         .show(ctx, |_| {});
-                    self.whatsapp_link.show(ctx);
+                    self.whatsapp_link.show(ctx, self.durable.as_ref());
                     return;
                 }
             }

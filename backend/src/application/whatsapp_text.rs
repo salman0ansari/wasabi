@@ -179,6 +179,7 @@ pub(super) enum Request {
     ContactChanges(Scope, Vec<ContactChange>, Reply<()>),
     ContactGap(Scope, Reply<()>),
     Directory(Scope, Reply<LinkedDirectory>),
+    BlockedContactNames(Scope, Vec<Scope>, Reply<Vec<String>>),
     OpenLookedUpDirect(Scope, LookedUpDirect, Reply<LinkedChat>),
     ReviewGroupCreate(
         Scope,
@@ -228,6 +229,9 @@ impl Request {
             }
             Self::Directory(scope, reply) => {
                 let _ = reply.send(store.whatsapp_directory(scope));
+            }
+            Self::BlockedContactNames(scope, peers, reply) => {
+                let _ = reply.send(store.whatsapp_blocked_contact_names(scope, &peers));
             }
             Self::ReviewGroupCreate(scope, selected, reply) => {
                 let _ = reply.send(store.review_group_create(scope, selected));
@@ -587,6 +591,19 @@ impl LocalApplication {
 
     pub fn mark_whatsapp_contacts_incomplete(&self, scope: Scope) -> Result<Ticket<()>> {
         self.submit(|reply| Command::WhatsAppText(Request::ContactGap(scope, reply)))
+    }
+
+    pub fn whatsapp_blocked_contact_names(
+        &self,
+        scope: Scope,
+        peers: Vec<Scope>,
+    ) -> Result<Ticket<Vec<String>>> {
+        if !contacts::valid_blocked_peers(scope, &peers) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::BlockedContactNames(scope, peers, reply))
+        })
     }
 
     pub fn whatsapp_directory(&self, scope: Scope) -> Result<Ticket<LinkedDirectory>> {

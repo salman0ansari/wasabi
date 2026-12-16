@@ -531,6 +531,17 @@ impl DurableText {
         self.app.mark_whatsapp_contacts_incomplete(scope)
     }
 
+    pub(crate) fn whatsapp_blocked_contact_names(
+        &self,
+        scope: Scope,
+        peers: Vec<Scope>,
+    ) -> Result<Ticket<Vec<String>>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_blocked_contact_names(scope, peers)
+    }
+
     pub(crate) fn whatsapp_directory(
         &self,
         scope: Scope,

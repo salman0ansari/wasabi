@@ -39,7 +39,7 @@ impl fmt::Display for InvalidPrivacyReply {
 
 impl std::error::Error for InvalidPrivacyReply {}
 
-fn server(node: &NodeRef<'_>, name: &str) -> bool {
+pub(crate) fn server(node: &NodeRef<'_>, name: &str) -> bool {
     match node.get_attr(name) {
         Some(ValueRef::String(value)) => value.as_ref() == "s.whatsapp.net",
         Some(ValueRef::Jid(jid)) => {

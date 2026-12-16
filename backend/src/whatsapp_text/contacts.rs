@@ -5,6 +5,23 @@ use std::collections::BTreeMap;
 
 pub const MAX_CHANGES: usize = 64;
 const MAX_RECORDS: usize = 4096;
+pub const MAX_BLOCKED_NAME_LOOKUPS: usize = 256;
+
+pub(crate) fn valid_blocked_peers(scope: Scope, peers: &[Scope]) -> bool {
+    scope != [0; 32]
+        && peers.len() <= MAX_BLOCKED_NAME_LOOKUPS
+        && peers.first().is_none_or(|peer| *peer != [0; 32])
+        && peers.windows(2).all(|rows| rows[0] < rows[1])
+}
+
+fn blocked_display_name(label: &str) -> bool {
+    // Metadata-only placeholders and address-shaped labels are not names.
+    !label.is_empty()
+        && label_valid(label)
+        && !label.starts_with("Saved contact ending ")
+        && !label.contains('@')
+        && label.chars().any(char::is_alphabetic)
+}
 
 pub struct SavedContact {
     pub label: String,
@@ -129,6 +146,40 @@ pub(super) fn incomplete(db: &Connection, scope: Scope) -> Result<bool> {
 }
 
 impl Store {
+    pub(crate) fn whatsapp_blocked_contact_names(
+        &self,
+        scope: Scope,
+        peers: &[Scope],
+    ) -> Result<Vec<String>> {
+        if !valid_blocked_peers(scope, peers) {
+            return Err(Error::MissingReference);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if incomplete(&tx, scope)? {
+            return Err(Error::MissingReference);
+        }
+        let mut names = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT label FROM whatsapp_contact_directory
+                 WHERE account_scope=?1 AND peer=?2 AND version_ms>0
+                   AND typeof(route)='blob' AND length(route) BETWEEN 29 AND 96
+                   AND typeof(label)='text' AND length(CAST(label AS BLOB)) BETWEEN 1 AND 120",
+            )?;
+            for peer in peers {
+                let label: Option<String> = stmt
+                    .query_row(params![scope, peer], |row| row.get(0))
+                    .optional()?;
+                if let Some(label) = label.filter(|name| blocked_display_name(name)) {
+                    names.push(label);
+                }
+            }
+        }
+        tx.commit()?;
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        Ok(names)
+    }
+
     pub(crate) fn whatsapp_block_contact(
         &self,
         scope: Scope,

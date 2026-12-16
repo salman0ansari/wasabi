@@ -143,6 +143,10 @@ impl Picker {
         }
     }
 
+    pub(super) fn catalogue_generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn available(&self, session: Option<&Session>) -> bool {
         linked(session).is_some()
     }

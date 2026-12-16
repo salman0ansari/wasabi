@@ -145,9 +145,16 @@ isn’t replayed, even after restarting the companion.
 In **New WhatsApp chat**, **Privacy…** appears on an exact saved contact.
 Choose Block or Unblock and confirm separately. The companion uses only the
 contact's proven local PN/LID mapping and sends one normal SDK privacy
-request. It doesn't fetch the blocklist or infer current status from an
-acknowledged request. An uncertain request is not repeated. This does not
-remove local chats, messages or drafts.
+request. That action doesn't query the blocklist or infer current status
+from an acknowledged request. An uncertain request is not repeated. This
+does not remove local chats, messages or drafts.
+
+Separately, **WhatsApp connection → Blocked contacts… → Check on WhatsApp**
+requests a fresh snapshot for the connected account. The private view shows
+only names already saved in the current Workspace when identities match
+exactly. Unmatched entries have no displayed identifier. The result expires,
+is never saved or refreshed automatically by Wasabi, and cannot be used
+to block or unblock anyone.
 
 **New WhatsApp chat → Find by phone number…** can explicitly check one
 international number with the connected account. Only an exact registered

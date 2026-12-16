@@ -51,7 +51,14 @@ pub(crate) use wire_contact_card::{
 mod wire_pair_phone;
 pub(crate) use wire_pair_phone::{OwnPhone, PhoneCode, PhonePairEnd};
 
-const START: &[u8] = b"wasabi-studio-link/57\0";
+#[path = "wire_blocked_contacts.rs"]
+mod wire_blocked_contacts;
+pub(crate) use wire_blocked_contacts::{
+    BlockedContactsOutcome, BlockedContactsQuery, BlockedContactsReply, BlockedContactsView,
+    MAX_BLOCKED_CONTACTS, blocked_contacts_remaining,
+};
+
+const START: &[u8] = b"wasabi-studio-link/58\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -1899,6 +1906,7 @@ pub(crate) enum Control {
     ReadGroupJoinRequests(GroupJoinRequestsQuery),
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
+    ReadBlockedContacts(BlockedContactsQuery),
     ChangeOwnAbout(AboutCommand),
     ReadOwnReadPrivacy(ReadPrivacyQuery),
     ChangeOwnReadPrivacy(ReadPrivacyChange),
@@ -2156,6 +2164,9 @@ impl Control {
             )?)),
             32 => Ok(Self::ReadOwnReadPrivacy(ReadPrivacyQuery::read(input)?)),
             33 => Ok(Self::ChangeOwnReadPrivacy(ReadPrivacyChange::read(input)?)),
+            34 => Ok(Self::ReadBlockedContacts(BlockedContactsQuery::read(
+                input,
+            )?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2287,6 +2298,10 @@ impl Control {
             Self::ChangeOwnAbout(command) if command.valid() => {
                 output.write_all(&[25])?;
                 command.write(output)?;
+            }
+            Self::ReadBlockedContacts(query) if query.valid() => {
+                output.write_all(&[34])?;
+                query.write(output)?;
             }
             Self::ChangeContactBlock(command) if command.valid() => {
                 output.write_all(&[24])?;
@@ -2725,6 +2740,7 @@ pub(crate) enum Frame {
     PrivateRemovalsIncomplete,
     GroupJoinRequests(GroupJoinRequestsReply),
     OwnReadPrivacy(ReadPrivacyReply),
+    BlockedContacts(BlockedContactsReply),
     OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
@@ -2815,6 +2831,7 @@ impl Frame {
             }
             50 => Ok(Self::PhoneCode(PhoneCode::read(input)?)),
             51 => Ok(Self::PhonePairEnded(PhonePairEnd::read(input)?)),
+            52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3343,6 +3360,10 @@ impl Frame {
             }
             Self::OwnReadPrivacyChanged(reply) => {
                 output.write_all(&[49])?;
+                reply.write(output)?;
+            }
+            Self::BlockedContacts(reply) => {
+                output.write_all(&[52])?;
                 reply.write(output)?;
             }
             Self::OwnReadPrivacy(reply) => {
