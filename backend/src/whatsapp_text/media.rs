@@ -4,6 +4,8 @@ use crate::{
     local_documents::{PdfCopyOutcome, PdfCopyRoot, PdfCopyUnavailable, publish_linked_copy},
 };
 
+pub mod shelf;
+
 use super::{Scope, lower_hex};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 

@@ -149,11 +149,15 @@ direct result from the pinned SDK can be opened, and that takes a separate
 conversation retains a protected route and only the phone’s last four digits
 as its label, not a readable full address.
 
-Supported incoming Ogg/Opus audio and voice notes show only reported size and
-duration when provided. The existing explicit attachment download may save a
-verified copy (up to 8 MiB) as a no-clobber .ogg file. Wasabi doesn’t decode,
-preview, play, or automatically download the audio. View-once and disappearing
-audio are excluded.
+In a saved linked chat, **Shared media & files…** lists saved JPEG, PNG,
+PDF, and Opus attachment details without downloading or opening anything.
+**Load older** reads the next bounded window of saved history. For an
+eligible attachment, **Check save availability…** checks the matching
+connection’s temporary capability; only then can you separately confirm
+**Download and save copy**. Copies are bounded to 8 MiB and never overwrite
+an existing file. Older attachments may appear without a way to download
+them. Wasabi doesn’t decode, preview, or play audio, and view-once and
+disappearing attachments are excluded.
 
 A currently enrolled standalone group with exact verified details can be left
 through **WhatsApp group info → Leave group on WhatsApp…**, then a separate

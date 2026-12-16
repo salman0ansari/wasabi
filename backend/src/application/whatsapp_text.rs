@@ -6,7 +6,7 @@ use crate::whatsapp_text::contacts::{
 use crate::whatsapp_text::groups::{self, GroupChange};
 use crate::whatsapp_text::inbox_settings as observed_inbox;
 use crate::whatsapp_text::lifecycle::Event;
-use crate::whatsapp_text::media::LinkedMediaReference;
+use crate::whatsapp_text::media::{LinkedMediaReference, shelf};
 use crate::whatsapp_text::notifications;
 use crate::whatsapp_text::outgoing_reactions as outgoing;
 use crate::whatsapp_text::own_mutations as own;
@@ -44,6 +44,7 @@ pub(super) enum Request {
     ComposeDraft(Route, Reply<Snapshot>),
     SaveComposeDraft(Box<SaveCompose>, Reply<Version>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
+    SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     GroupReceiptTarget(Scope, ConversationId, i64, Reply<GroupReceiptTarget>),
     DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
@@ -297,6 +298,10 @@ impl Request {
             Self::MediaReference(scope, chat, message, reply) => {
                 let _ = reply.send(store.linked_media_reference(scope, chat, message));
             }
+            Self::SharedMedia(scope, reply) => {
+                let (route, cursor) = *scope;
+                let _ = reply.send(store.whatsapp_shared_media(route, cursor));
+            }
             Self::Chats(reply) => {
                 let _ = reply.send(store.linked_whatsapp_chats());
             }
@@ -333,6 +338,17 @@ impl LocalApplication {
         }
         self.submit(|reply| {
             Command::WhatsAppText(Request::QuoteReview(account, chat, id, group, reply))
+        })
+    }
+
+    pub fn whatsapp_shared_media(
+        &self,
+        route: Route,
+        cursor: Option<shelf::Cursor>,
+    ) -> Result<Ticket<shelf::Page>> {
+        shelf::validate(route, cursor)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::SharedMedia(Box::new((route, cursor)), reply))
         })
     }
 

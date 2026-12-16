@@ -16,6 +16,7 @@ pub(crate) mod protocol_store;
 mod reaction_action;
 mod read_receipt;
 mod send_text;
+mod shared_media;
 mod star_action;
 mod starred;
 pub(crate) mod wire;
@@ -1388,6 +1389,7 @@ pub(crate) struct Link {
     poll_publish: poll_publish::Panel,
     picker: contacts::Picker,
     download: download::Download,
+    shared_media: shared_media::SharedMedia,
     stars: starred::Panel,
     star_action: star_action::Panel,
     reaction_action: reaction_action::Panel,
@@ -1539,6 +1541,7 @@ impl Link {
         self.observing_groups = None;
         self.observing_receipts = None;
         self.download.revoke();
+        self.shared_media.close();
         self.stars.close();
         self.star_action.close();
         self.reaction_action.close();
@@ -1584,6 +1587,34 @@ impl Link {
             (true, wire::ChatActivity::Composing) => "Someone is composing…",
             (true, wire::ChatActivity::Recording) => "Someone is recording audio…",
         })
+    }
+
+    pub(super) fn begin_shared_media(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.shared_media.open(ctx, durable, model);
+    }
+
+    pub(super) fn shared_media_open(&self) -> bool {
+        self.shared_media.is_open()
+    }
+
+    pub(super) fn show_shared_media(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        let can_review = model
+            .active_id()
+            .is_some_and(|chat| self.can_download(durable, chat));
+        if let Some(choice) = self.shared_media.show(ctx, durable, model, can_review) {
+            self.download
+                .open_saved(ctx, model, durable, self.session.as_ref(), choice);
+        }
     }
 
     pub(super) fn can_download(&self, durable: &DurableText, chat: u64) -> bool {
@@ -2225,6 +2256,8 @@ impl Link {
                         wasabi_backend::whatsapp_text::lifecycle::Change::Revoked
                     ) {
                         self.notifications.revoke(ctx, change.chat, change.message);
+                        self.shared_media
+                            .attachment_revoked(change.chat as u64, change.message as u64);
                     }
                     self.download
                         .revoke_message(change.chat as u64, change.message as u64);

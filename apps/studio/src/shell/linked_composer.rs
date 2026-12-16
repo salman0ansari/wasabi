@@ -11,12 +11,13 @@ use crate::{
     whatsapp_link::{ComposeState, Link},
 };
 
-pub(super) const HEIGHT: f32 = 90.0;
+pub(super) const HEIGHT: f32 = 96.0;
 
 pub(super) enum Action {
     None,
     Write,
     Connection,
+    SharedMedia,
     GroupInfo,
     Stars,
 }
@@ -138,6 +139,13 @@ impl Dock {
                             button.request_focus();
                         } else if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = next;
+                            return;
+                        }
+                    }
+                    if ordinary && durable.whatsapp_saved_route(chat).is_some() {
+                        let button = ui.button("Shared media & files…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::SharedMedia;
                             return;
                         }
                     }

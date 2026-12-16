@@ -4,7 +4,7 @@ use wasabi_backend::whatsapp_text::compose_drafts::{
 };
 use wasabi_backend::whatsapp_text::inbox_settings as observed_inbox;
 use wasabi_backend::whatsapp_text::lifecycle::{self, Change, Delta};
-use wasabi_backend::whatsapp_text::media::{DeclaredMedia, LinkedMediaReference, MediaKind};
+use wasabi_backend::whatsapp_text::media::{DeclaredMedia, LinkedMediaReference, MediaKind, shelf};
 use wasabi_backend::whatsapp_text::outgoing_reactions as outgoing;
 use wasabi_backend::whatsapp_text::own_mutations as own;
 use wasabi_backend::whatsapp_text::receipts::{Evidence, Receipt};
@@ -395,6 +395,18 @@ impl DurableText {
         i64::try_from(chat).map_err(|_| StoreError::MissingReference.into())
     }
 
+    pub(crate) fn whatsapp_shared_media(
+        &self,
+        route: ComposeRoute,
+        cursor: Option<shelf::Cursor>,
+    ) -> Result<Ticket<shelf::Page>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_saved_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_shared_media(route, cursor)
+    }
+
     pub(crate) fn linked_media_reference(
         &self,
         account: Scope,
@@ -605,7 +617,12 @@ impl DurableText {
     }
 
     pub(crate) fn whatsapp_compose_route(&self, chat: u64) -> Option<ComposeRoute> {
-        if !self.is_workspace() || self.broken || self.archived_locally(chat) {
+        self.whatsapp_saved_route(chat)
+            .filter(|_| !self.archived_locally(chat))
+    }
+
+    pub(crate) fn whatsapp_saved_route(&self, chat: u64) -> Option<ComposeRoute> {
+        if !self.is_workspace() || self.broken {
             return None;
         }
         let route = self.whatsapp_chat_route(chat)?;
