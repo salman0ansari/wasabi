@@ -24,6 +24,8 @@ pub struct Message {
     #[serde(skip)]
     pub(crate) linked_quote: Option<String>,
     #[serde(skip)]
+    pub(crate) linked_group_reply: bool,
+    #[serde(skip)]
     pub(crate) linked_reactions: [u32; 7],
     #[serde(skip)]
     pub(crate) edited_on_whatsapp: bool,
@@ -223,6 +225,7 @@ impl Model {
             edited: false,
             reaction: None,
             linked_quote: None,
+            linked_group_reply: false,
             linked_reactions: [0; 7],
             edited_on_whatsapp: false,
             revoked_on_whatsapp: false,
@@ -267,6 +270,7 @@ impl Default for Model {
                         forwarded_locally: false,
                         reaction: None,
                         linked_quote: None,
+                        linked_group_reply: false,
                         linked_reactions: [0; 7],
                         edited_on_whatsapp: false,
                         revoked_on_whatsapp: false,

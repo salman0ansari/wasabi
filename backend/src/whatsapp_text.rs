@@ -33,6 +33,9 @@ pub type Scope = [u8; 32];
 pub struct GroupAuthor {
     pub actor: Scope,
     pub label: Option<String>,
+    // A projection hint only. Store authorization and the worker verify
+    // the exact received group message again before any linked send.
+    pub replyable: bool,
 }
 
 pub struct LinkedText {
@@ -101,6 +104,7 @@ pub(crate) fn validate(
             || !label_valid(&row.label)
             || row.group_author.as_ref().is_some_and(|a| {
                 a.actor == [0; 32]
+                    || a.replyable
                     || !row.label.is_empty()
                     || a.label
                         .as_ref()
@@ -113,8 +117,7 @@ pub(crate) fn validate(
                 && crate::validate_message_text(&row.body).is_err())
             || row.reference.as_ref().is_some_and(|r| {
                 !relations::valid_reference(r)
-                    || ((row.group_author.is_some() || row.attachment.is_some())
-                        && r.reply_capsule.is_some())
+                    || (row.attachment.is_some() && r.reply_capsule.is_some())
             })
             || row.at_ms <= 0
         {
@@ -459,7 +462,9 @@ impl AuthorizeText {
             || self.created_ms <= 0
             || self.target.peer == [0; 32]
             || !(1..=256).contains(&self.target.label.len())
-            || (self.target.group && self.quote.is_some())
+            || self
+                .quote
+                .is_some_and(|quote| quote.is_group() != self.target.group)
         {
             return Err(Error::Invalid("linked text send intent"));
         }
@@ -536,8 +541,13 @@ impl Store {
             None
         };
         let (reply_to, quote) = if let Some(choice) = send.quote {
-            let (id, quote) =
-                relations::authorize_reply(&tx, send.account, send.conversation, choice)?;
+            let (id, quote) = relations::authorize_linked_reply(
+                &tx,
+                send.account,
+                send.conversation,
+                choice,
+                send.target.group,
+            )?;
             (Some(id), Some(quote))
         } else {
             (None, None)

@@ -33,7 +33,7 @@ pub(super) enum Request {
     ),
     Chats(Reply<Vec<LinkedChat>>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
-    QuoteReview(Scope, ConversationId, i64, Reply<QuoteReview>),
+    QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
     BindReceipt(
         Scope,
         ConversationId,
@@ -243,8 +243,8 @@ impl Request {
             Self::Receipts(scope, rows, reply) => {
                 let _ = reply.send(store.apply_whatsapp_receipts(scope, rows));
             }
-            Self::QuoteReview(scope, chat, message, reply) => {
-                let _ = reply.send(store.review_whatsapp_quote(scope, chat, message));
+            Self::QuoteReview(scope, chat, message, group, reply) => {
+                let _ = reply.send(store.review_whatsapp_quote(scope, chat, message, group));
             }
             Self::MediaReference(scope, chat, message, reply) => {
                 let _ = reply.send(store.linked_media_reference(scope, chat, message));
@@ -278,11 +278,14 @@ impl LocalApplication {
         account: Scope,
         chat: ConversationId,
         id: i64,
+        group: bool,
     ) -> Result<Ticket<QuoteReview>> {
         if account == [0; 32] || chat <= 0 || id <= 0 {
             return Err(Error::Invalid("linked quoted target"));
         }
-        self.submit(|reply| Command::WhatsAppText(Request::QuoteReview(account, chat, id, reply)))
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::QuoteReview(account, chat, id, group, reply))
+        })
     }
 
     pub fn linked_media_reference(

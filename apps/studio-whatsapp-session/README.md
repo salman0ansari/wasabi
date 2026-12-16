@@ -117,3 +117,12 @@ Wasabi reports an exact accepted, refused, or invitation-required reply. It
 never sends that invitation, fills in missing identities, changes the local
 roster optimistically, or repeats an admitted add for the same group/contact
 in that protocol store.
+
+
+For newly saved received group text with an exact protected reference,
+the message menu can review a **Reply on WhatsApp**. The same-group reply uses
+the saved original text and the authenticated author and stanza ID, not
+embedded quoted content or display labels. The exact group and current
+membership are rechecked at confirmation. Older group rows without a
+reference, edited or revoked text, media, or an unresolved author don’t
+produce a quoted send. An uncertain submission is never repeated by Wasabi.

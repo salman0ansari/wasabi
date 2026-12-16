@@ -53,6 +53,7 @@ pub(crate) fn decorate_authors(conn: &Connection, rows: &mut [Message]) -> Resul
                 Ok(GroupAuthor {
                     actor: r.get(0)?,
                     label: r.get(1)?,
+                    replyable: false,
                 })
             })
             .optional()?

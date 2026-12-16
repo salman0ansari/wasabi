@@ -281,7 +281,8 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
         return Ok(());
     }
     let mut stored = conn.prepare_cached(
-        "SELECT r.account_scope, x.own_key,x.quote_kind,x.quote_key
+        "SELECT r.account_scope, x.own_key,x.quote_kind,x.quote_key,
+           coalesce(length(x.reply_capsule) BETWEEN 31 AND 156,0)
          FROM whatsapp_text_routes r LEFT JOIN whatsapp_message_references x
             ON x.conversation_id=r.conversation_id AND x.message_id=?2
          WHERE r.conversation_id=?1",
@@ -291,13 +292,14 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
          WHERE conversation_id=?1 AND message_id=?2 AND glyph BETWEEN 1 AND 7 GROUP BY glyph",
     )?;
     for row in rows.iter_mut().filter(|row| linked(row)) {
-        let (scope, own, quote_kind, quote_key) =
+        let (scope, own, quote_kind, quote_key, has_group_quote) =
             stored.query_row(params![row.conversation, row.id], |r| {
                 Ok((
                     r.get::<_, Scope>(0)?,
                     r.get::<_, Option<Scope>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<Scope>>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             })?;
         let target = match (quote_kind, quote_key) {
@@ -334,6 +336,11 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
         {
             continue;
         }
+        if row.delivery == WhatsAppGroupReceived
+            && let Some(author) = &mut row.group_author
+        {
+            author.replyable = own.is_some() && has_group_quote;
+        }
         let mut found = aggregate.query(params![row.conversation, row.id])?;
         while let Some(entry) = found.next()? {
             let glyph: usize = entry.get(0)?;
@@ -355,18 +362,28 @@ pub struct QuoteChoice {
     chat: ConversationId,
     message: MessageId,
     identity: Scope,
+    group_actor: Option<Scope>,
+}
+
+impl QuoteChoice {
+    pub(super) fn is_group(self) -> bool {
+        self.group_actor.is_some()
+    }
 }
 
 pub struct QuoteReview {
     pub choice: QuoteChoice,
     pub message: MessageId,
     pub body: String,
+    pub group_caption: Option<String>,
 }
 
 pub struct AuthorizedQuote {
     pub identity: Scope,
     pub capsule: Vec<u8>,
     pub body: String,
+    // Private opaque actor binding, not an address or a display name.
+    pub group_actor: Option<Scope>,
 }
 
 pub(super) fn reviewed(
@@ -375,23 +392,35 @@ pub(super) fn reviewed(
     chat: ConversationId,
     id: MessageId,
 ) -> Result<(QuoteChoice, AuthorizedQuote)> {
-    let (identity, capsule, body, stream, peer) = conn
+    reviewed_in(conn, account, chat, id, false)
+}
+
+fn reviewed_in(
+    conn: &Connection,
+    account: Scope,
+    chat: ConversationId,
+    id: MessageId,
+    group: bool,
+) -> Result<(QuoteChoice, AuthorizedQuote)> {
+    let (identity, capsule, body, stream, peer, group_actor) = conn
         .query_row(
-            "SELECT x.own_key,x.reply_capsule,m.body,e.stream_key,r.peer
+            "SELECT x.own_key,x.reply_capsule,m.body,e.stream_key,r.peer,g.actor
          FROM whatsapp_message_references x
          JOIN whatsapp_text_routes r ON r.conversation_id=x.conversation_id
          JOIN messages m ON m.conversation_id=x.conversation_id AND m.id=x.message_id
          JOIN inbound_events e ON e.message_id=m.id
          LEFT JOIN conversation_preferences p ON p.conversation_id=r.conversation_id
+         LEFT JOIN whatsapp_group_authors g ON g.message_id=m.id AND g.conversation_id=m.conversation_id
          WHERE x.conversation_id=?1 AND x.message_id=?2 AND r.account_scope=?3
-             AND r.kind=0 AND coalesce(p.archived,0)=0
+             AND r.kind=?4 AND coalesce(p.archived,0)=0
+             AND ((r.kind=0 AND g.actor IS NULL) OR (r.kind=1 AND length(g.actor)=32))
              AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
                     WHERE l.message_id=m.id AND l.conversation_id=m.conversation_id)
-             AND length(x.reply_capsule) BETWEEN 29 AND 156
+             AND length(x.reply_capsule) BETWEEN CASE r.kind WHEN 1 THEN 31 ELSE 29 END AND 156
              AND length(CAST(m.body AS BLOB)) BETWEEN 1 AND 16384
              AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments a WHERE a.message_id=m.id)
              AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)",
-            params![chat, id, account],
+            params![chat, id, account, group],
             |r| {
                 Ok((
                     r.get::<_, Scope>(0)?,
@@ -399,13 +428,21 @@ pub(super) fn reviewed(
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Scope>(4)?,
+                    r.get::<_, Option<Scope>>(5)?,
                 ))
             },
         )
         .optional()?
         .ok_or(Error::MissingReference)?;
+    let prefix = if group {
+        "/whatsapp-group-in/v1"
+    } else {
+        "/whatsapp-in/v1"
+    };
     if identity == [0; 32]
-        || stream != format!("/whatsapp-in/v1/{}", super::lower_hex(&peer))
+        || group_actor.is_some() != group
+        || group_actor == Some([0; 32])
+        || stream != format!("{prefix}/{}", super::lower_hex(&peer))
         || resolve(
             conn,
             chat,
@@ -424,11 +461,13 @@ pub(super) fn reviewed(
             chat,
             message: id,
             identity,
+            group_actor,
         },
         AuthorizedQuote {
             identity,
             capsule,
             body,
+            group_actor,
         },
     ))
 }
@@ -439,10 +478,20 @@ pub(crate) fn authorize_reply(
     chat: ConversationId,
     choice: QuoteChoice,
 ) -> Result<(MessageId, AuthorizedQuote)> {
-    if chat != choice.chat {
+    authorize_linked_reply(tx, account, chat, choice, false)
+}
+
+pub(crate) fn authorize_linked_reply(
+    tx: &Transaction<'_>,
+    account: Scope,
+    chat: ConversationId,
+    choice: QuoteChoice,
+    group: bool,
+) -> Result<(MessageId, AuthorizedQuote)> {
+    if chat != choice.chat || choice.is_group() != group {
         return Err(Error::MissingReference);
     }
-    let (verified, quote) = reviewed(tx, account, chat, choice.message)?;
+    let (verified, quote) = reviewed_in(tx, account, chat, choice.message, group)?;
     if choice != verified {
         return Err(Error::Conflict);
     }
@@ -455,14 +504,32 @@ impl crate::Store {
         account: Scope,
         chat: ConversationId,
         id: MessageId,
+        group: bool,
     ) -> Result<QuoteReview> {
         let tx = self.conn.unchecked_transaction()?;
-        let (choice, quote) = reviewed(&tx, account, chat, id)?;
+        let (choice, quote) = reviewed_in(&tx, account, chat, id, group)?;
+        let group_caption = if let Some(actor) = choice.group_actor {
+            let label: Option<String> = tx.query_row(
+                "SELECT display_name FROM whatsapp_group_authors WHERE message_id=?1
+                    AND conversation_id=?2 AND actor=?3",
+                params![id, chat, actor],
+                |r| r.get(0),
+            )?;
+            let name = label
+                .as_deref()
+                .filter(|name| !name.is_empty() && super::label_valid(name))
+                .unwrap_or("Participant");
+            let code = u32::from_be_bytes(actor[..4].try_into().expect("fixed author fingerprint"));
+            Some(format!("{name} · {code:08X}"))
+        } else {
+            None
+        };
         tx.commit()?;
         Ok(QuoteReview {
             choice,
             message: id,
             body: quote.body,
+            group_caption,
         })
     }
 }

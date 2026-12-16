@@ -1,5 +1,7 @@
 //! The SDK's pre-ack callback. Plain text and a narrow attachment metadata
 //! allowlist from authenticated direct/group messages, never media bytes here.
+#[path = "group_quote.rs"]
+mod group_quote;
 use std::{io, sync::Arc, time::Duration};
 
 use ring::{
@@ -32,6 +34,7 @@ pub(crate) struct PreparedText {
     id: MessageId,
     body: String,
     quote: Option<Box<wa::ContextInfo>>,
+    group_quote_author: Option<Jid>,
     group: Option<wire::GroupDestination>,
 }
 
@@ -290,20 +293,29 @@ impl Routes {
     ) -> Option<PreparedText> {
         let recipient =
             self.open_chat_route(&scope, &send.peer, send.group.is_some(), send.route)?;
-        if send.group.is_some() && send.quote.is_some() {
-            return None;
-        }
         if !client.is_logged_in()
             || !client.is_socket_connected()
             || self.account_scope(client) != Some(scope)
         {
             return None;
         }
-        let quote = if let Some(quote) = send.quote {
-            Some(self.open_quote(&scope, &send.peer, &recipient, quote)?)
-        } else {
-            None
-        };
+        let (quote, group_quote_author) =
+            match (send.group.is_some(), send.quote, send.group_quote_actor) {
+                (false, Some(quote), None) => (
+                    Some(self.open_quote(&scope, &send.peer, &recipient, quote)?),
+                    None,
+                ),
+                (true, Some(quote), Some(actor)) => {
+                    let (context, author) =
+                        self.open_group_quote(&scope, &send.peer, &recipient, &actor, quote)?;
+                    if crate::relations::local(client, &author) {
+                        return None;
+                    }
+                    (Some(context), Some(author))
+                }
+                (_, None, None) => (None, None),
+                _ => return None,
+            };
         let id = client.generate_message_id();
         let key = self.receipt_key(&scope, &send.peer, id.as_str());
         let capsule = if send.group.is_some() {
@@ -321,6 +333,7 @@ impl Routes {
             id,
             body: send.body,
             quote,
+            group_quote_author,
             group: send.group,
         })
     }
@@ -344,7 +357,13 @@ impl Routes {
         };
         let mut options = SendOptions::default().with_message_id(send.id.clone());
         if let Some(group) = &send.group {
-            if !group_may_send(&client, &send.recipient, group.observed_subject.as_deref()).await
+            if !group_may_send(
+                &client,
+                &send.recipient,
+                group.observed_subject.as_deref(),
+                send.group_quote_author.as_ref(),
+            )
+            .await
                 || !client.is_logged_in()
                 || !client.is_socket_connected()
                 || self.account_scope(&client) != Some(send.account)
@@ -390,12 +409,7 @@ impl Routes {
             let Some(group) = group_jid(&src.chat) else {
                 return Ok(None);
             };
-            let address = group.to_string();
-            let sender = sender.to_string();
-            let actor = self.digest(
-                b"group-author",
-                &[account, address.as_bytes(), sender.as_bytes()],
-            );
+            let actor = self.group_author_key(account, &group, &sender);
             let label = display_name(&info.push_name);
             (
                 group,
@@ -429,10 +443,17 @@ impl Routes {
         let peer = self.peer(account, &address);
         let reference = crate::relations::message_id(info.id.as_str()).then(|| {
             let identity = self.message_reference(account, &peer, &sender, info.id.as_str());
-            let reply_capsule = if group_author.is_none() && attachment.is_none() {
-                self.seal_quote(account, &peer, &identity, body, info.id.as_str())
-            } else {
-                None
+            let reply_capsule = match (group_author.is_some(), attachment.is_none()) {
+                (false, true) => self.seal_quote(account, &peer, &identity, body, info.id.as_str()),
+                (true, true) => self.seal_group_quote(
+                    account,
+                    &peer,
+                    &identity,
+                    body,
+                    &sender,
+                    info.id.as_str(),
+                ),
+                (_, false) => None,
             };
             wire::Reference {
                 identity,
@@ -466,7 +487,12 @@ impl Routes {
     }
 }
 
-async fn group_may_send(client: &Client, expected: &Jid, reviewed_subject: Option<&str>) -> bool {
+async fn group_may_send(
+    client: &Client,
+    expected: &Jid,
+    reviewed_subject: Option<&str>,
+    quoted_author: Option<&Jid>,
+) -> bool {
     // A full, standard exact-group lookup is permitted only inside the
     // explicit send. It is never a background roster or history import.
     let groups = client.groups();
@@ -484,6 +510,7 @@ async fn group_may_send(client: &Client, expected: &Jid, reviewed_subject: Optio
         || metadata.is_suspended
         || metadata.is_hidden_group
         || metadata.is_incognito
+        || (quoted_author.is_some() && metadata.is_support_group)
         || metadata.has_missing_participant_identification
         || metadata
             .ephemeral
@@ -507,6 +534,15 @@ async fn group_may_send(client: &Client, expected: &Jid, reviewed_subject: Optio
         .take(2)
         .count()
         == 1
+        && quoted_author.is_none_or(|author| {
+            metadata
+                .participants
+                .iter()
+                .filter(|member| direct(&member.jid).as_ref() == Some(author))
+                .take(2)
+                .count()
+                == 1
+        })
 }
 
 pub(crate) fn group_jid(jid: &Jid) -> Option<Jid> {

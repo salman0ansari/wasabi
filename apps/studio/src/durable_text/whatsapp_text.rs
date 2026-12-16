@@ -83,6 +83,7 @@ impl DurableText {
                 group_author: row.group_author.map(|a| GroupAuthor {
                     actor: a.actor,
                     label: a.label,
+                    replyable: false,
                 }),
                 attachment: row.attachment.map(|media| DeclaredMedia {
                     kind: match media.kind {
@@ -563,16 +564,17 @@ impl DurableText {
         chat: u64,
         message: u64,
     ) -> Result<Ticket<QuoteReview>, Error> {
-        if !self.is_workspace()
-            || self.broken
-            || self.whatsapp_chat_scope(chat) != Some(account)
-            || self.is_whatsapp_group(chat)
-        {
+        if !self.is_workspace() || self.broken || self.archived_locally(chat) {
             return Err(StoreError::MissingReference.into());
         }
+        let route = self
+            .whatsapp_chat_route(chat)
+            .filter(|route| route.account == account)
+            .ok_or(StoreError::MissingReference)?;
         let chat = i64::try_from(chat).map_err(|_| StoreError::MissingReference)?;
         let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
-        self.app.review_whatsapp_quote(account, chat, message)
+        self.app
+            .review_whatsapp_quote(account, chat, message, route.group)
     }
 
     pub(crate) fn authorize_whatsapp_text(
@@ -834,6 +836,7 @@ pub(super) fn update_linked_rows(rows: &mut [crate::model::Message], delta: &Del
                 continue;
             }
             row.text = replacement.to_owned();
+            row.linked_group_reply = false;
             row.edited_on_whatsapp = !revoked;
             row.revoked_on_whatsapp = revoked;
             if revoked {

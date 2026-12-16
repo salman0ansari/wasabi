@@ -169,14 +169,23 @@ impl Compose {
         let Some(chat) = model.active_id() else {
             return;
         };
-        if durable.is_whatsapp_group(chat)
-            || !durable.is_linked_incoming_text(message)
-            || !self.can_open(session, durable, chat)
-        {
+        let replyable = if durable.is_whatsapp_group(chat) {
+            model
+                .active_chat()
+                .and_then(|chat| chat.messages.iter().find(|row| row.id == message))
+                .is_some_and(|row| durable.can_linked_reply(row))
+        } else {
+            durable.is_linked_incoming_text(message)
+        };
+        if !replyable || !self.can_open(session, durable, chat) {
             return;
         }
         self.open(ctx, model, durable, session);
-        if let Some(form) = &mut self.form {
+        if let Some(form) = self
+            .form
+            .as_mut()
+            .filter(|form| form.visit.chat == chat && form.visit.current(ctx, model, durable))
+        {
             form.quote_target = Some(message);
             form.quote = Some(
                 match durable.review_whatsapp_quote(form.visit.account, chat, message) {
@@ -468,7 +477,9 @@ impl Compose {
         });
         let modal = egui::Modal::new(Id::new("whatsapp-outbound")).show(ctx, |ui| {
             ui.set_width(430.0);
-            ui.heading(if form.visit.group {
+            ui.heading(if form.visit.group && form.quote.is_some() {
+                if form.group_review { "Confirm group reply" } else { "Reply in WhatsApp group" }
+            } else if form.visit.group {
                 if form.group_review { "Confirm group text" } else { "Write WhatsApp group text" }
             } else if form.quote.is_some() {
                 "Reply on WhatsApp"
@@ -476,15 +487,23 @@ impl Compose {
             ui.label(&form.recipient_label);
             ui.weak(format!("{} #{}", if form.visit.group { "Saved WhatsApp group" } else { "Conversation" }, form.visit.chat));
             if form.visit.group && form.group_review {
-                ui.weak("Sending checks your current group membership and the group’s posting settings. This sends plain text to this group, not a direct message.");
+                if form.quote.is_some() {
+                    ui.weak("This sends your reply and the saved quote to this group, not just to the author. Wasabi rechecks group membership and the quoted author.");
+                } else {
+                    ui.weak("Sending checks your current group membership and the group’s posting settings. This sends plain text to this group, not a direct message.");
+                }
             }
             match &form.quote {
                 Some(Quote::Ready(quote)) => {
                     ui.label(format!("Reply to saved message #{}", quote.message));
-                    ui.add(
-                        egui::Label::new(quote.body.chars().take(180).collect::<String>())
-                            .truncate(),
-                    );
+                    if let Some(author)=&quote.group_caption {ui.weak(author);}
+                    if form.visit.group && form.group_review {
+                        egui::ScrollArea::vertical().id_salt("linked-group-quote-review")
+                            .max_height(105.0).show(ui,|ui|{ui.label(&quote.body);});
+                    } else {
+                        ui.add(egui::Label::new(quote.body.chars().take(180).collect::<String>())
+                            .truncate());
+                    }
                 }
                 Some(Quote::Loading(_)) => {
                     ui.weak("Checking the exact saved quote…");

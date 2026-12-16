@@ -1023,6 +1023,7 @@ impl Session {
             group: plan.group.then_some(wire::GroupDestination {
                 observed_subject: plan.group_subject,
             }),
+            group_quote_actor: plan.quote.as_ref().and_then(|quote| quote.group_actor),
             quote: plan.quote.map(|quote| wire::OutQuote {
                 identity: quote.identity,
                 capsule: quote.capsule,

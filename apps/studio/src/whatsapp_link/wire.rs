@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/32\0";
+const START: &[u8] = b"wasabi-studio-link/33\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -621,6 +621,8 @@ pub(crate) struct SendText {
     pub(crate) route: Vec<u8>,
     pub(crate) body: String,
     pub(crate) quote: Option<OutQuote>,
+    // An opaque stored author binding accompanies a group quote only.
+    pub(crate) group_quote_actor: Option<Scope>,
     pub(crate) group: Option<GroupDestination>,
 }
 
@@ -1389,9 +1391,15 @@ impl Control {
                     }
                     _ => return Err(invalid()),
                 };
-                if group.is_some() && quote.is_some() {
-                    return Err(invalid());
-                }
+                let group_quote_actor = if group.is_some() && quote.is_some() {
+                    let actor: Scope = array(input)?;
+                    if actor == [0; 32] {
+                        return Err(invalid());
+                    }
+                    Some(actor)
+                } else {
+                    None
+                };
                 Ok(Self::Send(SendText {
                     sequence,
                     attempt,
@@ -1399,6 +1407,7 @@ impl Control {
                     route,
                     body,
                     quote,
+                    group_quote_actor,
                     group,
                 }))
             }
@@ -1622,7 +1631,9 @@ impl Control {
                     && (29..=96).contains(&send.route.len())
                     && valid_text(&send.body)
                     && send.quote.as_ref().is_none_or(OutQuote::valid)
-                    && (send.group.is_none() || send.quote.is_none())
+                    && send.group_quote_actor != Some([0; 32])
+                    && send.group_quote_actor.is_some()
+                        == (send.group.is_some() && send.quote.is_some())
                     && send.group.as_ref().is_none_or(GroupDestination::valid) =>
             {
                 output.write_all(&[2])?;
@@ -1648,6 +1659,9 @@ impl Control {
                     output.write_all(&quote.identity)?;
                     write_bytes(output, &quote.capsule)?;
                     write_bytes(output, quote.body.as_bytes())?;
+                    if let Some(actor) = send.group_quote_actor {
+                        output.write_all(&actor)?;
+                    }
                 } else {
                     output.write_all(&[0])?;
                 }

@@ -1564,10 +1564,8 @@ fn draw_timeline(
                                 .filter(|_| !linked && ui.is_rect_visible(bubble))
                                 .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
                             linked_reply: linked
-                                && !m.revoked_on_whatsapp
-                                && !m.edited_on_whatsapp
                                 && linked_reply
-                                && session.is_linked_incoming_text(m.id)
+                                && session.can_linked_reply(m)
                                 && ui.is_rect_visible(bubble),
                             linked_own: if linked && linked_own && ui.is_rect_visible(bubble) {
                                 session.linked_own_actions(m)

@@ -522,6 +522,14 @@ impl DurableText {
         self.displayed_delivery(id) == Some(Delivery::WhatsAppReceived)
     }
 
+    pub(crate) fn can_linked_reply(&self, row: &crate::model::Message) -> bool {
+        !row.revoked_on_whatsapp
+            && !row.edited_on_whatsapp
+            && (self.is_linked_incoming_text(row.id)
+                || (row.linked_group_reply
+                    && self.displayed_delivery(row.id) == Some(Delivery::WhatsAppGroupReceived)))
+    }
+
     pub(crate) fn is_linked_own_text(&self, id: u64) -> bool {
         matches!(
             self.displayed_delivery(id),
@@ -878,6 +886,13 @@ fn project_row(row: Row) -> Message {
             | Delivery::WhatsAppMediaReceived
             | Delivery::WhatsAppGroupMediaReceived
     );
+    #[cfg(target_os = "linux")]
+    let linked_group_reply = row
+        .group_author
+        .as_ref()
+        .is_some_and(|author| author.replyable);
+    #[cfg(not(target_os = "linux"))]
+    let linked_group_reply = false;
     let author = match row.delivery {
         Delivery::Received => "Local input".into(),
         Delivery::WhatsAppReceived | Delivery::WhatsAppMediaReceived => "WhatsApp".into(),
@@ -947,6 +962,7 @@ fn project_row(row: Row) -> Message {
         linked_quote: row.linked_quote.map(|quote| quote.body),
         #[cfg(not(target_os = "linux"))]
         linked_quote: None,
+        linked_group_reply,
         #[cfg(target_os = "linux")]
         linked_reactions: row.linked_reactions,
         #[cfg(not(target_os = "linux"))]
