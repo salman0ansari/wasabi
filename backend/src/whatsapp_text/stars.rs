@@ -1,5 +1,7 @@
 //! Observed linked stars and exact proof for an explicit app-state action.
 //! These are never local stars or a claim to a complete account history.
+
+pub mod account;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{

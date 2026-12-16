@@ -1,5 +1,6 @@
 //! Read-only linked stars for the current saved chat. No remote edits, history
 //! lookup, local-star changes or ordinary timeline/reading navigation.
+mod account;
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id};
@@ -84,6 +85,7 @@ pub(super) struct Panel {
     gap_ticket: Option<Ticket<()>>,
     gap_recorded: bool,
     view: Option<Visible>,
+    account: account::Panel,
 }
 
 #[derive(Clone, Copy)]
@@ -141,12 +143,27 @@ impl Panel {
         }
     }
 
+    pub(super) fn open_account(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        session: Option<&Session>,
+    ) {
+        if self.is_open() || !durable.is_workspace() {
+            return;
+        }
+        if let Some(worker) = session {
+            self.account.open(ctx, durable, worker);
+        }
+    }
+
     pub(super) fn is_open(&self) -> bool {
-        self.view.is_some()
+        self.view.is_some() || self.account.is_open()
     }
 
     pub(super) fn close(&mut self) {
         self.view = None;
+        self.account.close();
     }
 
     pub(super) fn revision(&self) -> u64 {
@@ -154,6 +171,7 @@ impl Panel {
     }
 
     pub(super) fn invalidate(&mut self) {
+        self.account.invalidate();
         if let Some(view) = &mut self.view
             && !matches!(view.screen, Screen::Incomplete)
         {
@@ -163,6 +181,7 @@ impl Panel {
 
     fn suppressed(&mut self, worker: &Session) {
         self.gap = true;
+        self.account.suppress();
         worker.stars_incomplete.store(true, Ordering::Release);
         if let Some(view) = &mut self.view {
             view.screen = Screen::Incomplete;
@@ -252,6 +271,10 @@ impl Panel {
         model: &Model,
         session: Option<&Session>,
     ) {
+        if self.account.is_open() {
+            self.account.show(ctx, durable, session, self.gap);
+            return;
+        }
         let Some(mut visible) = self.view.take() else {
             return;
         };

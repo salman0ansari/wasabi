@@ -2513,6 +2513,25 @@ impl Link {
         }
     }
 
+    pub(super) fn can_open_linked_account_stars(&self, durable: &DurableText) -> bool {
+        self.root.is_some()
+            && durable.is_workspace()
+            && !self.open
+            && !self.send.is_open()
+            && !self.download.is_open()
+            && !self.picker.is_open()
+            && !self.stars.is_open()
+            && self.session.as_ref().is_some_and(|worker| {
+                worker.live.load(Ordering::Acquire) && matches!(worker.status(), Status::Linked(_))
+            })
+    }
+
+    pub(super) fn open_linked_account_stars(&mut self, ctx: &Context, durable: &DurableText) {
+        if self.can_open_linked_account_stars(durable) {
+            self.stars.open_account(ctx, durable, self.session.as_ref());
+        }
+    }
+
     pub(super) fn linked_stars_open(&self) -> bool {
         self.stars.is_open()
     }

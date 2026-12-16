@@ -13,6 +13,7 @@ use wasabi_backend::whatsapp_text::relations::{
 };
 use wasabi_backend::whatsapp_text::stars::{
     AuthorizedStar, Choice, Cursor, Observation, Page, StarChoice, StarReview,
+    account as account_stars,
 };
 use wasabi_backend::whatsapp_text::unread;
 use wasabi_backend::whatsapp_text::{
@@ -414,6 +415,28 @@ impl DurableText {
     ) -> Result<Ticket<wasabi_backend::MessageContext>, Error> {
         self.app
             .view_whatsapp_star(account, self.star_chat(account, chat)?, choice)
+    }
+
+    pub(crate) fn whatsapp_account_stars(
+        &self,
+        account: Scope,
+        before: Option<account_stars::Cursor>,
+    ) -> Result<Ticket<account_stars::Page>, Error> {
+        if !self.is_workspace() || self.broken || account == [0; 32] {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_account_stars(account, before)
+    }
+
+    pub(crate) fn view_whatsapp_account_star(
+        &self,
+        account: Scope,
+        choice: account_stars::Choice,
+    ) -> Result<Ticket<account_stars::View>, Error> {
+        if !self.is_workspace() || self.broken || account == [0; 32] {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.view_whatsapp_account_star(account, choice)
     }
 
     fn star_chat(&self, account: Scope, chat: u64) -> Result<i64, Error> {

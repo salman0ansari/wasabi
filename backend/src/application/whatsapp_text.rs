@@ -154,6 +154,12 @@ pub(super) enum Request {
         stars::Choice,
         Reply<crate::MessageContext>,
     ),
+    AccountStarPage(
+        Scope,
+        Option<stars::account::Cursor>,
+        Reply<stars::account::Page>,
+    ),
+    AccountStarView(Scope, stars::account::Choice, Reply<stars::account::View>),
     GroupFacts(Scope, Vec<GroupChange>, Reply<Vec<LinkedChat>>),
     GroupDetailsTarget(Scope, ConversationId, Scope, Reply<group_details::Target>),
     GroupDetailsNames(
@@ -280,6 +286,12 @@ impl Request {
             }
             Self::ViewStar(scope, chat, choice, reply) => {
                 let _ = reply.send(store.view_whatsapp_star(scope, chat, choice));
+            }
+            Self::AccountStarPage(scope, before, reply) => {
+                let _ = reply.send(store.whatsapp_account_stars(scope, before));
+            }
+            Self::AccountStarView(scope, choice, reply) => {
+                let _ = reply.send(store.view_whatsapp_account_star(scope, choice));
             }
             Self::GroupDetailsTarget(scope, chat, peer, reply) => {
                 let _ = reply.send(store.whatsapp_group_details_target(scope, chat, peer));
@@ -779,6 +791,22 @@ impl LocalApplication {
         choice: stars::Choice,
     ) -> Result<Ticket<crate::MessageContext>> {
         self.submit(|reply| Command::WhatsAppText(Request::ViewStar(scope, chat, choice, reply)))
+    }
+
+    pub fn whatsapp_account_stars(
+        &self,
+        scope: Scope,
+        before: Option<stars::account::Cursor>,
+    ) -> Result<Ticket<stars::account::Page>> {
+        self.submit(|reply| Command::WhatsAppText(Request::AccountStarPage(scope, before, reply)))
+    }
+
+    pub fn view_whatsapp_account_star(
+        &self,
+        scope: Scope,
+        choice: stars::account::Choice,
+    ) -> Result<Ticket<stars::account::View>> {
+        self.submit(|reply| Command::WhatsAppText(Request::AccountStarView(scope, choice, reply)))
     }
 
     pub fn whatsapp_group_details_target(

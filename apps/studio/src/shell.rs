@@ -1212,6 +1212,18 @@ impl Studio {
                                 && !starred_open_interrupted(ctx, body, self.model.active_id());
                             let mut padded =
                                 child(&mut pane, "starred-list", body.shrink2(vec2(20., 0.)));
+                            #[cfg(target_os = "linux")]
+                            if self.whatsapp_link.can_open_linked_account_stars(durable) {
+                                let button = padded.add_enabled(
+                                    interactive,
+                                    egui::Button::new("Starred on WhatsApp…"),
+                                );
+                                if crate::whatsapp_link::fresh_link_activation(ctx, &button) {
+                                    self.whatsapp_link.open_linked_account_stars(ctx, durable);
+                                    // Do not dispatch a local-star action on this frame.
+                                    return;
+                                }
+                            }
                             durable.show_starred_rail(&mut padded, &mut self.model, interactive);
                         } else {
                             #[cfg(target_os = "linux")]
