@@ -1,14 +1,18 @@
-//! Only permanent, top-level regular text poll definitions from authenticated
-//! live ingress. Never unwrap content or export a secret/how anyone voted.
-use std::{sync::Arc, time::Duration};
-use whatsapp_rust::prelude::{Client, MessageExt, ProtoMessage, wa};
+//! Ordinary top-level poll definitions and explicit E2E creation. Never
+//! unwrap protected content or export a poll secret or raw provider identity.
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use whatsapp_rust::{
+    Jid,
+    prelude::{Client, MessageExt, ProtoMessage, wa},
+    types::message::AddressingMode,
+};
 
 use crate::{
-    group_details::connected,
-    protocol_store::WorkerStore,
+    group_details::{connected, fresh_metadata},
+    protocol_store::{MessageFenceKind, WorkerStore},
     relations::{local, message_id},
-    text::{Routes, length_delimited},
-    wire::{DirectPollCommand, Poll, Scope, SendOutcome},
+    text::{Routes, direct, group_can_post, length_delimited},
+    wire::{GroupPollCommand, Poll, PollPublishCommand, Scope, SendOutcome, member_review_live},
 };
 
 pub(crate) fn project(message: &wa::Message) -> Option<Poll> {
@@ -142,7 +146,7 @@ pub(crate) async fn send_direct(
     routes: Arc<Routes>,
     scope: Scope,
     store: Arc<WorkerStore>,
-    command: DirectPollCommand,
+    command: PollPublishCommand,
 ) -> SendOutcome {
     let live = || connected(&client, &routes, scope);
     if !command.valid() || !live() {
@@ -178,12 +182,138 @@ pub(crate) async fn send_direct(
         let _ = fence.release();
         return SendOutcome::NotStarted;
     }
+    create(&client, &routes, scope, &chat, &command.poll, None).await
+}
+
+/// Require the exact current ordinary group and a matching SDK routing
+/// snapshot. The pinned Polls::create uses cache-preferred routing and
+/// fetch_metadata does not populate it. A stale, mismatched snapshot must
+/// not silently stand in for the newly attested roster.
+pub(crate) async fn send_group(
+    client: Arc<Client>,
+    routes: Arc<Routes>,
+    store: Arc<WorkerStore>,
+    command: GroupPollCommand,
+) -> SendOutcome {
+    use SendOutcome::{NotStarted, Unknown};
+    if !command.valid() {
+        return NotStarted;
+    }
+    let GroupPollCommand {
+        publish,
+        account,
+        until_ns,
+        subject,
+    } = command;
+    let current = || connected(&client, &routes, account) && member_review_live(until_ns);
+    if !current() {
+        return NotStarted;
+    }
+    let PollPublishCommand {
+        peer, route, poll, ..
+    } = publish;
+    let Some(chat) = routes.open_chat_route(&account, &peer, true, route) else {
+        return NotStarted;
+    };
+    // Preserve the hold across restarts, and don't let reordering the
+    // same reviewed options turn a possibly accepted poll into a replay.
+    let choice = [poll.selectable];
+    let mut labels: Vec<&[u8]> = poll.options.iter().map(|label| label.as_bytes()).collect();
+    labels.sort_unstable();
+    let mut parts: Vec<&[u8]> = vec![&account, &peer, &choice, poll.question.as_bytes()];
+    parts.extend(labels);
+    let item = routes.digest(b"ordinary-group-poll-intent/v1", &parts);
+    let kind = MessageFenceKind::GroupPoll;
+    if !matches!(store.group_leave_attempted(peer), Ok(false)) {
+        return NotStarted;
+    }
+    match store.message_action_pending(kind, item) {
+        Ok(false) => (),
+        Ok(true) => return Unknown,
+        Err(_) => return NotStarted,
+    }
+    let Some((metadata, own)) = fresh_metadata(&client, &routes, account, &chat).await else {
+        return NotStarted;
+    };
+    if !current() || !group_can_post(&metadata, &chat, subject.as_deref(), true) {
+        return NotStarted;
+    }
+    let creator = &metadata.participants[own].jid;
+    let own_primary = match metadata.addressing_mode {
+        AddressingMode::Pn => client.pn(),
+        AddressingMode::Lid => client.lid(),
+    };
+    if own_primary.as_ref().and_then(direct).as_ref() != Some(creator) {
+        return NotStarted;
+    }
+
+    let Ok(fence) = store.reserve_message_action(kind, account, item, 0) else {
+        return NotStarted;
+    };
+    if !current() || !matching_group_routing(&client, &chat, &metadata).await || !current() {
+        return if fence.release().is_ok() {
+            NotStarted
+        } else {
+            Unknown
+        };
+    }
+    // Exactly one app invocation. Normal SDK group encryption may repair
+    // uncovered devices under the same stanza ID; this is not an app retry.
+    // The SDK has no atomic provider CAS combining roster check and send.
+    create(&client, &routes, account, &chat, &poll, Some(creator)).await
+}
+
+async fn matching_group_routing(
+    client: &Client,
+    chat: &Jid,
+    metadata: &whatsapp_rust::features::GroupMetadata,
+) -> bool {
+    let groups = client.groups();
+    let Ok(Ok(routing)) =
+        tokio::time::timeout(Duration::from_secs(12), groups.routing_info(chat)).await
+    else {
+        return false;
+    };
+    if routing.is_community_announce != Some(false)
+        || routing.addressing_mode != metadata.addressing_mode
+        || routing.participants.len() != metadata.participants.len()
+    {
+        return false;
+    }
+    let mut primary = HashSet::with_capacity(metadata.participants.len());
+    for member in &metadata.participants {
+        // Match provider primary IDs exactly; do not substitute aliases.
+        // When the fresh response carries a PN mapping, do not let a
+        // contradictory cached mapping resolve that participant's devices.
+        if direct(&member.jid).as_ref() != Some(&member.jid)
+            || !primary.insert(&member.jid)
+            || (metadata.addressing_mode == AddressingMode::Lid
+                && member.jid.is_lid()
+                && member.phone_number.as_ref().is_some_and(|phone| {
+                    !phone.is_pn()
+                        || direct(phone).as_ref() != Some(phone)
+                        || routing.phone_jid_for_lid_user(member.jid.user.as_str()) != Some(phone)
+                }))
+        {
+            return false;
+        }
+    }
+    routing.participants.iter().all(|jid| primary.remove(jid)) && primary.is_empty()
+}
+
+async fn create(
+    client: &Client,
+    routes: &Routes,
+    account: Scope,
+    chat: &Jid,
+    poll: &Poll,
+    exact_creator: Option<&Jid>,
+) -> SendOutcome {
     let api = client.polls();
-    let poll = &command.poll;
     let response = tokio::time::timeout(
         Duration::from_secs(35),
         api.create(
-            &chat,
+            chat,
             &poll.question,
             &poll.options,
             u32::from(poll.selectable),
@@ -192,11 +322,12 @@ pub(crate) async fn send_direct(
     .await;
     if let Ok(Ok(created)) = response {
         let sent = created.send_result();
-        if sent.to == chat
-            && local(&client, created.creator())
+        if &sent.to == chat
+            && local(client, created.creator())
+            && exact_creator.is_none_or(|creator| created.creator() == creator)
             && message_id(sent.message_id.as_str())
             && project(&sent.message).as_ref() == Some(poll)
-            && live()
+            && connected(client, routes, account)
         {
             // Handoff cannot safely release this exact-intent hold: this API
             // does not supply an independently confirmed publication/echo.

@@ -1,14 +1,20 @@
-//! One typed regular poll to one exact saved direct chat. Neither local
-//! fixture ballots nor provisional outgoing messages enter the timeline.
+//! Explicit regular poll review for one exact linked direct chat or group.
+//! No fixture ballot, provisional outgoing row, count or receipt is made.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
-use wasabi_backend::{application::Ticket, whatsapp_text::SendTarget};
+use wasabi_backend::{
+    application::Ticket,
+    whatsapp_text::{SendTarget, polls::ReviewedGroupPoll},
+};
 
 use super::{
     Session, Status,
     star_action::fresh_activation,
-    wire::{POLL_OPTION, POLL_OPTIONS, POLL_QUESTION, Poll, Scope, SendOutcome},
+    wire::{
+        MEMBER_REVIEW_NS, POLL_OPTION, POLL_OPTIONS, POLL_QUESTION, Poll, Scope, SendOutcome,
+        boot_ns, member_review_live,
+    },
 };
 use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
 
@@ -16,6 +22,7 @@ struct Owner {
     account: Scope,
     peer: Scope,
     chat: u64,
+    group: bool,
     epoch: u64,
     actor: u128,
     window: u64,
@@ -30,7 +37,8 @@ impl Owner {
         durable: &DurableText,
         worker: &Session,
     ) -> bool {
-        self.epoch == worker.epoch
+        durable.is_workspace()
+            && self.epoch == worker.epoch
             && self.actor == durable.reading_scope_nonce()
             && self.window == shell::view_session_id(ctx)
             && self.selection == shell::selection_generation(ctx)
@@ -40,7 +48,9 @@ impl Owner {
                 .active_chat()
                 .is_some_and(|chat| chat.id == self.chat && chat.name == self.title)
             && durable.whatsapp_chat_route(self.chat).is_some_and(|route| {
-                !route.group && route.peer == self.peer && route.account == self.account
+                route.group == self.group
+                    && route.peer == self.peer
+                    && route.account == self.account
             })
             && inbox::ordinary_linked_route(ctx, durable, self.chat)
             && model.query.trim().is_empty()
@@ -87,8 +97,9 @@ impl Draft {
 
 enum Phase {
     Draft(Draft),
-    Review(Poll),
-    Authority(Poll, Ticket<Vec<u8>>),
+    Review(Poll, Option<u64>),
+    DirectAuthority(Poll, Ticket<Vec<u8>>),
+    GroupAuthority(Poll, u64, Ticket<ReviewedGroupPoll>),
     Waiting,
     Note(&'static str),
 }
@@ -161,6 +172,7 @@ impl Panel {
             account,
             peer: route.peer,
             chat: chat.id,
+            group: route.group,
             epoch: worker.epoch,
             actor: durable.reading_scope_nonce(),
             window: shell::view_session_id(ctx),
@@ -173,7 +185,7 @@ impl Panel {
         self.view = Some(View {
             ctx: ctx.clone(),
             editor: Id::new((
-                "direct-workspace-poll",
+                "linked-workspace-poll",
                 owner.window,
                 owner.chat,
                 owner.epoch,
@@ -196,7 +208,7 @@ impl Panel {
         let Some(worker) = worker else {
             return;
         };
-        if let Ok((sequence, peer, outcome)) = worker.direct_poll_results.try_recv()
+        if let Ok((sequence, peer, outcome)) = worker.poll_publish_results.try_recv()
             && self.pending == Some((sequence, peer))
         {
             self.pending = None;
@@ -205,6 +217,9 @@ impl Panel {
                 && matches!(view.phase, Phase::Waiting)
             {
                 view.phase = Phase::Note(match outcome {
+                    SendOutcome::NotStarted if view.owner.group => {
+                        "Wasabi couldn’t verify posting to this group or start the poll send."
+                    }
                     SendOutcome::NotStarted => "Wasabi didn’t start this poll send.",
                     SendOutcome::HandedToConnection => {
                         "Handed to the WhatsApp connection. Delivery isn’t confirmed."
@@ -233,11 +248,12 @@ impl Panel {
         {
             return;
         }
-        let modal=egui::Modal::new(Id::new(("direct-poll-publish",view.owner.window,view.owner.chat))).show(ctx,|ui|{
+        let group = view.owner.group;
+        let modal=egui::Modal::new(Id::new(("linked-poll-publish",view.owner.window,view.owner.chat))).show(ctx,|ui|{
             ui.set_width(438.);
-            ui.heading("Create a WhatsApp poll");
+            ui.heading(if group { "Create a WhatsApp group poll" } else { "Create a WhatsApp poll" });
             ui.label(&view.owner.title);
-            ui.weak(format!("Saved direct chat #{}",view.owner.chat));
+            ui.weak(if group { format!("Saved group #{}",view.owner.chat) } else { format!("Saved direct chat #{}",view.owner.chat) });
             let mut click=Click::None;
             match &mut view.phase {
                 Phase::Draft(draft)=>{
@@ -260,24 +276,37 @@ impl Panel {
                     let review=ui.add_enabled(poll.valid(),egui::Button::new("Review poll"));
                     if fresh_activation(ctx,&review){click=Click::Review(poll);}
                 }
-                Phase::Review(poll)=>{
+                Phase::Review(poll,until)=>{
+                    if let Some(remaining) = until.and_then(|deadline| deadline.checked_sub(boot_ns()?)) {
+                        ctx.request_repaint_after(Duration::from_nanos(remaining));
+                    }
                     egui::ScrollArea::vertical().max_height(260.).show(ui,|ui|{
                         ui.strong(&poll.question);
                         for (i,label) in poll.options.iter().enumerate(){ui.label(format!("{}. {label}",i+1));}
                         ui.weak(if poll.selectable==1{"One answer allowed"}else{"Multiple answers allowed"});
                     });
-                    ui.weak("This sends a new poll to this person on WhatsApp. It isn’t a local Workspace poll.");
+                    ui.weak(if group {
+                        "This sends a new poll to this WhatsApp group, not a local poll. Wasabi checks current membership and posting settings after confirmation."
+                    } else {
+                        "This sends a new poll to this person on WhatsApp. It isn’t a local Workspace poll."
+                    });
                     ui.horizontal(|ui|{
                         if fresh_activation(ctx,&ui.button("Edit poll")){click=Click::Edit;}
-                        let confirm=ui.add_enabled(view.armed && !self.pending(),egui::Button::new("Confirm send on WhatsApp"));
+                        let confirm=ui.add_enabled(
+                            view.armed && !self.pending() && until.is_none_or(member_review_live),
+                            egui::Button::new(if group { "Confirm group poll send" } else { "Confirm send on WhatsApp" }),
+                        );
                         if fresh_activation(ctx,&confirm){click=Click::Confirm;}
                     });
                 }
-                Phase::Authority(..)=>{ui.spinner();ctx.request_repaint_after(Duration::from_millis(45));}
+                Phase::DirectAuthority(..) | Phase::GroupAuthority(..)=>{
+                    ui.spinner();
+                    ctx.request_repaint_after(Duration::from_millis(45));
+                }
                 Phase::Waiting=>{ui.label("Waiting for the send result.");}
                 Phase::Note(note)=>{ui.label(*note);}
             }
-            if ui.button("Back to text").clicked(){Click::Close}else{click}
+            if ui.button(if group { "Back to chat" } else { "Back to text" }).clicked(){Click::Close}else{click}
         });
         if modal.should_close() || matches!(modal.inner, Click::Close) {
             return;
@@ -287,53 +316,93 @@ impl Panel {
             (Click::Review(poll), Phase::Draft(_)) => {
                 view.armed = false;
                 ctx.request_repaint();
-                Phase::Review(poll)
+                let until = group
+                    .then(|| boot_ns()?.checked_add(MEMBER_REVIEW_NS))
+                    .flatten();
+                if group && until.is_none() {
+                    Phase::Note("Couldn’t start a group poll review. Nothing was sent.")
+                } else {
+                    Phase::Review(poll, until)
+                }
             }
-            (Click::Edit, Phase::Review(poll)) => {
+            (Click::Edit, Phase::Review(poll, _)) => {
                 view.armed = false;
                 Phase::Draft(Draft::edit(poll))
             }
-            (Click::Confirm, Phase::Review(poll)) => {
-                match durable.whatsapp_reviewed_direct_destination(
-                    view.owner.chat,
-                    view.owner.account,
-                    SendTarget {
-                        peer: view.owner.peer,
-                        group: false,
-                        label: view.owner.title.clone(),
-                    },
-                ) {
-                    Ok(ticket) => {
-                        ctx.request_repaint_after(Duration::from_millis(45));
-                        Phase::Authority(poll, ticket)
+            (_, Phase::Review(poll, Some(until))) if !member_review_live(until) => {
+                view.armed = false;
+                ctx.request_repaint();
+                Phase::Draft(Draft::edit(poll))
+            }
+            (Click::Confirm, Phase::Review(poll, until)) => {
+                let target = SendTarget {
+                    peer: view.owner.peer,
+                    group,
+                    label: view.owner.title.clone(),
+                };
+                ctx.request_repaint_after(Duration::from_millis(45));
+                if let Some(until) = until {
+                    match durable.review_group_poll(view.owner.chat, view.owner.account, target) {
+                        Ok(ticket) => Phase::GroupAuthority(poll, until, ticket),
+                        Err(_) => {
+                            Phase::Note("Couldn’t verify this exact saved group. Nothing was sent.")
+                        }
                     }
-                    Err(_) => Phase::Note(
-                        "Couldn’t verify this exact saved direct chat. Nothing was sent.",
-                    ),
+                } else {
+                    match durable.whatsapp_reviewed_direct_destination(
+                        view.owner.chat,
+                        view.owner.account,
+                        target,
+                    ) {
+                        Ok(ticket) => Phase::DirectAuthority(poll, ticket),
+                        Err(_) => Phase::Note(
+                            "Couldn’t verify this exact saved direct chat. Nothing was sent.",
+                        ),
+                    }
                 }
             }
-            (_, Phase::Authority(poll, ticket)) => match ticket.poll() {
-                None => Phase::Authority(poll, ticket),
+            (_, Phase::DirectAuthority(poll, ticket)) => match ticket.poll() {
+                None => Phase::DirectAuthority(poll, ticket),
                 Some(Ok(route))
                     if view.owner.current(ctx, model, durable, worker) && !self.pending() =>
                 {
-                    if let Some(sequence) =
-                        worker.send_direct_poll(view.owner.account, view.owner.peer, route, poll)
-                    {
-                        self.pending = Some((sequence, view.owner.peer));
-                        Phase::Waiting
-                    } else {
-                        Phase::Note("Couldn’t hand off the poll. Wasabi won’t retry it.")
-                    }
+                    let sequence =
+                        worker.send_direct_poll(view.owner.account, view.owner.peer, route, poll);
+                    self.submission(sequence, view.owner.peer)
                 }
                 _ => Phase::Note(
                     "The saved direct chat changed or is unavailable. Nothing was sent.",
                 ),
             },
+            (_, Phase::GroupAuthority(poll, until, ticket)) => {
+                if !member_review_live(until) {
+                    Phase::Note("The group poll review expired. Nothing was sent.")
+                } else {
+                    match ticket.poll() {
+                        None => Phase::GroupAuthority(poll, until, ticket),
+                        Some(Ok(route))
+                            if view.owner.current(ctx, model, durable, worker)
+                                && !self.pending() =>
+                        {
+                            let sequence = worker.send_group_poll(
+                                view.owner.account,
+                                view.owner.peer,
+                                route,
+                                until,
+                                poll,
+                            );
+                            self.submission(sequence, view.owner.peer)
+                        }
+                        _ => Phase::Note(
+                            "The saved group changed or is unavailable for this poll. Nothing was sent.",
+                        ),
+                    }
+                }
+            }
             (_, phase) => phase,
         };
         if !view.armed
-            && matches!(&view.phase, Phase::Review(_))
+            && matches!(&view.phase, Phase::Review(..))
             && ctx.input(|input| {
                 input.raw.events.is_empty()
                     && !input.pointer.any_down()
@@ -345,5 +414,14 @@ impl Panel {
             ctx.request_repaint();
         }
         self.view = Some(view);
+    }
+
+    fn submission(&mut self, sequence: Option<u64>, peer: Scope) -> Phase {
+        if let Some(sequence) = sequence {
+            self.pending = Some((sequence, peer));
+            Phase::Waiting
+        } else {
+            Phase::Note("Couldn’t hand off the poll. Wasabi won’t retry it.")
+        }
     }
 }

@@ -2010,6 +2010,9 @@ impl Studio {
                                     linked_composer::Action::ShareStaticLocation => self
                                         .whatsapp_link
                                         .begin_share_static_location(ctx, durable, &self.model),
+                                    linked_composer::Action::CreateGroupPoll => self
+                                        .whatsapp_link
+                                        .begin_group_poll(ctx, durable, &self.model),
                                     linked_composer::Action::Connection => {
                                         self.whatsapp_link.open(ctx)
                                     }

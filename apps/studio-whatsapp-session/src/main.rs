@@ -80,6 +80,13 @@ const RESUME_READY: u8 = 5;
 const RESUME: u8 = 6;
 const LINKED: u8 = 7;
 
+struct PollSubmission {
+    sequence: u64,
+    peer: wire::Scope,
+    group: bool,
+    task: tokio::task::JoinHandle<wire::SendOutcome>,
+}
+
 struct DialGate(AtomicU8, AtomicBool);
 
 impl DialGate {
@@ -597,7 +604,7 @@ async fn run(
     let mut group_info_sequence = 0_u64;
     let mut group_invite_sequence = 0_u64;
     let mut group_join_requests_sequence = 0_u64;
-    let mut direct_poll_sequence = 0_u64;
+    let mut poll_publish_sequence = 0_u64;
     let mut static_location_sequence = 0_u64;
     let mut sending_location: Option<(
         wire::StaticLocationTicket,
@@ -609,8 +616,7 @@ async fn run(
         wire::PollVoteReply,
         tokio::task::JoinHandle<wire::PollVoteOutcome>,
     )> = None;
-    let mut sending_poll: Option<(u64, wire::Scope, tokio::task::JoinHandle<wire::SendOutcome>)> =
-        None;
+    let mut sending_poll: Option<PollSubmission> = None;
     let mut about_sequence = 0_u64;
     let mut display_name_sequence = 0_u64;
     let mut display_name_offer: Option<own_display_name::Offer> = None;
@@ -858,6 +864,7 @@ async fn run(
                     if let Some(store)=leave_store.clone().filter(|_| reading_group.is_none()
                         && changing_group_property.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
+                        && !sending_poll.as_ref().is_some_and(|op|op.group)
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
                         && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
@@ -1085,6 +1092,7 @@ async fn run(
                     group_leave_sequence=command.target.sequence;
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
+                        &&!sending_poll.as_ref().is_some_and(|op|op.group)
                         &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
                         &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
@@ -1106,6 +1114,7 @@ async fn run(
                     if reviewed_group_properties.len()>=64
                         || (command.change.kind()==wire::GroupPropertyKind::Editing && reading_group_join_requests.is_some())
                         || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
+                            || sending_poll.as_ref().is_some_and(|op|op.group)
                             || creating_group.is_some() || outbound_message_action.is_some()
                             || mutating_own.as_ref().is_some_and(|(_, group, _)| *group)))
                         || !reviewed_group_properties.insert((command.target.peer,command.revision)) {
@@ -1242,14 +1251,36 @@ async fn run(
                 Some(Control::SendDirectPoll(command))=>{
                     let Some(scope)=account_scope else{break(false,None);};
                     if !linked || sending_poll.is_some()
-                        || direct_poll_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
-                    direct_poll_sequence=command.sequence;
+                        || poll_publish_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
+                    poll_publish_sequence=command.sequence;
                     let (sequence,peer)=(command.sequence,command.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none() && voting.is_none()
                         && sending_location.is_none()){
-                        sending_poll=Some((sequence,peer,tokio::spawn(
-                            polls::send_direct(client.clone(),routes.clone(),scope,store,command))));
-                    }else if (Frame::DirectPollResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
+                        sending_poll=Some(PollSubmission{
+                            sequence,peer,group:false,task:tokio::spawn(
+                                polls::send_direct(client.clone(),routes.clone(),scope,store,command)),
+                        });
+                    }else if (Frame::PollPublishResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::SendGroupPoll(command))=>{
+                    let (sequence,peer)=(command.publish.sequence,command.publish.peer);
+                    if !linked || account_scope!=Some(command.account) || sending_poll.is_some()
+                        || poll_publish_sequence.checked_add(1)!=Some(sequence) {break(false,None);}
+                    poll_publish_sequence=sequence;
+                    if gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
+                        && wire::member_review_live(command.until_ns)
+                        && sending.is_none() && prepared_text.is_none() && voting.is_none()
+                        && sending_location.is_none() && leaving_group.is_none()
+                        && changing_member.is_none() && changing_group_property.is_none()
+                        && outbound_message_action.is_none() && mutating_own.is_none()
+                        && let Some(store)=leave_store.clone()
+                    {
+                        sending_poll=Some(PollSubmission{
+                            sequence,peer,group:true,task:tokio::spawn(
+                                polls::send_group(client.clone(),routes.clone(),store,command)),
+                        });
+                    }else if (Frame::PollPublishResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
                 }
                 Some(Control::SendStaticLocation(command))=>{
@@ -1521,11 +1552,11 @@ async fn run(
                     break (false,None);
                 }
             },
-            done=async{(&mut sending_poll.as_mut().expect("armed direct poll").2).await},
+            done=async{(&mut sending_poll.as_mut().expect("armed poll").task).await},
                 if sending_poll.is_some()=>{
-                let (sequence,peer,_)=sending_poll.take().expect("completed direct poll");
+                let PollSubmission{sequence,peer,..}=sending_poll.take().expect("completed poll");
                 let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
-                if (Frame::DirectPollResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
+                if (Frame::PollPublishResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut sending.as_mut().expect("armed send").1).await }, if sending.is_some() => {
                 let (attempt, _) = sending.take().expect("completed send");
@@ -1860,8 +1891,8 @@ async fn run(
     if let Some((_, task)) = sending_location {
         task.abort();
     }
-    if let Some((_, _, task)) = sending_poll {
-        task.abort();
+    if let Some(poll) = sending_poll {
+        poll.task.abort();
     }
     if let Some((_, task)) = reading_privacy {
         task.abort();

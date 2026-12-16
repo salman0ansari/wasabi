@@ -290,8 +290,8 @@ struct Session {
     read_privacy_sequence: Cell<u64>,
     change_read_privacy_results: Receiver<wire::ReadPrivacyChangeReply>,
     change_read_privacy_sequence: Cell<u64>,
-    direct_poll_results: Receiver<(u64, Scope, SendOutcome)>,
-    direct_poll_sequence: Cell<u64>,
+    poll_publish_results: Receiver<(u64, Scope, SendOutcome)>,
+    poll_publish_sequence: Cell<u64>,
     static_location_results: Receiver<wire::StaticLocationReply>,
     static_location_sequence: Cell<u64>,
     poll_vote_results: Receiver<wire::PollVoteReply>,
@@ -379,7 +379,7 @@ impl Session {
         let (reaction_actor_pipe, reaction_actor_results) = sync_channel(1);
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
-        let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
+        let (poll_publish_pipe, poll_publish_results) = sync_channel(1);
         let (static_location_pipe, static_location_results) = sync_channel(1);
         let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
@@ -713,12 +713,12 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::DirectPollResult {
+                        Frame::PollPublishResult {
                             sequence,
                             peer,
                             outcome,
                         } if ready && account.is_some() => {
-                            if direct_poll_pipe
+                            if poll_publish_pipe
                                 .try_send((sequence, peer, outcome))
                                 .is_err()
                             {
@@ -1094,8 +1094,8 @@ impl Session {
             read_privacy_sequence: Cell::new(0),
             change_read_privacy_results,
             change_read_privacy_sequence: Cell::new(0),
-            direct_poll_results,
-            direct_poll_sequence: Cell::new(0),
+            poll_publish_results,
+            poll_publish_sequence: Cell::new(0),
             static_location_results,
             static_location_sequence: Cell::new(0),
             poll_vote_results,
@@ -1461,8 +1461,8 @@ impl Session {
         {
             return None;
         }
-        let sequence = self.direct_poll_sequence.get().checked_add(1)?;
-        let command = wire::DirectPollCommand {
+        let sequence = self.poll_publish_sequence.get().checked_add(1)?;
+        let command = wire::PollPublishCommand {
             sequence,
             peer,
             route,
@@ -1471,7 +1471,40 @@ impl Session {
         if !command.valid() || !self.reply(Control::SendDirectPoll(command)) {
             return None;
         }
-        self.direct_poll_sequence.set(sequence);
+        self.poll_publish_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn send_group_poll(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        review: wasabi_backend::whatsapp_text::polls::ReviewedGroupPoll,
+        until_ns: u64,
+        poll: wire::Poll,
+    ) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == scope)
+            || !wire::member_review_live(until_ns)
+        {
+            return None;
+        }
+        let sequence = self.poll_publish_sequence.get().checked_add(1)?;
+        let command = wire::GroupPollCommand {
+            publish: wire::PollPublishCommand {
+                sequence,
+                peer,
+                route: review.route,
+                poll,
+            },
+            account: scope,
+            until_ns,
+            subject: review.subject,
+        };
+        if !command.valid() || !self.reply(Control::SendGroupPoll(command)) {
+            return None;
+        }
+        self.poll_publish_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -2189,6 +2222,35 @@ impl Link {
         self.saved_unread.show(ctx, durable, model);
     }
 
+    pub(super) fn can_create_group_poll(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> bool {
+        !self.open
+            && !self.send_open()
+            && !self.poll_publish.pending()
+            && !self.location_publish.pending()
+            && !self.poll_vote.pending()
+            && !self.group_info.leave_pending()
+            && self.can_send(durable, chat)
+            && durable.is_whatsapp_group(chat)
+            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+            && durable.context_chat(chat).is_none()
+            && !durable.history_pending(chat)
+    }
+
+    pub(super) fn begin_group_poll(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        if model
+            .active_id()
+            .is_some_and(|chat| self.can_create_group_poll(ctx, durable, chat))
+        {
+            self.poll_publish
+                .open(ctx, model, durable, self.session.as_ref());
+        }
+    }
+
     pub(super) fn can_share_static_location(
         &self,
         ctx: &Context,
@@ -2385,6 +2447,7 @@ impl Link {
             Some(Status::Linked(account)) if account != scope => ComposeState::OtherAccount,
             Some(Status::Linked(_))
                 if self.send.busy()
+                    || self.poll_publish.pending()
                     || self.location_publish.pending()
                     || self.group_info.member_action_pending() =>
             {

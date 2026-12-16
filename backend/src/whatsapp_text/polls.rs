@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::fmt;
 
-use super::Scope;
+use super::{Scope, SendTarget, groups, label_valid};
 use crate::{ConversationId, Delivery, Error, Message, MessageId, Result, Store};
 
 const QUESTION: usize = 384;
@@ -35,7 +35,60 @@ pub struct VoteReview {
     pub definition: Definition,
 }
 
+/// Fresh local authority for one already reviewed group. No poll text,
+/// choices, provider result or provisional message is written here.
+pub struct ReviewedGroupPoll {
+    pub route: Vec<u8>,
+    pub subject: Option<String>,
+}
+
+pub(crate) fn eligible_group_destination(
+    account: Scope,
+    chat: ConversationId,
+    target: &SendTarget,
+) -> bool {
+    account != [0; 32]
+        && chat > 0
+        && target.group
+        && target.peer != [0; 32]
+        && (1..=256).contains(&target.label.len())
+}
+
 impl Store {
+    pub(crate) fn review_group_poll(
+        &self,
+        account: Scope,
+        chat: ConversationId,
+        target: SendTarget,
+    ) -> Result<ReviewedGroupPoll> {
+        if !eligible_group_destination(account, chat, &target) {
+            return Err(Error::MissingReference);
+        }
+        self.conn
+            .query_row(
+                "SELECT r.route,g.subject FROM whatsapp_text_routes r
+                 JOIN conversations c ON c.id=r.conversation_id
+                 LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+                 LEFT JOIN whatsapp_group_observations g ON g.account_scope=r.account_scope AND g.peer=r.peer
+                 WHERE r.account_scope=?1 AND r.conversation_id=?2 AND r.peer=?3 AND r.kind=1
+                   AND c.label=?4 AND coalesce(p.archived,0)=0
+                   AND coalesce(g.posting,0)=0 AND coalesce(g.expiration,0)=0
+                   AND length(r.route) BETWEEN 29 AND 96
+                   AND (g.subject IS NULL OR length(CAST(g.subject AS BLOB)) BETWEEN 1 AND 120)",
+                params![account, chat, target.peer, target.label],
+                |row| Ok(ReviewedGroupPoll { route: row.get(0)?, subject: row.get(1)? }),
+            )
+            .optional()?
+            .filter(|proof| {
+                proof.subject.as_deref().is_none_or(label_valid)
+                    && target.label == groups::group_title(
+                        &groups::GroupFacts { subject: proof.subject.clone(), ..Default::default() },
+                        chat,
+                    )
+            })
+            .ok_or(Error::MissingReference)
+    }
+
     pub(crate) fn review_direct_poll_vote(
         &self,
         account: Scope,

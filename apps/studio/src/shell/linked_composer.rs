@@ -17,6 +17,7 @@ pub(super) enum Action {
     None,
     Write,
     ShareStaticLocation,
+    CreateGroupPoll,
     Connection,
     SharedMedia,
     ContactCard,
@@ -142,6 +143,13 @@ impl Dock {
                             button.request_focus();
                         } else if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = next;
+                            return;
+                        }
+                    }
+                    if write && group && link.can_create_group_poll(&ctx, durable, chat) {
+                        let button = ui.button("Create group poll…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::CreateGroupPoll;
                             return;
                         }
                     }

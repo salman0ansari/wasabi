@@ -56,6 +56,8 @@ const DISPLAY_NAME_MAGIC: &[u8] = b"wasabi-own-display-name-pending/1\n";
 const STATIC_LOCATION_FENCES: &std::ffi::CStr = c"direct-location-send-pending-v1";
 const STATIC_LOCATION_MAGIC: &[u8] = b"wasabi-direct-location-send-pending/1\n";
 const DIRECT_POLL_FENCES: &std::ffi::CStr = c"direct-poll-send-pending-v1";
+const GROUP_POLL_FENCES: &std::ffi::CStr = c"group-poll-send-pending-v1";
+const GROUP_POLL_SEND_MAGIC: &[u8] = b"wasabi-group-poll-send-pending/1\n";
 const DIRECT_POLL_SEND_MAGIC: &[u8] = b"wasabi-direct-poll-send-pending/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
 const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
@@ -168,6 +170,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             DISPLAY_NAME_FENCES.to_bytes(),
             READ_PRIVACY_FENCES.to_bytes(),
             DIRECT_POLL_FENCES.to_bytes(),
+            GROUP_POLL_FENCES.to_bytes(),
             STATIC_LOCATION_FENCES.to_bytes(),
         ]
         .contains(&bytes)
@@ -549,6 +552,7 @@ pub(crate) enum MessageFenceKind {
     GroupReaction,
     OwnDirectReactionRemoval,
     DirectStaticLocation,
+    GroupPoll,
     MessagePin,
     DeleteForMe,
 }
@@ -559,6 +563,7 @@ impl MessageFenceKind {
             Self::GroupReaction => c"group-reaction-pending-v1",
             Self::OwnDirectReactionRemoval => OWN_DIRECT_REACTION_FENCES,
             Self::DirectStaticLocation => STATIC_LOCATION_FENCES,
+            Self::GroupPoll => GROUP_POLL_FENCES,
             Self::MessagePin => c"message-pin-pending-v1",
             Self::DeleteForMe => PRIVATE_REMOVAL_FENCES,
         }
@@ -568,6 +573,7 @@ impl MessageFenceKind {
             Self::GroupReaction => GROUP_REACTION_MAGIC,
             Self::OwnDirectReactionRemoval => OWN_DIRECT_REACTION_MAGIC,
             Self::DirectStaticLocation => STATIC_LOCATION_MAGIC,
+            Self::GroupPoll => GROUP_POLL_SEND_MAGIC,
             Self::MessagePin => MESSAGE_PIN_MAGIC,
             Self::DeleteForMe => PRIVATE_REMOVAL_MAGIC,
         }
@@ -576,9 +582,10 @@ impl MessageFenceKind {
         match self {
             Self::GroupReaction => tag <= 7,
             Self::MessagePin => (8..=11).contains(&tag),
-            Self::DeleteForMe | Self::OwnDirectReactionRemoval | Self::DirectStaticLocation => {
-                tag == 0
-            }
+            Self::DeleteForMe
+            | Self::OwnDirectReactionRemoval
+            | Self::DirectStaticLocation
+            | Self::GroupPoll => tag == 0,
         }
     }
 }

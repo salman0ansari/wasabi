@@ -633,28 +633,7 @@ async fn group_preflight(
     else {
         return None;
     };
-    if group_jid(&metadata.id).as_ref() != Some(expected)
-        || metadata.is_parent_group
-        || metadata.parent_group_jid.is_some()
-        || metadata.is_default_sub_group
-        || metadata.is_general_chat
-        || metadata.is_announcement
-        || metadata.is_suspended
-        || metadata.is_hidden_group
-        || metadata.is_incognito
-        || (require_ordinary && metadata.is_support_group)
-        || metadata.has_missing_participant_identification
-        || metadata
-            .ephemeral
-            .is_some_and(|settings| settings.expiration != Some(0))
-        || !(1..=1024).contains(&metadata.participants.len())
-        || metadata
-            .participant_count
-            .is_some_and(|n| n as usize != metadata.participants.len())
-        || reviewed_subject.is_some_and(|subject| {
-            metadata.subject.as_deref().map(display_name).as_deref() != Some(subject)
-        })
-    {
+    if !group_can_post(&metadata, expected, reviewed_subject, require_ordinary) {
         return None;
     }
     // Never treat the group send helper's synthetic self append as
@@ -676,6 +655,38 @@ async fn group_preflight(
                 == 1
         });
     exact.then_some(metadata)
+}
+
+/// Conditions shared by ordinary group sends. This alone is not
+/// authorization: the caller separately proves the live account is a member.
+pub(crate) fn group_can_post(
+    metadata: &GroupMetadata,
+    expected: &Jid,
+    reviewed_subject: Option<&str>,
+    require_ordinary: bool,
+) -> bool {
+    !(group_jid(&metadata.id).as_ref() != Some(expected)
+        || metadata.is_parent_group
+        || metadata.parent_group_jid.is_some()
+        || metadata.is_default_sub_group
+        || metadata.is_general_chat
+        || metadata.is_announcement
+        || metadata.is_suspended
+        || metadata.is_hidden_group
+        || metadata.is_incognito
+        || (require_ordinary && metadata.is_support_group)
+        || metadata.has_missing_participant_identification
+        || metadata
+            .ephemeral
+            .as_ref()
+            .is_some_and(|settings| settings.expiration != Some(0))
+        || !(1..=1024).contains(&metadata.participants.len())
+        || metadata
+            .participant_count
+            .is_some_and(|n| n as usize != metadata.participants.len())
+        || reviewed_subject.is_some_and(|subject| {
+            metadata.subject.as_deref().map(display_name).as_deref() != Some(subject)
+        }))
 }
 
 pub(crate) fn group_jid(jid: &Jid) -> Option<Jid> {

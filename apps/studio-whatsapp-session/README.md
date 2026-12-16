@@ -84,6 +84,16 @@ not delivery, and does not create an optimistic sent card. It won’t resubmit
 an identical poll in the same saved direct chat from this link, even when
 the handoff response is missing.
 
+In an ordinary saved linked group, choose **Create group poll…** in the
+chat controls. Review the destination, question, options and selection
+limit, then separately confirm. The companion checks fresh membership,
+ordinary posting and disappearing-message settings, and that the SDK’s
+routing snapshot agrees with the verified roster. It declines if that
+scope can’t be verified. Wasabi reports handoff or uncertainty, never a
+delivery receipt or vote tally, and won’t resubmit the same question and
+choices for that group even if their order changes. This doesn’t touch the
+text draft or create a local sent card.
+
 Incoming regular WhatsApp text polls open as read-only cards in linked
 direct and group chats. The card shows the saved question, options, and
 selection limit, not vote counts or a ballot. Only bounded plain poll

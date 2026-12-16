@@ -77,7 +77,7 @@ pub(crate) use wire_static_location::{
     StaticLocationCommand, StaticLocationReply, StaticLocationTicket, location_review_remaining,
 };
 
-const START: &[u8] = b"wasabi-studio-link/62\0";
+const START: &[u8] = b"wasabi-studio-link/63\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -1917,13 +1917,13 @@ impl AboutCommand {
     }
 }
 
-pub(crate) struct DirectPollCommand {
+pub(crate) struct PollPublishCommand {
     pub(crate) sequence: u64,
     pub(crate) peer: Scope,
     pub(crate) route: Vec<u8>,
     pub(crate) poll: Poll,
 }
-impl DirectPollCommand {
+impl PollPublishCommand {
     pub(crate) fn valid(&self) -> bool {
         self.sequence != 0
             && self.peer != [0; 32]
@@ -1949,6 +1949,56 @@ impl DirectPollCommand {
         output.write_all(&self.peer)?;
         write_bytes(output, &self.route)?;
         Poll::write(Some(&self.poll), output)
+    }
+}
+
+pub(crate) struct GroupPollCommand {
+    pub(crate) publish: PollPublishCommand,
+    pub(crate) account: Scope,
+    pub(crate) until_ns: u64,
+    pub(crate) subject: Option<String>,
+}
+impl GroupPollCommand {
+    pub(crate) fn valid(&self) -> bool {
+        self.publish.valid()
+            && self.account != [0; 32]
+            && self.until_ns != 0
+            && self.subject.as_deref().is_none_or(|s| {
+                (1..=120).contains(&s.len()) && s.trim()==s && !s.chars().any(|ch| {
+                    ch.is_control() || matches!(ch,
+                        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+            })
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let account = array(input)?;
+        let until_ns = u64::from_be_bytes(array(input)?);
+        let mut budget = 120;
+        let subject = match array::<1>(input)?[0] {
+            0 => None,
+            1 => {
+                Some(String::from_utf8(bytes(input, 1, 120, &mut budget)?).map_err(|_| invalid())?)
+            }
+            _ => return Err(invalid()),
+        };
+        let command = Self {
+            account,
+            until_ns,
+            subject,
+            publish: PollPublishCommand::read(input)?,
+        };
+        command.valid().then_some(command).ok_or_else(invalid)
+    }
+
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.account)?;
+        output.write_all(&self.until_ns.to_be_bytes())?;
+        output.write_all(&[u8::from(self.subject.is_some())])?;
+        if let Some(subject) = self.subject.as_deref() {
+            write_bytes(output, subject.as_bytes())?;
+        }
+        self.publish.write(output)
     }
 }
 
@@ -1982,7 +2032,8 @@ pub(crate) enum Control {
     MatchReactionActors(ReactionActorRequest),
     ReadOwnReadPrivacy(ReadPrivacyQuery),
     ChangeOwnReadPrivacy(ReadPrivacyChange),
-    SendDirectPoll(DirectPollCommand),
+    SendDirectPoll(PollPublishCommand),
+    SendGroupPoll(GroupPollCommand),
     SendStaticLocation(StaticLocationCommand),
     VoteDirectPoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
@@ -2227,7 +2278,8 @@ impl Control {
             23 => Ok(Self::ReadGroupReceipts(GroupReceiptQuery::read(input)?)),
             24 => Ok(Self::ChangeContactBlock(ContactBlockCommand::read(input)?)),
             25 => Ok(Self::ChangeOwnAbout(AboutCommand::read(input)?)),
-            26 => Ok(Self::SendDirectPoll(DirectPollCommand::read(input)?)),
+            26 => Ok(Self::SendDirectPoll(PollPublishCommand::read(input)?)),
+            38 => Ok(Self::SendGroupPoll(GroupPollCommand::read(input)?)),
             27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
             28 => Ok(Self::VoteDirectPoll(PollVoteCommand::read(input)?)),
             29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
@@ -2365,6 +2417,10 @@ impl Control {
             }
             Self::SendDirectPoll(command) if command.valid() => {
                 output.write_all(&[26])?;
+                command.write(output)?;
+            }
+            Self::SendGroupPoll(command) if command.valid() => {
+                output.write_all(&[38])?;
                 command.write(output)?;
             }
             Self::ChangeOwnReadPrivacy(command) if command.valid() => {
@@ -2731,7 +2787,7 @@ pub(crate) enum Frame {
     ContactCardNotice(ContactCardNotice),
     ContactCardResult(ContactCardReply),
     PollVoteResult(PollVoteReply),
-    DirectPollResult {
+    PollPublishResult {
         sequence: u64,
         peer: Scope,
         outcome: SendOutcome,
@@ -3125,7 +3181,7 @@ impl Frame {
                 if sequence == 0 || peer == [0; 32] {
                     return Err(invalid());
                 }
-                Ok(Self::DirectPollResult {
+                Ok(Self::PollPublishResult {
                     sequence,
                     peer,
                     outcome,
@@ -3563,7 +3619,7 @@ impl Frame {
                 output.write_all(&[42])?;
                 reply.write(output)?;
             }
-            Self::DirectPollResult {
+            Self::PollPublishResult {
                 sequence,
                 peer,
                 outcome,

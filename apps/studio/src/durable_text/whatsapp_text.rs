@@ -977,6 +977,32 @@ impl DurableText {
         )
     }
 
+    pub(crate) fn review_group_poll(
+        &self,
+        chat: u64,
+        scope: Scope,
+        target: SendTarget,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::polls::ReviewedGroupPoll>, Error> {
+        if !self.is_workspace()
+            || self.broken
+            || self.archived_locally(chat)
+            || !target.group
+            || self.whatsapp_chat_route(chat)
+                != Some(LinkedRoute {
+                    account: scope,
+                    peer: target.peer,
+                    group: true,
+                })
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.review_group_poll(
+            scope,
+            i64::try_from(chat).map_err(|_| StoreError::MissingReference)?,
+            target,
+        )
+    }
+
     pub(crate) fn whatsapp_block_contact(
         &self,
         scope: Scope,
