@@ -57,6 +57,8 @@ const DIRECT_CONTACT_FENCES: &std::ffi::CStr = c"direct-contact-card-send-pendin
 const DIRECT_CONTACT_MAGIC: &[u8] = b"wasabi-direct-contact-card-send-pending/1\n";
 const STATIC_LOCATION_FENCES: &std::ffi::CStr = c"direct-location-send-pending-v1";
 const STATIC_LOCATION_MAGIC: &[u8] = b"wasabi-direct-location-send-pending/1\n";
+const GROUP_LOCATION_FENCES: &std::ffi::CStr = c"group-location-send-pending-v1";
+const GROUP_LOCATION_MAGIC: &[u8] = b"wasabi-group-location-send-pending/1\n";
 const DIRECT_POLL_FENCES: &std::ffi::CStr = c"direct-poll-send-pending-v1";
 const GROUP_POLL_FENCES: &std::ffi::CStr = c"group-poll-send-pending-v1";
 const GROUP_POLL_SEND_MAGIC: &[u8] = b"wasabi-group-poll-send-pending/1\n";
@@ -177,6 +179,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             GROUP_POLL_FENCES.to_bytes(),
             GROUP_POLL_VOTE_FENCES.to_bytes(),
             STATIC_LOCATION_FENCES.to_bytes(),
+            GROUP_LOCATION_FENCES.to_bytes(),
             DIRECT_CONTACT_FENCES.to_bytes(),
         ]
         .contains(&bytes)
@@ -558,6 +561,7 @@ pub(crate) enum MessageFenceKind {
     GroupReaction,
     OwnDirectReactionRemoval,
     DirectStaticLocation,
+    GroupStaticLocation,
     DirectContactShare,
     GroupPoll,
     GroupPollVote,
@@ -571,6 +575,7 @@ impl MessageFenceKind {
             Self::GroupReaction => c"group-reaction-pending-v1",
             Self::OwnDirectReactionRemoval => OWN_DIRECT_REACTION_FENCES,
             Self::DirectStaticLocation => STATIC_LOCATION_FENCES,
+            Self::GroupStaticLocation => GROUP_LOCATION_FENCES,
             Self::DirectContactShare => DIRECT_CONTACT_FENCES,
             Self::GroupPoll => GROUP_POLL_FENCES,
             Self::GroupPollVote => GROUP_POLL_VOTE_FENCES,
@@ -583,6 +588,7 @@ impl MessageFenceKind {
             Self::GroupReaction => GROUP_REACTION_MAGIC,
             Self::OwnDirectReactionRemoval => OWN_DIRECT_REACTION_MAGIC,
             Self::DirectStaticLocation => STATIC_LOCATION_MAGIC,
+            Self::GroupStaticLocation => GROUP_LOCATION_MAGIC,
             Self::DirectContactShare => DIRECT_CONTACT_MAGIC,
             Self::GroupPoll => GROUP_POLL_SEND_MAGIC,
             Self::GroupPollVote => GROUP_POLL_VOTE_MAGIC,
@@ -597,6 +603,7 @@ impl MessageFenceKind {
             Self::DeleteForMe
             | Self::OwnDirectReactionRemoval
             | Self::DirectStaticLocation
+            | Self::GroupStaticLocation
             | Self::DirectContactShare
             | Self::GroupPoll
             | Self::GroupPollVote => tag == 0,

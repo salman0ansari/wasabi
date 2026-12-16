@@ -1,30 +1,37 @@
 //! Draftless explicit review for one static point or a manually entered
-//! contact card. Nothing from these input fields goes to Studio history.
+//! direct contact card. Nothing from the input fields goes to Studio history.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
-    whatsapp_text::{SendTarget, compose_drafts::Route},
+    whatsapp_text::{SendTarget, compose_drafts::Route, group_details::ReviewedGroupDestination},
 };
 
 use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        DirectShareBody, DirectShareTicket, Location, OutgoingContact, SendOutcome,
-        direct_share_remaining,
+        ContentShareBody, ContentShareTicket, Location, OutgoingContact, SendOutcome,
+        content_share_remaining,
     },
 };
 use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
 
-fn can_use_chat(ctx: &Context, durable: &DurableText, worker: &Session, chat: u64) -> bool {
+fn can_use_chat(
+    ctx: &Context,
+    durable: &DurableText,
+    worker: &Session,
+    chat: u64,
+    allow_group: bool,
+) -> bool {
     worker.live.load(Ordering::Acquire)
         && !durable.is_whatsapp_self_chat(chat)
         && !durable.archived_locally(chat)
         && !durable.linked_date_open(chat)
         && matches!(worker.status(), Status::Linked(account)
-            if durable.whatsapp_compose_route(chat).is_some_and(|route| !route.group && route.account == account))
+            if durable.whatsapp_compose_route(chat).is_some_and(|route|
+                (!route.group || allow_group) && route.account == account))
         && inbox::ordinary_linked_route(ctx, durable, chat)
         && !timeline::find_open(ctx, chat)
         && durable.context_chat(chat).is_none()
@@ -128,20 +135,20 @@ impl Fields {
         }
     }
 
-    fn from_body(body: DirectShareBody) -> Self {
+    fn from_body(body: ContentShareBody) -> Self {
         match body {
-            DirectShareBody::Location(point) => {
+            ContentShareBody::Location(point) => {
                 Self::Coordinates(canonical(point.latitude_e5), canonical(point.longitude_e5))
             }
-            DirectShareBody::Contact(card) => Self::Contact(card),
+            ContentShareBody::Contact(card) => Self::Contact(card),
         }
     }
 
-    fn into_body(self) -> Option<DirectShareBody> {
+    fn into_body(self) -> Option<ContentShareBody> {
         match self {
-            Self::Coordinates(lat, lon) => Some(DirectShareBody::Location(point(&lat, &lon)?)),
+            Self::Coordinates(lat, lon) => Some(ContentShareBody::Location(point(&lat, &lon)?)),
             Self::Contact(card) if OutgoingContact::valid_fields(&card.name, &card.phone) => {
-                Some(DirectShareBody::Contact(card))
+                Some(ContentShareBody::Contact(card))
             }
             Self::Contact(_) => None,
         }
@@ -235,19 +242,20 @@ impl Owner {
                 .active_chat()
                 .is_some_and(|chat| chat.id == self.chat && chat.name == self.title)
             && model.query.trim().is_empty()
-            && can_use_chat(ctx, durable, worker, self.chat)
+            && can_use_chat(ctx, durable, worker, self.chat, self.route.group)
     }
 }
 
 struct Proposal {
-    body: DirectShareBody,
+    body: ContentShareBody,
     until_ns: u64,
 }
 
 enum Phase {
     Enter(Fields),
     Review(Proposal),
-    Authority(Proposal, Ticket<Vec<u8>>),
+    DirectAuthority(Proposal, Ticket<Vec<u8>>),
+    GroupAuthority(Proposal, Ticket<ReviewedGroupDestination>),
     Waiting,
     Note(&'static str),
 }
@@ -280,7 +288,7 @@ impl Drop for View {
 #[derive(Default)]
 pub(super) struct Panel {
     epoch: Option<u64>,
-    pending: Option<DirectShareTicket>,
+    pending: Option<ContentShareTicket>,
     view: Option<View>,
 }
 
@@ -311,10 +319,11 @@ impl Panel {
         durable: &DurableText,
         worker: Option<&Session>,
         chat: u64,
+        allow_group: bool,
     ) -> bool {
         !self.pending()
             && !self.is_open()
-            && worker.is_some_and(|worker| can_use_chat(ctx, durable, worker, chat))
+            && worker.is_some_and(|worker| can_use_chat(ctx, durable, worker, chat, allow_group))
     }
 
     pub(super) fn open_location(
@@ -348,7 +357,7 @@ impl Panel {
         let (Some(worker), Some(chat)) = (worker, model.active_chat()) else {
             return;
         };
-        if !self.available(ctx, durable, Some(worker), chat.id)
+        if !self.available(ctx, durable, Some(worker), chat.id, kind == Kind::Location)
             || ctx.input(|i| i.key_pressed(Key::Escape))
         {
             return;
@@ -369,7 +378,7 @@ impl Panel {
             return;
         }
         let editor = Id::new((
-            "outgoing-direct-share",
+            "outgoing-content-share",
             kind.title(),
             owner.epoch,
             owner.owner,
@@ -398,7 +407,7 @@ impl Panel {
         let Some(worker) = worker else {
             return;
         };
-        let Ok(reply) = worker.direct_share_results.try_recv() else {
+        let Ok(reply) = worker.content_share_results.try_recv() else {
             return;
         };
         if self.pending != Some(reply.ticket) {
@@ -409,8 +418,14 @@ impl Panel {
             && matches!(view.phase, Phase::Waiting)
             && view.owner.route.account == reply.ticket.account
             && view.owner.route.peer == reply.ticket.peer
+            && view.owner.route.group == reply.ticket.group
         {
-            view.phase = Phase::Note(view.kind.note(reply.outcome));
+            let note = if reply.ticket.group && matches!(reply.outcome, SendOutcome::NotStarted) {
+                "Wasabi couldn’t verify the group name, roster or posting access. No location send was started."
+            } else {
+                view.kind.note(reply.outcome)
+            };
+            view.phase = Phase::Note(note);
         }
         ctx.request_repaint();
     }
@@ -432,7 +447,7 @@ impl Panel {
         }
         if view.kind == Kind::Contact
             && matches!(&view.phase, Phase::Review(proposal)
-                if direct_share_remaining(proposal.until_ns).is_none())
+                if content_share_remaining(proposal.until_ns).is_none())
         {
             view.phase = Phase::Note("This contact review expired. Nothing was handed off.");
         }
@@ -441,7 +456,9 @@ impl Panel {
             ui.set_width(400.0);
             ui.heading(view.kind.title());
             ui.label(format!("To: {}", view.owner.title));
-            if view.kind == Kind::Location {
+            if view.owner.route.group {
+                ui.weak(format!("Saved WhatsApp group #{}", view.owner.chat));
+            } else if view.kind == Kind::Location {
                 ui.weak(format!("Saved direct chat #{}", view.owner.chat));
             } else {
                 ui.weak("Saved WhatsApp direct chat");
@@ -456,13 +473,16 @@ impl Panel {
                 }
                 Phase::Review(proposal) => {
                     let edit = match &proposal.body {
-                        DirectShareBody::Location(point) => {
+                        ContentShareBody::Location(point) => {
                             ui.strong(format!("Latitude: {}°", canonical(point.latitude_e5)));
                             ui.strong(format!("Longitude: {}°", canonical(point.longitude_e5)));
                             ui.weak("This shares a fixed point, not your live location. Wasabi doesn’t set an expiry.");
+                            if view.owner.route.group {
+                                ui.label("Members of this WhatsApp group can see the point. After you confirm, Wasabi checks the group name, roster and posting settings before sending.");
+                            }
                             "Edit coordinates"
                         }
-                        DirectShareBody::Contact(card) => {
+                        ContentShareBody::Contact(card) => {
                             ui.weak("Display name");
                             ui.strong(card.name.as_str());
                             ui.weak("Phone number");
@@ -471,7 +491,7 @@ impl Panel {
                             "Edit contact card"
                         }
                     };
-                    let remaining = direct_share_remaining(proposal.until_ns);
+                    let remaining = content_share_remaining(proposal.until_ns);
                     if let Some(remaining) = remaining {
                         ctx.request_repaint_after(remaining);
                     } else {
@@ -491,14 +511,18 @@ impl Panel {
                         }
                         let confirm = ui.add_enabled(
                             view.armed && !self.pending() && remaining.is_some(),
-                            egui::Button::new("Confirm send on WhatsApp"),
+                            egui::Button::new(if view.owner.route.group {
+                                "Confirm send to this group"
+                            } else {
+                                "Confirm send on WhatsApp"
+                            }),
                         );
                         if fresh_activation(ctx, &confirm) {
                             click = Click::Confirm;
                         }
                     });
                 }
-                Phase::Authority(..) => { ui.spinner(); }
+                Phase::DirectAuthority(..) | Phase::GroupAuthority(..) => { ui.spinner(); }
                 Phase::Waiting => {
                     ui.label("Waiting for the handoff result. Closing doesn’t cancel a request already handed off.");
                 }
@@ -512,20 +536,23 @@ impl Panel {
         if !matches!(modal.inner, Click::None) {
             ctx.request_repaint();
         }
-        let checking = matches!(&view.phase, Phase::Authority(..));
+        let checking = matches!(
+            &view.phase,
+            Phase::DirectAuthority(..) | Phase::GroupAuthority(..)
+        );
         let phase = std::mem::replace(&mut view.phase, Phase::Note("Nothing was submitted."));
         view.phase = match (modal.inner, phase) {
             (Click::Review, Phase::Enter(fields)) => {
                 view.armed = false;
                 view.forget_editor();
-                match (fields.into_body(), DirectShareBody::review_deadline()) {
+                match (fields.into_body(), ContentShareBody::review_deadline()) {
                     (Some(body), Some(until_ns)) => Phase::Review(Proposal { body, until_ns }),
                     _ => Phase::Note("Couldn’t open a fresh review. Nothing was submitted."),
                 }
             }
             (Click::Edit, Phase::Review(proposal))
                 if view.kind == Kind::Location
-                    || direct_share_remaining(proposal.until_ns).is_some() =>
+                    || content_share_remaining(proposal.until_ns).is_some() =>
             {
                 view.armed = false;
                 Phase::Enter(Fields::from_body(proposal.body))
@@ -533,51 +560,77 @@ impl Panel {
             (Click::Confirm, Phase::Review(proposal))
                 if view.armed
                     && !self.pending()
-                    && direct_share_remaining(proposal.until_ns).is_some() =>
+                    && content_share_remaining(proposal.until_ns).is_some() =>
             {
-                match durable.whatsapp_reviewed_direct_destination(
-                    view.owner.chat,
-                    view.owner.route.account,
-                    SendTarget {
-                        peer: view.owner.route.peer,
-                        group: false,
-                        label: view.owner.title.clone(),
-                    },
-                ) {
-                    Ok(ticket) => Phase::Authority(proposal, ticket),
-                    Err(_) => {
-                        Phase::Note("Couldn’t verify the saved direct chat. Nothing was submitted.")
+                let target = SendTarget {
+                    peer: view.owner.route.peer,
+                    group: view.owner.route.group,
+                    label: view.owner.title.clone(),
+                };
+                if view.owner.route.group {
+                    match durable.review_group_destination(
+                        view.owner.chat,
+                        view.owner.route.account,
+                        target,
+                    ) {
+                        Ok(ticket) => Phase::GroupAuthority(proposal, ticket),
+                        Err(_) => {
+                            Phase::Note("Couldn’t verify the saved group. Nothing was submitted.")
+                        }
+                    }
+                } else {
+                    match durable.whatsapp_reviewed_direct_destination(
+                        view.owner.chat,
+                        view.owner.route.account,
+                        target,
+                    ) {
+                        Ok(ticket) => Phase::DirectAuthority(proposal, ticket),
+                        Err(_) => Phase::Note(
+                            "Couldn’t verify the saved direct chat. Nothing was submitted.",
+                        ),
                     }
                 }
             }
-            (_, Phase::Authority(proposal, ticket)) => match ticket.poll() {
-                None if direct_share_remaining(proposal.until_ns).is_some() => {
-                    Phase::Authority(proposal, ticket)
+            (_, Phase::DirectAuthority(proposal, ticket)) => match ticket.poll() {
+                None if content_share_remaining(proposal.until_ns).is_some() => {
+                    Phase::DirectAuthority(proposal, ticket)
                 }
                 Some(Ok(route))
                     if !self.pending()
                         && view.owner.current(ctx, durable, model, worker)
-                        && direct_share_remaining(proposal.until_ns).is_some() =>
+                        && content_share_remaining(proposal.until_ns).is_some() =>
                 {
-                    if let Some(ticket) = worker.send_direct_share(
-                        view.owner.route,
-                        route,
-                        proposal.body,
-                        proposal.until_ns,
-                    ) {
-                        self.pending = Some(ticket);
-                        Phase::Waiting
-                    } else {
-                        Phase::Note(
-                            "Couldn’t hand the request to the linked session. Wasabi won’t retry it.",
-                        )
-                    }
+                    self.submit(worker, &view.owner, proposal, route, None)
                 }
                 _ => Phase::Note("The review expired or the chat changed. Nothing was submitted."),
             },
+            (_, Phase::GroupAuthority(proposal, ticket)) => match ticket.poll() {
+                None if content_share_remaining(proposal.until_ns).is_some() => {
+                    Phase::GroupAuthority(proposal, ticket)
+                }
+                Some(Ok(review))
+                    if !self.pending()
+                        && view.owner.current(ctx, durable, model, worker)
+                        && content_share_remaining(proposal.until_ns).is_some() =>
+                {
+                    if review.subject.is_none() {
+                        Phase::Note(
+                            "This group has no saved WhatsApp name yet, so Wasabi won’t send the location.",
+                        )
+                    } else {
+                        self.submit(worker, &view.owner, proposal, review.route, review.subject)
+                    }
+                }
+                _ => Phase::Note(
+                    "The review expired or the saved group changed. Nothing was submitted.",
+                ),
+            },
             (_, phase) => phase,
         };
-        if matches!(&view.phase, Phase::Authority(..)) {
+        if matches!(
+            &view.phase,
+            Phase::DirectAuthority(..) | Phase::GroupAuthority(..)
+        ) {
             ctx.request_repaint_after(Duration::from_millis(45));
         } else if checking {
             ctx.request_repaint();
@@ -595,5 +648,27 @@ impl Panel {
             ctx.request_repaint();
         }
         self.view = Some(view);
+    }
+
+    fn submit(
+        &mut self,
+        worker: &Session,
+        owner: &Owner,
+        proposal: Proposal,
+        route: Vec<u8>,
+        group_subject: Option<String>,
+    ) -> Phase {
+        if let Some(ticket) = worker.send_content_share(
+            owner.route,
+            route,
+            proposal.body,
+            proposal.until_ns,
+            group_subject,
+        ) {
+            self.pending = Some(ticket);
+            Phase::Waiting
+        } else {
+            Phase::Note("Couldn’t hand the request to the linked session. Wasabi won’t retry it.")
+        }
     }
 }

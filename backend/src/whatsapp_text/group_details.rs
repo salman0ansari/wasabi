@@ -3,10 +3,10 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Scope,
+    Scope, SendTarget,
     contacts::{GroupMemberChoice, incomplete},
     group_create::MemberRoute,
-    label_valid,
+    groups, label_valid,
 };
 use crate::{ConversationId, Error, Result, Store};
 
@@ -65,7 +65,59 @@ fn group(conn: &Connection, scope: Scope, chat: ConversationId, peer: Scope) -> 
     Ok(Target { peer, route })
 }
 
+/// Exact saved group destination. Does not authorize a provider send by itself.
+pub struct ReviewedGroupDestination {
+    pub route: Vec<u8>,
+    pub subject: Option<String>,
+}
+
+pub(crate) fn eligible_group_destination(
+    account: Scope,
+    chat: ConversationId,
+    target: &SendTarget,
+) -> bool {
+    account != [0; 32]
+        && chat > 0
+        && target.group
+        && target.peer != [0; 32]
+        && (1..=256).contains(&target.label.len())
+}
+
 impl Store {
+    pub(crate) fn review_group_destination(
+        &self,
+        account: Scope,
+        chat: ConversationId,
+        target: SendTarget,
+    ) -> Result<ReviewedGroupDestination> {
+        if !eligible_group_destination(account, chat, &target) {
+            return Err(Error::MissingReference);
+        }
+        self.conn
+            .query_row(
+                "SELECT r.route,g.subject FROM whatsapp_text_routes r
+                 JOIN conversations c ON c.id=r.conversation_id
+                 LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+                 LEFT JOIN whatsapp_group_observations g ON g.account_scope=r.account_scope AND g.peer=r.peer
+                 WHERE r.account_scope=?1 AND r.conversation_id=?2 AND r.peer=?3 AND r.kind=1
+                   AND c.label=?4 AND coalesce(p.archived,0)=0
+                   AND coalesce(g.posting,0)=0 AND coalesce(g.expiration,0)=0
+                   AND length(r.route) BETWEEN 29 AND 96
+                   AND (g.subject IS NULL OR length(CAST(g.subject AS BLOB)) BETWEEN 1 AND 120)",
+                params![account, chat, target.peer, target.label],
+                |row| Ok(ReviewedGroupDestination { route: row.get(0)?, subject: row.get(1)? }),
+            )
+            .optional()?
+            .filter(|proof| {
+                proof.subject.as_deref().is_none_or(label_valid)
+                    && target.label == groups::group_title(
+                        &groups::GroupFacts { subject: proof.subject.clone(), ..Default::default() },
+                        chat,
+                    )
+            })
+            .ok_or(Error::MissingReference)
+    }
+
     pub(crate) fn whatsapp_group_details_target(
         &self,
         scope: Scope,

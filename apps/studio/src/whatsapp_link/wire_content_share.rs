@@ -1,5 +1,6 @@
-//! One manually reviewed direct-only share. Bounded contact fields are
-//! transient; replies never contain a name, number, remote ID or message.
+//! Manually reviewed fixed data for one exact destination. A group may
+//! receive only a static point. No names, coordinates, phone numbers or
+//! message IDs come back in the result.
 use std::{
     io::{self, Read, Write},
     time::Duration,
@@ -7,12 +8,12 @@ use std::{
 
 use super::{
     Location, Scope, SendOutcome, array, boot_ns, bytes, invalid, phone_digits, valid_card_name,
-    write_bytes,
+    valid_group_subject, write_bytes,
 };
 
 const REVIEW_NS: u64 = 90_000_000_000;
 
-pub(crate) fn direct_share_remaining(until: u64) -> Option<Duration> {
+pub(crate) fn content_share_remaining(until: u64) -> Option<Duration> {
     until
         .checked_sub(boot_ns()?)
         .filter(|left| (1..=REVIEW_NS).contains(left))
@@ -49,13 +50,14 @@ impl OutgoingContact {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DirectShareTicket {
+pub(crate) struct ContentShareTicket {
     pub(crate) sequence: u64,
     pub(crate) account: Scope,
     pub(crate) peer: Scope,
+    pub(crate) group: bool,
 }
 
-impl DirectShareTicket {
+impl ContentShareTicket {
     fn valid(self) -> bool {
         self.sequence != 0
             && self.account != [0; 32]
@@ -68,6 +70,11 @@ impl DirectShareTicket {
             sequence: u64::from_be_bytes(array(input)?),
             account: array(input)?,
             peer: array(input)?,
+            group: match array::<1>(input)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid()),
+            },
         };
         ticket.valid().then_some(ticket).ok_or_else(invalid)
     }
@@ -78,17 +85,18 @@ impl DirectShareTicket {
         }
         output.write_all(&self.sequence.to_be_bytes())?;
         output.write_all(&self.account)?;
-        output.write_all(&self.peer)
+        output.write_all(&self.peer)?;
+        output.write_all(&[u8::from(self.group)])
     }
 }
 
-pub(crate) enum DirectShareBody {
+pub(crate) enum ContentShareBody {
     Location(Location),
     Contact(OutgoingContact),
 }
 
-impl DirectShareBody {
-    #[allow(dead_code, reason = "only Studio starts a direct share review")]
+impl ContentShareBody {
+    #[allow(dead_code, reason = "only Studio starts a content share review")]
     pub(crate) fn review_deadline() -> Option<u64> {
         boot_ns()?.checked_add(REVIEW_NS)
     }
@@ -101,39 +109,59 @@ impl DirectShareBody {
     }
 }
 
-pub(crate) struct DirectShareCommand {
-    pub(crate) ticket: DirectShareTicket,
+pub(crate) struct ContentShareCommand {
+    pub(crate) ticket: ContentShareTicket,
     pub(crate) until_ns: u64,
     pub(crate) route: Vec<u8>,
-    pub(crate) body: DirectShareBody,
+    pub(crate) body: ContentShareBody,
+    pub(crate) group_subject: Option<String>,
 }
 
-impl DirectShareCommand {
+impl ContentShareCommand {
     pub(crate) fn valid(&self) -> bool {
         self.ticket.valid()
             && self.until_ns != 0
             && (29..=96).contains(&self.route.len())
             && self.body.valid()
+            && if self.ticket.group {
+                matches!(&self.body, ContentShareBody::Location(_))
+                    && self
+                        .group_subject
+                        .as_deref()
+                        .is_some_and(valid_group_subject)
+            } else {
+                self.group_subject.is_none()
+            }
     }
 
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
-        let ticket = DirectShareTicket::read(input)?;
+        let ticket = ContentShareTicket::read(input)?;
         let until_ns = u64::from_be_bytes(array(input)?);
-        let mut budget = 96 + OutgoingContact::NAME_BYTES + OutgoingContact::PHONE_BYTES;
+        let mut budget = 96
+            + if ticket.group {
+                120
+            } else {
+                OutgoingContact::NAME_BYTES + OutgoingContact::PHONE_BYTES
+            };
         let route = bytes(input, 29, 96, &mut budget)?;
+        let group_subject = if ticket.group {
+            Some(String::from_utf8(bytes(input, 1, 120, &mut budget)?).map_err(|_| invalid())?)
+        } else {
+            None
+        };
         let body = match array::<1>(input)?[0] {
-            0 => DirectShareBody::Location(Location {
+            0 => ContentShareBody::Location(Location {
                 latitude_e5: i32::from_be_bytes(array(input)?),
                 longitude_e5: i32::from_be_bytes(array(input)?),
             }),
-            1 => {
+            1 if !ticket.group => {
                 let name =
                     String::from_utf8(bytes(input, 1, OutgoingContact::NAME_BYTES, &mut budget)?)
                         .map_err(|_| invalid())?;
                 let phone =
                     String::from_utf8(bytes(input, 8, OutgoingContact::PHONE_BYTES, &mut budget)?)
                         .map_err(|_| invalid())?;
-                DirectShareBody::Contact(OutgoingContact { name, phone })
+                ContentShareBody::Contact(OutgoingContact { name, phone })
             }
             _ => return Err(invalid()),
         };
@@ -142,6 +170,7 @@ impl DirectShareCommand {
             until_ns,
             route,
             body,
+            group_subject,
         };
         command.valid().then_some(command).ok_or_else(invalid)
     }
@@ -153,13 +182,16 @@ impl DirectShareCommand {
         self.ticket.write(output)?;
         output.write_all(&self.until_ns.to_be_bytes())?;
         write_bytes(output, &self.route)?;
+        if let Some(subject) = &self.group_subject {
+            write_bytes(output, subject.as_bytes())?;
+        }
         match &self.body {
-            DirectShareBody::Location(point) => {
+            ContentShareBody::Location(point) => {
                 output.write_all(&[0])?;
                 output.write_all(&point.latitude_e5.to_be_bytes())?;
                 output.write_all(&point.longitude_e5.to_be_bytes())
             }
-            DirectShareBody::Contact(card) => {
+            ContentShareBody::Contact(card) => {
                 output.write_all(&[1])?;
                 write_bytes(output, card.name.as_bytes())?;
                 write_bytes(output, card.phone.as_bytes())
@@ -169,15 +201,15 @@ impl DirectShareCommand {
 }
 
 #[derive(Clone)]
-pub(crate) struct DirectShareReply {
-    pub(crate) ticket: DirectShareTicket,
+pub(crate) struct ContentShareReply {
+    pub(crate) ticket: ContentShareTicket,
     pub(crate) outcome: SendOutcome,
 }
 
-impl DirectShareReply {
+impl ContentShareReply {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         Ok(Self {
-            ticket: DirectShareTicket::read(input)?,
+            ticket: ContentShareTicket::read(input)?,
             outcome: SendOutcome::read(array::<1>(input)?[0])?,
         })
     }

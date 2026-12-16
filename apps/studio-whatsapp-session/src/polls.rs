@@ -268,6 +268,23 @@ pub(crate) async fn matching_group_routing(
     chat: &Jid,
     metadata: &whatsapp_rust::features::GroupMetadata,
 ) -> bool {
+    compare_group_routing(client, chat, metadata, false).await
+}
+
+pub(crate) async fn matching_exact_group_routing(
+    client: &Client,
+    chat: &Jid,
+    metadata: &whatsapp_rust::features::GroupMetadata,
+) -> bool {
+    compare_group_routing(client, chat, metadata, true).await
+}
+
+async fn compare_group_routing(
+    client: &Client,
+    chat: &Jid,
+    metadata: &whatsapp_rust::features::GroupMetadata,
+    exact_aliases: bool,
+) -> bool {
     let groups = client.groups();
     let Ok(Ok(routing)) =
         tokio::time::timeout(Duration::from_secs(12), groups.routing_info(chat)).await
@@ -289,11 +306,22 @@ pub(crate) async fn matching_group_routing(
             || !primary.insert(&member.jid)
             || (metadata.addressing_mode == AddressingMode::Lid
                 && member.jid.is_lid()
-                && member.phone_number.as_ref().is_some_and(|phone| {
-                    !phone.is_pn()
-                        || direct(phone).as_ref() != Some(phone)
-                        || routing.phone_jid_for_lid_user(member.jid.user.as_str()) != Some(phone)
-                }))
+                && match member.phone_number.as_ref() {
+                    Some(phone) => {
+                        !phone.is_pn()
+                            || direct(phone).as_ref() != Some(phone)
+                            || routing.phone_jid_for_lid_user(member.jid.user.as_str())
+                                != Some(phone)
+                    }
+                    // A cache-only PN must not become authority for a
+                    // reviewed static group location.
+                    None => {
+                        exact_aliases
+                            && routing
+                                .phone_jid_for_lid_user(member.jid.user.as_str())
+                                .is_some()
+                    }
+                })
         {
             return false;
         }

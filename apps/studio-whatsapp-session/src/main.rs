@@ -10,9 +10,9 @@ mod chat_settings;
 mod contact_block;
 mod contact_card;
 mod contacts;
+mod content_share;
 mod delete_for_me;
 mod device_echo;
-mod direct_share;
 mod group_create;
 mod group_details;
 mod group_device_echo;
@@ -631,9 +631,9 @@ async fn run(
     let mut group_invite_sequence = 0_u64;
     let mut group_join_requests_sequence = 0_u64;
     let mut poll_publish_sequence = 0_u64;
-    let mut direct_share_sequence = 0_u64;
-    let mut sharing_direct: Option<(
-        wire::DirectShareTicket,
+    let mut content_share_sequence = 0_u64;
+    let mut sharing_content: Option<(
+        wire::ContentShareTicket,
         tokio::task::JoinHandle<wire::SendOutcome>,
     )> = None;
     let mut vote_sequence = 0_u64;
@@ -840,7 +840,7 @@ async fn run(
                     else {break(false,None);};
                     // Do not start an account operation over another admitted
                     // action or an unacknowledged local inbound commit.
-                    if sending.is_some() || sending_poll.is_some() || sharing_direct.is_some()
+                    if sending.is_some() || sending_poll.is_some() || sharing_content.is_some()
                         || voting.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
@@ -936,6 +936,7 @@ async fn run(
                         && changing_group_property.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
                         && !sending_poll.as_ref().is_some_and(|op|op.group)
+                        && !sharing_content.as_ref().is_some_and(|(ticket,_)|ticket.group)
                         && !voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
                         && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
@@ -1168,6 +1169,7 @@ async fn run(
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
                         &&!sending_poll.as_ref().is_some_and(|op|op.group)
+                        &&!sharing_content.as_ref().is_some_and(|(ticket,_)|ticket.group)
                         &&!voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
                         &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
@@ -1188,7 +1190,8 @@ async fn run(
                     group_property_sequence=command.target.sequence;
                     // A transport-unknown request never opens a retry path for
                     // that reviewed revision on this worker.
-                    if reviewed_group_properties.len()>=64
+                    if sharing_content.as_ref().is_some_and(|(ticket,_)|ticket.group)
+                        || reviewed_group_properties.len()>=64
                         || (command.change.kind()==wire::GroupPropertyKind::Editing && reading_group_join_requests.is_some())
                         || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
                             || sending_poll.as_ref().is_some_and(|op|op.group)
@@ -1320,7 +1323,7 @@ async fn run(
                             target==command.target && subject==command.group_subject
                         })
                         && awaiting_store.is_none() && intake.is_empty()
-                        && sending.is_none() && sending_poll.is_none() && sharing_direct.is_none()
+                        && sending.is_none() && sending_poll.is_none() && sharing_content.is_none()
                         && prepared_text.is_none() && outbound_message_action.is_none() && mutating_own.is_none()
                         && (!command.target.is_group() || (gate.0.load(SeqCst)==LINKED
                             && held.verify_cwd().is_ok() && wire::member_review_live(command.group_until_ns)
@@ -1340,7 +1343,7 @@ async fn run(
                     poll_publish_sequence=command.sequence;
                     let (sequence,peer)=(command.sequence,command.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none() && voting.is_none()
-                        && sharing_direct.is_none()){
+                        && sharing_content.is_none()){
                         sending_poll=Some(PollSubmission{
                             sequence,peer,group:false,task:tokio::spawn(
                                 polls::send_direct(client.clone(),routes.clone(),scope,store,command)),
@@ -1356,7 +1359,7 @@ async fn run(
                     if gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
                         && wire::member_review_live(command.until_ns)
                         && sending.is_none() && prepared_text.is_none() && voting.is_none()
-                        && sharing_direct.is_none() && leaving_group.is_none()
+                        && sharing_content.is_none() && leaving_group.is_none()
                         && changing_member.is_none() && changing_group_property.is_none()
                         && outbound_message_action.is_none() && mutating_own.is_none()
                         && let Some(store)=leave_store.clone()
@@ -1368,21 +1371,25 @@ async fn run(
                     }else if (Frame::PollPublishResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
                 }
-                Some(Control::SendDirectShare(command))=>{
+                Some(Control::SendContentShare(command))=>{
                     let ticket=command.ticket;
-                    if !linked || account_scope!=Some(ticket.account) || sharing_direct.is_some()
-                        || direct_share_sequence.checked_add(1)!=Some(ticket.sequence) {
+                    if !linked || account_scope!=Some(ticket.account) || sharing_content.is_some()
+                        || content_share_sequence.checked_add(1)!=Some(ticket.sequence) {
                         break(false,None);
                     }
-                    direct_share_sequence=ticket.sequence;
+                    content_share_sequence=ticket.sequence;
                     if gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
                         && sending.is_none() && prepared_text.is_none() && sending_poll.is_none()
                         && voting.is_none() && outbound_message_action.is_none() && mutating_own.is_none()
-                        && changing_member.is_none() && let Some(store)=leave_store.clone()
+                        && changing_member.is_none()
+                        && (!ticket.group || (leaving_group.is_none()
+                            && changing_group_property.is_none() && intake.is_empty()
+                            && awaiting_store.is_none()))
+                        && let Some(store)=leave_store.clone()
                     {
-                        sharing_direct=Some((ticket,tokio::spawn(direct_share::submit(
+                        sharing_content=Some((ticket,tokio::spawn(content_share::submit(
                             client.clone(),routes.clone(),store,command))));
-                    }else if Frame::DirectShareResult(wire::DirectShareReply{
+                    }else if Frame::ContentShareResult(wire::ContentShareReply{
                         ticket,outcome:wire::SendOutcome::NotStarted,
                     }).write(&mut output).is_err(){break(false,None);}
                 }
@@ -1392,7 +1399,7 @@ async fn run(
                         ||send_sequence.checked_add(1)!=Some(send.sequence) {break(false,None);}
                     send_sequence=send.sequence;
                     let attempt=send.attempt;
-                    if sending_poll.is_none() && sharing_direct.is_none() && voting.is_none()
+                    if sending_poll.is_none() && sharing_content.is_none() && voting.is_none()
                         && changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
                         let frame=Frame::SendPrepared{attempt,peer:proof.peer,key:proof.key,capsule:proof.capsule.clone()};
                         if frame.write(&mut output).is_err(){break(false,None);}
@@ -1589,11 +1596,11 @@ async fn run(
                 if Frame::OwnReadPrivacyChanged(wire::ReadPrivacyChangeReply{command,outcome})
                     .write(&mut output).is_err() {break(false,None);}
             },
-            done=async{(&mut sharing_direct.as_mut().expect("armed direct share").1).await},
-                if sharing_direct.is_some()=>{
-                let (ticket,_)=sharing_direct.take().expect("completed direct share");
+            done=async{(&mut sharing_content.as_mut().expect("armed content share").1).await},
+                if sharing_content.is_some()=>{
+                let (ticket,_)=sharing_content.take().expect("completed content share");
                 let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
-                if Frame::DirectShareResult(wire::DirectShareReply{ticket,outcome})
+                if Frame::ContentShareResult(wire::ContentShareReply{ticket,outcome})
                     .write(&mut output).is_err(){break(false,None);}
             },
             done=async{(&mut changing_display_name.as_mut().expect("armed display-name request").1).await},
@@ -2099,7 +2106,7 @@ async fn run(
     if let Some((_, task)) = voting {
         task.abort();
     }
-    if let Some((_, task)) = sharing_direct {
+    if let Some((_, task)) = sharing_content {
         task.abort();
     }
     if let Some(poll) = sending_poll {

@@ -83,11 +83,11 @@ pub(super) enum Request {
         Reply<reaction_details::Details>,
     ),
     ReviewedDirectRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
-    ReviewedGroupPoll(
+    ReviewedGroupDestination(
         Scope,
         ConversationId,
         SendTarget,
-        Reply<whatsapp_text::polls::ReviewedGroupPoll>,
+        Reply<whatsapp_text::group_details::ReviewedGroupDestination>,
     ),
     ReviewDirectPollVote(
         Scope,
@@ -370,8 +370,8 @@ impl Request {
             Self::ReviewedDirectRoute(scope, chat, target, reply) => {
                 let _ = reply.send(store.whatsapp_reviewed_direct_destination(scope, chat, target));
             }
-            Self::ReviewedGroupPoll(scope, chat, target, reply) => {
-                let _ = reply.send(store.review_group_poll(scope, chat, target));
+            Self::ReviewedGroupDestination(scope, chat, target, reply) => {
+                let _ = reply.send(store.review_group_destination(scope, chat, target));
             }
             Self::BlockContact(scope, choice, reply) => {
                 let _ = reply.send(store.whatsapp_block_contact(scope, choice));
@@ -1133,7 +1133,9 @@ impl LocalApplication {
         message: i64,
         target: SendTarget,
     ) -> Result<Ticket<whatsapp_text::polls::VoteReview>> {
-        if message <= 0 || !whatsapp_text::polls::eligible_group_destination(scope, chat, &target) {
+        if message <= 0
+            || !whatsapp_text::group_details::eligible_group_destination(scope, chat, &target)
+        {
             return Err(crate::Error::MissingReference.into());
         }
         self.submit(|reply| {
@@ -1157,17 +1159,19 @@ impl LocalApplication {
         })
     }
 
-    pub fn review_group_poll(
+    pub fn review_group_destination(
         &self,
         scope: Scope,
         chat: ConversationId,
         target: SendTarget,
-    ) -> Result<Ticket<whatsapp_text::polls::ReviewedGroupPoll>> {
-        if !whatsapp_text::polls::eligible_group_destination(scope, chat, &target) {
+    ) -> Result<Ticket<whatsapp_text::group_details::ReviewedGroupDestination>> {
+        if !whatsapp_text::group_details::eligible_group_destination(scope, chat, &target) {
             return Err(crate::Error::MissingReference.into());
         }
         self.submit(|reply| {
-            Command::WhatsAppText(Request::ReviewedGroupPoll(scope, chat, target, reply))
+            Command::WhatsAppText(Request::ReviewedGroupDestination(
+                scope, chat, target, reply,
+            ))
         })
     }
 

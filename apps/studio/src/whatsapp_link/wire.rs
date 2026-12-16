@@ -71,11 +71,11 @@ pub(crate) use wire_reaction_details::{
     ReactionActorBindings, ReactionActorReply, ReactionActorRequest, ReactionActorTicket,
 };
 
-#[path = "wire_direct_share.rs"]
-mod wire_direct_share;
-pub(crate) use wire_direct_share::{
-    DirectShareBody, DirectShareCommand, DirectShareReply, DirectShareTicket, OutgoingContact,
-    direct_share_remaining,
+#[path = "wire_content_share.rs"]
+mod wire_content_share;
+pub(crate) use wire_content_share::{
+    ContentShareBody, ContentShareCommand, ContentShareReply, ContentShareTicket, OutgoingContact,
+    content_share_remaining,
 };
 
 #[path = "../../../../backend/src/whatsapp_text/link_preview_text.rs"]
@@ -92,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/74\0";
+const START: &[u8] = b"wasabi-studio-link/75\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -2106,7 +2106,7 @@ impl PollPublishCommand {
     }
 }
 
-fn valid_poll_group_subject(s: &str) -> bool {
+fn valid_group_subject(s: &str) -> bool {
     (1..=120).contains(&s.len()) && s.trim() == s && !s.chars().any(|ch| {
         ch.is_control() || matches!(ch,
             '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -2124,7 +2124,7 @@ impl GroupPollCommand {
         self.publish.valid()
             && self.account != [0; 32]
             && self.until_ns != 0
-            && self.subject.as_deref().is_none_or(valid_poll_group_subject)
+            && self.subject.as_deref().is_none_or(valid_group_subject)
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
@@ -2190,7 +2190,7 @@ pub(crate) enum Control {
     ChangeOwnReadPrivacy(ReadPrivacyChange),
     SendDirectPoll(PollPublishCommand),
     SendGroupPoll(GroupPollCommand),
-    SendDirectShare(DirectShareCommand),
+    SendContentShare(ContentShareCommand),
     VotePoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
     ChangeGroupProperty(GroupPropertyRequest),
@@ -2466,7 +2466,7 @@ impl Control {
             36 => Ok(Self::MatchReactionActors(ReactionActorRequest::read(
                 input,
             )?)),
-            37 => Ok(Self::SendDirectShare(DirectShareCommand::read(input)?)),
+            37 => Ok(Self::SendContentShare(ContentShareCommand::read(input)?)),
             tag @ (38 | 39) => {
                 let request = u64::from_be_bytes(array(input)?);
                 if request == 0 {
@@ -2640,7 +2640,7 @@ impl Control {
                 output.write_all(&[36])?;
                 request.write(output)?;
             }
-            Self::SendDirectShare(command) if command.valid() => {
+            Self::SendContentShare(command) if command.valid() => {
                 output.write_all(&[37])?;
                 command.write(output)?;
             }
@@ -3145,7 +3145,7 @@ pub(crate) enum Frame {
     BlockedContacts(BlockedContactsReply),
     OwnDisplayName(DisplayNameReply),
     ReactionActors(ReactionActorReply),
-    DirectShareResult(DirectShareReply),
+    ContentShareResult(ContentShareReply),
     OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
@@ -3248,7 +3248,7 @@ impl Frame {
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
-            55 => Ok(Self::DirectShareResult(DirectShareReply::read(input)?)),
+            55 => Ok(Self::ContentShareResult(ContentShareReply::read(input)?)),
             56 => Ok(Self::CallObserved(CallObservation::read(input)?)),
             57 => {
                 let (scope, rows) = wire_shared_wallpaper::read(input)?;
@@ -3833,7 +3833,7 @@ impl Frame {
                 output.write_all(&[54])?;
                 reply.write(output)?;
             }
-            Self::DirectShareResult(reply) => {
+            Self::ContentShareResult(reply) => {
                 output.write_all(&[55])?;
                 reply.write(output)?;
             }

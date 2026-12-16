@@ -5,7 +5,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 use eframe::egui::{self, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
-    whatsapp_text::{SendTarget, polls::ReviewedGroupPoll},
+    whatsapp_text::{SendTarget, group_details::ReviewedGroupDestination},
 };
 
 use super::{
@@ -99,7 +99,7 @@ enum Phase {
     Draft(Draft),
     Review(Poll, Option<u64>),
     DirectAuthority(Poll, Ticket<Vec<u8>>),
-    GroupAuthority(Poll, u64, Ticket<ReviewedGroupPoll>),
+    GroupAuthority(Poll, u64, Ticket<ReviewedGroupDestination>),
     Waiting,
     Note(&'static str),
 }
@@ -342,7 +342,11 @@ impl Panel {
                 };
                 ctx.request_repaint_after(Duration::from_millis(45));
                 if let Some(until) = until {
-                    match durable.review_group_poll(view.owner.chat, view.owner.account, target) {
+                    match durable.review_group_destination(
+                        view.owner.chat,
+                        view.owner.account,
+                        target,
+                    ) {
                         Ok(ticket) => Phase::GroupAuthority(poll, until, ticket),
                         Err(_) => {
                             Phase::Note("Couldn’t verify this exact saved group. Nothing was sent.")

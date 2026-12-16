@@ -1087,12 +1087,13 @@ impl DurableText {
         )
     }
 
-    pub(crate) fn review_group_poll(
+    pub(crate) fn review_group_destination(
         &self,
         chat: u64,
         scope: Scope,
         target: SendTarget,
-    ) -> Result<Ticket<wasabi_backend::whatsapp_text::polls::ReviewedGroupPoll>, Error> {
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::group_details::ReviewedGroupDestination>, Error>
+    {
         if !self.is_workspace()
             || self.broken
             || self.archived_locally(chat)
@@ -1106,7 +1107,7 @@ impl DurableText {
         {
             return Err(StoreError::MissingReference.into());
         }
-        self.app.review_group_poll(
+        self.app.review_group_destination(
             scope,
             i64::try_from(chat).map_err(|_| StoreError::MissingReference)?,
             target,

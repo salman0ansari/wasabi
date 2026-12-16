@@ -170,7 +170,13 @@ impl Dock {
                             action = Action::ShareContactCard;
                             return;
                         }
-                        let location = ui.button("Share static location…");
+                    }
+                    if write && !own && link.can_share_static_location(&ctx, durable, chat) {
+                        let location = ui.button(if group {
+                            "Share static location with group…"
+                        } else {
+                            "Share static location…"
+                        });
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &location) {
                             action = Action::ShareStaticLocation;
                             return;

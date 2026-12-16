@@ -670,12 +670,12 @@ impl Studio {
                             .show_saved_unread(ctx, durable, &self.model);
                         return;
                     }
-                    if self.whatsapp_link.direct_share_open() {
+                    if self.whatsapp_link.content_share_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
                             .show(ctx, |_| {});
                         self.whatsapp_link
-                            .show_direct_share(ctx, durable, &self.model);
+                            .show_content_share(ctx, durable, &self.model);
                         return;
                     }
                     if self.whatsapp_link.saved_link_preview_open() {

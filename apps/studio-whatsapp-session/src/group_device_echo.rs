@@ -64,6 +64,14 @@ struct State {
 pub(crate) struct Book(Mutex<State>);
 
 impl Book {
+    // Local read barrier only. Group notifications, dirty aggregates and
+    // explicit authority changes must not race a reviewed group send.
+    pub(crate) fn observation_stamp(&self) -> Option<(u64, u64)> {
+        let state = self.0.lock().ok()?;
+        (state.serial < u64::MAX && state.voice_generation < u64::MAX)
+            .then_some((state.serial, state.voice_generation))
+    }
+
     pub(crate) fn invalidate(&self, account: Scope, peer: Scope) {
         if let Ok(mut state) = self.0.lock() {
             // The same counter fences any reply already in flight. Change

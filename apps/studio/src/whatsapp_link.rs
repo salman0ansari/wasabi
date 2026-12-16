@@ -5,8 +5,8 @@ mod companion;
 mod contact_block;
 mod contact_card;
 mod contacts;
+mod content_share;
 mod delete_for_me;
-mod direct_share;
 mod download;
 mod group_create;
 mod group_info;
@@ -304,8 +304,8 @@ struct Session {
     change_read_privacy_sequence: Cell<u64>,
     poll_publish_results: Receiver<(u64, Scope, SendOutcome)>,
     poll_publish_sequence: Cell<u64>,
-    direct_share_results: Receiver<wire::DirectShareReply>,
-    direct_share_sequence: Cell<u64>,
+    content_share_results: Receiver<wire::ContentShareReply>,
+    content_share_sequence: Cell<u64>,
     poll_vote_results: Receiver<wire::PollVoteReply>,
     poll_vote_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
@@ -395,7 +395,7 @@ impl Session {
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
         let (poll_publish_pipe, poll_publish_results) = sync_channel(1);
-        let (direct_share_pipe, direct_share_results) = sync_channel(1);
+        let (content_share_pipe, content_share_results) = sync_channel(1);
         let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
@@ -761,10 +761,10 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::DirectShareResult(reply)
+                        Frame::ContentShareResult(reply)
                             if ready && account == Some(reply.ticket.account) =>
                         {
-                            if direct_share_pipe.try_send(reply).is_err() {
+                            if content_share_pipe.try_send(reply).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -1179,8 +1179,8 @@ impl Session {
             change_read_privacy_sequence: Cell::new(0),
             poll_publish_results,
             poll_publish_sequence: Cell::new(0),
-            direct_share_results,
-            direct_share_sequence: Cell::new(0),
+            content_share_results,
+            content_share_sequence: Cell::new(0),
             poll_vote_results,
             poll_vote_sequence: Cell::new(0),
             group_rows,
@@ -1505,36 +1505,38 @@ impl Session {
         Some(sequence)
     }
 
-    fn send_direct_share(
+    fn send_content_share(
         &self,
         target: wasabi_backend::whatsapp_text::compose_drafts::Route,
         route: Vec<u8>,
-        body: wire::DirectShareBody,
+        body: wire::ContentShareBody,
         until_ns: u64,
-    ) -> Option<wire::DirectShareTicket> {
-        if target.group
-            || !self.live.load(Ordering::Acquire)
-            || wire::direct_share_remaining(until_ns).is_none()
+        group_subject: Option<String>,
+    ) -> Option<wire::ContentShareTicket> {
+        if !self.live.load(Ordering::Acquire)
+            || wire::content_share_remaining(until_ns).is_none()
             || !matches!(self.status(), Status::Linked(owner) if owner == target.account)
         {
             return None;
         }
-        let sequence = self.direct_share_sequence.get().checked_add(1)?;
-        let ticket = wire::DirectShareTicket {
+        let sequence = self.content_share_sequence.get().checked_add(1)?;
+        let ticket = wire::ContentShareTicket {
             sequence,
             account: target.account,
             peer: target.peer,
+            group: target.group,
         };
-        let command = wire::DirectShareCommand {
+        let command = wire::ContentShareCommand {
             ticket,
             until_ns,
             route,
             body,
+            group_subject,
         };
-        if !command.valid() || !self.reply(Control::SendDirectShare(command)) {
+        if !command.valid() || !self.reply(Control::SendContentShare(command)) {
             return None;
         }
-        self.direct_share_sequence.set(sequence);
+        self.content_share_sequence.set(sequence);
         Some(ticket)
     }
 
@@ -1568,7 +1570,7 @@ impl Session {
         &self,
         scope: Scope,
         peer: Scope,
-        review: wasabi_backend::whatsapp_text::polls::ReviewedGroupPoll,
+        review: wasabi_backend::whatsapp_text::group_details::ReviewedGroupDestination,
         until_ns: u64,
         poll: wire::Poll,
     ) -> Option<u64> {
@@ -2064,7 +2066,7 @@ pub(crate) struct Link {
     observing_receipts: Option<(u64, Ticket<Vec<i64>>)>,
     send: send_text::Compose,
     poll_publish: poll_publish::Panel,
-    direct_share: direct_share::Panel,
+    content_share: content_share::Panel,
     poll_vote: poll_vote::Panel,
     picker: contacts::Picker,
     download: download::Download,
@@ -2267,7 +2269,7 @@ impl Link {
         self.blocked_contacts.close();
         self.read_privacy.close();
         self.poll_publish.close();
-        self.direct_share.close();
+        self.content_share.close();
         self.poll_vote.close();
         self.group_info.close();
         self.observed_inbox.close();
@@ -2371,7 +2373,7 @@ impl Link {
         !self.open
             && !self.send_open()
             && !self.poll_publish.pending()
-            && !self.direct_share.pending()
+            && !self.content_share.pending()
             && !self.poll_vote.pending()
             && !self.group_info.leave_pending()
             && self.can_send(durable, chat)
@@ -2391,21 +2393,41 @@ impl Link {
         }
     }
 
+    fn can_share_content(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+        allow_group: bool,
+    ) -> bool {
+        !self.open
+            && !self.send_open()
+            && !self.poll_publish.pending()
+            && !self.poll_vote.pending()
+            && (!durable.is_whatsapp_group(chat) || !self.group_info.leave_pending())
+            && self.can_send(durable, chat)
+            && !durable.is_whatsapp_self_chat(chat)
+            && self
+                .content_share
+                .available(ctx, durable, self.session.as_ref(), chat, allow_group)
+    }
+
     pub(super) fn can_share_direct_content(
         &self,
         ctx: &Context,
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        !self.open
-            && !self.send_open()
-            && !self.poll_publish.pending()
-            && !self.poll_vote.pending()
-            && self.can_send(durable, chat)
-            && !durable.is_whatsapp_self_chat(chat)
-            && self
-                .direct_share
-                .available(ctx, durable, self.session.as_ref(), chat)
+        self.can_share_content(ctx, durable, chat, false)
+    }
+
+    pub(super) fn can_share_static_location(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> bool {
+        self.can_share_content(ctx, durable, chat, true)
     }
 
     pub(super) fn begin_share_static_location(
@@ -2416,9 +2438,9 @@ impl Link {
     ) {
         if model
             .active_id()
-            .is_some_and(|chat| self.can_share_direct_content(ctx, durable, chat))
+            .is_some_and(|chat| self.can_share_static_location(ctx, durable, chat))
         {
-            self.direct_share
+            self.content_share
                 .open_location(ctx, durable, model, self.session.as_ref());
         }
     }
@@ -2433,22 +2455,22 @@ impl Link {
             .active_id()
             .is_some_and(|chat| self.can_share_direct_content(ctx, durable, chat))
         {
-            self.direct_share
+            self.content_share
                 .open_contact(ctx, durable, model, self.session.as_ref());
         }
     }
 
-    pub(super) fn direct_share_open(&self) -> bool {
-        self.direct_share.is_open()
+    pub(super) fn content_share_open(&self) -> bool {
+        self.content_share.is_open()
     }
 
-    pub(super) fn show_direct_share(
+    pub(super) fn show_content_share(
         &mut self,
         ctx: &Context,
         durable: &DurableText,
         model: &Model,
     ) {
-        self.direct_share
+        self.content_share
             .show(ctx, durable, model, self.session.as_ref());
     }
 
@@ -2693,7 +2715,7 @@ impl Link {
             Some(Status::Linked(_))
                 if self.send.busy()
                     || self.poll_publish.pending()
-                    || self.direct_share.pending()
+                    || self.content_share.pending()
                     || self.group_info.member_action_pending() =>
             {
                 ComposeState::Busy
@@ -2914,7 +2936,7 @@ impl Link {
             && !self.send.is_open()
             && !self.send.busy()
             && !self.poll_publish.pending()
-            && !self.direct_share.pending()
+            && !self.content_share.pending()
             && !self.picker.is_open()
             && !self.download.is_open()
             && !self.group_info.is_open()
@@ -3306,7 +3328,7 @@ impl Link {
         self.display_name.poll(ctx, self.session.as_ref());
         self.read_privacy.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
-        self.direct_share.poll(ctx, self.session.as_ref());
+        self.content_share.poll(ctx, self.session.as_ref());
         self.poll_vote.poll(ctx, self.session.as_ref());
         self.contact_card
             .poll(ctx, durable, model, self.session.as_ref());
@@ -3655,8 +3677,8 @@ impl Link {
             || self.read_privacy.is_open()
             || self.poll_publish.is_open()
             || self.poll_publish.pending()
-            || self.direct_share.is_open()
-            || self.direct_share.pending()
+            || self.content_share.is_open()
+            || self.content_share.pending()
             || self.poll_vote.is_open()
             || self.poll_vote.pending()
             || self.group_info.leave_pending()
