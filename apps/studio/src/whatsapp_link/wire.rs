@@ -5,10 +5,11 @@ use std::io::{self, Read, Write};
 #[path = "wire_group_info.rs"]
 mod wire_group_info;
 pub(crate) use wire_group_info::{
-    GroupInfoData, GroupInfoRequest, GroupLeaveOutcome, GroupLeaveRequest, GroupMemberChange,
-    GroupMemberOutcome, GroupMemberRequest, GroupPropertyChange, GroupPropertyOutcome,
-    GroupPropertyRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole,
-    member_review_live, valid_group_description,
+    GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupLeaveOutcome, GroupLeaveRequest,
+    GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, GroupPropertyChange,
+    GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
+    MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole, member_review_live,
+    valid_group_description, valid_invite_code,
 };
 
 #[path = "wire_phone_lookup.rs"]
@@ -24,7 +25,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/46\0";
+const START: &[u8] = b"wasabi-studio-link/47\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1814,6 +1815,7 @@ pub(crate) enum Control {
     SendReadReceipt(ReadReceiptCommand),
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
+    ReadGroupInvite(GroupInviteRequest),
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
@@ -2041,6 +2043,7 @@ impl Control {
             24 => Ok(Self::ChangeContactBlock(ContactBlockCommand::read(input)?)),
             25 => Ok(Self::ChangeOwnAbout(AboutCommand::read(input)?)),
             26 => Ok(Self::SendDirectPoll(DirectPollCommand::read(input)?)),
+            27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2145,6 +2148,10 @@ impl Control {
             }
             Self::ReadGroupReceipts(request) => {
                 output.write_all(&[23])?;
+                request.write(output)?;
+            }
+            Self::ReadGroupInvite(request) if request.valid() => {
+                output.write_all(&[27])?;
                 request.write(output)?;
             }
             Self::ReadGroupInfo(request) if request.valid() => {
@@ -2565,6 +2572,12 @@ pub(crate) enum Frame {
         peer: Scope,
         view: Option<GroupInfoData>,
     },
+    GroupInvite {
+        sequence: u64,
+        scope: Scope,
+        peer: Scope,
+        invite: Option<InviteLink>,
+    },
     GroupLeaveResult {
         sequence: u64,
         peer: Scope,
@@ -2785,6 +2798,20 @@ impl Frame {
                 Ok(Self::MessageActionResult {
                     sequence,
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            41 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let scope = array(input)?;
+                let peer = array(input)?;
+                if sequence == 0 || scope == [0; 32] || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::GroupInvite {
+                    sequence,
+                    scope,
+                    peer,
+                    invite: InviteLink::read(input)?,
                 })
             }
             40 => {
@@ -3112,6 +3139,21 @@ impl Frame {
                 output.write_all(scope)?;
                 output.write_all(peer)?;
                 output.write_all(&[*change as u8, *outcome as u8])?;
+            }
+            Self::GroupInvite {
+                sequence,
+                scope,
+                peer,
+                invite,
+            } => {
+                if *sequence == 0 || *scope == [0; 32] || *peer == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[41])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(scope)?;
+                output.write_all(peer)?;
+                InviteLink::write(invite.as_ref(), output)?;
             }
             Self::GroupCreateResult {
                 sequence,

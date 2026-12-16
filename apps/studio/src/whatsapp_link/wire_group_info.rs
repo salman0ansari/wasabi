@@ -41,6 +41,90 @@ impl GroupInfoRequest {
     }
 }
 
+pub(crate) const INVITE_URL_PREFIX: &str = "https://chat.whatsapp.com/";
+pub(crate) const INVITE_PREVIEW_NS: u64 = 45_000_000_000;
+
+pub(crate) fn valid_invite_code(code: &str) -> bool {
+    (8..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(crate) struct GroupInviteRequest {
+    pub(crate) target: GroupInfoRequest,
+    pub(crate) scope: Scope,
+    pub(crate) subject: String,
+}
+
+impl GroupInviteRequest {
+    pub(super) fn valid(&self) -> bool {
+        self.target.valid() && self.scope != [0; 32] && subject_valid(&self.subject)
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let target = GroupInfoRequest::read(input)?;
+        let scope = array(input)?;
+        let mut budget = MAX_GROUP_SUBJECT;
+        let subject = String::from_utf8(bytes(input, 1, MAX_GROUP_SUBJECT, &mut budget)?)
+            .map_err(|_| invalid())?;
+        let request = Self {
+            target,
+            scope,
+            subject,
+        };
+        request.valid().then_some(request).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.target.write(out)?;
+        out.write_all(&self.scope)?;
+        write_bytes(out, self.subject.as_bytes())
+    }
+}
+
+// Sensitive short-lived capability: no Debug, log or saved projection.
+#[derive(Clone)]
+pub(crate) struct InviteLink {
+    pub(crate) code: String,
+    pub(crate) until_ns: u64,
+}
+
+impl InviteLink {
+    pub(crate) fn live(&self) -> bool {
+        boot_ns().is_some_and(|now| now < self.until_ns && self.until_ns - now <= INVITE_PREVIEW_NS)
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
+        match array::<1>(input)?[0] {
+            0 => Ok(None),
+            1 => {
+                let until_ns = u64::from_be_bytes(array(input)?);
+                let code =
+                    String::from_utf8(bytes(input, 8, 64, &mut 64)?).map_err(|_| invalid())?;
+                if until_ns == 0 || !valid_invite_code(&code) {
+                    return Err(invalid());
+                }
+                Ok(Some(Self { code, until_ns }))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn write(invite: Option<&Self>, out: &mut impl Write) -> io::Result<()> {
+        if let Some(link) = invite {
+            if link.until_ns == 0 || !valid_invite_code(&link.code) {
+                return Err(invalid());
+            }
+            out.write_all(&[1])?;
+            out.write_all(&link.until_ns.to_be_bytes())?;
+            write_bytes(out, link.code.as_bytes())
+        } else {
+            out.write_all(&[0])
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum RosterRole {

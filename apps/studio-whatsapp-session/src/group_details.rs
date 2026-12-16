@@ -21,9 +21,10 @@ use crate::{
     relations::local,
     text::{Routes, direct, display_name, group_jid},
     wire::{
-        GroupInfoData, GroupInfoRequest, GroupPropertyChange, GroupPropertyOutcome,
-        GroupPropertyRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS,
-        RosterMember, RosterRole, Scope, boot_ns, member_review_live, valid_group_description,
+        GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupPropertyChange,
+        GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS, INVITE_URL_PREFIX,
+        InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, MEMBER_REVIEW_NS, RosterMember,
+        RosterRole, Scope, boot_ns, member_review_live, valid_group_description, valid_invite_code,
     },
 };
 
@@ -65,6 +66,68 @@ pub(crate) async fn current(
         return None;
     }
     Some((chat, metadata, index))
+}
+
+/// An expressly requested read of an existing bearer link, not a reset,
+/// invite send or join. Check both live authority and the link's group.
+pub(crate) async fn read_invite(
+    client: Arc<Client>,
+    routes: Arc<Routes>,
+    command: GroupInviteRequest,
+) -> Option<InviteLink> {
+    let scope = command.scope;
+    let (chat, metadata, own) = current(
+        &client,
+        &routes,
+        scope,
+        command.target.peer,
+        command.target.route,
+    )
+    .await?;
+    if !role(metadata.participants.get(own)?).can_edit_group()
+        || metadata.subject.as_deref().map(display_name).as_deref()
+            != Some(command.subject.as_str())
+        || metadata.is_parent_group
+        || metadata.parent_group_jid.is_some()
+        || metadata.is_default_sub_group
+        || metadata.is_general_chat
+        || metadata.is_hidden_group
+        || metadata.is_incognito
+        || metadata.is_suspended
+        || metadata.is_support_group
+        || metadata.has_missing_participant_identification
+        || !connected(&client, &routes, scope)
+    {
+        return None;
+    }
+
+    let groups = client.groups();
+    let url = tokio::time::timeout(
+        Duration::from_secs(12),
+        groups.get_invite_link(chat.clone(), false),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let code = url
+        .strip_prefix(INVITE_URL_PREFIX)
+        .filter(|code| valid_invite_code(code))?;
+    if !connected(&client, &routes, scope) {
+        return None;
+    }
+
+    let named_group = tokio::time::timeout(Duration::from_secs(12), groups.get_invite_info(code))
+        .await
+        .ok()?
+        .ok()?;
+    if group_jid(&named_group.id).as_ref() != Some(&chat) || !connected(&client, &routes, scope) {
+        return None;
+    }
+    let invite = InviteLink {
+        code: code.to_owned(),
+        until_ns: boot_ns()?.checked_add(INVITE_PREVIEW_NS)?,
+    };
+    invite.live().then_some(invite)
 }
 
 pub(crate) fn role(member: &GroupParticipant) -> RosterRole {

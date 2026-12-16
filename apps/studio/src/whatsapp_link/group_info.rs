@@ -19,8 +19,9 @@ use super::{
     star_action::fresh_activation,
     wire::{
         GroupInfoData, GroupLeaveOutcome, GroupMemberChange, GroupMemberOutcome,
-        GroupPropertyChange, GroupPropertyOutcome, MAX_GROUP_DESCRIPTION, MEMBER_REVIEW_NS,
-        RosterRole, Scope, boot_ns, member_review_live, valid_group_description,
+        GroupPropertyChange, GroupPropertyOutcome, INVITE_PREVIEW_NS, INVITE_URL_PREFIX,
+        InviteLink, MAX_GROUP_DESCRIPTION, MEMBER_REVIEW_NS, RosterRole, Scope, boot_ns,
+        member_review_live, valid_group_description, valid_invite_code,
     },
 };
 
@@ -91,6 +92,10 @@ enum Stage {
     Waiting,
     Names(GroupInfoData, Ticket<KnownRoster>),
     Show(Loaded),
+    ReviewInvite(Loaded),
+    AuthorizeInvite(Loaded, Ticket<Target>),
+    WaitingInvite(Loaded),
+    InviteResult(Loaded, Invitation),
     Edit(Loaded, String),
     Confirm(Loaded, GroupPropertyChange),
     AuthorizeProperty(Scope, GroupPropertyChange, Ticket<Target>),
@@ -107,6 +112,13 @@ enum Stage {
     AuthorizeMember(MemberReview, Ticket<MemberTarget>),
     WaitingMember,
     MemberResult(GroupMemberChange, GroupMemberOutcome),
+    Unavailable,
+}
+
+enum Invitation {
+    Ready { link: InviteLink, shown: bool },
+    Copied,
+    Expired,
     Unavailable,
 }
 
@@ -130,6 +142,19 @@ impl Loaded {
             snapshot,
             names,
             roster_query: String::new(),
+        }
+    }
+
+    fn invite_subject(&self) -> Option<&str> {
+        if self
+            .snapshot
+            .roster
+            .iter()
+            .any(|row| row.mine && row.role.can_edit_group())
+        {
+            self.snapshot.subject.as_deref()
+        } else {
+            None
         }
     }
 
@@ -197,6 +222,10 @@ enum Action {
     #[default]
     None,
     Load,
+    ReviewInvite,
+    RequestInvite,
+    ShowInvite,
+    CopyInvite,
     Edit,
     Remove,
     Review,
@@ -223,6 +252,7 @@ struct View {
 pub(super) struct Panel {
     view: Option<View>,
     pending: Option<(Visit, u64)>,
+    pending_invite: Option<(Visit, u64)>,
     pending_property: Option<(Visit, u64, bool)>,
     pending_leave: Option<(Visit, u64)>,
     pending_member_action: Option<(Visit, u64, GroupMemberChange)>,
@@ -300,6 +330,7 @@ impl Panel {
 
     fn idle(&self) -> bool {
         self.pending.is_none()
+            && self.pending_invite.is_none()
             && self.pending_property.is_none()
             && self.pending_leave.is_none()
             && self.pending_member_action.is_none()
@@ -317,6 +348,7 @@ impl Panel {
             self.epoch = epoch;
             self.close();
             self.pending = None;
+            self.pending_invite = None;
             self.pending_property = None;
             self.pending_leave = None;
             self.pending_member_action = None;
@@ -367,6 +399,41 @@ impl Panel {
                         }
                         None => Stage::Unavailable,
                     };
+                }
+                ctx.request_repaint();
+            }
+        }
+        if let Some((visit, sequence)) = self.pending_invite {
+            let result = match worker.group_invite_results.try_recv() {
+                Ok((seen, scope, peer, value))
+                    if seen == sequence && scope == visit.account && peer == visit.peer =>
+                {
+                    Some(value)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if worker.live.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                _ => Some(None),
+            };
+            if let Some(result) = result {
+                self.pending_invite = None;
+                if let Some(view) = self.view.as_mut()
+                    && view.visit == visit
+                    && matches!(&view.stage, Stage::WaitingInvite(_))
+                    && let Stage::WaitingInvite(loaded) =
+                        std::mem::replace(&mut view.stage, Stage::Unavailable)
+                {
+                    let status =
+                        result
+                            .filter(InviteLink::live)
+                            .map_or(Invitation::Unavailable, |link| Invitation::Ready {
+                                link,
+                                shown: false,
+                            });
+                    view.stage = Stage::InviteResult(loaded, status);
+                    view.armed = false;
                 }
                 ctx.request_repaint();
             }
@@ -508,6 +575,11 @@ impl Panel {
             return;
         }
         let visit = view.visit;
+        if let Stage::InviteResult(_, invite) = &mut view.stage
+            && matches!(&*invite, Invitation::Ready { link, .. } if !link.live())
+        {
+            *invite = Invitation::Expired;
+        }
         let editor = Id::new((
             "linked-group-description",
             visit.window,
@@ -553,6 +625,7 @@ impl Panel {
                     if fresh_activation(ctx,&button) {action=Action::Load;}
                 }
                 Stage::Authorize(_)|Stage::Waiting|Stage::Names(..)|
+                Stage::AuthorizeInvite(..)|Stage::WaitingInvite(..)|
                 Stage::AuthorizeProperty(..)|Stage::WaitingProperty|Stage::AuthorizeLeave(..)|Stage::WaitingLeave|
                 Stage::AddDirectory(..)|Stage::AuthorizeMember(..)|Stage::WaitingMember=>{
                     ui.spinner();
@@ -568,6 +641,10 @@ impl Panel {
                     }
                     if let Some((index, change)) = picked {
                         action = Action::PickMember(index, change);
+                    }
+                    if self.idle() && loaded.invite_subject().is_some() {
+                        let invite = ui.add_enabled(view.armed, egui::Button::new("Group invite link…"));
+                        if fresh_activation(ctx, &invite) { action = Action::ReviewInvite; }
                     }
                     if member_live && loaded.addition().is_some() {
                         let button=ui.add_enabled(view.armed,egui::Button::new("Add member…"));
@@ -598,6 +675,42 @@ impl Panel {
                     } else if loaded.snapshot.description_revision.is_some() {
                         ui.weak("This version already has an attempted change in this connection, or its action limit was reached.");
                     }
+                }
+                Stage::ReviewInvite(loaded) => {
+                    ui.strong("Get the existing invite link?");
+                    if let Some(subject) = loaded.invite_subject() { ui.label(subject); }
+                    ui.label("Anyone who gets the link can try to join, subject to this group’s settings.");
+                    ui.weak("Wasabi checks this group and your admin role. Nothing will be sent or reset.");
+                    let request = ui.add_enabled(view.armed && self.idle() && loaded.invite_subject().is_some(),
+                        egui::Button::new("Get invite link"));
+                    if fresh_activation(ctx, &request) { action = Action::RequestInvite; }
+                    if ui.button("Back to group info").clicked() { action = Action::Cancel; }
+                }
+                Stage::InviteResult(_, status) => {
+                    match status {
+                        Invitation::Ready { link, shown } => {
+                            ui.strong("Existing invite link");
+                            ui.weak("Anyone who gets this link can try to join. Copying it does not send an invitation.");
+                            if let Some(remaining) = boot_ns().and_then(|now| link.until_ns.checked_sub(now))
+                                .filter(|remaining| (1..=INVITE_PREVIEW_NS).contains(remaining))
+                            {
+                                ctx.request_repaint_after(Duration::from_nanos(remaining));
+                            }
+                            if *shown && link.live() {
+                                let url = format!("{INVITE_URL_PREFIX}{}", link.code);
+                                ui.add(egui::Label::new(url).selectable(false));
+                            } else {
+                                let show = ui.add_enabled(view.armed && link.live(), egui::Button::new("Show link"));
+                                if fresh_activation(ctx, &show) { action = Action::ShowInvite; }
+                            }
+                            let copy = ui.add_enabled(view.armed && link.live(), egui::Button::new("Copy invite link"));
+                            if fresh_activation(ctx, &copy) { action = Action::CopyInvite; }
+                        }
+                        Invitation::Copied => { ui.weak("Invite link copied. Nothing was sent."); }
+                        Invitation::Expired => { ui.weak("The local preview expired. Return to group info to request the link again."); }
+                        Invitation::Unavailable => { ui.weak("Couldn’t verify an existing invite link for this exact group."); }
+                    }
+                    if ui.button("Back to group info").clicked() { action = Action::Cancel; }
                 }
                 Stage::Edit(loaded,body)=>{
                     ui.label("Proposed description");
@@ -801,6 +914,55 @@ impl Panel {
                 None => Stage::Names(snapshot, ticket),
                 Some(result) => Stage::Show(Loaded::new(snapshot, result.unwrap_or_default())),
             },
+            (Action::ReviewInvite, Stage::Show(loaded)) => Stage::ReviewInvite(loaded),
+            (Action::RequestInvite, Stage::ReviewInvite(loaded)) => {
+                if self.idle()
+                    && loaded.invite_subject().is_some()
+                    && let Ok(ticket) =
+                        durable.reviewed_group_route(visit.chat, visit.account, visit.peer)
+                {
+                    Stage::AuthorizeInvite(loaded, ticket)
+                } else {
+                    Stage::InviteResult(loaded, Invitation::Unavailable)
+                }
+            }
+            (_, Stage::AuthorizeInvite(loaded, ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeInvite(loaded, ticket),
+                Some(Ok(target))
+                    if target.peer == visit.peer
+                        && self.idle()
+                        && visit.current(ctx, model, durable, worker) =>
+                {
+                    if let Some(sequence) = loaded.invite_subject().and_then(|subject| {
+                        worker.read_group_invite(visit.account, target, subject.to_owned())
+                    }) {
+                        self.pending_invite = Some((visit, sequence));
+                        Stage::WaitingInvite(loaded)
+                    } else {
+                        Stage::InviteResult(loaded, Invitation::Unavailable)
+                    }
+                }
+                _ => Stage::InviteResult(loaded, Invitation::Unavailable),
+            },
+            (Action::ShowInvite, Stage::InviteResult(loaded, Invitation::Ready { link, .. })) => {
+                if visit.current(ctx, model, durable, worker) && link.live() {
+                    Stage::InviteResult(loaded, Invitation::Ready { link, shown: true })
+                } else {
+                    Stage::InviteResult(loaded, Invitation::Expired)
+                }
+            }
+            (Action::CopyInvite, Stage::InviteResult(loaded, Invitation::Ready { link, .. })) => {
+                let result = if visit.current(ctx, model, durable, worker)
+                    && link.live()
+                    && valid_invite_code(&link.code)
+                {
+                    ctx.copy_text(format!("{INVITE_URL_PREFIX}{}", link.code));
+                    Invitation::Copied
+                } else {
+                    Invitation::Expired
+                };
+                Stage::InviteResult(loaded, result)
+            }
             (Action::Edit, Stage::Show(loaded)) => {
                 self.clear_editor();
                 self.editor = Some((ctx.clone(), editor));
@@ -829,6 +991,8 @@ impl Panel {
             (
                 Action::Cancel,
                 Stage::Edit(loaded, _)
+                | Stage::ReviewInvite(loaded)
+                | Stage::InviteResult(loaded, _)
                 | Stage::Confirm(loaded, _)
                 | Stage::ReviewLeave(loaded)
                 | Stage::ReviewMember(loaded, _, _)

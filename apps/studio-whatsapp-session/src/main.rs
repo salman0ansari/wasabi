@@ -429,6 +429,7 @@ async fn run(
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
+    let mut group_invite_sequence = 0_u64;
     let mut direct_poll_sequence = 0_u64;
     let mut sending_poll: Option<(u64, wire::Scope, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
@@ -472,6 +473,13 @@ async fn run(
         wire::Scope,
         tokio::task::JoinHandle<Option<wire::GroupInfoData>>,
     )> = None;
+    type InviteJob = (
+        u64,
+        wire::Scope,
+        wire::Scope,
+        tokio::task::JoinHandle<Option<wire::InviteLink>>,
+    );
+    let mut reading_group_invite: Option<InviteJob> = None;
     let mut group_property_sequence = 0_u64;
     let mut reviewed_group_properties = std::collections::BTreeSet::new();
     let mut changing_group_property: Option<(
@@ -661,6 +669,21 @@ async fn run(
                     let counts=group_details::connected(&client,&routes,account)
                         .then(|| group_receipts.counts(account,request)).flatten();
                     if (Frame::GroupReceiptInfo{request,counts}).write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::ReadGroupInvite(command)) => {
+                    if !linked || account_scope!=Some(command.scope) || reading_group_invite.is_some()
+                        || group_invite_sequence.checked_add(1)!=Some(command.target.sequence){
+                        break(false,None);
+                    }
+                    group_invite_sequence=command.target.sequence;
+                    let (sequence,scope,peer)=(command.target.sequence,command.scope,command.target.peer);
+                    if reading_group.is_none() && changing_group_property.is_none()
+                        && leaving_group.is_none() && changing_member.is_none() && creating_group.is_none(){
+                        reading_group_invite=Some((sequence,scope,peer,tokio::spawn(
+                            group_details::read_invite(client.clone(),routes.clone(),command))));
+                    }else if (Frame::GroupInvite{sequence,scope,peer,invite:None}).write(&mut output).is_err(){
+                        break (false,None);
+                    }
                 }
                 Some(Control::ReadGroupInfo(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
@@ -899,6 +922,13 @@ async fn run(
                 let (sequence,peer,_)=changing_group_property.take().expect("completed group property");
                 let outcome=done.unwrap_or(wire::GroupPropertyOutcome::Unknown);
                 if (Frame::GroupPropertyResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
+            },
+            done=async{(&mut reading_group_invite.as_mut().expect("armed group invite read").3).await},
+                if reading_group_invite.is_some()=>{
+                let (sequence,scope,peer,_)=reading_group_invite.take().expect("completed group invite read");
+                let invite=done.ok().flatten().filter(|invite| invite.live()
+                    && group_details::connected(&client,&routes,scope));
+                if (Frame::GroupInvite{sequence,scope,peer,invite}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut reading_group.as_mut().expect("armed group detail").2).await }, if reading_group.is_some() => {
                 let (sequence,peer,_)=reading_group.take().expect("completed group detail");
@@ -1228,6 +1258,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, task)) = reading_group {
+        task.abort();
+    }
+    if let Some((_, _, _, task)) = reading_group_invite {
         task.abort();
     }
     if let Some((_, _, task)) = sending_poll {
