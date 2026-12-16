@@ -142,6 +142,7 @@ macro_rules! visible_sql {
      LEFT JOIN inbound_events i ON m.id=i.message_id
      LEFT JOIN message_images a ON a.message_id=m.id",
     "WHERE message_fts MATCH ?1 AND message_fts.rowid<=?2
+        AND (i.message_id IS NULL OR m.request_key<>'/inbound/' || i.stream_key || '/' || i.sequence || '/location')
         AND (?3 IS NULL OR m.conversation_id=?3 OR m.id IS NULL)
         AND (c.id IS NULL OR COALESCE(p.archived,0)=?4)",
             ),

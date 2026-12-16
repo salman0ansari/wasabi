@@ -111,6 +111,12 @@ impl DurableText {
                         options: poll.options,
                         selectable: poll.selectable,
                     }),
+                location: row.location.map(|p| {
+                    wasabi_backend::whatsapp_text::locations::Coordinates {
+                        latitude_e5: p.latitude_e5,
+                        longitude_e5: p.longitude_e5,
+                    }
+                }),
                 reference: row.reference.map(|r| Reference {
                     identity: r.identity,
                     quote: r.quote.map(project_target),
@@ -422,6 +428,19 @@ impl DurableText {
             return Err(StoreError::MissingReference.into());
         }
         self.app.whatsapp_shared_media(route, cursor)
+    }
+
+    pub(crate) fn read_whatsapp_location(
+        &self,
+        route: ComposeRoute,
+        message: u64,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::locations::Coordinates>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_compose_route(chat) != Some(route) || !self.is_linked_location(message) {
+            return Err(StoreError::MissingReference.into());
+        }
+        let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
+        self.app.read_whatsapp_location(route, message)
     }
 
     pub(crate) fn linked_media_reference(

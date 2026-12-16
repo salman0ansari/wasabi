@@ -96,7 +96,7 @@ pub(crate) fn project(message: &wa::Message) -> Option<Poll> {
     result.valid().then_some(result)
 }
 
-fn ordinary_context(context: &wa::MessageContextInfo) -> Option<u32> {
+pub(crate) fn ordinary_context(context: &wa::MessageContextInfo) -> Option<u32> {
     let mut shape = 0;
     if let Some(devices) = context.device_list_metadata.as_option() {
         let size = devices.encoded_len();

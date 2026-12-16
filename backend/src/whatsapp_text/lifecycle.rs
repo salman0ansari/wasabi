@@ -79,7 +79,7 @@ struct Parent {
     body: String,
     forwarded: Option<bool>,
     // Some(true) is indexed non-text with caption; Some(false) is an
-    // unindexed media/poll. Neither permits a text replacement.
+    // unindexed non-text row. Neither permits a text replacement.
     media: Option<bool>,
 }
 
@@ -98,7 +98,9 @@ fn parent(
 ) -> Result<Found> {
     let mut stmt = tx.prepare_cached(
         "SELECT m.conversation_id,m.id,m.created_ms,m.body,x.forwarded,
-             CASE WHEN p.message_id IS NOT NULL THEN 0 ELSE a.has_caption END,i.stream_key
+             CASE WHEN p.message_id IS NOT NULL
+                  OR m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/location'
+                  THEN 0 ELSE a.has_caption END,i.stream_key
          FROM whatsapp_text_routes r
          JOIN whatsapp_message_references x ON x.conversation_id=r.conversation_id
          JOIN messages m ON m.id=x.message_id AND m.conversation_id=x.conversation_id
@@ -443,6 +445,8 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
                 | Delivery::WhatsAppGroupMediaReceived
                 | Delivery::WhatsAppPollReceived
                 | Delivery::WhatsAppGroupPollReceived
+                | Delivery::WhatsAppLocationReceived
+                | Delivery::WhatsAppGroupLocationReceived
                 | Delivery::WhatsAppSubmissionUnknown
                 | Delivery::WhatsAppSubmitted
                 | Delivery::WhatsAppSent

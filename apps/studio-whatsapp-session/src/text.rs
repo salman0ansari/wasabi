@@ -505,13 +505,15 @@ impl Routes {
         let event_id = info.id.as_str().as_bytes();
         let at_ms = info.timestamp.as_millis();
         let poll = crate::polls::project(&incoming.message);
-        if poll.is_some()
+        let location = static_location(&incoming.message);
+        let non_text = poll.is_some() || location.is_some();
+        if non_text
             && (!crate::relations::message_id(info.id.as_str())
                 || crate::relations::local(client, &sender))
         {
             return Ok(None);
         }
-        let (body, attachment) = if poll.is_some() {
+        let (body, attachment) = if non_text {
             ("", None)
         } else if let Some(text) = plain_text(&incoming.message) {
             (text, None)
@@ -539,10 +541,7 @@ impl Routes {
         let peer = self.peer(account, &address);
         let reference = crate::relations::message_id(info.id.as_str()).then(|| {
             let identity = self.message_reference(account, &peer, &sender, info.id.as_str());
-            let reply_capsule = match (
-                group_author.is_some(),
-                attachment.is_none() && poll.is_none(),
-            ) {
+            let reply_capsule = match (group_author.is_some(), attachment.is_none() && !non_text) {
                 (false, true) => self.seal_quote(account, &peer, &identity, body, info.id.as_str()),
                 (true, true) => self.seal_group_quote(
                     account,
@@ -556,7 +555,7 @@ impl Routes {
             };
             wire::Reference {
                 identity,
-                quote: if poll.is_some() || exact_attachment {
+                quote: if non_text || exact_attachment {
                     None
                 } else {
                     self.quote_target(client, account, &peer, &chat, &incoming.message)
@@ -584,6 +583,7 @@ impl Routes {
             group_author,
             attachment,
             poll,
+            location,
             reference,
             at_ms,
             body: body.to_owned(),
@@ -848,6 +848,46 @@ fn direct_unrestricted_media(
     }
     let meta = context.map_or(0, |value| length_delimited(35, value.encoded_len()));
     message.encoded_len() == length_delimited(tag, size) + meta
+}
+
+// Static, unwrapped and permanent location messages only. The independent
+// live-location message, live variant and motion never produce a saved pin.
+fn static_location(message: &wa::Message) -> Option<wire::Location> {
+    let pin = message.location_message.as_option()?;
+    let size = pin.encoded_len();
+    if size > 16 * 1024
+        || message.is_view_once()
+        || message.is_forwarded()
+        || pin.is_live == Some(true)
+        || pin.speed_in_mps.is_some_and(|speed| speed != 0.0)
+        || pin
+            .degrees_clockwise_from_magnetic_north
+            .unwrap_or_default()
+            != 0
+        || pin
+            .context_info
+            .as_option()
+            .is_some_and(|ctx| ctx.encoded_len() != 0)
+    {
+        return None;
+    }
+    let ordinary_meta = match message.message_context_info.as_option() {
+        Some(ctx) => length_delimited(35, crate::polls::ordinary_context(ctx)?),
+        None => 0,
+    };
+    if message.encoded_len() != length_delimited(5, size) + ordinary_meta {
+        return None;
+    }
+    let latitude = pin.degrees_latitude?;
+    let longitude = pin.degrees_longitude?;
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        return None;
+    }
+    // Nothing else (address, name, URL or thumbnail) leaves this process.
+    Some(wire::Location {
+        latitude_e5: (latitude * 100_000.0).round() as i32,
+        longitude_e5: (longitude * 100_000.0).round() as i32,
+    })
 }
 
 fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> {

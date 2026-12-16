@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/45\0";
+const START: &[u8] = b"wasabi-studio-link/46\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -640,6 +640,21 @@ impl Poll {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Location {
+    pub(crate) latitude_e5: i32,
+    pub(crate) longitude_e5: i32,
+}
+
+impl Location {
+    fn valid(self) -> bool {
+        (-9_000_000..=9_000_000).contains(&self.latitude_e5)
+            && (-18_000_000..=18_000_000).contains(&self.longitude_e5)
+    }
+}
+
+const TEXT_CHARGE: usize = 97; // includes the location presence byte
+
 #[derive(Clone)]
 pub(crate) struct Text {
     pub(crate) peer: Scope,
@@ -649,6 +664,7 @@ pub(crate) struct Text {
     pub(crate) group_author: Option<GroupAuthor>,
     pub(crate) attachment: Option<DeclaredMedia>,
     pub(crate) poll: Option<Poll>,
+    pub(crate) location: Option<Location>,
     pub(crate) reference: Option<Reference>,
     pub(crate) at_ms: i64,
     pub(crate) body: String,
@@ -667,13 +683,23 @@ impl Text {
         self.route.len()
             + self.label.len()
             + self.body.len()
-            + 96
+            + TEXT_CHARGE
             + author
             + reference
             + self.poll.as_ref().map_or(0, Poll::charge)
+            + self.location.map_or(0, |_| 8)
     }
 
     fn content_valid(&self) -> bool {
+        if let Some(location) = self.location {
+            return location.valid()
+                && self.attachment.is_none()
+                && self.poll.is_none()
+                && self.body.is_empty()
+                && self.reference.as_ref().is_some_and(|r| {
+                    r.quote.is_none() && r.reply_capsule.is_none() && !r.forwarded
+                });
+        }
         if let Some(poll) = &self.poll {
             return poll.valid()
                 && self.attachment.is_none()
@@ -2241,7 +2267,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
         return Err(invalid());
     }
     let mut rows = Vec::with_capacity(count);
-    let mut budget = MAX_BYTES - count * 96;
+    let mut budget = MAX_BYTES - count * TEXT_CHARGE;
     for _ in 0..count {
         let peer = array(input)?;
         let event = array(input)?;
@@ -2291,6 +2317,17 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             }
         };
         let poll = Poll::read(input, &mut budget)?;
+        let location = match array::<1>(input)?[0] {
+            0 => None,
+            1 => {
+                budget = budget.checked_sub(8).ok_or_else(invalid)?;
+                Some(Location {
+                    latitude_e5: i32::from_be_bytes(array(input)?),
+                    longitude_e5: i32::from_be_bytes(array(input)?),
+                })
+            }
+            _ => return Err(invalid()),
+        };
         let reference = read_reference(input, &mut budget)?;
         let row = Text {
             peer,
@@ -2300,6 +2337,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             group_author,
             attachment,
             poll,
+            location,
             reference,
             at_ms,
             body,
@@ -2404,6 +2442,13 @@ fn write_batch(
             output.write_all(&[0])?;
         }
         Poll::write(row.poll.as_ref(), output)?;
+        if let Some(location) = row.location {
+            output.write_all(&[1])?;
+            output.write_all(&location.latitude_e5.to_be_bytes())?;
+            output.write_all(&location.longitude_e5.to_be_bytes())?;
+        } else {
+            output.write_all(&[0])?;
+        }
         write_reference(output, row.reference.as_ref())?;
     }
     output.write_all(&(reactions.len() as u16).to_be_bytes())?;

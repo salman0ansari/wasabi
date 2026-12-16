@@ -444,6 +444,7 @@ const PAD: f32 = 13.;
 const QUOTE: f32 = 47.;
 const NAME: f32 = 19.;
 const IMAGE_LINE: f32 = 33.;
+const LOCATION_LINE: f32 = 33.;
 const FORWARD_LINE: f32 = 17.;
 const REACTION_LINE: f32 = 21.;
 
@@ -452,6 +453,8 @@ struct Row<'a> {
     quote: Option<&'a Message>,
     show_name: bool,
     image: bool,
+    linked_location: bool,
+    view_location: bool,
     forwarded: bool,
     corners: CornerRadius,
     body: std::sync::Arc<egui::Galley>,
@@ -510,6 +513,8 @@ fn message_body(
 struct RowDecor<'a> {
     status: Option<&'a str>,
     image: bool,
+    linked_location: bool,
+    view_location: bool,
     starred: bool,
     forwarded: bool,
     local_edit: bool,
@@ -528,6 +533,8 @@ impl<'a> Row<'a> {
         let RowDecor {
             status,
             image,
+            linked_location,
+            view_location,
             starred,
             forwarded,
             local_edit,
@@ -554,7 +561,16 @@ impl<'a> Row<'a> {
         let quote = m
             .reply_to
             .and_then(|id| chat.messages.iter().find(|row| row.id == id));
-        let body = message_body(ui, m, max_width, p);
+        let body = if view_location {
+            ui.painter().layout(
+                "Shared location".into(),
+                FontId::proportional(15.),
+                p.ink,
+                max_width,
+            )
+        } else {
+            message_body(ui, m, max_width, p)
+        };
         let reactions = linked_reaction_summary(m).map(|text| {
             ui.painter()
                 .layout(text, FontId::proportional(13.), p.ink, max_width)
@@ -596,6 +612,10 @@ impl<'a> Row<'a> {
             height += IMAGE_LINE;
             width = width.max(155.);
         }
+        if view_location {
+            height += LOCATION_LINE;
+            width = width.max(180.);
+        }
         if forwarded {
             height += FORWARD_LINE;
             width = width.max(112.);
@@ -613,6 +633,8 @@ impl<'a> Row<'a> {
             quote,
             show_name,
             image,
+            linked_location,
+            view_location,
             forwarded,
             corners,
             body,
@@ -650,7 +672,7 @@ impl<'a> Row<'a> {
         }
         // Register the general message target first, so quote and preview
         // controls receive clicks within their own smaller, topmost hit areas.
-        let mut action = if m.is_linked_poll() {
+        let mut action = if m.is_linked_poll() || self.linked_location {
             None
         } else {
             actions(ui, p, bubble, m, menu)
@@ -713,6 +735,42 @@ impl<'a> Row<'a> {
         } else {
             false
         };
+        if self.view_location {
+            let area = Rect::from_min_size(pos, vec2(width, LOCATION_LINE - 4.));
+            let text = "View saved coordinates";
+            let visible = ui.clip_rect().contains_rect(area);
+            let button = ui
+                .interact(
+                    area,
+                    ui.make_persistent_id((
+                        "saved-whatsapp-location",
+                        crate::shell::view_session_id(ui.ctx()),
+                        m.id,
+                    )),
+                    if visible {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            button
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, visible, text));
+            paint.rect_filled(
+                area,
+                8,
+                if button.hovered() || button.has_focus() {
+                    p.hover
+                } else {
+                    p.surface
+                },
+            );
+            caption(ui, pos + vec2(9., 6.), width - 18., text, 13., p.accent);
+            pos.y += LOCATION_LINE;
+            if visible && local_reactions::menu_activated(ui, button) {
+                action = Some(Action::LinkedLocation(m.id));
+            }
+        }
         paint.galley(pos, self.body.clone(), p.ink);
         if let Some(display) = &self.reactions {
             let line = pos + vec2(0., self.body.size().y + 3.);
@@ -869,6 +927,7 @@ pub(crate) enum DurableMessageIntent {
     MessageInfo(message_info::Target),
     ForwardBatch(forward_batch::Target),
     LinkedDownload(u64),
+    LinkedLocation(u64),
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
@@ -894,6 +953,7 @@ enum Action {
     MessageInfo(message_info::Target),
     ForwardBatch(forward_batch::Target),
     LinkedDownload(u64),
+    LinkedLocation(u64),
     LinkedReply(u64),
     LinkedStar(u64),
     LinkedReact(u64),
@@ -1427,6 +1487,7 @@ pub(crate) struct TimelineOptions {
     pub(crate) message_info_visit: Option<message_info::Visit>,
     pub(crate) forward_batch_visit: Option<forward_batch::Visit>,
     pub(crate) linked_download: bool,
+    pub(crate) linked_location: bool,
     pub(crate) linked_reply: bool,
     pub(crate) linked_star: bool,
     pub(crate) linked_react: bool,
@@ -1476,6 +1537,7 @@ fn draw_timeline(
         message_info_visit,
         forward_batch_visit,
         linked_download,
+        linked_location,
         linked_reply,
         linked_star,
         linked_react,
@@ -1603,7 +1665,15 @@ fn draw_timeline(
                         },
                     );
                 }
+                let location_row = durable.is_some_and(|store| store.is_linked_location(m.id));
                 let decor = RowDecor {
+                    linked_location: location_row,
+                    view_location: linked_location
+                        && location_row
+                        && historical.is_none()
+                        && !m.revoked_on_whatsapp
+                        && !m.edited_on_whatsapp
+                        && !m.mine,
                     status: if m.revoked_on_whatsapp {
                         None
                     } else if m.edited_on_whatsapp {
@@ -1897,6 +1967,9 @@ fn draw_timeline(
         }
         Some(Action::LinkedOwn(message, delete)) => {
             intent = Some(DurableMessageIntent::LinkedOwn(message, delete))
+        }
+        Some(Action::LinkedLocation(message)) => {
+            intent = Some(DurableMessageIntent::LinkedLocation(message))
         }
         Some(Action::LinkedDownload(message)) => {
             intent = Some(DurableMessageIntent::LinkedDownload(message))

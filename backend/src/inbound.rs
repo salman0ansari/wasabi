@@ -172,6 +172,14 @@ pub(crate) fn append_poll_in_transaction(
     append_with_kind(tx, cmd, InboundKind::Poll)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn append_location_in_transaction(
+    tx: &Transaction<'_>,
+    cmd: InboundText<'_>,
+) -> Result<InboundReceipt> {
+    append_with_kind(tx, cmd, InboundKind::Location)
+}
+
 #[derive(Clone, Copy)]
 enum InboundKind {
     Text,
@@ -179,6 +187,8 @@ enum InboundKind {
     Attachment(bool),
     #[cfg(target_os = "linux")]
     Poll,
+    #[cfg(target_os = "linux")]
+    Location,
 }
 
 fn append_with_kind(
@@ -211,6 +221,8 @@ fn append_with_kind(
         InboundKind::Attachment(_) => request_key.push_str("/attachment"),
         #[cfg(target_os = "linux")]
         InboundKind::Poll => request_key.push_str("/poll"),
+        #[cfg(target_os = "linux")]
+        InboundKind::Location => request_key.push_str("/location"),
     }
     tx.execute(
         "INSERT INTO messages(conversation_id,request_key,body,reply_message_id,created_ms)

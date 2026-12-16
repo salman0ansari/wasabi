@@ -5,7 +5,6 @@ use crate::whatsapp_text::contacts::{
 };
 use crate::whatsapp_text::groups::{self, GroupChange};
 use crate::whatsapp_text::inbox_settings as observed_inbox;
-use crate::whatsapp_text::lifecycle::Event;
 use crate::whatsapp_text::media::{LinkedMediaReference, shelf};
 use crate::whatsapp_text::outgoing_reactions as outgoing;
 use crate::whatsapp_text::own_mutations as own;
@@ -15,6 +14,7 @@ use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
 use crate::whatsapp_text::{find, notifications, send_review, unread};
 use crate::whatsapp_text::{group_create, group_details};
+use crate::whatsapp_text::{lifecycle::Event, locations::Coordinates};
 use crate::{
     ConversationId, Store,
     whatsapp_text::{
@@ -45,6 +45,7 @@ pub(super) enum Request {
     SaveComposeDraft(Box<SaveCompose>, Reply<Version>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
+    ReadLocation(Route, i64, Reply<Coordinates>),
     UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
     SendReview(
         Box<(Route, send_review::Filter, Option<send_review::Cursor>)>,
@@ -328,6 +329,9 @@ impl Request {
                 let (route, cursor) = *scope;
                 let _ = reply.send(store.whatsapp_shared_media(route, cursor));
             }
+            Self::ReadLocation(route, message, reply) => {
+                let _ = reply.send(store.whatsapp_location(route, message));
+            }
             Self::Chats(reply) => {
                 let _ = reply.send(store.linked_whatsapp_chats());
             }
@@ -435,6 +439,18 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::SharedMedia(Box::new((route, cursor)), reply))
         })
+    }
+
+    pub fn read_whatsapp_location(
+        &self,
+        route: Route,
+        message: i64,
+    ) -> Result<Ticket<Coordinates>> {
+        route.validate()?;
+        if message <= 0 {
+            return Err(Error::MissingReference);
+        }
+        self.submit(|reply| Command::WhatsAppText(Request::ReadLocation(route, message, reply)))
     }
 
     pub fn linked_media_reference(

@@ -83,6 +83,7 @@ const SQL: &str = "
            0,0,i.message_id IS NOT NULL
     FROM candidates w JOIN messages m ON m.id=w.id
     LEFT JOIN inbound_events i ON i.message_id=w.id AND i.stream_key=?5
+        AND m.request_key<>'/inbound/' || i.stream_key || '/' || i.sequence || '/location'
         AND length(i.event_key)=64 AND i.event_key NOT GLOB '*[^0-9a-f]*'
         AND i.event_key GLOB '*[1-9a-f]*'
         AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=w.id)

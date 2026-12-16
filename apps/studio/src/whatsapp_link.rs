@@ -15,6 +15,7 @@ mod poll_publish;
 pub(crate) mod protocol_store;
 mod reaction_action;
 mod read_receipt;
+mod saved_location;
 mod send_text;
 mod shared_media;
 mod star_action;
@@ -1389,6 +1390,7 @@ pub(crate) struct Link {
     picker: contacts::Picker,
     download: download::Download,
     shared_media: shared_media::SharedMedia,
+    location: saved_location::Viewer,
     saved_unread: unread::Panel,
     stars: starred::Panel,
     star_action: star_action::Panel,
@@ -1542,6 +1544,7 @@ impl Link {
         self.observing_receipts = None;
         self.download.revoke();
         self.shared_media.close();
+        self.location.close();
         self.saved_unread.close();
         self.stars.close();
         self.star_action.close();
@@ -1614,6 +1617,29 @@ impl Link {
         model: &Model,
     ) {
         self.saved_unread.show(ctx, durable, model);
+    }
+
+    pub(super) fn begin_saved_location(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        message: u64,
+    ) {
+        self.location.open(ctx, durable, model, message);
+    }
+
+    pub(super) fn saved_location_open(&self) -> bool {
+        self.location.is_open()
+    }
+
+    pub(super) fn show_saved_location(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.location.show(ctx, durable, model);
     }
 
     pub(super) fn begin_shared_media(
@@ -2290,6 +2316,8 @@ impl Link {
                         self.notifications.revoke(ctx, change.chat, change.message);
                         self.shared_media
                             .attachment_revoked(change.chat as u64, change.message as u64);
+                        self.location
+                            .revoke(change.chat as u64, change.message as u64);
                     }
                     self.download
                         .revoke_message(change.chat as u64, change.message as u64);

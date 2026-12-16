@@ -16,6 +16,7 @@ pub mod group_details;
 pub mod groups;
 pub mod inbox_settings;
 pub mod lifecycle;
+pub mod locations;
 pub mod media;
 pub mod notifications;
 pub mod outgoing_reactions;
@@ -51,6 +52,7 @@ pub struct LinkedText {
     pub group_author: Option<GroupAuthor>,
     pub attachment: Option<media::DeclaredMedia>,
     pub poll: Option<polls::Definition>,
+    pub location: Option<locations::Coordinates>,
     pub reference: Option<relations::Reference>,
     pub at_ms: i64,
     pub body: String,
@@ -135,7 +137,17 @@ pub(crate) fn validate(
                             && !reference.forwarded
                     })
             })
+            || row.location.is_some_and(|location| {
+                !location.valid()
+                    || !row.body.is_empty()
+                    || row.attachment.is_some()
+                    || row.poll.is_some()
+                    || !row.reference.as_ref().is_some_and(|r| {
+                        r.reply_capsule.is_none() && r.quote.is_none() && !r.forwarded
+                    })
+            })
             || (row.poll.is_none()
+                && row.location.is_none()
                 && !(row.attachment.is_some() && row.body.is_empty())
                 && crate::validate_message_text(&row.body).is_err())
             || row.reference.as_ref().is_some_and(|r| {
@@ -159,10 +171,11 @@ pub(crate) fn validate(
                 row.body.len()
                     + row.route.len()
                     + row.label.len()
-                    + 96
+                    + 97
                     + author_size
                     + reference_size
-                    + row.poll.as_ref().map_or(0, polls::Definition::charge),
+                    + row.poll.as_ref().map_or(0, polls::Definition::charge)
+                    + row.location.map_or(0, |_| 8),
             )
             .filter(|n| *n <= MAX_PAYLOAD)
             .ok_or(Error::Invalid("linked text payload limit"))?;
@@ -316,7 +329,9 @@ impl Store {
                 sequence,
                 event_key: &event,
                 conversation: chat.conversation,
-                text: if row.poll.is_some() {
+                text: if row.location.is_some() {
+                    locations::MARKER
+                } else if row.poll.is_some() {
                     polls::MARKER
                 } else if attachment.is_some_and(|m| !m.has_caption) {
                     media::NO_CAPTION_MARKER
@@ -326,7 +341,9 @@ impl Store {
                 reply_to: None,
                 created_ms: row.at_ms,
             };
-            let saved = if row.poll.is_some() {
+            let saved = if row.location.is_some() {
+                inbound::append_location_in_transaction(&tx, cmd)?
+            } else if row.poll.is_some() {
                 inbound::append_poll_in_transaction(&tx, cmd)?
             } else if let Some(media) = attachment {
                 inbound::append_metadata_in_transaction(&tx, cmd, media.has_caption)?
@@ -342,6 +359,7 @@ impl Store {
             }
             media::attest(&tx, chat.conversation, message, attachment, applied)?;
             polls::attest(&tx, chat.conversation, message, row.poll.as_ref(), applied)?;
+            locations::attest(&tx, chat.conversation, message, row.location, applied)?;
             relations::attest(
                 &tx,
                 chat.conversation,
@@ -357,7 +375,7 @@ impl Store {
                         target: reference.identity,
                         created_ms: row.at_ms,
                         body: cmd.text,
-                        media: if row.poll.is_some() {
+                        media: if row.poll.is_some() || row.location.is_some() {
                             Some(false)
                         } else {
                             attachment.map(|m| m.has_caption)
@@ -383,7 +401,10 @@ impl Store {
                 {
                     new_media.push((row.peer, row.event, chat.conversation, message));
                 }
-                if !revoked && notices.is_some_and(|window| window.includes(row.at_ms)) {
+                if !revoked
+                    && row.location.is_none()
+                    && notices.is_some_and(|window| window.includes(row.at_ms))
+                {
                     notify.push(notifications::Arrival {
                         chat: chat.conversation,
                         message,

@@ -64,7 +64,7 @@ pub use search::{
 };
 
 const APPLICATION_ID: i64 = 0x5753_4232; // WSB2
-const SCHEMA: i64 = 40;
+const SCHEMA: i64 = 41;
 const MAX_MESSAGE_TEXT_BYTES: usize = 16_384;
 const NAME: &str = "wasabi-backend.sqlite3";
 const INITIAL: &str = include_str!("../migrations/0001-initial.sql");
@@ -189,6 +189,8 @@ pub enum Delivery {
     WhatsAppGroupMediaReceived = 17,
     WhatsAppPollReceived = 18,
     WhatsAppGroupPollReceived = 19,
+    WhatsAppLocationReceived = 20,
+    WhatsAppGroupLocationReceived = 21,
 }
 
 impl Delivery {
@@ -214,6 +216,8 @@ impl Delivery {
             17 => Ok(Self::WhatsAppGroupMediaReceived),
             18 => Ok(Self::WhatsAppPollReceived),
             19 => Ok(Self::WhatsAppGroupPollReceived),
+            20 => Ok(Self::WhatsAppLocationReceived),
+            21 => Ok(Self::WhatsAppGroupLocationReceived),
             other => Err(rusqlite::Error::IntegralValueOutOfRange(index, other)),
         }
     }
@@ -497,6 +501,10 @@ impl Store {
                            AND m.request_key GLOB '*/poll' THEN 19
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
                            AND m.request_key GLOB '*/poll' THEN 18
+                      WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/location' THEN 21
+                      WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
+                           AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/location' THEN 20
                       WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL THEN 12
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL THEN 8
                       WHEN i.message_id IS NOT NULL AND o.message_id IS NULL THEN 6
@@ -1069,6 +1077,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "../migrations/0040-linked-whatsapp-ordinary-video.sql"
         ))?;
         tx.pragma_update(None, "user_version", 40)?;
+        current = 40;
+    }
+    if current == 40 {
+        tx.execute_batch(include_str!(
+            "../migrations/0041-linked-whatsapp-static-location.sql"
+        ))?;
+        tx.pragma_update(None, "user_version", 41)?;
     }
     tx.commit()?;
     Ok(())

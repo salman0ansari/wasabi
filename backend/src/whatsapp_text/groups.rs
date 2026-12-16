@@ -39,6 +39,7 @@ pub(crate) fn decorate_authors(conn: &Connection, rows: &mut [Message]) -> Resul
             Delivery::WhatsAppGroupReceived
                 | Delivery::WhatsAppGroupMediaReceived
                 | Delivery::WhatsAppGroupPollReceived
+                | Delivery::WhatsAppGroupLocationReceived
         )
     };
     if !rows.iter().any(group) {

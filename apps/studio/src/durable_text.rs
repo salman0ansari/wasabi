@@ -610,6 +610,13 @@ impl DurableText {
             && self.displayed_delivery(row.id) == Some(Delivery::WhatsAppSent)
     }
 
+    pub(crate) fn is_linked_location(&self, id: u64) -> bool {
+        matches!(
+            self.displayed_delivery(id),
+            Some(Delivery::WhatsAppLocationReceived | Delivery::WhatsAppGroupLocationReceived)
+        )
+    }
+
     pub(crate) fn is_linked_attachment(&self, id: u64) -> bool {
         matches!(
             self.displayed_delivery(id),
@@ -624,7 +631,10 @@ impl DurableText {
     pub(crate) fn status(&self, id: u64) -> Option<&'static str> {
         Some(match self.displayed_delivery(id)? {
             Delivery::Received => "Recorded locally",
-            Delivery::WhatsAppReceived | Delivery::WhatsAppGroupReceived => "Received on WhatsApp",
+            Delivery::WhatsAppReceived
+            | Delivery::WhatsAppGroupReceived
+            | Delivery::WhatsAppLocationReceived
+            | Delivery::WhatsAppGroupLocationReceived => "Received on WhatsApp",
             Delivery::WhatsAppSubmissionUnknown => "WhatsApp send status unknown",
             Delivery::WhatsAppSubmitted => "Handed to WhatsApp connection",
             Delivery::WhatsAppNotStarted => "Not submitted to WhatsApp",
@@ -973,6 +983,8 @@ fn project_row(row: Row) -> Message {
             | Delivery::WhatsAppGroupMediaReceived
             | Delivery::WhatsAppPollReceived
             | Delivery::WhatsAppGroupPollReceived
+            | Delivery::WhatsAppLocationReceived
+            | Delivery::WhatsAppGroupLocationReceived
     );
     #[cfg(target_os = "linux")]
     let linked_group_reply = row
@@ -985,10 +997,12 @@ fn project_row(row: Row) -> Message {
         Delivery::Received => "Local input".into(),
         Delivery::WhatsAppReceived
         | Delivery::WhatsAppMediaReceived
-        | Delivery::WhatsAppPollReceived => "WhatsApp".into(),
+        | Delivery::WhatsAppPollReceived
+        | Delivery::WhatsAppLocationReceived => "WhatsApp".into(),
         Delivery::WhatsAppGroupReceived
         | Delivery::WhatsAppGroupMediaReceived
-        | Delivery::WhatsAppGroupPollReceived => {
+        | Delivery::WhatsAppGroupPollReceived
+        | Delivery::WhatsAppGroupLocationReceived => {
             #[cfg(target_os = "linux")]
             if let Some(author) = row.group_author {
                 let code = u32::from_be_bytes(
