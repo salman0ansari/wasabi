@@ -6,6 +6,7 @@ mod about;
 mod activity;
 mod chat_settings;
 mod contact_block;
+mod contact_card;
 mod contacts;
 mod group_create;
 mod group_details;
@@ -514,6 +515,8 @@ async fn run(
     let mut awaiting_store = None;
     let mut media_cache = media::Cache::default();
     let mut vote_cache = poll_vote::Cache::default();
+    let mut contact_cards = contact_card::Book::default();
+    let mut contact_card_sequence = 0_u64;
     let mut media_prune = tokio::time::interval(Duration::from_secs(30));
     media_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_request = 0_u64;
@@ -581,7 +584,7 @@ async fn run(
                     break(false,Some(Frame::UnlinkResult{ticket,outcome}));
                 }
                 Some(Control::Committed { batch, stored, new_media, new_direct_polls }) => {
-                    let Some((expected, reply, candidates, vote_candidates)) = awaiting_store.take() else {
+                    let Some((expected, reply, candidates, vote_candidates, cards)) = awaiting_store.take() else {
                         break (false, None);
                     };
                     if batch != expected {
@@ -590,6 +593,9 @@ async fn run(
                     if stored {
                         media_cache.commit(candidates, &new_media);
                         vote_cache.commit(vote_candidates, &new_direct_polls);
+                        if linked && contact_cards.publish(cards,&mut output).is_err() {
+                            break(false,None);
+                        }
                     }
                     let reply: oneshot::Sender<bool> = reply;
                     let _ = reply.send(stored);
@@ -912,6 +918,19 @@ async fn run(
                         prepared_text=None;
                     }
                 }
+                Some(Control::ReadContactCard(query)) => {
+                    if !linked || account_scope!=Some(query.notice.account)
+                        || contact_card_sequence.checked_add(1)!=Some(query.sequence) {
+                        break(false,None);
+                    }
+                    contact_card_sequence=query.sequence;
+                    let details=(awaiting_store.is_none() && intake.is_empty()
+                        && group_details::connected(&client,&routes,query.notice.account))
+                        .then(||contact_cards.reveal(query.notice)).flatten();
+                    if Frame::ContactCardResult(wire::ContactCardReply{query,details}).write(&mut output).is_err() {
+                        break(false,None);
+                    }
+                }
                 Some(Control::ReviewMedia {request, media, purpose}) => {
                     let Some(account) = account_scope else { break (false,None); };
                     if !linked || media_request.checked_add(1) != Some(request) {
@@ -1070,6 +1089,7 @@ async fn run(
             _ = media_prune.tick() => {
                 media_cache.prune();
                 vote_cache.prune();
+                contact_cards.prune();
             },
             _ = activity_tick.tick(), if linked => {
                 if matches!(chat_activity.has_changed(), Ok(true))
@@ -1200,7 +1220,7 @@ async fn run(
                 if Frame::Receipts(rows).write(&mut output).is_err(){break(false,None);}
             },
             pending = intake.recv(), if awaiting_store.is_none() => {
-                let Some(text::PendingBatch { account, rows, reactions, events, candidates, voting: mut vote_candidates, durable }) = pending else {
+                let Some(text::PendingBatch { account, rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, durable }) = pending else {
                     break (false, Some(Frame::StoragePaused));
                 };
                 if durable.is_closed() { continue; }
@@ -1211,6 +1231,17 @@ async fn run(
                 {
                     let _ = durable.send(false);
                     break (false, Some(Frame::Failed));
+                }
+                // Contact-only data is transient. It neither needs nor causes
+                // any Studio write, transport setup, or background replay.
+                if !linked {
+                    cards.clear();
+                }
+                if rows.is_empty() && reactions.is_empty() && events.is_empty() {
+                    let visible=linked && account_scope==Some(account);
+                    if visible && contact_cards.publish(cards,&mut output).is_err() {break(false,None);}
+                    let _=durable.send(true);
+                    continue;
                 }
                 if account_scope.is_none() {
                     // Do not flush or wait for full SDK readiness before
@@ -1240,6 +1271,7 @@ async fn run(
                 let revoked = |target| poll_vote::invalidated(target, account, &events);
                 vote_cache.revoke(&revoked);
                 media_cache.revoke_previews(account, &events);
+                contact_cards.revoke(account,&events);
                 if let Some((_,Some(preview),task))=fetching.as_ref() && preview.revoked(account,&events) {
                     task.abort();
                 }
@@ -1253,7 +1285,7 @@ async fn run(
                 if (Frame::Inbound { batch: next, rows, reactions, events }).write(&mut output).is_err() {
                     break (false, None);
                 }
-                awaiting_store = Some((next, durable, candidates, vote_candidates));
+                awaiting_store = Some((next, durable, candidates, vote_candidates, cards));
             },
             event = events.changed() => {
                 if event.is_err() {

@@ -12,6 +12,39 @@ const REVOKE_WINDOW: i64 = 259_200_000;
 const MAX_PENDING_REVOKES: usize = 1024;
 pub const REVOKED_MESSAGE: &str = "This message was deleted on WhatsApp.";
 
+impl Store {
+    /// A transient card is never stored. Check only its already known direct
+    /// route and the existing exact lifecycle fences before a private reveal.
+    pub(crate) fn can_view_recent_contact_card(
+        &self,
+        route: super::compose_drafts::Route,
+        key: Scope,
+    ) -> Result<()> {
+        route.validate()?;
+        if route.group || key == [0; 32] {
+            return Err(Error::MissingReference);
+        }
+        let allowed: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM whatsapp_text_routes r
+             LEFT JOIN conversation_preferences p ON p.conversation_id=r.conversation_id
+             WHERE r.conversation_id=?1 AND r.account_scope=?2 AND r.peer=?3 AND r.kind=0
+              AND coalesce(p.archived,0)=0
+              AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle t
+                  WHERE t.conversation_id=r.conversation_id AND t.target=?4 AND t.kind=2)
+              AND NOT EXISTS(SELECT 1 FROM whatsapp_lifecycle_events e
+                  WHERE e.account_scope=r.account_scope AND e.peer=r.peer AND e.target=?4
+                    AND e.group_chat=0 AND e.kind=2 AND e.pending=1))",
+            params![route.conversation, route.account, route.peer, key],
+            |row| row.get(0),
+        )?;
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::MissingReference)
+        }
+    }
+}
+
 pub enum Action {
     Edit(String),
     Revoke,

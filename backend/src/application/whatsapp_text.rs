@@ -47,6 +47,7 @@ pub(super) enum Request {
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
     ReadLocation(Route, i64, Reply<Coordinates>),
+    RecentContactCard(Route, Scope, Reply<()>),
     UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
     SendReview(
         Box<(Route, send_review::Filter, Option<send_review::Cursor>)>,
@@ -347,6 +348,9 @@ impl Request {
             Self::SharedMedia(scope, reply) => {
                 let (route, cursor) = *scope;
                 let _ = reply.send(store.whatsapp_shared_media(route, cursor));
+            }
+            Self::RecentContactCard(route, key, reply) => {
+                let _ = reply.send(store.can_view_recent_contact_card(route, key));
             }
             Self::ReadLocation(route, message, reply) => {
                 let _ = reply.send(store.whatsapp_location(route, message));
@@ -870,6 +874,10 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::AuthorizeOwn(scope, chat, choice, action, reply))
         })
+    }
+
+    pub fn can_view_recent_contact_card(&self, route: Route, key: Scope) -> Result<Ticket<()>> {
+        self.submit(|reply| Command::WhatsAppText(Request::RecentContactCard(route, key, reply)))
     }
 
     pub fn review_direct_poll_vote(

@@ -29,7 +29,14 @@ pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 mod wire_poll_vote;
 pub(crate) use wire_poll_vote::{PollVoteCommand, PollVoteOutcome, PollVoteReply, PollVoteTarget};
 
-const START: &[u8] = b"wasabi-studio-link/50\0";
+#[path = "wire_contact_card.rs"]
+mod wire_contact_card;
+pub(crate) use wire_contact_card::{
+    CONTACT_CARD_CAPACITY, CONTACT_CARD_LIFE_NS, ContactCardDetails, ContactCardNotice,
+    ContactCardQuery, ContactCardReply, valid_card_name,
+};
+
+const START: &[u8] = b"wasabi-studio-link/51\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1847,6 +1854,7 @@ pub(crate) enum Control {
     ChangeOwnAbout(AboutCommand),
     SendDirectPoll(DirectPollCommand),
     VoteDirectPoll(PollVoteCommand),
+    ReadContactCard(ContactCardQuery),
     ChangeGroupProperty(GroupPropertyRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
@@ -2091,6 +2099,7 @@ impl Control {
             26 => Ok(Self::SendDirectPoll(DirectPollCommand::read(input)?)),
             27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
             28 => Ok(Self::VoteDirectPoll(PollVoteCommand::read(input)?)),
+            29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2194,6 +2203,10 @@ impl Control {
             Self::ChangeGroupProperty(request) if request.valid() => {
                 output.write_all(&[16])?;
                 request.write(output)?;
+            }
+            Self::ReadContactCard(query) if query.valid() => {
+                output.write_all(&[29])?;
+                query.write(output)?;
             }
             Self::VoteDirectPoll(command) if command.valid() => {
                 output.write_all(&[28])?;
@@ -2536,6 +2549,8 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    ContactCardNotice(ContactCardNotice),
+    ContactCardResult(ContactCardReply),
     PollVoteResult(PollVoteReply),
     DirectPollResult {
         sequence: u64,
@@ -2881,6 +2896,8 @@ impl Frame {
                 })
             }
             42 => Ok(Self::PollVoteResult(PollVoteReply::read(input)?)),
+            43 => Ok(Self::ContactCardNotice(ContactCardNotice::read(input)?)),
+            44 => Ok(Self::ContactCardResult(ContactCardReply::read(input)?)),
             40 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -3260,6 +3277,14 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(peer)?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::ContactCardNotice(notice) => {
+                output.write_all(&[43])?;
+                notice.write(output)?;
+            }
+            Self::ContactCardResult(reply) => {
+                output.write_all(&[44])?;
+                reply.write(output)?;
             }
             Self::PollVoteResult(reply) => {
                 if !reply.valid() {

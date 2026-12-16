@@ -18,6 +18,7 @@ pub(super) enum Action {
     Write,
     Connection,
     SharedMedia,
+    ContactCard,
     SavedUnread,
     GroupInfo,
     Stars,
@@ -156,6 +157,13 @@ impl Dock {
                         let button = ui.button("Shared media & files…");
                         if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = Action::SharedMedia;
+                            return;
+                        }
+                    }
+                    if !group && ordinary && link.can_review_contact_card(&ctx, durable, chat) {
+                        let button = ui.button("Recent contact card…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::ContactCard;
                             return;
                         }
                     }

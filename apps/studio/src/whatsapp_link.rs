@@ -2,6 +2,7 @@
 mod about;
 mod companion;
 mod contact_block;
+mod contact_card;
 mod contacts;
 mod download;
 mod group_create;
@@ -292,6 +293,9 @@ struct Session {
     own_results: Receiver<(u64, wire::SendOutcome)>,
     own_sequence: Cell<u64>,
     activity: Arc<Mutex<Vec<wire::ActiveChat>>>,
+    card_notices: Arc<Mutex<Vec<wire::ContactCardNotice>>>,
+    card_results: Receiver<wire::ContactCardReply>,
+    card_sequence: Cell<u64>,
     contacts_incomplete: Arc<AtomicBool>,
     send_sequence: u64,
     monitor: JoinHandle<()>,
@@ -325,6 +329,7 @@ impl Session {
         let (download_pipe, downloads) = sync_channel(2);
         let (observed, receipt_rows) = sync_channel(4);
         let (contact_pipe, contact_rows) = sync_channel(1);
+        let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
@@ -367,6 +372,8 @@ impl Session {
         let monitoring = live.clone();
         let activity = Arc::new(Mutex::new(Vec::new()));
         let observed_activity = activity.clone();
+        let card_notices = Arc::new(Mutex::new(Vec::<wire::ContactCardNotice>::new()));
+        let observed_cards = card_notices.clone();
         let unlink_offer = Arc::new(Mutex::new(None));
         let unlink_pending = Arc::new(Mutex::new(None));
         let observed_offer = unlink_offer.clone();
@@ -424,6 +431,24 @@ impl Session {
                             events,
                         } if account.is_some() => {
                             let scope = account.expect("authenticated scope");
+                            if !events.is_empty() {
+                                observed_cards
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .retain(|notice| {
+                                        !(notice.account == scope
+                                            && events.iter().any(|event| {
+                                                !event.group
+                                                    && !event.own
+                                                    && event.peer == notice.peer
+                                                    && event.target == notice.key
+                                                    && matches!(
+                                                        &event.action,
+                                                        wire::MutationAction::Revoke
+                                                    )
+                                            }))
+                                    });
+                            }
                             if publish
                                 .try_send(ReceivedBatch {
                                     scope,
@@ -455,6 +480,36 @@ impl Session {
                                 .is_err()
                             {
                                 gap.store(true, Ordering::Release);
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::ContactCardNotice(notice)
+                            if ready && account == Some(notice.account) =>
+                        {
+                            if monitoring.load(Ordering::Acquire) && notice.live() {
+                                let mut current = observed_cards
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                current.retain(|notice| notice.live());
+                                if !current.iter().any(|other| {
+                                    (other.account, other.peer, other.key)
+                                        == (notice.account, notice.peer, notice.key)
+                                }) {
+                                    if current.len() == wire::CONTACT_CARD_CAPACITY {
+                                        current.remove(0);
+                                    }
+                                    current.push(notice);
+                                }
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Frame::ContactCardResult(reply)
+                            if ready && account == Some(reply.query.notice.account) =>
+                        {
+                            if card_pipe.try_send(reply).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -902,6 +957,9 @@ impl Session {
             own_results,
             own_sequence: Cell::new(0),
             activity,
+            card_notices,
+            card_results,
+            card_sequence: Cell::new(0),
             contacts_incomplete,
             send_sequence: 0,
             monitor,
@@ -1480,6 +1538,7 @@ pub(crate) struct Link {
     picker: contacts::Picker,
     download: download::Download,
     shared_media: shared_media::SharedMedia,
+    contact_card: contact_card::Panel,
     location: saved_location::Viewer,
     saved_unread: unread::Panel,
     stars: starred::Panel,
@@ -1634,6 +1693,7 @@ impl Link {
         self.observing_receipts = None;
         self.download.revoke();
         self.shared_media.close();
+        self.contact_card.close();
         self.location.close();
         self.saved_unread.close();
         self.stars.close();
@@ -1740,6 +1800,40 @@ impl Link {
         model: &Model,
     ) {
         self.shared_media.open(ctx, durable, model);
+    }
+
+    pub(super) fn can_review_contact_card(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> bool {
+        self.contact_card
+            .available(ctx, durable, self.session.as_ref(), chat)
+    }
+
+    pub(super) fn begin_contact_card(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.contact_card
+            .open(ctx, durable, model, self.session.as_ref());
+    }
+
+    pub(super) fn contact_card_open(&self) -> bool {
+        self.contact_card.is_open()
+    }
+
+    pub(super) fn show_contact_card(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.contact_card
+            .show(ctx, durable, model, self.session.as_ref());
     }
 
     pub(super) fn shared_media_open(&self) -> bool {
@@ -2303,6 +2397,8 @@ impl Link {
         self.about.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
         self.poll_vote.poll(ctx, self.session.as_ref());
+        self.contact_card
+            .poll(ctx, durable, model, self.session.as_ref());
         self.group_info
             .poll(ctx, model, durable, self.session.as_ref());
         self.observed_inbox
@@ -2587,6 +2683,7 @@ impl Link {
             || self.importing.is_some()
             || self.send.busy()
             || self.download.is_open()
+            || self.contact_card.is_open()
             || self.group_info.is_open()
             || self.read_receipt.is_open()
             || self.own_action.is_open()

@@ -843,6 +843,18 @@ impl DurableText {
             .bind_whatsapp_receipt(scope, chat as i64, attempt, peer, key, capsule)
     }
 
+    pub(crate) fn can_view_recent_contact_card(
+        &self,
+        chat: u64,
+        route: ComposeRoute,
+        key: Scope,
+    ) -> Result<Ticket<()>, Error> {
+        if route.group || self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.can_view_recent_contact_card(route, key)
+    }
+
     pub(crate) fn review_direct_poll_vote(
         &self,
         scope: Scope,
