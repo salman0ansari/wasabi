@@ -15,6 +15,12 @@ pub(crate) use wire_group_info::{
     valid_invite_code,
 };
 
+#[path = "wire_read_privacy.rs"]
+mod wire_read_privacy;
+pub(crate) use wire_read_privacy::{
+    ReadPrivacyObservation, ReadPrivacyQuery, ReadPrivacyReply, ReadPrivacyValue,
+};
+
 #[path = "wire_phone_lookup.rs"]
 mod wire_phone_lookup;
 pub(crate) use wire_phone_lookup::{PhoneOutcome, PhoneQuery, PhoneRoute, phone_digits};
@@ -39,7 +45,7 @@ pub(crate) use wire_contact_card::{
     ContactCardQuery, ContactCardReply, valid_card_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/54\0";
+const START: &[u8] = b"wasabi-studio-link/55\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1865,6 +1871,7 @@ pub(crate) enum Control {
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
+    ReadOwnReadPrivacy(ReadPrivacyQuery),
     SendDirectPoll(DirectPollCommand),
     VoteDirectPoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
@@ -2117,6 +2124,7 @@ impl Control {
             31 => Ok(Self::ReadGroupJoinRequests(GroupJoinRequestsQuery::read(
                 input,
             )?)),
+            32 => Ok(Self::ReadOwnReadPrivacy(ReadPrivacyQuery::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2236,6 +2244,10 @@ impl Control {
             Self::SendDirectPoll(command) if command.valid() => {
                 output.write_all(&[26])?;
                 command.write(output)?;
+            }
+            Self::ReadOwnReadPrivacy(query) if query.valid() => {
+                output.write_all(&[32])?;
+                query.write(output)?;
             }
             Self::ChangeOwnAbout(command) if command.valid() => {
                 output.write_all(&[25])?;
@@ -2675,6 +2687,7 @@ pub(crate) enum Frame {
     },
     PrivateRemovalsIncomplete,
     GroupJoinRequests(GroupJoinRequestsReply),
+    OwnReadPrivacy(ReadPrivacyReply),
     ReadReceiptResult {
         sequence: u64,
         outcome: SendOutcome,
@@ -2941,6 +2954,7 @@ impl Frame {
             47 => Ok(Self::GroupJoinRequests(GroupJoinRequestsReply::read(
                 input,
             )?)),
+            48 => Ok(Self::OwnReadPrivacy(ReadPrivacyReply::read(input)?)),
             40 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -3275,6 +3289,10 @@ impl Frame {
                 output.write_all(scope)?;
                 output.write_all(peer)?;
                 output.write_all(&[*change as u8, *outcome as u8])?;
+            }
+            Self::OwnReadPrivacy(reply) => {
+                output.write_all(&[48])?;
+                reply.write(output)?;
             }
             Self::GroupJoinRequests(reply) => {
                 output.write_all(&[47])?;

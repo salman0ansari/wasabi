@@ -29,6 +29,7 @@ mod poll_vote;
 mod polls;
 #[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
 mod protocol_store;
+mod read_privacy;
 mod read_receipt;
 mod receipts;
 mod relations;
@@ -459,6 +460,11 @@ async fn run(
     let mut sending_poll: Option<(u64, wire::Scope, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut about_sequence = 0_u64;
+    let mut read_privacy_sequence = 0_u64;
+    let mut reading_privacy: Option<(
+        wire::ReadPrivacyQuery,
+        tokio::task::JoinHandle<Option<wire::ReadPrivacyObservation>>,
+    )> = None;
     let mut changing_about: Option<(
         u64,
         wire::Scope,
@@ -591,7 +597,7 @@ async fn run(
                         || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some() || removing_for_me.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || reading_group_join_requests.is_some() || changing_member.is_some()
-                        || blocking_contact.is_some() || changing_about.is_some()
+                        || blocking_contact.is_some() || changing_about.is_some() || reading_privacy.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
@@ -683,6 +689,21 @@ async fn run(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::ReadOwnReadPrivacy(query)) => {
+                    if !linked || account_scope != Some(query.scope) || reading_privacy.is_some()
+                        || read_privacy_sequence.checked_add(1) != Some(query.sequence)
+                    {
+                        break(false,None);
+                    }
+                    read_privacy_sequence = query.sequence;
+                    if held.verify_cwd().is_ok() && group_details::connected(&client,&routes,query.scope) {
+                        reading_privacy=Some((query,tokio::spawn(
+                            read_privacy::read(client.clone(),routes.clone(),query.scope))));
+                    } else if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,observed:None})
+                        .write(&mut output).is_err() {
+                        break(false,None);
+                    }
                 }
                 Some(Control::ChangeOwnAbout(command))=>{
                     if !linked || account_scope!=Some(command.scope) || changing_about.is_some()
@@ -1073,6 +1094,15 @@ async fn run(
                 let (sequence,peer,_)=reading_group.take().expect("completed group detail");
                 let view=done.ok().flatten();
                 if (Frame::GroupInfo{sequence,peer,view}).write(&mut output).is_err(){break(false,None);}
+            },
+            done=async{(&mut reading_privacy.as_mut().expect("armed account privacy read").1).await},
+                if reading_privacy.is_some()=>{
+                let (query,_)=reading_privacy.take().expect("completed account privacy read");
+                let observed=done.ok().flatten().filter(|observation| {
+                    observation.remaining().is_some() && group_details::connected(&client,&routes,query.scope)
+                });
+                if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,observed})
+                    .write(&mut output).is_err() { break(false,None); }
             },
             done=async{(&mut changing_about.as_mut().expect("armed About request").3).await},
                 if changing_about.is_some()=>{
@@ -1472,6 +1502,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, task)) = sending_poll {
+        task.abort();
+    }
+    if let Some((_, task)) = reading_privacy {
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {

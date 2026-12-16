@@ -17,6 +17,7 @@ mod poll_publish;
 mod poll_vote;
 pub(crate) mod protocol_store;
 mod reaction_action;
+mod read_privacy;
 mod read_receipt;
 mod saved_location;
 mod send_text;
@@ -258,6 +259,8 @@ struct Session {
     contact_block_sequence: Cell<u64>,
     about_results: Receiver<(u64, Scope, wire::AboutKind, wire::AboutOutcome)>,
     about_sequence: Cell<u64>,
+    read_privacy_results: Receiver<wire::ReadPrivacyReply>,
+    read_privacy_sequence: Cell<u64>,
     direct_poll_results: Receiver<(u64, Scope, SendOutcome)>,
     direct_poll_sequence: Cell<u64>,
     poll_vote_results: Receiver<wire::PollVoteReply>,
@@ -338,6 +341,7 @@ impl Session {
         let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
+        let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
         let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
@@ -642,6 +646,15 @@ impl Session {
                                 .try_send((sequence, peer, outcome))
                                 .is_err()
                             {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::OwnReadPrivacy(reply)
+                            if ready && account == Some(reply.query.scope) =>
+                        {
+                            if read_privacy_pipe.try_send(reply).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -952,6 +965,8 @@ impl Session {
             contact_block_sequence: Cell::new(0),
             about_results,
             about_sequence: Cell::new(0),
+            read_privacy_results,
+            read_privacy_sequence: Cell::new(0),
             direct_poll_results,
             direct_poll_sequence: Cell::new(0),
             poll_vote_results,
@@ -1291,6 +1306,21 @@ impl Session {
         Some(sequence)
     }
 
+    fn read_own_privacy(&self, scope: Scope) -> Option<wire::ReadPrivacyQuery> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == scope)
+        {
+            return None;
+        }
+        let sequence = self.read_privacy_sequence.get().checked_add(1)?;
+        let query = wire::ReadPrivacyQuery { sequence, scope };
+        if !self.reply(Control::ReadOwnReadPrivacy(query)) {
+            return None;
+        }
+        self.read_privacy_sequence.set(sequence);
+        Some(query)
+    }
+
     fn change_about(&self, scope: Scope, action: wire::AboutAction) -> Option<u64> {
         if !self.live.load(Ordering::Acquire)
             || !matches!(self.status(),Status::Linked(owner) if owner==scope)
@@ -1615,6 +1645,7 @@ pub(crate) struct Link {
     own_action: own_action::Panel,
     group_receipts: group_receipts::Panel,
     about: about::Panel,
+    read_privacy: read_privacy::Panel,
     group_info: group_info::Panel,
     observed_inbox: observed_inbox::Panel,
     notifications: notifications::Panel,
@@ -1774,6 +1805,7 @@ impl Link {
         self.own_action.close();
         self.group_receipts.close();
         self.about.close();
+        self.read_privacy.close();
         self.poll_publish.close();
         self.poll_vote.close();
         self.group_info.close();
@@ -2510,6 +2542,7 @@ impl Link {
         self.own_action.poll(ctx, self.session.as_ref());
         self.group_receipts.poll(ctx, self.session.as_ref());
         self.about.poll(ctx, self.session.as_ref());
+        self.read_privacy.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
         self.poll_vote.poll(ctx, self.session.as_ref());
         self.contact_card
@@ -2821,6 +2854,8 @@ impl Link {
             || self.picker.blocking_pending()
             || self.about.pending()
             || self.about.is_open()
+            || self.read_privacy.pending()
+            || self.read_privacy.is_open()
             || self.poll_publish.is_open()
             || self.poll_publish.pending()
             || self.poll_vote.is_open()
@@ -2995,6 +3030,14 @@ impl Link {
             ctx.request_repaint();
         }
         let status = self.session.as_ref().map(Session::status);
+        if self.read_privacy.is_open() {
+            if self.root.is_some() {
+                self.read_privacy.show(ctx, self.session.as_ref());
+            } else {
+                self.read_privacy.close();
+            }
+            return;
+        }
         if self.about.is_open() {
             if self.root.is_some() {
                 self.about.show(ctx, self.session.as_ref());
@@ -3057,6 +3100,7 @@ impl Link {
             ReviewUnlink(UnlinkReview),
             ReviewFresh(ConfirmedUnlink),
             ReviewAbout,
+            ReviewReadPrivacy,
         }
         let dialog = egui::Modal::new(Id::new("whatsapp-connection-review")).show(ctx, |ui| {
             ui.set_width(420.0);
@@ -3135,6 +3179,9 @@ impl Link {
                     let about=ui.add_enabled(self.armed && self.root.is_some() && !self.about.pending(),
                         egui::Button::new("My WhatsApp About…"));
                     if star_action::fresh_activation(ctx,&about){return Action::ReviewAbout;}
+                    let privacy=ui.add_enabled(self.armed && self.root.is_some() && !self.read_privacy.pending(),
+                        egui::Button::new("Read receipt privacy…"));
+                    if star_action::fresh_activation(ctx,&privacy){return Action::ReviewReadPrivacy;}
                     if ui.button("New WhatsApp chat").clicked() {
                         return Action::OpenSaved;
                     }
@@ -3188,6 +3235,12 @@ impl Link {
             Action::ReviewAbout if self.root.is_some() => {
                 if let Some(session) = &self.session {
                     self.about.open(ctx, session);
+                }
+            }
+            Action::ReviewReadPrivacy if self.root.is_some() => {
+                if let Some(session) = &self.session {
+                    self.armed = false;
+                    self.read_privacy.open(ctx, session);
                 }
             }
             Action::Return => self.open = false,
