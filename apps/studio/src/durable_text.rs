@@ -757,6 +757,25 @@ impl DurableText {
             && self.is_linked_own_text(row.id)
     }
 
+    pub(crate) fn linked_intact_own_group_text(
+        &self,
+        chat: u64,
+        row: &crate::model::Message,
+    ) -> bool {
+        row.mine
+            && self.is_whatsapp_group(chat)
+            && self.displayed_delivery(row.id) == Some(Delivery::WhatsAppSent)
+            && !row.revoked_on_whatsapp
+            && !row.edited_on_whatsapp
+            && !row.edited
+            && !row.forwarded_locally
+            && row.reply_to.is_none()
+            && row.linked_quote.is_none()
+            && !row.is_linked_poll()
+            && !self.is_linked_location(row.id)
+            && !self.is_linked_attachment(row.id)
+    }
+
     pub(crate) fn linked_own_actions(
         &self,
         chat: u64,

@@ -71,8 +71,8 @@ struct Visible {
 }
 
 enum Intake {
-    Saving(u64, Ticket<()>),
-    Confirm(u64, bool),
+    Saving(u64, Ticket<u64>),
+    Confirm(u64, Option<u64>),
 }
 
 #[derive(Default)]
@@ -234,12 +234,13 @@ impl Panel {
             if result.is_err() {
                 self.suppressed(worker);
             }
-            self.pending = Some(Intake::Confirm(sequence, result.is_ok()));
+            self.pending = Some(Intake::Confirm(sequence, result.ok()));
         }
         if let Some(Intake::Confirm(batch, stored)) = &self.pending {
             if !worker.reply(Control::SavedStars {
                 batch: *batch,
-                stored: *stored && !self.gap,
+                stored: stored.is_some() && !self.gap,
+                committed_group: if self.gap { 0 } else { stored.unwrap_or(0) },
             }) {
                 ctx.request_repaint_after(REDRAW);
                 return;
@@ -258,7 +259,7 @@ impl Panel {
                 self.pending = Some(Intake::Saving(batch.sequence, ticket));
             } else {
                 self.suppressed(worker);
-                self.pending = Some(Intake::Confirm(batch.sequence, false));
+                self.pending = Some(Intake::Confirm(batch.sequence, None));
             }
             ctx.request_repaint_after(REDRAW);
         }

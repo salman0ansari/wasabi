@@ -96,20 +96,18 @@ impl EventHandler for Observer {
             self.incomplete();
             return;
         };
-        let observed = Observed {
-            scope,
-            change: StarChange {
-                peer,
-                target: Target {
-                    outgoing: update.from_me,
-                    key,
-                },
-                version_ms,
-                starred,
-                group_own,
+        let change = StarChange {
+            peer,
+            target: Target {
+                outgoing: update.from_me,
+                key,
             },
+            version_ms,
+            starred,
+            group_own,
         };
-        if self.changes.try_send(observed).is_err() {
+        self.routes.group_stars.observe(scope, change);
+        if self.changes.try_send(Observed { scope, change }).is_err() {
             self.incomplete();
         }
     }

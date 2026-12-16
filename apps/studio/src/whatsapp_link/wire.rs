@@ -93,7 +93,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/80\0";
+const START: &[u8] = b"wasabi-studio-link/81\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -1442,42 +1442,96 @@ impl SettingOutcome {
     }
 }
 
+pub(crate) struct OwnGroupStar {
+    pub(crate) key: Scope,
+    pub(crate) capsule: Vec<u8>,
+    pub(crate) previous: Option<(i64, bool)>,
+    pub(crate) destination: GroupDestination,
+}
+
+pub(crate) enum StarTarget {
+    ReceivedDirect(OutQuote),
+    OwnGroup(OwnGroupStar),
+}
+
 pub(crate) struct StarCommand {
     pub(crate) sequence: u64,
     pub(crate) peer: Scope,
     pub(crate) route: Vec<u8>,
-    pub(crate) proof: OutQuote,
+    pub(crate) proof: StarTarget,
     pub(crate) starred: bool,
 }
 
 impl StarCommand {
+    pub(crate) fn group(&self) -> bool {
+        matches!(&self.proof, StarTarget::OwnGroup(_))
+    }
+
     fn valid(&self) -> bool {
         self.sequence != 0
             && self.peer != [0; 32]
             && (29..=96).contains(&self.route.len())
-            && self.proof.valid()
+            && match &self.proof {
+                StarTarget::ReceivedDirect(proof) => proof.valid(),
+                StarTarget::OwnGroup(proof) => {
+                    proof.key != [0; 32]
+                        && (29..=156).contains(&proof.capsule.len())
+                        && proof.destination.valid()
+                        && proof
+                            .previous
+                            .is_none_or(|(at, value)| at > 0 && value != self.starred)
+                }
+            }
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
         let sequence = u64::from_be_bytes(array(input)?);
         let peer = array(input)?;
-        let starred = array::<1>(input)?[0];
-        let mut budget = 96 + 156 + MAX_TEXT;
+        let flags = array::<1>(input)?[0];
+        if flags & !3 != 0 {
+            return Err(invalid());
+        }
+        let group = flags & 2 != 0;
+        let mut budget = 96 + 156 + if group { 120 } else { MAX_TEXT };
         let route = bytes(input, 29, 96, &mut budget)?;
-        let proof = OutQuote {
-            identity: array(input)?,
-            capsule: bytes(input, 29, 156, &mut budget)?,
-            body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
-                .map_err(|_| invalid())?,
+        let key = array(input)?;
+        let capsule = bytes(input, 29, 156, &mut budget)?;
+        let proof = if group {
+            let at = i64::from_be_bytes(array(input)?);
+            let previous = match array::<1>(input)?[0] {
+                0 if at == 0 => None,
+                state @ (1 | 2) if at > 0 => Some((at, state == 2)),
+                _ => return Err(invalid()),
+            };
+            let observed_subject = match array::<1>(input)?[0] {
+                0 => None,
+                1 => Some(
+                    String::from_utf8(bytes(input, 1, 120, &mut budget)?).map_err(|_| invalid())?,
+                ),
+                _ => return Err(invalid()),
+            };
+            StarTarget::OwnGroup(OwnGroupStar {
+                key,
+                capsule,
+                previous,
+                destination: GroupDestination { observed_subject },
+            })
+        } else {
+            StarTarget::ReceivedDirect(OutQuote {
+                identity: key,
+                capsule,
+                body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                    .map_err(|_| invalid())?,
+            })
         };
         let command = Self {
             sequence,
             peer,
             route,
             proof,
-            starred: starred == 1,
+            starred: flags & 1 != 0,
         };
-        if starred > 1 || !command.valid() {
+        if !command.valid() {
             return Err(invalid());
         }
         Ok(command)
@@ -1486,11 +1540,30 @@ impl StarCommand {
     fn write(&self, output: &mut impl Write) -> io::Result<()> {
         output.write_all(&self.sequence.to_be_bytes())?;
         output.write_all(&self.peer)?;
-        output.write_all(&[u8::from(self.starred)])?;
+        output.write_all(&[u8::from(self.starred) | (u8::from(self.group()) << 1)])?;
         write_bytes(output, &self.route)?;
-        output.write_all(&self.proof.identity)?;
-        write_bytes(output, &self.proof.capsule)?;
-        write_bytes(output, self.proof.body.as_bytes())
+        match &self.proof {
+            StarTarget::ReceivedDirect(proof) => {
+                output.write_all(&proof.identity)?;
+                write_bytes(output, &proof.capsule)?;
+                write_bytes(output, proof.body.as_bytes())
+            }
+            StarTarget::OwnGroup(proof) => {
+                output.write_all(&proof.key)?;
+                write_bytes(output, &proof.capsule)?;
+                let (at, state) = proof
+                    .previous
+                    .map_or((0, 0), |(at, state)| (at, 1 + u8::from(state)));
+                output.write_all(&at.to_be_bytes())?;
+                output.write_all(&[state])?;
+                if let Some(subject) = &proof.destination.observed_subject {
+                    output.write_all(&[1])?;
+                    write_bytes(output, subject.as_bytes())
+                } else {
+                    output.write_all(&[0])
+                }
+            }
+        }
     }
 }
 
@@ -2262,6 +2335,7 @@ pub(crate) enum Control {
     SavedStars {
         batch: u64,
         stored: bool,
+        committed_group: u64,
     },
     SavedInboxObservation {
         batch: u64,
@@ -2466,9 +2540,14 @@ impl Control {
                 if batch == 0 || stored > 1 {
                     return Err(invalid());
                 }
+                let committed_group = u64::from_be_bytes(array(input)?);
+                if stored == 0 && committed_group != 0 {
+                    return Err(invalid());
+                }
                 Ok(Self::SavedStars {
                     batch,
                     stored: stored == 1,
+                    committed_group,
                 })
             }
             10 => {
@@ -2737,10 +2816,15 @@ impl Control {
                 output.write_all(&batch.to_be_bytes())?;
                 output.write_all(&[u8::from(*stored)])?;
             }
-            Self::SavedStars { batch, stored } if *batch != 0 => {
+            Self::SavedStars {
+                batch,
+                stored,
+                committed_group,
+            } if *batch != 0 && (*stored || *committed_group == 0) => {
                 output.write_all(&[9])?;
                 output.write_all(&batch.to_be_bytes())?;
                 output.write_all(&[u8::from(*stored)])?;
+                output.write_all(&committed_group.to_be_bytes())?;
             }
             Self::SavedContacts { batch, stored } if *batch != 0 => {
                 output.write_all(&[3])?;

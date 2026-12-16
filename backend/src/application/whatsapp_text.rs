@@ -145,7 +145,7 @@ pub(super) enum Request {
     ),
     Receipts(Scope, Vec<Receipt>, Reply<Vec<ConversationId>>),
 
-    Stars(Scope, Vec<stars::Observation>, Reply<()>),
+    Stars(Scope, Vec<stars::Observation>, Reply<u64>),
     StarGap(Scope, Reply<()>),
     ReviewStar(Scope, ConversationId, i64, Reply<stars::StarReview>),
     ReviewReadReceipt(Scope, Scope, ConversationId, i64, Reply<read::Review>),
@@ -893,7 +893,7 @@ impl LocalApplication {
         &self,
         scope: Scope,
         observations: Vec<stars::Observation>,
-    ) -> Result<Ticket<()>> {
+    ) -> Result<Ticket<u64>> {
         stars::valid(scope, &observations)?;
         self.submit(|reply| Command::WhatsAppText(Request::Stars(scope, observations, reply)))
     }

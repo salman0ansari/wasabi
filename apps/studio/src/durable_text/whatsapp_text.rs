@@ -266,7 +266,7 @@ impl DurableText {
         &self,
         account: Scope,
         rows: Vec<wire::StarChange>,
-    ) -> Result<Ticket<()>, Error> {
+    ) -> Result<Ticket<u64>, Error> {
         if !self.is_workspace() || self.broken {
             return Err(StoreError::MissingReference.into());
         }

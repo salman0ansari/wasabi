@@ -51,7 +51,15 @@ pub struct StarChoice {
     stamp: Stamp,
     message: MessageId,
     target: Target,
+    group: Option<GroupRevision>,
     last: Option<(i64, bool)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GroupRevision {
+    attempt: Attempt,
+    subject_ms: Option<i64>,
+    expiration_ms: Option<i64>,
 }
 
 impl StarChoice {
@@ -75,8 +83,18 @@ pub struct StarReview {
 pub struct AuthorizedStar {
     pub peer: Scope,
     pub route: Vec<u8>,
-    pub proof: AuthorizedQuote,
+    pub proof: StarProof,
     pub starred: bool,
+}
+
+pub enum StarProof {
+    ReceivedDirect(AuthorizedQuote),
+    OwnGroup {
+        key: Scope,
+        capsule: Vec<u8>,
+        previous: Option<(i64, bool)>,
+        subject: Option<String>,
+    },
 }
 
 pub struct Entry {
@@ -232,41 +250,103 @@ fn resolve_star(
     relations::resolve(conn, chat, &account, target)
 }
 
+fn latest(conn: &Connection, stamp: Stamp, target: Target) -> Result<Option<(i64, bool)>> {
+    Ok(conn
+        .query_row(
+            "SELECT version_ms,starred FROM whatsapp_star_observations
+         WHERE account_scope=?1 AND peer=?2 AND target_kind=?3 AND target=?4",
+            params![stamp.account, stamp.peer, target.kind as i64, target.key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn review_group_exact(
+    conn: &Connection,
+    stamp: Stamp,
+    message: MessageId,
+) -> Result<(StarChoice, StarProof, String)> {
+    let (key, group, capsule, body, subject) = conn.query_row(
+        "SELECT b.message_key,s.attempt,t.capsule,m.body,g.subject,g.subject_ms,g.expiration_ms
+           FROM whatsapp_text_attempts s
+           JOIN whatsapp_receipt_bindings b ON b.attempt=s.attempt
+           JOIN whatsapp_own_targets t ON t.attempt=s.attempt
+           JOIN messages m ON m.id=s.message_id AND m.conversation_id=s.conversation_id
+           LEFT JOIN whatsapp_group_observations g ON g.account_scope=b.account_scope AND g.peer=b.peer
+           WHERE s.conversation_id=?1 AND s.message_id=?2 AND b.account_scope=?3 AND b.peer=?4
+             AND b.evidence=1 AND length(t.capsule) BETWEEN 29 AND 156
+             AND length(CAST(m.body AS BLOB)) BETWEEN 1 AND 16384
+             AND (g.subject IS NULL OR length(CAST(g.subject AS BLOB)) BETWEEN 1 AND 120)",
+        params![stamp.chat, message, stamp.account, stamp.peer],
+        |r| Ok((
+            r.get::<_, Scope>(0)?,
+            GroupRevision { attempt:r.get(1)?,subject_ms:r.get(5)?,expiration_ms:r.get(6)? },
+            r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?,
+        )),
+    ).optional()?.ok_or(Error::MissingReference)?;
+    let target = Target {
+        kind: TargetKind::Outgoing,
+        key,
+    };
+    if key == [0; 32]
+        || subject.as_ref().is_some_and(|s| !super::label_valid(s))
+        || resolve_star(conn, stamp.account, stamp.chat, stamp.peer, true, target)? != Some(message)
+        || lifecycle::revoked(conn, stamp.chat, message)?
+    {
+        return Err(Error::MissingReference);
+    }
+    crate::validate_message_text(&body)?;
+    let last = latest(conn, stamp, target)?;
+    Ok((
+        StarChoice {
+            stamp,
+            message,
+            target,
+            group: Some(group),
+            last,
+        },
+        StarProof::OwnGroup {
+            key,
+            capsule,
+            previous: last,
+            subject,
+        },
+        body,
+    ))
+}
+
 fn review_exact(
     conn: &Connection,
     profile: [u8; 16],
     account: Scope,
     chat: ConversationId,
     message: MessageId,
-) -> Result<(StarChoice, AuthorizedQuote)> {
+) -> Result<(StarChoice, StarProof, String)> {
     if account == [0; 32] || chat <= 0 || message <= 0 || incomplete(conn, account)? {
         return Err(Error::MissingReference);
     }
-    // The existing protected received-direct reference binds the actual
-    // sender, same-chat message ID and original unedited body. It is not
-    // available for groups, old disconnected rows, images or outgoing IDs.
-    let (_, proof) = relations::reviewed(conn, account, chat, message)?;
     let stamp = stamp(conn, profile, account, chat)?;
+    if stamp.group {
+        return review_group_exact(conn, stamp, message);
+    }
+    // Preserve the original protected received-direct route independently.
+    let (_, proof) = relations::reviewed(conn, account, chat, message)?;
     let target = Target {
         kind: TargetKind::Incoming,
         key: proof.identity,
     };
-    let last = conn
-        .query_row(
-            "SELECT version_ms,starred FROM whatsapp_star_observations
-         WHERE account_scope=?1 AND peer=?2 AND target_kind=?3 AND target=?4",
-            params![account, stamp.peer, target.kind as i64, target.key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let last = latest(conn, stamp, target)?;
+    let body = proof.body.clone();
     Ok((
         StarChoice {
             stamp,
             message,
             target,
+            group: None,
             last,
         },
-        proof,
+        StarProof::ReceivedDirect(proof),
+        body,
     ))
 }
 
@@ -278,12 +358,12 @@ impl Store {
         message: MessageId,
     ) -> Result<StarReview> {
         let tx = self.conn.unchecked_transaction()?;
-        let (choice, proof) = review_exact(&tx, self.profile, account, chat, message)?;
+        let (choice, _, body) = review_exact(&tx, self.profile, account, chat, message)?;
         tx.commit()?;
         Ok(StarReview {
             choice,
             message,
-            body: proof.body,
+            body,
             starred: choice.last.map(|(_, value)| value),
         })
     }
@@ -302,15 +382,15 @@ impl Store {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let (verified, proof) = review_exact(&tx, self.profile, account, chat, choice.message)?;
+        let (verified, proof, _) = review_exact(&tx, self.profile, account, chat, choice.message)?;
         if verified != choice || verified.last.is_some_and(|(_, current)| current == starred) {
             return Err(Error::Conflict);
         }
         let route: Vec<u8> = tx
             .query_row(
                 "SELECT route FROM whatsapp_text_routes WHERE account_scope=?1 AND peer=?2
-             AND conversation_id=?3 AND kind=0 AND length(route) BETWEEN 29 AND 96",
-                params![account, verified.stamp.peer, chat],
+             AND conversation_id=?3 AND kind=?4 AND length(route) BETWEEN 29 AND 96",
+                params![account, verified.stamp.peer, chat, verified.stamp.group],
                 |r| r.get(0),
             )
             .optional()?
@@ -328,7 +408,7 @@ impl Store {
         &mut self,
         scope: Scope,
         observations: Vec<Observation>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         valid(scope, &observations)?;
         let tx = self
             .conn
@@ -336,7 +416,8 @@ impl Store {
         if incomplete(&tx, scope)? {
             return Err(Error::MissingReference);
         }
-        for item in observations {
+        let mut candidates = Vec::new();
+        for (index, item) in observations.into_iter().enumerate() {
             if item.target.kind == TargetKind::Outgoing {
                 if item.group_own {
                     // Ignore unknown groups and IDs before using any of the
@@ -371,6 +452,9 @@ impl Store {
                     item.starred
                 ],
             )?;
+            if item.group_own {
+                candidates.push((index, item));
+            }
         }
         let count: usize = tx.query_row(
             "SELECT count(*) FROM (SELECT 1 FROM whatsapp_star_observations WHERE account_scope=?1 LIMIT ?2)",
@@ -380,8 +464,32 @@ impl Store {
             // Never drop an unstar tombstone to make an older mark visible.
             return Err(Error::Invalid("linked star storage limit"));
         }
+        // Return a bit only for an exact own-group observation that is
+        // still the latest committed state after the entire ordered batch.
+        let mut committed = 0_u64;
+        {
+            let mut exact = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM whatsapp_star_observations
+                 WHERE account_scope=?1 AND peer=?2 AND target_kind=2 AND target=?3
+                   AND version_ms=?4 AND starred=?5)",
+            )?;
+            for (index, item) in candidates {
+                if exact.query_row(
+                    params![
+                        scope,
+                        item.peer,
+                        item.target.key,
+                        item.version_ms,
+                        item.starred
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    committed |= 1_u64 << index;
+                }
+            }
+        }
         tx.commit()?;
-        Ok(())
+        Ok(committed)
     }
 
     pub(crate) fn mark_whatsapp_star_gap(&mut self, scope: Scope) -> Result<()> {

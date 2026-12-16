@@ -1,4 +1,4 @@
-//! Separate deliberate Star/Unstar on a protected received-direct reference.
+//! Deliberate Star/Unstar for protected received direct or own group text.
 //! No mutation of Studio's local stars and no inferred remote success.
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
@@ -21,6 +21,7 @@ const MAX_PENDING: usize = 64;
 #[derive(Clone, Copy)]
 enum Kind {
     ReceivedDirect,
+    GroupOwnStar,
     Own { group: bool },
     GroupReaction,
     ReactionDetails { group: bool },
@@ -97,7 +98,10 @@ impl Visit {
     pub(super) fn group(self) -> bool {
         matches!(
             self.kind,
-            Kind::GroupReaction | Kind::Own { group: true } | Kind::ReactionDetails { group: true }
+            Kind::GroupOwnStar
+                | Kind::GroupReaction
+                | Kind::Own { group: true }
+                | Kind::ReactionDetails { group: true }
         )
     }
 
@@ -149,6 +153,15 @@ impl Visit {
                     !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
                 }
                 Kind::ReceivedDirect => durable.is_linked_incoming_text(self.message),
+                Kind::GroupOwnStar => {
+                    !durable.history_pending(self.chat)
+                        && model
+                            .active_chat()
+                            .and_then(|chat| {
+                                chat.messages.iter().find(|row| row.id == self.message)
+                            })
+                            .is_some_and(|row| durable.linked_intact_own_group_text(self.chat, row))
+                }
                 Kind::ReactionDetails { .. } => {
                     !durable.history_pending(self.chat)
                         && model
@@ -200,6 +213,7 @@ struct View {
 struct Held {
     before: StarChoice,
     sequence: u64,
+    wanted: bool,
     note: &'static str,
 }
 
@@ -234,7 +248,7 @@ impl Panel {
             && !worker.stars_incomplete.load(Ordering::Acquire)
             && !durable.archived_locally(chat)
             && matches!(worker.status(), Status::Linked(owner)
-                if durable.whatsapp_chat_route(chat).is_some_and(|r| r.account==owner && !r.group))
+                if durable.whatsapp_chat_route(chat).is_some_and(|r| r.account==owner))
     }
 
     pub(super) fn open(
@@ -249,7 +263,15 @@ impl Panel {
         let Some(worker) = worker else {
             return;
         };
-        let Some(visit) = Visit::capture(ctx, model, durable, worker, message) else {
+        let Some(chat) = model.active_id() else {
+            return;
+        };
+        let kind = if durable.is_whatsapp_group(chat) {
+            Kind::GroupOwnStar
+        } else {
+            Kind::ReceivedDirect
+        };
+        let Some(visit) = Visit::capture_kind(ctx, model, durable, worker, message, kind) else {
             return;
         };
         if self.available(Some(worker), durable, visit.chat) {
@@ -270,6 +292,27 @@ impl Panel {
     pub(super) fn close(&mut self) {
         self.view = None;
     }
+    pub(super) fn group_facts_changed(
+        &mut self,
+        account: Scope,
+        rows: &[super::wire::GroupChange],
+    ) {
+        if self.view.as_ref().is_some_and(|view| {
+            view.visit.group()
+                && view.visit.account == account
+                && rows.iter().any(|row| {
+                    row.peer == view.visit.peer
+                        && matches!(
+                            &row.fact,
+                            super::wire::GroupFact::Disappearing(_)
+                                | super::wire::GroupFact::Subject(_)
+                        )
+                })
+        }) {
+            self.close();
+        }
+    }
+
     pub(super) fn affected_by_lifecycle(
         &self,
         account: Scope,
@@ -279,7 +322,7 @@ impl Panel {
             view.visit.account == account
                 && events
                     .iter()
-                    .any(|event| event.peer == view.visit.peer && !event.group)
+                    .any(|event| event.peer == view.visit.peer && event.group == view.visit.group())
         })
     }
 
@@ -365,11 +408,10 @@ impl Panel {
         {
             view.phase = match result {
                 Ok(review) if i64::try_from(visit.message).ok() == Some(review.message) => {
-                    if self
-                        .held
-                        .get(&visit.row())
-                        .is_some_and(|held| review.choice.newer_observation(held.before))
-                    {
+                    if self.held.get(&visit.row()).is_some_and(|held| {
+                        review.choice.newer_observation(held.before)
+                            && (!visit.group() || review.starred == Some(held.wanted))
+                    }) {
                         self.held.remove(&visit.row());
                     }
                     Phase::Select(review)
@@ -416,6 +458,9 @@ impl Panel {
                 Phase::Confirm(review,starred) => {
                     preview(ui,review);
                     ui.strong(if *starred { "Star this message on WhatsApp" } else { "Unstar this message on WhatsApp" });
+                    if visit.group() {
+                        ui.weak("Wasabi checks your current membership in this group first. This star belongs to your WhatsApp account, not the group.");
+                    }
                     ui.weak("Only an observed WhatsApp update changes the Starred view. Wasabi won’t retry an unknown result.");
                     let button = ui.add_enabled(view.armed && self.ready_to_send(visit),egui::Button::new("Confirm on WhatsApp"));
                     if fresh_activation(ctx,&button) {
@@ -461,12 +506,16 @@ impl Panel {
                             && !worker.stars_incomplete.load(Ordering::Acquire)
                             && self.ready_to_send(visit)
                             && plan.peer == visit.peer
+                            && matches!(
+                                &plan.proof,
+                                wasabi_backend::whatsapp_text::stars::StarProof::OwnGroup { .. }
+                            ) == visit.group()
                             && plan.starred == starred =>
                     {
                         if let Some(sequence) = worker.change_message_star(plan) {
                             self.in_flight = Some((sequence, visit.row()));
                             self.held.insert(visit.row(),Held {
-                                before:choice,sequence,note:"Handed to the link worker; waiting for an observed star.",
+                                before:choice,sequence,wanted:starred,note:"Handed to the link worker; waiting for an observed star.",
                             });
                             ctx.request_repaint();
                             Phase::Waiting

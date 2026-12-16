@@ -1940,16 +1940,33 @@ impl Session {
         plan: wasabi_backend::whatsapp_text::stars::AuthorizedStar,
     ) -> Option<u64> {
         let sequence = self.star_action_sequence.get().checked_add(1)?;
+        use wasabi_backend::whatsapp_text::stars::StarProof;
+        let proof = match plan.proof {
+            StarProof::ReceivedDirect(proof) => wire::StarTarget::ReceivedDirect(wire::OutQuote {
+                identity: proof.identity,
+                capsule: proof.capsule,
+                body: proof.body,
+            }),
+            StarProof::OwnGroup {
+                key,
+                capsule,
+                previous,
+                subject,
+            } => wire::StarTarget::OwnGroup(wire::OwnGroupStar {
+                key,
+                capsule,
+                previous,
+                destination: wire::GroupDestination {
+                    observed_subject: subject,
+                },
+            }),
+        };
         if !self.reply(Control::SetMessageStar(wire::StarCommand {
             sequence,
             peer: plan.peer,
             route: plan.route,
             starred: plan.starred,
-            proof: wire::OutQuote {
-                identity: plan.proof.identity,
-                capsule: plan.proof.capsule,
-                body: plan.proof.body,
-            },
+            proof,
         })) {
             return None;
         }
@@ -3440,6 +3457,9 @@ impl Link {
                 .rows
                 .iter()
                 .any(|row| matches!(&row.fact, wire::GroupFact::Disappearing(_)));
+            if batch.scope == scope {
+                self.star_action.group_facts_changed(scope, &batch.rows);
+            }
             if batch.scope == scope
                 && let Ok(ticket) = durable.ingest_whatsapp_group_facts(scope, batch.rows)
             {

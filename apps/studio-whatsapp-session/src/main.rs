@@ -612,7 +612,8 @@ async fn run(
     let mut setting_sequence = 0_u64;
     let mut modifying_setting: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
     let mut star_action_sequence = 0_u64;
-    let mut modifying_star: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
+    let mut modifying_star: Option<(u64, bool, tokio::task::JoinHandle<wire::SettingOutcome>)> =
+        None;
     let mut phone_sequence = 0_u64;
     let mut looking_up_phone: Option<(
         u64,
@@ -743,7 +744,8 @@ async fn run(
     let mut group_facts_disabled = false;
     let mut groups_sequence = 0_u64;
     let mut contacts_disabled = false;
-    let mut stars_waiting = None;
+    let mut stars_waiting: Option<(u64, wire::Scope, Vec<wire::StarChange>)> = None;
+    let mut star_cleanup: Vec<(wire::Scope, wire::StarChange)> = Vec::new();
     let mut stars_sequence = 0_u64;
     let mut stars_disabled = false;
     let mut inbox_waiting = None;
@@ -915,12 +917,36 @@ async fn run(
                         }
                     }
                 }
-                Some(Control::SavedStars { batch, stored }) => {
-                    if stars_waiting.take() != Some(batch) || !linked {
+                Some(Control::SavedStars { batch, stored, committed_group }) => {
+                    let Some((wait, scope, rows)) = stars_waiting.take() else { break (false, None); };
+                    let eligible = rows.iter().enumerate().fold(0_u64, |mask, (i, row)| {
+                        mask | (u64::from(row.group_own) << i)
+                    });
+                    if wait != batch || !linked || account_scope != Some(scope) || committed_group & !eligible != 0 {
                         break (false, None);
+                    }
+                    if stored && !stars_disabled && !*star_gap.borrow()
+                        && let Some(store) = leave_store.as_deref()
+                    {
+                        for (i, row) in rows.into_iter().enumerate() {
+                            if (committed_group >> i) & 1 == 0 { continue; }
+                            if modifying_star.as_ref().is_some_and(|(_, group, _)| *group) {
+                                // Don't remove a hold while its worker future
+                                // could still hand off the reviewed action.
+                                star_cleanup.retain(|(prior_scope, prior)|
+                                    *prior_scope != scope || prior.peer != row.peer ||
+                                        prior.target.key != row.target.key);
+                                if star_cleanup.len() < wire::MAX_STAR_CHANGES {
+                                    star_cleanup.push((scope, row));
+                                }
+                            } else {
+                                message_star::committed(store, &routes, scope, row);
+                            }
+                        }
                     }
                     if !stored && !stars_disabled {
                         stars_disabled = true;
+                        routes.group_stars.pause();
                         if Frame::StarsIncomplete.write(&mut output).is_err() {
                             break (false, None);
                         }
@@ -945,7 +971,8 @@ async fn run(
                         && !sharing_content.as_ref().is_some_and(|op|op.ticket.group)
                         && !voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
-                        && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
+                        && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)
+                        && !modifying_star.as_ref().is_some_and(|(_, group, _)| *group)){
                         routes.group_echo.withhold_voice(Some((scope,peer)));
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
@@ -1178,7 +1205,8 @@ async fn run(
                         &&!sharing_content.as_ref().is_some_and(|op|op.ticket.group)
                         &&!voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
-                        &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
+                        &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)
+                        &&!modifying_star.as_ref().is_some_and(|(_, group, _)| *group)) {
                         routes.group_echo.invalidate(account,peer);
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
                             client.clone(),routes.clone(),account,command,store,observed_membership.clone()))));
@@ -1197,6 +1225,7 @@ async fn run(
                     // A transport-unknown request never opens a retry path for
                     // that reviewed revision on this worker.
                     if sharing_content.as_ref().is_some_and(|op|op.ticket.group)
+                        || modifying_star.as_ref().is_some_and(|(_, group, _)| *group)
                         || reviewed_group_properties.len()>=64
                         || (matches!(command.change.kind(), wire::GroupPropertyKind::Editing | wire::GroupPropertyKind::MemberAdd)
                             && reading_group_join_requests.is_some())
@@ -1226,7 +1255,8 @@ async fn run(
                     let group = command.group.is_some();
                     if sharing_content.as_ref().is_some_and(|op|op.forwarding)
                         || (!group && removing_for_me.as_ref().is_some_and(|(_,own,_)|*own))
-                        || (group && (leaving_group.is_some() || changing_member.is_some()))
+                        || (group && (leaving_group.is_some() || changing_member.is_some()
+                            || modifying_star.as_ref().is_some_and(|(_, group, _)| *group)))
                     {
                         if (Frame::OwnMutationResult { sequence:command.sequence, outcome:wire::SendOutcome::NotStarted })
                             .write(&mut output).is_err(){break(false,None);}
@@ -1313,9 +1343,21 @@ async fn run(
                         break (false,None);
                     }
                     star_action_sequence = command.sequence;
+                    let group = command.group();
+                    if group && (stars_disabled || *star_gap.borrow() || leaving_group.is_some()
+                        || changing_member.is_some() || changing_group_property.is_some()
+                        || mutating_own.as_ref().is_some_and(|(_, group, _)| *group))
+                    {
+                        if (Frame::MessageStarResult { sequence: command.sequence,
+                            outcome: wire::SettingOutcome::NotStarted }).write(&mut output).is_err() {
+                            break (false, None);
+                        }
+                        continue;
+                    }
                     modifying_star = Some((
-                        command.sequence,
-                        tokio::spawn(message_star::submit(client.clone(), routes.clone(), account, command)),
+                        command.sequence, group,
+                        tokio::spawn(message_star::submit(client.clone(), routes.clone(), account,
+                            command, leave_store.clone(), star_gap.clone())),
                     ));
                 }
                 Some(Control::SetChat(command)) => {
@@ -1713,10 +1755,17 @@ async fn run(
                     break (false,None);
                 }
             },
-            done = async { (&mut modifying_star.as_mut().expect("armed star").1).await },
+            done = async { (&mut modifying_star.as_mut().expect("armed star").2).await },
                 if modifying_star.is_some() => {
-                let (sequence, _) = modifying_star.take().expect("completed star");
+                let (sequence, _, _) = modifying_star.take().expect("completed star");
                 let outcome = done.unwrap_or(wire::SettingOutcome::Unknown);
+                for (scope, row) in star_cleanup.drain(..) {
+                    if Some(scope) == account_scope && !stars_disabled && !*star_gap.borrow()
+                        && let Some(store) = leave_store.as_deref()
+                    {
+                        message_star::committed(store, &routes, scope, row);
+                    }
+                }
                 if (Frame::MessageStarResult { sequence, outcome }).write(&mut output).is_err() {
                     break (false,None);
                 }
@@ -1843,6 +1892,7 @@ async fn run(
             changed = star_gap.changed(), if linked && !stars_disabled => {
                 if changed.is_err() || *star_gap.borrow_and_update() {
                     stars_disabled = true;
+                    routes.group_stars.pause();
                     if Frame::StarsIncomplete.write(&mut output).is_err() {
                         break (false, None);
                     }
@@ -1859,15 +1909,16 @@ async fn run(
                     rows.push(item.change);
                 }
                 if stars_disabled {
+                    routes.group_stars.pause();
                     if Frame::StarsIncomplete.write(&mut output).is_err() { break (false, None); }
                     continue;
                 }
                 let Some(batch) = stars_sequence.checked_add(1) else { break (false, None); };
                 stars_sequence = batch;
-                if (Frame::StarBatch { batch, rows }).write(&mut output).is_err() {
+                if (Frame::StarBatch { batch, rows: rows.clone() }).write(&mut output).is_err() {
                     break (false, None);
                 }
-                stars_waiting = Some(batch);
+                stars_waiting = Some((batch, scope, rows));
             },
             next=observations.recv(), if linked && !group_facts_disabled && groups_waiting.is_none()=>{
                 let Some(scope)=account_scope else {break(false,None);};
@@ -2109,7 +2160,7 @@ async fn run(
     if let Some((_, task)) = modifying_setting {
         task.abort();
     }
-    if let Some((_, task)) = modifying_star {
+    if let Some((_, _, task)) = modifying_star {
         task.abort();
     }
     if let Some((_, _, _, _, task)) = changing_member {

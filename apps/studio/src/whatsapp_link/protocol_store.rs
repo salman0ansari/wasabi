@@ -39,6 +39,8 @@ const GROUP_MEMBER_ADD_MODE_FENCES: &std::ffi::CStr = c"group-member-add-mode-pe
 const GROUP_MEMBER_ADD_MODE_MAGIC: &[u8] = b"wasabi-group-member-add-mode-pending/1\n";
 const GROUP_NAME_FENCES: &std::ffi::CStr = c"group-name-pending-v1";
 const GROUP_NAME_MAGIC: &[u8] = b"wasabi-group-name-pending/1\n";
+const GROUP_OWN_STAR_FENCES: &std::ffi::CStr = c"group-own-star-pending-v1";
+const GROUP_OWN_STAR_MAGIC: &[u8] = b"wasabi-group-own-star-pending/1\n";
 const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
 const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
 const OWN_DIRECT_REACTION_FENCES: &std::ffi::CStr = c"direct-reaction-remove-pending-v1";
@@ -172,6 +174,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             GROUP_EDITING_FENCES.to_bytes(),
             GROUP_MEMBER_ADD_MODE_FENCES.to_bytes(),
             GROUP_NAME_FENCES.to_bytes(),
+            GROUP_OWN_STAR_FENCES.to_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
             OWN_DIRECT_REACTION_FENCES.to_bytes(),
             MESSAGE_PIN_FENCES.as_bytes(),
@@ -1080,6 +1083,95 @@ impl WorkerStore {
             scope,
             item,
             &[reviewed as u8, requested as u8],
+        )
+    }
+
+    // Only a sufficiently new, durably observed state for this exact account
+    // and target can retire a previous ambiguous handoff. A local SDK result,
+    // absence, reconnect, or observation of the opposite state cannot.
+    #[allow(dead_code, reason = "only the protocol worker reads this fence")]
+    pub(crate) fn group_own_star_pending(
+        &self,
+        scope: Scope,
+        item: Scope,
+        seen: Option<(i64, bool)>,
+    ) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        let dir = match self.group_action_directory(GROUP_OWN_STAR_FENCES) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let marker = match child(&dir, &leaf, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        const LEN: usize = GROUP_OWN_STAR_MAGIC.len() + Binding::LEN + 32 + 32 + 9;
+        let pinned = checked_file(&marker)?;
+        if scope == [0; 32] || pinned.st_size != LEN as i64 {
+            return Err(invalid());
+        }
+        let opened = child(
+            &dir,
+            &leaf,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let actual = checked_file(&opened)?;
+        if Identity::from(&actual) != Identity::from(&pinned) || actual.st_size != pinned.st_size {
+            return Err(invalid());
+        }
+        let mut file = File::from(opened);
+        let mut record = [0; LEN];
+        file.read_exact(&mut record)?;
+        let witness = record
+            .strip_prefix(GROUP_OWN_STAR_MAGIC)
+            .and_then(|r| r.strip_prefix(self.binding.0.as_slice()))
+            .and_then(|r| r.strip_prefix(scope.as_slice()))
+            .and_then(|r| r.strip_prefix(item.as_slice()))
+            .ok_or_else(invalid)?;
+        let [tag, floor @ ..] = witness else {
+            return Err(invalid());
+        };
+        let floor = i64::from_be_bytes(floor.try_into().map_err(|_| invalid())?);
+        if *tag > 1 || floor <= 0 || file.read(&mut [0])? != 0 {
+            return Err(invalid());
+        }
+        if seen.is_some_and(|(version, starred)| version >= floor && starred == (*tag == 1)) {
+            GroupActionFence {
+                directory: dir,
+                leaf,
+                file,
+            }
+            .release()?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    #[allow(dead_code, reason = "only the protocol worker reserves this fence")]
+    pub(crate) fn reserve_group_own_star(
+        &self,
+        scope: Scope,
+        item: Scope,
+        floor: i64,
+        starred: bool,
+    ) -> io::Result<GroupActionFence> {
+        if floor <= 0 {
+            return Err(invalid());
+        }
+        let mut witness = [0; 9];
+        witness[0] = u8::from(starred);
+        witness[1..].copy_from_slice(&floor.to_be_bytes());
+        self.group_action_record(
+            GROUP_OWN_STAR_FENCES,
+            GROUP_OWN_STAR_MAGIC,
+            scope,
+            item,
+            &witness,
         )
     }
 
