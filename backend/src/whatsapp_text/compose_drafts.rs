@@ -61,7 +61,7 @@ pub(crate) fn validate_body(body: &str) -> Result<()> {
     Ok(())
 }
 
-fn current_route(conn: &Connection, route: Route) -> Result<()> {
+pub(super) fn current_route(conn: &Connection, route: Route) -> Result<()> {
     route.validate()?;
     let present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM whatsapp_text_routes r

@@ -122,6 +122,11 @@ pub(crate) fn reading_interaction(ctx: &egui::Context, rect: Rect) -> bool {
 
 pub(crate) fn focus_search(ctx: &egui::Context, chat: u64) {
     let id = find_id(ctx, chat);
+    #[cfg(target_os = "linux")]
+    {
+        let selection = crate::shell::selection_generation(ctx);
+        ctx.data_mut(|data| data.insert_temp(id.with("explicit-linked"), selection));
+    }
     ctx.data_mut(|data| {
         if data.get_temp::<Find>(id).is_none() {
             data.insert_temp(id, Find::default());
@@ -134,7 +139,7 @@ pub(crate) fn focus_search(ctx: &egui::Context, chat: u64) {
 pub fn header(
     ui: &mut Ui,
     model: &mut Model,
-    durable: Option<&mut crate::durable_text::DurableText>,
+    mut durable: Option<&mut crate::durable_text::DurableText>,
     input_owned: bool,
     ordinary_visible: bool,
     activity: Option<&str>,
@@ -163,6 +168,30 @@ pub fn header(
         && !dialog_open(ui.ctx())
         && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
     let state = ui.data_mut(|d| d.remove_temp::<Find>(id));
+    #[cfg(target_os = "linux")]
+    let use_linked_find = ordinary_visible
+        && durable
+            .as_deref()
+            .is_some_and(|store| store.linked_find_available(ui.ctx(), model));
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(request) = ui.data_mut(|d| d.remove_temp::<u64>(id.with("explicit-linked")))
+            && request == crate::shell::selection_generation(ui.ctx())
+            && !input_owned
+            && use_linked_find
+            && let Some(store) = durable.as_deref_mut()
+        {
+            store.begin_linked_find(ui.ctx(), model);
+            return;
+        }
+        if open
+            && use_linked_find
+            && let Some(store) = durable.as_deref_mut()
+        {
+            store.begin_linked_find(ui.ctx(), model);
+            return;
+        }
+    }
     if open || state.is_some() {
         let mut find = state.unwrap_or_default();
         if !find_bar(ui, model, &p, area, &mut find, open) {
@@ -189,6 +218,11 @@ pub fn header(
     ui.painter()
         .line_segment([lens + vec2(2.5, 2.5), lens + vec2(7., 7.)], pen);
     if search.clicked() {
+        #[cfg(target_os = "linux")]
+        if use_linked_find && let Some(store) = durable.as_deref_mut() {
+            store.begin_linked_find(ui.ctx(), model);
+            return;
+        }
         ui.data_mut(|d| d.insert_temp(id, Find::default()));
         ui.memory_mut(|m| m.request_focus(id.with("query")));
         ui.ctx().request_repaint();
@@ -206,7 +240,7 @@ pub fn header(
     for dx in [-6., 0., 6.] {
         ui.painter().circle_filled(more + vec2(dx, 0.), 1.8, p.ink);
     }
-    if let Some(durable) = durable {
+    if let Some(durable) = &mut durable {
         durable.chat_preferences_menu(ui, model, &options, ordinary_visible);
         return;
     }
@@ -1497,6 +1531,7 @@ fn draw_timeline(
             .filter(|(_, until)| *until > now)
             .map(|(id, _)| id)
             .or_else(|| d.get_temp::<Find>(find)?.hit)
+            .or_else(|| durable.and_then(|store| store.linked_find_highlight(chat.id)))
     });
 
     let mut action = None;

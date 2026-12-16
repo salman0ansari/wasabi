@@ -10,6 +10,7 @@ use crate::{
 
 pub mod compose_drafts;
 pub mod contacts;
+pub mod find;
 pub mod group_create;
 pub mod group_details;
 pub mod groups;

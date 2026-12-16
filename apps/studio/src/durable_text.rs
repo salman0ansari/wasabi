@@ -13,6 +13,8 @@ pub(crate) mod forward_batch;
 mod forward_text;
 mod gallery;
 mod groups;
+#[cfg(target_os = "linux")]
+mod linked_find;
 mod local_chat_rename;
 pub(crate) mod local_reactions;
 pub(crate) mod media;
@@ -259,6 +261,8 @@ pub(crate) struct DurableText {
     broken: bool,
     search: search::Search,
     navigation: search::Navigation,
+    #[cfg(target_os = "linux")]
+    linked_find: linked_find::FindPanel,
 }
 
 impl DurableText {
@@ -400,6 +404,8 @@ impl DurableText {
             broken: false,
             search: search::Search::default(),
             navigation: search::Navigation::default(),
+            #[cfg(target_os = "linux")]
+            linked_find: linked_find::FindPanel::default(),
         };
         if !workspace {
             for (index, chat) in model.chats.iter_mut().enumerate() {

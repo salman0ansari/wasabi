@@ -165,6 +165,8 @@ impl DurableText {
             ContextView {
                 chat,
                 anchor: None,
+                linked_find_highlight: None,
+                checkpoint_on_latest: true,
                 phases,
                 images,
             }

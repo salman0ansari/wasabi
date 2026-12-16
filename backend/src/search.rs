@@ -62,7 +62,7 @@ impl SearchText<'_> {
 /// All whitespace-delimited chunks with word content are ANDed as quoted
 /// literals. The tokenizer may split punctuation inside a chunk; those
 /// sub-tokens stay adjacent. Punctuation-only input has no searchable terms.
-fn expression(query: &str, conversation: Option<ConversationId>) -> Option<String> {
+pub(crate) fn expression(query: &str, conversation: Option<ConversationId>) -> Option<String> {
     let mut result = String::new();
     for part in query.split_whitespace() {
         if !part.chars().any(char::is_alphanumeric) {

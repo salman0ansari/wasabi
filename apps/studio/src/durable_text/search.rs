@@ -325,6 +325,8 @@ pub(super) struct Navigation {
 struct ContextView {
     chat: Chat,
     anchor: Option<u64>,
+    linked_find_highlight: Option<u64>,
+    checkpoint_on_latest: bool,
     phases: HashMap<u64, Delivery>,
     images: std::collections::HashSet<u64>,
 }
@@ -336,6 +338,7 @@ enum TimelineRead {
     },
     Latest {
         chat: u64,
+        checkpoint: bool,
         ticket: Ticket<Vec<Row>>,
     },
     Earlier(earlier::EarlierRead),
@@ -360,6 +363,9 @@ impl DurableText {
             && view.chat.id == chat
         {
             super::whatsapp_text::update_linked_rows(&mut view.chat.messages, delta);
+            if view.linked_find_highlight == u64::try_from(delta.message).ok() {
+                view.linked_find_highlight = None;
+            }
         }
         if self
             .navigation
@@ -479,7 +485,16 @@ impl DurableText {
     pub(crate) fn return_latest(&mut self, chat: u64) {
         self.navigation.error = None;
         self.navigation.pending = match self.app.page(chat as i64, None, PAGE_LIMIT) {
-            Ok(ticket) => Some(TimelineRead::Latest { chat, ticket }),
+            Ok(ticket) => Some(TimelineRead::Latest {
+                chat,
+                checkpoint: self
+                    .navigation
+                    .view
+                    .as_ref()
+                    .filter(|view| view.chat.id == chat)
+                    .is_none_or(|view| view.checkpoint_on_latest),
+                ticket,
+            }),
             Err(_) => {
                 self.navigation.error =
                     Some((chat, "Couldn't request latest messages. Try again."));
@@ -510,6 +525,32 @@ impl DurableText {
         } else {
             false
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn install_linked_find_window(
+        &mut self,
+        current: &Chat,
+        anchor: u64,
+        context: MessageContext,
+    ) -> bool {
+        if !self.install_context_view(current, anchor, context, Some(anchor)) {
+            return false;
+        }
+        self.navigation.pending = None;
+        if let Some(view) = &mut self.navigation.view {
+            view.linked_find_highlight = Some(anchor);
+            view.checkpoint_on_latest = false;
+        }
+        true
+    }
+
+    pub(crate) fn linked_find_highlight(&self, chat: u64) -> Option<u64> {
+        self.navigation
+            .view
+            .as_ref()
+            .filter(|view| view.chat.id == chat)?
+            .linked_find_highlight
     }
 
     fn install_context_view(
@@ -552,6 +593,8 @@ impl DurableText {
         self.navigation.view = Some(ContextView {
             chat,
             anchor: explicit_hit,
+            linked_find_highlight: None,
+            checkpoint_on_latest: true,
             phases,
             images,
         });
@@ -665,6 +708,8 @@ impl DurableText {
                         self.navigation.view = Some(ContextView {
                             chat: historical,
                             anchor: Some(target),
+                            linked_find_highlight: None,
+                            checkpoint_on_latest: true,
                             phases,
                             images,
                         });
@@ -678,10 +723,13 @@ impl DurableText {
                     }
                 }
             }
-            TimelineRead::Latest { ticket, .. } => {
+            TimelineRead::Latest {
+                ticket, checkpoint, ..
+            } => {
                 let Some(result) = ticket.poll() else {
                     return true;
                 };
+                let checkpoint = *checkpoint;
                 self.navigation.pending = None;
                 match result {
                     Ok(rows) => {
@@ -689,7 +737,9 @@ impl DurableText {
                         self.navigation.view = None;
                         self.navigation.earlier = earlier::EarlierState::default();
                         model.jump_to = model.selected().messages.last().map(|row| row.id);
-                        self.returned_to_latest(chat);
+                        if checkpoint {
+                            self.returned_to_latest(chat);
+                        }
                     }
                     Err(_) => {
                         self.navigation.error =
