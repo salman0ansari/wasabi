@@ -16,6 +16,7 @@ pub(super) const HEIGHT: f32 = 96.0;
 pub(super) enum Action {
     None,
     Write,
+    ShareStaticLocation,
     Connection,
     SharedMedia,
     ContactCard,
@@ -141,6 +142,13 @@ impl Dock {
                             button.request_focus();
                         } else if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
                             action = next;
+                            return;
+                        }
+                    }
+                    if write && !group && link.can_share_static_location(&ctx, durable, chat) {
+                        let button = ui.button("Share static location…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                            action = Action::ShareStaticLocation;
                             return;
                         }
                     }

@@ -514,6 +514,46 @@ pub struct SendTarget {
     pub label: String,
 }
 
+pub(crate) fn eligible_direct_destination(
+    scope: Scope,
+    chat: ConversationId,
+    target: &SendTarget,
+) -> bool {
+    scope != [0; 32]
+        && chat > 0
+        && !target.group
+        && target.peer != [0; 32]
+        && (1..=256).contains(&target.label.len())
+}
+
+impl Store {
+    /// Only grant the one reviewed direct route; an explicit native
+    /// attachment-style send never creates an outbox or provisional row.
+    pub(crate) fn whatsapp_reviewed_direct_destination(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        target: SendTarget,
+    ) -> Result<Vec<u8>> {
+        if !eligible_direct_destination(scope, chat, &target) {
+            return Err(Error::MissingReference);
+        }
+        self.conn
+            .query_row(
+                "SELECT r.route FROM whatsapp_text_routes r
+             JOIN conversations c ON c.id=r.conversation_id
+             LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+             WHERE r.account_scope=?1 AND r.conversation_id=?2 AND r.peer=?3
+               AND r.kind=0 AND c.label=?4 AND coalesce(p.archived,0)=0
+               AND length(r.route) BETWEEN 29 AND 96",
+                params![scope, chat, target.peer, target.label],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::MissingReference)
+    }
+}
+
 pub struct AuthorizeText {
     pub account: Scope,
     pub conversation: ConversationId,

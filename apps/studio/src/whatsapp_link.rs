@@ -28,6 +28,7 @@ mod send_text;
 mod shared_media;
 mod star_action;
 mod starred;
+mod static_location_send;
 mod unread;
 pub(crate) mod wire;
 
@@ -291,6 +292,8 @@ struct Session {
     change_read_privacy_sequence: Cell<u64>,
     direct_poll_results: Receiver<(u64, Scope, SendOutcome)>,
     direct_poll_sequence: Cell<u64>,
+    static_location_results: Receiver<wire::StaticLocationReply>,
+    static_location_sequence: Cell<u64>,
     poll_vote_results: Receiver<wire::PollVoteReply>,
     poll_vote_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
@@ -377,6 +380,7 @@ impl Session {
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
         let (direct_poll_pipe, direct_poll_results) = sync_channel(1);
+        let (static_location_pipe, static_location_results) = sync_channel(1);
         let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
@@ -695,6 +699,15 @@ impl Session {
                             if ready && account == Some(reply.target.account) =>
                         {
                             if poll_vote_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::StaticLocationResult(reply)
+                            if ready && account == Some(reply.ticket.account) =>
+                        {
+                            if static_location_pipe.try_send(reply).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -1083,6 +1096,8 @@ impl Session {
             change_read_privacy_sequence: Cell::new(0),
             direct_poll_results,
             direct_poll_sequence: Cell::new(0),
+            static_location_results,
+            static_location_sequence: Cell::new(0),
             poll_vote_results,
             poll_vote_sequence: Cell::new(0),
             group_rows,
@@ -1399,6 +1414,39 @@ impl Session {
         }
         self.poll_vote_sequence.set(sequence);
         Some(sequence)
+    }
+
+    fn send_static_location(
+        &self,
+        target: wasabi_backend::whatsapp_text::compose_drafts::Route,
+        route: Vec<u8>,
+        point: wire::Location,
+        until_ns: u64,
+    ) -> Option<wire::StaticLocationTicket> {
+        if target.group
+            || !self.live.load(Ordering::Acquire)
+            || wire::location_review_remaining(until_ns).is_none()
+            || !matches!(self.status(), Status::Linked(owner) if owner == target.account)
+        {
+            return None;
+        }
+        let sequence = self.static_location_sequence.get().checked_add(1)?;
+        let ticket = wire::StaticLocationTicket {
+            sequence,
+            account: target.account,
+            peer: target.peer,
+        };
+        let command = wire::StaticLocationCommand {
+            ticket,
+            until_ns,
+            route,
+            point,
+        };
+        if !command.valid() || !self.reply(Control::SendStaticLocation(command)) {
+            return None;
+        }
+        self.static_location_sequence.set(sequence);
+        Some(ticket)
     }
 
     fn send_direct_poll(
@@ -1882,6 +1930,7 @@ pub(crate) struct Link {
     observing_receipts: Option<(u64, Ticket<Vec<i64>>)>,
     send: send_text::Compose,
     poll_publish: poll_publish::Panel,
+    location_publish: static_location_send::Panel,
     poll_vote: poll_vote::Panel,
     picker: contacts::Picker,
     download: download::Download,
@@ -2076,6 +2125,7 @@ impl Link {
         self.blocked_contacts.close();
         self.read_privacy.close();
         self.poll_publish.close();
+        self.location_publish.close();
         self.poll_vote.close();
         self.group_info.close();
         self.observed_inbox.close();
@@ -2137,6 +2187,51 @@ impl Link {
         model: &Model,
     ) {
         self.saved_unread.show(ctx, durable, model);
+    }
+
+    pub(super) fn can_share_static_location(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        chat: u64,
+    ) -> bool {
+        !self.open
+            && !self.send_open()
+            && !self.poll_publish.pending()
+            && !self.poll_vote.pending()
+            && self.can_send(durable, chat)
+            && self
+                .location_publish
+                .available(ctx, durable, self.session.as_ref(), chat)
+    }
+
+    pub(super) fn begin_share_static_location(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        if model
+            .active_id()
+            .is_some_and(|chat| self.can_share_static_location(ctx, durable, chat))
+        {
+            self.location_publish
+                .open(ctx, durable, model, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn static_location_open(&self) -> bool {
+        self.location_publish.is_open()
+    }
+
+    pub(super) fn show_static_location(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.location_publish
+            .show(ctx, durable, model, self.session.as_ref());
     }
 
     pub(super) fn begin_saved_location(
@@ -2289,7 +2384,9 @@ impl Link {
         Some(match status {
             Some(Status::Linked(account)) if account != scope => ComposeState::OtherAccount,
             Some(Status::Linked(_))
-                if self.send.busy() || self.group_info.member_action_pending() =>
+                if self.send.busy()
+                    || self.location_publish.pending()
+                    || self.group_info.member_action_pending() =>
             {
                 ComposeState::Busy
             }
@@ -2507,6 +2604,7 @@ impl Link {
             && !self.send.is_open()
             && !self.send.busy()
             && !self.poll_publish.pending()
+            && !self.location_publish.pending()
             && !self.picker.is_open()
             && !self.download.is_open()
             && !self.group_info.is_open()
@@ -2895,6 +2993,7 @@ impl Link {
         self.display_name.poll(ctx, self.session.as_ref());
         self.read_privacy.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
+        self.location_publish.poll(ctx, self.session.as_ref());
         self.poll_vote.poll(ctx, self.session.as_ref());
         self.contact_card
             .poll(ctx, durable, model, self.session.as_ref());
@@ -3231,6 +3330,8 @@ impl Link {
             || self.read_privacy.is_open()
             || self.poll_publish.is_open()
             || self.poll_publish.pending()
+            || self.location_publish.is_open()
+            || self.location_publish.pending()
             || self.poll_vote.is_open()
             || self.poll_vote.pending()
             || self.group_info.leave_pending()

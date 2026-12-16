@@ -71,7 +71,7 @@ pub(super) enum Request {
         Box<(reaction_details::Lookup, reaction_details::ActorMatches)>,
         Reply<reaction_details::Details>,
     ),
-    DirectPollRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
+    ReviewedDirectRoute(Scope, ConversationId, SendTarget, Reply<Vec<u8>>),
     ReviewDirectPollVote(
         Scope,
         Scope,
@@ -336,8 +336,8 @@ impl Request {
             Self::ReviewDirectPollVote(scope, peer, chat, message, reply) => {
                 let _ = reply.send(store.review_direct_poll_vote(scope, peer, chat, message));
             }
-            Self::DirectPollRoute(scope, chat, target, reply) => {
-                let _ = reply.send(store.whatsapp_direct_poll_destination(scope, chat, target));
+            Self::ReviewedDirectRoute(scope, chat, target, reply) => {
+                let _ = reply.send(store.whatsapp_reviewed_direct_destination(scope, chat, target));
             }
             Self::BlockContact(scope, choice, reply) => {
                 let _ = reply.send(store.whatsapp_block_contact(scope, choice));
@@ -1021,17 +1021,17 @@ impl LocalApplication {
         })
     }
 
-    pub fn whatsapp_direct_poll_destination(
+    pub fn whatsapp_reviewed_direct_destination(
         &self,
         scope: Scope,
         chat: ConversationId,
         target: SendTarget,
     ) -> Result<Ticket<Vec<u8>>> {
-        if !crate::whatsapp_text::polls::eligible_destination(scope, chat, &target) {
+        if !whatsapp_text::eligible_direct_destination(scope, chat, &target) {
             return Err(crate::Error::MissingReference.into());
         }
         self.submit(|reply| {
-            Command::WhatsAppText(Request::DirectPollRoute(scope, chat, target, reply))
+            Command::WhatsAppText(Request::ReviewedDirectRoute(scope, chat, target, reply))
         })
     }
 

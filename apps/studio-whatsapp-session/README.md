@@ -173,6 +173,13 @@ direct result from the pinned SDK can be opened, and that takes a separate
 conversation retains a protected route and only the phone’s last four digits
 as its label, not a readable full address.
 
+In an ordinary saved direct chat, **Share static location…** accepts two
+manual decimal coordinates. Review the exact chat and point before
+confirming. The standard SDK sends a single fixed point, without using
+device location, maps, or an upload. A handoff is not delivery. Wasabi
+doesn't add a provisional message, save the coordinates in its Workspace
+history, or repeat an ambiguously handed-off pin.
+
 In a saved linked chat, **Shared media & files…** lists attachment details
 already saved in that chat without downloading or opening anything. Choose
 **Photos & videos** (JPEG, PNG, MP4), **Audio** (Opus clips and voice notes),

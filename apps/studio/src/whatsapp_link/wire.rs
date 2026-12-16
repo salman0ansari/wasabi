@@ -71,7 +71,13 @@ pub(crate) use wire_reaction_details::{
     ReactionActorBindings, ReactionActorReply, ReactionActorRequest, ReactionActorTicket,
 };
 
-const START: &[u8] = b"wasabi-studio-link/61\0";
+#[path = "wire_static_location.rs"]
+mod wire_static_location;
+pub(crate) use wire_static_location::{
+    StaticLocationCommand, StaticLocationReply, StaticLocationTicket, location_review_remaining,
+};
+
+const START: &[u8] = b"wasabi-studio-link/62\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -744,7 +750,7 @@ pub(crate) struct Location {
 }
 
 impl Location {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         (-9_000_000..=9_000_000).contains(&self.latitude_e5)
             && (-18_000_000..=18_000_000).contains(&self.longitude_e5)
     }
@@ -1977,6 +1983,7 @@ pub(crate) enum Control {
     ReadOwnReadPrivacy(ReadPrivacyQuery),
     ChangeOwnReadPrivacy(ReadPrivacyChange),
     SendDirectPoll(DirectPollCommand),
+    SendStaticLocation(StaticLocationCommand),
     VoteDirectPoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
     ChangeGroupProperty(GroupPropertyRequest),
@@ -2237,6 +2244,9 @@ impl Control {
             36 => Ok(Self::MatchReactionActors(ReactionActorRequest::read(
                 input,
             )?)),
+            37 => Ok(Self::SendStaticLocation(StaticLocationCommand::read(
+                input,
+            )?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2380,6 +2390,10 @@ impl Control {
             Self::MatchReactionActors(request) if request.valid() => {
                 output.write_all(&[36])?;
                 request.write(output)?;
+            }
+            Self::SendStaticLocation(command) if command.valid() => {
+                output.write_all(&[37])?;
+                command.write(output)?;
             }
             Self::ChangeContactBlock(command) if command.valid() => {
                 output.write_all(&[24])?;
@@ -2822,6 +2836,7 @@ pub(crate) enum Frame {
     BlockedContacts(BlockedContactsReply),
     OwnDisplayName(DisplayNameReply),
     ReactionActors(ReactionActorReply),
+    StaticLocationResult(StaticLocationReply),
     OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
@@ -2915,6 +2930,9 @@ impl Frame {
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
+            55 => Ok(Self::StaticLocationResult(StaticLocationReply::read(
+                input,
+            )?)),
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
@@ -3462,6 +3480,10 @@ impl Frame {
             }
             Self::ReactionActors(reply) => {
                 output.write_all(&[54])?;
+                reply.write(output)?;
+            }
+            Self::StaticLocationResult(reply) => {
+                output.write_all(&[55])?;
                 reply.write(output)?;
             }
             Self::OwnReadPrivacy(reply) => {

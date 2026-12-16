@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::fmt;
 
-use super::{Scope, SendTarget};
+use super::Scope;
 use crate::{ConversationId, Delivery, Error, Message, MessageId, Result, Store};
 
 const QUESTION: usize = 384;
@@ -80,44 +80,6 @@ impl Store {
             definition,
         })
     }
-
-    /// Only grant the one reviewed direct route; a poll is not an outbox
-    /// row and this authority never creates or updates a message.
-    pub(crate) fn whatsapp_direct_poll_destination(
-        &self,
-        scope: Scope,
-        chat: ConversationId,
-        target: SendTarget,
-    ) -> Result<Vec<u8>> {
-        if !eligible_destination(scope, chat, &target) {
-            return Err(Error::MissingReference);
-        }
-        self.conn
-            .query_row(
-                "SELECT r.route FROM whatsapp_text_routes r
-             JOIN conversations c ON c.id=r.conversation_id
-             LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
-             WHERE r.account_scope=?1 AND r.conversation_id=?2 AND r.peer=?3
-               AND r.kind=0 AND c.label=?4 AND coalesce(p.archived,0)=0
-               AND length(r.route) BETWEEN 29 AND 96",
-                params![scope, chat, target.peer, target.label],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::MissingReference)
-    }
-}
-
-pub(crate) fn eligible_destination(
-    scope: Scope,
-    chat: ConversationId,
-    target: &SendTarget,
-) -> bool {
-    scope != [0; 32]
-        && chat > 0
-        && !target.group
-        && target.peer != [0; 32]
-        && (1..=256).contains(&target.label.len())
 }
 
 fn valid_text(value: &str, max: usize) -> bool {

@@ -294,7 +294,7 @@ impl Panel {
                 Phase::Draft(Draft::edit(poll))
             }
             (Click::Confirm, Phase::Review(poll)) => {
-                match durable.whatsapp_direct_poll_destination(
+                match durable.whatsapp_reviewed_direct_destination(
                     view.owner.chat,
                     view.owner.account,
                     SendTarget {

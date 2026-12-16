@@ -956,7 +956,7 @@ impl DurableText {
         )
     }
 
-    pub(crate) fn whatsapp_direct_poll_destination(
+    pub(crate) fn whatsapp_reviewed_direct_destination(
         &self,
         chat: u64,
         scope: Scope,
@@ -970,7 +970,7 @@ impl DurableText {
         {
             return Err(StoreError::MissingReference.into());
         }
-        self.app.whatsapp_direct_poll_destination(
+        self.app.whatsapp_reviewed_direct_destination(
             scope,
             i64::try_from(chat).map_err(|_| StoreError::MissingReference)?,
             target,

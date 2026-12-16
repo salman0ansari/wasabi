@@ -36,6 +36,7 @@ mod read_receipt;
 mod receipts;
 mod relations;
 mod stars;
+mod static_location_send;
 mod text;
 mod unlink;
 #[path = "../../studio/src/whatsapp_link/wire.rs"]
@@ -597,6 +598,11 @@ async fn run(
     let mut group_invite_sequence = 0_u64;
     let mut group_join_requests_sequence = 0_u64;
     let mut direct_poll_sequence = 0_u64;
+    let mut static_location_sequence = 0_u64;
+    let mut sending_location: Option<(
+        wire::StaticLocationTicket,
+        tokio::task::JoinHandle<wire::SendOutcome>,
+    )> = None;
     let mut vote_sequence = 0_u64;
     let mut reviewed_vote = None;
     let mut voting: Option<(
@@ -757,7 +763,8 @@ async fn run(
                     else {break(false,None);};
                     // Do not start an account operation over another admitted
                     // action or an unacknowledged local inbound commit.
-                    if sending.is_some() || sending_poll.is_some() || voting.is_some() || prepared_text.is_some() || awaiting_store.is_some()
+                    if sending.is_some() || sending_poll.is_some() || sending_location.is_some()
+                        || voting.is_some() || prepared_text.is_some() || awaiting_store.is_some()
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some() || removing_for_me.is_some()
@@ -1222,8 +1229,8 @@ async fn run(
                             reply.outcome=Available;
                         }
                     } else if reviewed_vote.take()==Some(command.target) && awaiting_store.is_none() && intake.is_empty()
-                        && sending.is_none() && sending_poll.is_none() && prepared_text.is_none()
-                        && outbound_message_action.is_none() && mutating_own.is_none()
+                        && sending.is_none() && sending_poll.is_none() && sending_location.is_none()
+                        && prepared_text.is_none() && outbound_message_action.is_none() && mutating_own.is_none()
                         && let Some(store)=leave_store.clone()
                         && let Some(capability)=vote_cache.take(&command)
                     {
@@ -1238,11 +1245,30 @@ async fn run(
                         || direct_poll_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
                     direct_poll_sequence=command.sequence;
                     let (sequence,peer)=(command.sequence,command.peer);
-                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none() && voting.is_none()){
+                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none() && prepared_text.is_none() && voting.is_none()
+                        && sending_location.is_none()){
                         sending_poll=Some((sequence,peer,tokio::spawn(
                             polls::send_direct(client.clone(),routes.clone(),scope,store,command))));
                     }else if (Frame::DirectPollResult{sequence,peer,outcome:wire::SendOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::SendStaticLocation(command))=>{
+                    let ticket=command.ticket;
+                    if !linked || account_scope!=Some(ticket.account) || sending_location.is_some()
+                        || static_location_sequence.checked_add(1)!=Some(ticket.sequence) {
+                        break(false,None);
+                    }
+                    static_location_sequence=ticket.sequence;
+                    if gate.0.load(SeqCst)==LINKED && held.verify_cwd().is_ok()
+                        && sending.is_none() && prepared_text.is_none() && sending_poll.is_none()
+                        && voting.is_none() && outbound_message_action.is_none() && mutating_own.is_none()
+                        && changing_member.is_none() && let Some(store)=leave_store.clone()
+                    {
+                        sending_location=Some((ticket,tokio::spawn(static_location_send::submit(
+                            client.clone(),routes.clone(),store,command))));
+                    }else if Frame::StaticLocationResult(wire::StaticLocationReply{
+                        ticket,outcome:wire::SendOutcome::NotStarted,
+                    }).write(&mut output).is_err(){break(false,None);}
                 }
                 Some(Control::Send(send)) => {
                     let Some(account)=account_scope else{break(false,None);};
@@ -1250,7 +1276,8 @@ async fn run(
                         ||send_sequence.checked_add(1)!=Some(send.sequence) {break(false,None);}
                     send_sequence=send.sequence;
                     let attempt=send.attempt;
-                    if sending_poll.is_none() && voting.is_none() && changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
+                    if sending_poll.is_none() && sending_location.is_none() && voting.is_none()
+                        && changing_member.is_none() && let Some(proof)=routes.prepare(account,&client,send) {
                         let frame=Frame::SendPrepared{attempt,peer:proof.peer,key:proof.key,capsule:proof.capsule.clone()};
                         if frame.write(&mut output).is_err(){break(false,None);}
                         prepared_text=Some(proof);
@@ -1398,6 +1425,13 @@ async fn run(
                 }
                 if Frame::OwnReadPrivacyChanged(wire::ReadPrivacyChangeReply{command,outcome})
                     .write(&mut output).is_err() {break(false,None);}
+            },
+            done=async{(&mut sending_location.as_mut().expect("armed static-location request").1).await},
+                if sending_location.is_some()=>{
+                let (ticket,_)=sending_location.take().expect("completed static-location request");
+                let outcome=done.unwrap_or(wire::SendOutcome::Unknown);
+                if Frame::StaticLocationResult(wire::StaticLocationReply{ticket,outcome})
+                    .write(&mut output).is_err(){break(false,None);}
             },
             done=async{(&mut changing_display_name.as_mut().expect("armed display-name request").1).await},
                 if changing_display_name.is_some()=>{
@@ -1821,6 +1855,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, task)) = voting {
+        task.abort();
+    }
+    if let Some((_, task)) = sending_location {
         task.abort();
     }
     if let Some((_, _, task)) = sending_poll {
