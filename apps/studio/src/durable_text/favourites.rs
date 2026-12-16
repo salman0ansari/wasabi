@@ -35,6 +35,10 @@ impl Favourites {
 }
 
 impl DurableText {
+    pub(crate) fn is_linked_favourite(&self, chat: u64) -> bool {
+        self.is_whatsapp_chat(chat) && self.controls.is_favourite(chat)
+    }
+
     pub(crate) fn select_favourites_tray(&mut self, open: bool) {
         self.favourites.open = open;
         self.favourites.restart(self.controls.favourites_epoch());

@@ -24,6 +24,7 @@ enum Filter {
 enum LinkedKind {
     All,
     Unread,
+    Favourites,
     Direct,
     Groups,
 }
@@ -32,7 +33,7 @@ impl LinkedKind {
     fn contains(self, durable: &DurableText, chat: u64) -> bool {
         durable.is_whatsapp_chat(chat)
             && match self {
-                Self::All | Self::Unread => true,
+                Self::All | Self::Unread | Self::Favourites => true,
                 Self::Direct => !durable.is_whatsapp_group(chat),
                 Self::Groups => durable.is_whatsapp_group(chat),
             }
@@ -40,13 +41,18 @@ impl LinkedKind {
 
     fn includes_list_row(self, durable: &DurableText, chat: u64) -> bool {
         self.contains(durable, chat)
-            && (self != Self::Unread || durable.unread_badge(chat).is_some_and(Badge::visible))
+            && match self {
+                Self::Unread => durable.unread_badge(chat).is_some_and(Badge::visible),
+                Self::Favourites => durable.is_linked_favourite(chat),
+                _ => true,
+            }
     }
 
     fn search_visibility(self) -> wasabi_backend::SearchVisibility {
         match self {
             Self::All => wasabi_backend::SearchVisibility::WhatsApp,
             Self::Unread => wasabi_backend::SearchVisibility::WhatsAppUnread,
+            Self::Favourites => wasabi_backend::SearchVisibility::WhatsAppFavourites,
             Self::Direct => wasabi_backend::SearchVisibility::WhatsAppDirect,
             Self::Groups => wasabi_backend::SearchVisibility::WhatsAppGroups,
         }
@@ -294,7 +300,7 @@ pub(crate) fn linked_only_route(ctx: &egui::Context) -> bool {
 }
 
 /// Active-chat actions stay on the exact linked route even if that chat
-/// leaves the Unread list after an explicit local read or preference change.
+/// leaves a filtered list after an explicit local read or preference change.
 pub(crate) fn inbox_scope_allows(ctx: &egui::Context, durable: &DurableText, chat: u64) -> bool {
     linked_kind(ctx)
         .is_none_or(|kind| kind.contains(durable, chat) && durable.archive_contains(chat, false))
@@ -521,9 +527,14 @@ fn render(
         false
     } else if let Some(linked) = &mut state.linked {
         let changed = linked_filters(ui, linked, interactive);
-        if *linked == LinkedKind::Unread {
-            ui.indent("linked-unread-policy", |ui| {
-                ui.weak("Unread in this Workspace.");
+        let note = match *linked {
+            LinkedKind::Unread => Some("Unread in this Workspace."),
+            LinkedKind::Favourites => Some("Local to this Workspace. Manage in Chat preferences."),
+            _ => None,
+        };
+        if let Some(note) = note {
+            ui.indent("linked-filter-policy", |ui| {
+                ui.weak(note);
             });
         }
         changed
@@ -717,6 +728,13 @@ fn render(
                     "No unread WhatsApp chats"
                 } else {
                     "No matches in unread WhatsApp chats"
+                }
+            }
+            _ if state.linked == Some(LinkedKind::Favourites) => {
+                if needle.is_empty() {
+                    "No favourite WhatsApp chats"
+                } else {
+                    "No matches in favourite WhatsApp chats"
                 }
             }
             _ if state.linked.is_some() && !needle.is_empty() => {
@@ -994,6 +1012,7 @@ fn linked_filters(ui: &mut egui::Ui, selected: &mut LinkedKind, interactive: boo
             for (kind, label) in [
                 (LinkedKind::All, "All"),
                 (LinkedKind::Unread, "Unread"),
+                (LinkedKind::Favourites, "Favourites"),
                 (LinkedKind::Direct, "Direct"),
                 (LinkedKind::Groups, "Groups"),
             ] {

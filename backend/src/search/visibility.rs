@@ -18,6 +18,8 @@ pub enum SearchVisibility {
     WhatsApp,
     /// Unarchived linked chats with saved local unread state, not provider receipts.
     WhatsAppUnread,
+    /// Unarchived linked chats explicitly added to local conversation Favourites.
+    WhatsAppFavourites,
     WhatsAppDirect,
     WhatsAppGroups,
 }
@@ -26,7 +28,7 @@ impl SearchVisibility {
     fn whatsapp_kind(self) -> Option<i64> {
         match self {
             Self::Inbox | Self::Archived => None,
-            Self::WhatsApp | Self::WhatsAppUnread => Some(-1),
+            Self::WhatsApp | Self::WhatsAppUnread | Self::WhatsAppFavourites => Some(-1),
             Self::WhatsAppDirect => Some(0),
             Self::WhatsAppGroups => Some(1),
         }
@@ -178,6 +180,7 @@ const WHATSAPP_SQL: &str = visible_sql!(
           JOIN inbound_events intake ON intake.message_id=unread.id
           WHERE unread.conversation_id=m.conversation_id AND unread.id>COALESCE(p.read_through,0)
       ))
+      AND (?8=0 OR COALESCE(p.favourite,0)=1)
       AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle life
           WHERE life.message_id=m.id AND life.conversation_id=m.conversation_id AND life.kind=2)"
 );
@@ -209,7 +212,8 @@ impl Store {
                     false,
                     limit,
                     kind,
-                    cmd.visibility == SearchVisibility::WhatsAppUnread
+                    cmd.visibility == SearchVisibility::WhatsAppUnread,
+                    cmd.visibility == SearchVisibility::WhatsAppFavourites
                 ],
                 decode_message_with_image,
             )?;
