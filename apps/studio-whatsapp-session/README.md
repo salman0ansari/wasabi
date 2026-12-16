@@ -91,6 +91,13 @@ worker; **Start QR linking** is a separate choice. A suspended or uncertain
 unlink never enables store rotation or reuse. Old linked chats stay saved
 locally and aren’t automatically attached to the fresh identity.
 
+With an authenticated link, **WhatsApp connection → My WhatsApp About…**
+lets you review a replacement (no expiration) or separately confirm clearing
+your own About through the SDK's modern profile call. Wasabi doesn’t read the
+current About or save the proposed text to local storage. A confirmed response
+is shown only when the service acknowledged the change. A missing result
+isn’t replayed, even after restarting the companion.
+
 In **New WhatsApp chat**, **Privacy…** appears on an exact saved contact.
 Choose Block or Unblock and confirm separately. The companion uses only the
 contact's proven local PN/LID mapping and sends one normal SDK privacy

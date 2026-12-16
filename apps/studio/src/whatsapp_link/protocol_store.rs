@@ -34,6 +34,7 @@ const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
 const MESSAGE_PIN_FENCES: &str = "message-pin-pending-v1";
 const MESSAGE_PIN_MAGIC: &[u8] = b"wasabi-message-pin-pending/1\n";
 const CONTACT_BLOCK_MAGIC: &[u8] = b"wasabi-contact-block-pending/1\n";
+const OWN_ABOUT_MAGIC: &[u8] = b"wasabi-own-about-pending/1\n";
 const CREATE_MAGIC: &[u8] = b"wasabi-review-group-create/1\n";
 const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
 const MAX_GROUP_ACTION_FENCES: usize = 256;
@@ -849,6 +850,36 @@ impl WorkerStore {
             scope,
             item,
             &[u8::from(blocking)],
+        )
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker knows the current account's About update"
+    )]
+    pub(crate) fn about_pending(&self, item: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::group_action_leaf(item)?;
+        match self.group_action_directory(c"own-about-pending-v1") {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(dead_code, reason = "only the worker admits provider profile updates")]
+    pub(crate) fn reserve_about(
+        &self,
+        scope: Scope,
+        item: Scope,
+        clear: bool,
+    ) -> io::Result<GroupActionFence> {
+        self.group_action_record(
+            c"own-about-pending-v1",
+            OWN_ABOUT_MAGIC,
+            scope,
+            item,
+            &[u8::from(clear)],
         )
     }
 

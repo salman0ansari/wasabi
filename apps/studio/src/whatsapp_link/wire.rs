@@ -24,7 +24,7 @@ pub(crate) use wire_group_create::{
 
 pub(crate) use wire_group_info::MEMBER_REVIEW_NS;
 
-const START: &[u8] = b"wasabi-studio-link/38\0";
+const START: &[u8] = b"wasabi-studio-link/39\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1511,6 +1511,103 @@ impl ContactBlockCommand {
     }
 }
 
+pub(crate) const MAX_ABOUT_TEXT: usize = 160;
+
+pub(crate) fn valid_about(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_ABOUT_TEXT
+        && text.trim() == text
+        && !text.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '\u{061c}'|'\u{200e}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum AboutKind {
+    Set = 1,
+    Clear = 2,
+}
+
+impl AboutKind {
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        match array::<1>(input)?[0] {
+            1 => Ok(Self::Set),
+            2 => Ok(Self::Clear),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) enum AboutAction {
+    Set(String),
+    Clear,
+}
+
+impl AboutAction {
+    pub(crate) fn kind(&self) -> AboutKind {
+        match self {
+            Self::Set(_) => AboutKind::Set,
+            Self::Clear => AboutKind::Clear,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum AboutOutcome {
+    NotStarted = 1,
+    Acknowledged = 2,
+    Unknown = 3,
+}
+
+pub(crate) struct AboutCommand {
+    pub(crate) sequence: u64,
+    pub(crate) scope: Scope,
+    pub(crate) action: AboutAction,
+}
+impl AboutCommand {
+    pub(crate) fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.scope != [0; 32]
+            && match &self.action {
+                AboutAction::Set(text) => valid_about(text),
+                AboutAction::Clear => true,
+            }
+    }
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let scope = array(input)?;
+        let action = match AboutKind::read(input)? {
+            AboutKind::Set => {
+                let mut budget = MAX_ABOUT_TEXT;
+                AboutAction::Set(
+                    String::from_utf8(bytes(input, 1, MAX_ABOUT_TEXT, &mut budget)?)
+                        .map_err(|_| invalid())?,
+                )
+            }
+            AboutKind::Clear => AboutAction::Clear,
+        };
+        let request = Self {
+            sequence,
+            scope,
+            action,
+        };
+        request.valid().then_some(request).ok_or_else(invalid)
+    }
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.sequence.to_be_bytes())?;
+        output.write_all(&self.scope)?;
+        output.write_all(&[self.action.kind() as u8])?;
+        if let AboutAction::Set(text) = &self.action {
+            write_bytes(output, text.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum Control {
     LookupPhone(PhoneQuery),
     Unlink {
@@ -1531,6 +1628,7 @@ pub(crate) enum Control {
     ReadGroupInfo(GroupInfoRequest),
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
+    ChangeOwnAbout(AboutCommand),
     ChangeGroupDescription(GroupDescriptionRequest),
     LeaveGroup(GroupLeaveRequest),
     CreateGroup(CreateGroupRequest),
@@ -1752,6 +1850,7 @@ impl Control {
             22 => Ok(Self::ChangeGroupMember(GroupMemberRequest::read(input)?)),
             23 => Ok(Self::ReadGroupReceipts(GroupReceiptQuery::read(input)?)),
             24 => Ok(Self::ChangeContactBlock(ContactBlockCommand::read(input)?)),
+            25 => Ok(Self::ChangeOwnAbout(AboutCommand::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1841,6 +1940,10 @@ impl Control {
             Self::ChangeGroupDescription(request) if request.valid() => {
                 output.write_all(&[16])?;
                 request.write(output)?;
+            }
+            Self::ChangeOwnAbout(command) if command.valid() => {
+                output.write_all(&[25])?;
+                command.write(output)?;
             }
             Self::ChangeContactBlock(command) if command.valid() => {
                 output.write_all(&[24])?;
@@ -2145,6 +2248,12 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    AboutResult {
+        sequence: u64,
+        scope: Scope,
+        kind: AboutKind,
+        outcome: AboutOutcome,
+    },
     ContactBlockResult {
         sequence: u64,
         peer: Scope,
@@ -2455,6 +2564,26 @@ impl Frame {
                 Ok(Self::MessageActionResult {
                     sequence,
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
+                })
+            }
+            39 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let scope = array(input)?;
+                let kind = AboutKind::read(input)?;
+                let outcome = match array::<1>(input)?[0] {
+                    1 => AboutOutcome::NotStarted,
+                    2 => AboutOutcome::Acknowledged,
+                    3 => AboutOutcome::Unknown,
+                    _ => return Err(invalid()),
+                };
+                if sequence == 0 || scope == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::AboutResult {
+                    sequence,
+                    scope,
+                    kind,
+                    outcome,
                 })
             }
             38 => {
@@ -2788,6 +2917,20 @@ impl Frame {
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(peer)?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::AboutResult {
+                sequence,
+                scope,
+                kind,
+                outcome,
+            } => {
+                if *sequence == 0 || *scope == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[39])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(scope)?;
+                output.write_all(&[*kind as u8, *outcome as u8])?;
             }
             Self::ContactBlockResult {
                 sequence,

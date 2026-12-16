@@ -2,6 +2,7 @@
 //! its private pipe; the worker cannot open the Studio database.
 #![forbid(unsafe_code)]
 
+mod about;
 mod activity;
 mod chat_settings;
 mod contact_block;
@@ -427,6 +428,13 @@ async fn run(
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
+    let mut about_sequence = 0_u64;
+    let mut changing_about: Option<(
+        u64,
+        wire::Scope,
+        wire::AboutKind,
+        tokio::task::JoinHandle<wire::AboutOutcome>,
+    )> = None;
     let mut block_sequence = 0_u64;
     let mut blocking_contact: Option<(
         u64,
@@ -530,7 +538,8 @@ async fn run(
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
-                        || changing_member.is_some() || blocking_contact.is_some() || held.verify_cwd().is_err() {
+                        || changing_member.is_some() || blocking_contact.is_some() || changing_about.is_some()
+                        || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
                     gate.0.store(0,SeqCst);
@@ -614,6 +623,17 @@ async fn run(
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
                             client.clone(),routes.clone(),scope,request,store,contact_gap.clone()))));
                     }else if (Frame::GroupMemberResult{sequence,scope,peer,change,outcome:wire::GroupMemberOutcome::NotStarted})
+                        .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::ChangeOwnAbout(command))=>{
+                    if !linked || account_scope!=Some(command.scope) || changing_about.is_some()
+                        || about_sequence.checked_add(1)!=Some(command.sequence) {break(false,None);}
+                    about_sequence=command.sequence;
+                    let (sequence,scope,kind)=(command.sequence,command.scope,command.action.kind());
+                    if let Some(store)=leave_store.clone(){
+                        changing_about=Some((sequence,scope,kind,tokio::spawn(
+                            about::submit(client.clone(),routes.clone(),store,command))));
+                    }else if (Frame::AboutResult{sequence,scope,kind,outcome:wire::AboutOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
                 }
                 Some(Control::ChangeContactBlock(command)) => {
@@ -865,6 +885,12 @@ async fn run(
                 let (sequence,peer,_)=reading_group.take().expect("completed group detail");
                 let view=done.ok().flatten();
                 if (Frame::GroupInfo{sequence,peer,view}).write(&mut output).is_err(){break(false,None);}
+            },
+            done=async{(&mut changing_about.as_mut().expect("armed About request").3).await},
+                if changing_about.is_some()=>{
+                let (sequence,scope,kind,_)=changing_about.take().expect("completed About request");
+                let outcome=done.unwrap_or(wire::AboutOutcome::Unknown);
+                if (Frame::AboutResult{sequence,scope,kind,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut blocking_contact.as_mut().expect("armed contact privacy request").3).await },
                 if blocking_contact.is_some()=>{
@@ -1177,6 +1203,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, task)) = reading_group {
+        task.abort();
+    }
+    if let Some((_, _, _, task)) = changing_about {
         task.abort();
     }
     if let Some((_, _, _, task)) = blocking_contact {

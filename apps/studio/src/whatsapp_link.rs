@@ -1,4 +1,5 @@
 //! Opt-in desktop control for the separately built WhatsApp session process.
+mod about;
 mod contact_block;
 mod contacts;
 mod download;
@@ -140,6 +141,8 @@ struct Session {
         wire::ContactBlockOutcome,
     )>,
     contact_block_sequence: Cell<u64>,
+    about_results: Receiver<(u64, Scope, wire::AboutKind, wire::AboutOutcome)>,
+    about_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
     group_receipt_results: Receiver<(wire::GroupReceiptQuery, Option<wire::GroupReceiptCounts>)>,
@@ -226,6 +229,7 @@ impl Session {
         let (observed, receipt_rows) = sync_channel(4);
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
+        let (about_pipe, about_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_receipt_pipe, group_receipt_results) = sync_channel(1);
@@ -422,6 +426,21 @@ impl Session {
                         } if ready => {
                             if group_description_pipe
                                 .try_send((sequence, peer, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::AboutResult {
+                            sequence,
+                            scope,
+                            kind,
+                            outcome,
+                        } if ready && account == Some(scope) => {
+                            if about_pipe
+                                .try_send((sequence, scope, kind, outcome))
                                 .is_err()
                             {
                                 break;
@@ -702,6 +721,8 @@ impl Session {
             contact_rows,
             contact_block_results,
             contact_block_sequence: Cell::new(0),
+            about_results,
+            about_sequence: Cell::new(0),
             group_rows,
             group_info_results,
             group_info_sequence: Cell::new(0),
@@ -918,6 +939,25 @@ impl Session {
             return None;
         }
         self.group_description_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn change_about(&self, scope: Scope, action: wire::AboutAction) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(),Status::Linked(owner) if owner==scope)
+        {
+            return None;
+        }
+        let sequence = self.about_sequence.get().checked_add(1)?;
+        let command = wire::AboutCommand {
+            sequence,
+            scope,
+            action,
+        };
+        if !command.valid() || !self.reply(Control::ChangeOwnAbout(command)) {
+            return None;
+        }
+        self.about_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1210,6 +1250,7 @@ pub(crate) struct Link {
     read_receipt: read_receipt::Panel,
     own_action: own_action::Panel,
     group_receipts: group_receipts::Panel,
+    about: about::Panel,
     group_info: group_info::Panel,
     observed_inbox: observed_inbox::Panel,
     notifications: notifications::Panel,
@@ -1304,6 +1345,7 @@ impl Link {
         self.picker.retire_blocking();
         self.own_action.close();
         self.group_receipts.close();
+        self.about.close();
         self.group_info.close();
         self.observed_inbox.close();
         if let Some(session) = &mut self.session {
@@ -1779,6 +1821,7 @@ impl Link {
         self.read_receipt.poll(ctx, self.session.as_ref());
         self.own_action.poll(ctx, self.session.as_ref());
         self.group_receipts.poll(ctx, self.session.as_ref());
+        self.about.poll(ctx, self.session.as_ref());
         self.group_info
             .poll(ctx, model, durable, self.session.as_ref());
         self.observed_inbox
@@ -2041,6 +2084,8 @@ impl Link {
             || self.picker.phone_pending()
             || self.picker.group_create_pending()
             || self.picker.blocking_pending()
+            || self.about.pending()
+            || self.about.is_open()
             || self.group_info.leave_pending()
             || self.group_info.member_action_pending()
             || ctx.input(|i| i.viewport().close_requested())
@@ -2211,6 +2256,14 @@ impl Link {
             self.reap_finished();
         }
         let status = self.session.as_ref().map(Session::status);
+        if self.about.is_open() {
+            if self.root.is_some() {
+                self.about.show(ctx, self.session.as_ref());
+            } else {
+                self.about.close();
+            }
+            return;
+        }
         if !self.armed
             && ctx.input(|i| {
                 i.raw.events.is_empty()
@@ -2253,6 +2306,7 @@ impl Link {
             Start(LinkIntent),
             ReviewUnlink(UnlinkReview),
             ReviewFresh(ConfirmedUnlink),
+            ReviewAbout,
         }
         let dialog = egui::Modal::new(Id::new("whatsapp-connection-review")).show(ctx, |ui| {
             ui.set_width(420.0);
@@ -2327,6 +2381,9 @@ impl Link {
                     } else {
                         ui.weak("Use Linked Devices on your phone to remove this device if unlink here is unavailable.");
                     }
+                    let about=ui.add_enabled(self.armed && self.root.is_some() && !self.about.pending(),
+                        egui::Button::new("My WhatsApp About…"));
+                    if star_action::fresh_activation(ctx,&about){return Action::ReviewAbout;}
                     if ui.button("New WhatsApp chat").clicked() {
                         return Action::OpenSaved;
                     }
@@ -2362,6 +2419,11 @@ impl Link {
                 ctx.request_repaint();
             }
             Action::ReviewFresh(record) => self.review_fresh_link(ctx, record),
+            Action::ReviewAbout if self.root.is_some() => {
+                if let Some(session) = &self.session {
+                    self.about.open(ctx, session);
+                }
+            }
             Action::Return => self.open = false,
             Action::OpenSaved => {
                 self.open = false;
