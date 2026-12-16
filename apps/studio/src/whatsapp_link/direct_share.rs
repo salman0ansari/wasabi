@@ -1,5 +1,5 @@
-//! A deliberate, manual static point send. Coordinates never enter the
-//! composer draft, Studio history, OS location access, or a map.
+//! Draftless explicit review for one static point or a manually entered
+//! contact card. Nothing from these input fields goes to Studio history.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
@@ -11,12 +11,18 @@ use wasabi_backend::{
 use super::{
     Session, Status,
     star_action::fresh_activation,
-    wire::{Location, SendOutcome, StaticLocationTicket, location_review_remaining},
+    wire::{
+        DirectShareBody, DirectShareTicket, Location, OutgoingContact, SendOutcome,
+        direct_share_remaining,
+    },
 };
 use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
 
 fn can_use_chat(ctx: &Context, durable: &DurableText, worker: &Session, chat: u64) -> bool {
     worker.live.load(Ordering::Acquire)
+        && !durable.is_whatsapp_self_chat(chat)
+        && !durable.archived_locally(chat)
+        && !durable.linked_date_open(chat)
         && matches!(worker.status(), Status::Linked(account)
             if durable.whatsapp_compose_route(chat).is_some_and(|route| !route.group && route.account == account))
         && inbox::ordinary_linked_route(ctx, durable, chat)
@@ -62,27 +68,144 @@ fn canonical(value: i32) -> String {
     format!("{signal}{}.{:05}", absolute / 100_000, absolute % 100_000)
 }
 
-#[derive(Default)]
-struct Fields {
-    latitude: String,
-    longitude: String,
+fn point(latitude: &str, longitude: &str) -> Option<Location> {
+    let point = Location {
+        latitude_e5: parse_degrees(latitude, 9_000_000)?,
+        longitude_e5: parse_degrees(longitude, 18_000_000)?,
+    };
+    point.valid().then_some(point)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Location,
+    Contact,
+}
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Location => "Share static location",
+            Self::Contact => "Share contact card",
+        }
+    }
+
+    fn note(self, outcome: SendOutcome) -> &'static str {
+        match (self, outcome) {
+            (Self::Location, SendOutcome::NotStarted) => "Wasabi didn’t start this location send.",
+            (Self::Location, SendOutcome::HandedToConnection) => {
+                "The pin was handed to the WhatsApp connection. Delivery isn’t confirmed."
+            }
+            (Self::Location, SendOutcome::Unknown) => {
+                "The result isn’t confirmed, or this exact pin was already handed off. Wasabi won’t repeat it. Check the chat on your phone."
+            }
+            (Self::Contact, SendOutcome::NotStarted) => {
+                "Wasabi didn’t start this contact-card send."
+            }
+            (Self::Contact, SendOutcome::HandedToConnection) => {
+                "The contact card was handed to the WhatsApp connection. Delivery isn’t confirmed."
+            }
+            (Self::Contact, SendOutcome::Unknown) => {
+                "The result isn’t confirmed, or this exact card was already handed off. Wasabi won’t repeat it. Check the chat on your phone."
+            }
+        }
+    }
+}
+
+enum Fields {
+    Coordinates(String, String),
+    Contact(OutgoingContact),
 }
 
 impl Fields {
-    fn point(&self) -> Option<Location> {
-        let point = Location {
-            latitude_e5: parse_degrees(&self.latitude, 9_000_000)?,
-            longitude_e5: parse_degrees(&self.longitude, 18_000_000)?,
-        };
-        point.valid().then_some(point)
-    }
-
-    fn from_point(point: Location) -> Self {
-        Self {
-            latitude: canonical(point.latitude_e5),
-            longitude: canonical(point.longitude_e5),
+    fn empty(kind: Kind) -> Self {
+        match kind {
+            Kind::Location => Self::Coordinates(String::new(), String::new()),
+            Kind::Contact => Self::Contact(OutgoingContact {
+                name: String::new(),
+                phone: String::new(),
+            }),
         }
     }
+
+    fn from_body(body: DirectShareBody) -> Self {
+        match body {
+            DirectShareBody::Location(point) => {
+                Self::Coordinates(canonical(point.latitude_e5), canonical(point.longitude_e5))
+            }
+            DirectShareBody::Contact(card) => Self::Contact(card),
+        }
+    }
+
+    fn into_body(self) -> Option<DirectShareBody> {
+        match self {
+            Self::Coordinates(lat, lon) => Some(DirectShareBody::Location(point(&lat, &lon)?)),
+            Self::Contact(card) if OutgoingContact::valid_fields(&card.name, &card.phone) => {
+                Some(DirectShareBody::Contact(card))
+            }
+            Self::Contact(_) => None,
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, editor: Id) -> (bool, &'static str) {
+        match self {
+            Self::Coordinates(lat, lon) => {
+                ui.weak("Enter coordinates in decimal degrees, up to five decimal places. Wasabi doesn’t use your device location.");
+                entry(
+                    ui,
+                    editor.with("first"),
+                    "Latitude (−90 to 90)",
+                    lat,
+                    "12.34567",
+                    24,
+                );
+                entry(
+                    ui,
+                    editor.with("second"),
+                    "Longitude (−180 to 180)",
+                    lon,
+                    "-98.76543",
+                    24,
+                );
+                (point(lat, lon).is_some(), "Review location")
+            }
+            Self::Contact(card) => {
+                ui.weak("Enter one name and one international phone number. Wasabi won’t look up or import a contact.");
+                entry(
+                    ui,
+                    editor.with("first"),
+                    "Display name",
+                    &mut card.name,
+                    "Plain name",
+                    OutgoingContact::NAME_BYTES,
+                );
+                entry(
+                    ui,
+                    editor.with("second"),
+                    "Phone number",
+                    &mut card.phone,
+                    "+ followed by country code and digits",
+                    OutgoingContact::PHONE_BYTES,
+                );
+                let ready = OutgoingContact::valid_fields(&card.name, &card.phone);
+                if !ready && (!card.name.is_empty() || !card.phone.is_empty()) {
+                    ui.weak("Use a short plain name and a + number with 7–15 digits. No spaces or extension in the number.");
+                }
+                (ready, "Review contact card")
+            }
+        }
+    }
+}
+
+fn entry(ui: &mut egui::Ui, id: Id, label: &str, text: &mut String, hint: &str, limit: usize) {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .desired_width(372.0)
+            .char_limit(limit)
+            .hint_text(hint),
+    );
 }
 
 struct Owner {
@@ -116,9 +239,8 @@ impl Owner {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Proposal {
-    point: Location,
+    body: DirectShareBody,
     until_ns: u64,
 }
 
@@ -132,15 +254,16 @@ enum Phase {
 
 struct View {
     owner: Owner,
+    kind: Kind,
     ctx: Context,
     editor: Id,
     armed: bool,
     phase: Phase,
 }
 
-impl Drop for View {
-    fn drop(&mut self) {
-        for id in [self.editor.with("lat"), self.editor.with("lon")] {
+impl View {
+    fn forget_editor(&self) {
+        for id in [self.editor.with("first"), self.editor.with("second")] {
             self.ctx
                 .data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
             self.ctx.memory_mut(|memory| memory.surrender_focus(id));
@@ -148,17 +271,23 @@ impl Drop for View {
     }
 }
 
+impl Drop for View {
+    fn drop(&mut self) {
+        self.forget_editor();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     epoch: Option<u64>,
-    pending: Option<StaticLocationTicket>,
+    pending: Option<DirectShareTicket>,
     view: Option<View>,
 }
 
 enum Click {
     None,
     Close,
-    Review(Location),
+    Review,
     Edit,
     Confirm,
 }
@@ -188,12 +317,33 @@ impl Panel {
             && worker.is_some_and(|worker| can_use_chat(ctx, durable, worker, chat))
     }
 
-    pub(super) fn open(
+    pub(super) fn open_location(
         &mut self,
         ctx: &Context,
         durable: &DurableText,
         model: &Model,
         worker: Option<&Session>,
+    ) {
+        self.open(ctx, durable, model, worker, Kind::Location);
+    }
+
+    pub(super) fn open_contact(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        worker: Option<&Session>,
+    ) {
+        self.open(ctx, durable, model, worker, Kind::Contact);
+    }
+
+    fn open(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+        worker: Option<&Session>,
+        kind: Kind,
     ) {
         let (Some(worker), Some(chat)) = (worker, model.active_chat()) else {
             return;
@@ -219,7 +369,9 @@ impl Panel {
             return;
         }
         let editor = Id::new((
-            "outgoing-static-location",
+            "outgoing-direct-share",
+            kind.title(),
+            owner.epoch,
             owner.owner,
             owner.window,
             owner.selection,
@@ -227,10 +379,11 @@ impl Panel {
         self.epoch = Some(worker.epoch);
         self.view = Some(View {
             owner,
+            kind,
             editor,
             ctx: ctx.clone(),
             armed: false,
-            phase: Phase::Enter(Fields::default()),
+            phase: Phase::Enter(Fields::empty(kind)),
         });
         ctx.request_repaint();
     }
@@ -245,7 +398,7 @@ impl Panel {
         let Some(worker) = worker else {
             return;
         };
-        let Ok(reply) = worker.static_location_results.try_recv() else {
+        let Ok(reply) = worker.direct_share_results.try_recv() else {
             return;
         };
         if self.pending != Some(reply.ticket) {
@@ -257,15 +410,7 @@ impl Panel {
             && view.owner.route.account == reply.ticket.account
             && view.owner.route.peer == reply.ticket.peer
         {
-            view.phase = Phase::Note(match reply.outcome {
-                SendOutcome::NotStarted => "Wasabi didn’t start this location send.",
-                SendOutcome::HandedToConnection => {
-                    "The pin was handed to the WhatsApp connection. Delivery isn’t confirmed."
-                }
-                SendOutcome::Unknown => {
-                    "The result isn’t confirmed, or this exact pin was already handed off. Wasabi won’t repeat it. Check the chat on your phone."
-                }
-            });
+            view.phase = Phase::Note(view.kind.note(reply.outcome));
         }
         ctx.request_repaint();
     }
@@ -285,43 +430,63 @@ impl Panel {
         {
             return;
         }
+        if view.kind == Kind::Contact
+            && matches!(&view.phase, Phase::Review(proposal)
+                if direct_share_remaining(proposal.until_ns).is_none())
+        {
+            view.phase = Phase::Note("This contact review expired. Nothing was handed off.");
+        }
 
         let modal = egui::Modal::new(view.editor.with("modal")).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.heading("Share static location");
+            ui.heading(view.kind.title());
             ui.label(format!("To: {}", view.owner.title));
-            ui.weak(format!("Saved direct chat #{}", view.owner.chat));
+            if view.kind == Kind::Location {
+                ui.weak(format!("Saved direct chat #{}", view.owner.chat));
+            } else {
+                ui.weak("Saved WhatsApp direct chat");
+            }
             let mut click = Click::None;
             match &mut view.phase {
                 Phase::Enter(fields) => {
-                    ui.weak("Enter coordinates in decimal degrees, up to five decimal places. Wasabi doesn’t use your device location.");
-                    for (label, id, text, hint) in [
-                        ("Latitude (−90 to 90)", "lat", &mut fields.latitude, "12.34567"),
-                        ("Longitude (−180 to 180)", "lon", &mut fields.longitude, "-98.76543"),
-                    ] {
-                        ui.label(label);
-                        ui.add(egui::TextEdit::singleline(text).id(view.editor.with(id))
-                            .desired_width(372.0).char_limit(24).hint_text(hint));
-                    }
-                    let point = fields.point();
-                    if fresh_activation(ctx, &ui.add_enabled(point.is_some(), egui::Button::new("Review location")))
-                        && let Some(point) = point
-                    {
-                        click = Click::Review(point);
+                    let (ready, label) = fields.show(ui, view.editor);
+                    if fresh_activation(ctx, &ui.add_enabled(ready, egui::Button::new(label))) {
+                        click = Click::Review;
                     }
                 }
                 Phase::Review(proposal) => {
-                    ui.strong(format!("Latitude: {}°", canonical(proposal.point.latitude_e5)));
-                    ui.strong(format!("Longitude: {}°", canonical(proposal.point.longitude_e5)));
-                    ui.weak("This shares a fixed point, not your live location. Wasabi doesn’t set an expiry.");
-                    let remaining = location_review_remaining(proposal.until_ns);
+                    let edit = match &proposal.body {
+                        DirectShareBody::Location(point) => {
+                            ui.strong(format!("Latitude: {}°", canonical(point.latitude_e5)));
+                            ui.strong(format!("Longitude: {}°", canonical(point.longitude_e5)));
+                            ui.weak("This shares a fixed point, not your live location. Wasabi doesn’t set an expiry.");
+                            "Edit coordinates"
+                        }
+                        DirectShareBody::Contact(card) => {
+                            ui.weak("Display name");
+                            ui.strong(card.name.as_str());
+                            ui.weak("Phone number");
+                            ui.strong(card.phone.as_str());
+                            ui.label("This shares the name and phone number with the person in this chat. Wasabi won’t save the card to your Workspace history.");
+                            "Edit contact card"
+                        }
+                    };
+                    let remaining = direct_share_remaining(proposal.until_ns);
                     if let Some(remaining) = remaining {
                         ctx.request_repaint_after(remaining);
                     } else {
-                        ui.label("This review expired. Review the coordinates again.");
+                        ui.label(if view.kind == Kind::Contact {
+                            "This contact review expired. Nothing was handed off."
+                        } else {
+                            "This review expired. Review the coordinates again."
+                        });
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if fresh_activation(ctx, &ui.button("Edit coordinates")) {
+                        let edit = ui.add_enabled(
+                            view.kind == Kind::Location || remaining.is_some(),
+                            egui::Button::new(edit),
+                        );
+                        if fresh_activation(ctx, &edit) {
                             click = Click::Edit;
                         }
                         let confirm = ui.add_enabled(
@@ -334,7 +499,9 @@ impl Panel {
                     });
                 }
                 Phase::Authority(..) => { ui.spinner(); }
-                Phase::Waiting => { ui.label("Waiting for the handoff result. Closing doesn’t cancel a request already handed off."); }
+                Phase::Waiting => {
+                    ui.label("Waiting for the handoff result. Closing doesn’t cancel a request already handed off.");
+                }
                 Phase::Note(note) => { ui.label(*note); }
             }
             if ui.button("Close").clicked() { Click::Close } else { click }
@@ -342,29 +509,31 @@ impl Panel {
         if modal.should_close() || matches!(modal.inner, Click::Close) {
             return;
         }
-
         if !matches!(modal.inner, Click::None) {
             ctx.request_repaint();
         }
         let checking = matches!(&view.phase, Phase::Authority(..));
-        let phase = std::mem::replace(&mut view.phase, Phase::Note("No location was submitted."));
+        let phase = std::mem::replace(&mut view.phase, Phase::Note("Nothing was submitted."));
         view.phase = match (modal.inner, phase) {
-            (Click::Review(point), Phase::Enter(_)) => {
+            (Click::Review, Phase::Enter(fields)) => {
                 view.armed = false;
-                ctx.request_repaint();
-                Location::review_deadline().map_or(
-                    Phase::Note("Couldn’t open a fresh location review."),
-                    |until_ns| Phase::Review(Proposal { point, until_ns }),
-                )
+                view.forget_editor();
+                match (fields.into_body(), DirectShareBody::review_deadline()) {
+                    (Some(body), Some(until_ns)) => Phase::Review(Proposal { body, until_ns }),
+                    _ => Phase::Note("Couldn’t open a fresh review. Nothing was submitted."),
+                }
             }
-            (Click::Edit, Phase::Review(proposal)) => {
+            (Click::Edit, Phase::Review(proposal))
+                if view.kind == Kind::Location
+                    || direct_share_remaining(proposal.until_ns).is_some() =>
+            {
                 view.armed = false;
-                Phase::Enter(Fields::from_point(proposal.point))
+                Phase::Enter(Fields::from_body(proposal.body))
             }
             (Click::Confirm, Phase::Review(proposal))
                 if view.armed
                     && !self.pending()
-                    && location_review_remaining(proposal.until_ns).is_some() =>
+                    && direct_share_remaining(proposal.until_ns).is_some() =>
             {
                 match durable.whatsapp_reviewed_direct_destination(
                     view.owner.chat,
@@ -377,34 +546,34 @@ impl Panel {
                 ) {
                     Ok(ticket) => Phase::Authority(proposal, ticket),
                     Err(_) => {
-                        Phase::Note("Couldn’t verify the saved direct chat. No location was sent.")
+                        Phase::Note("Couldn’t verify the saved direct chat. Nothing was submitted.")
                     }
                 }
             }
             (_, Phase::Authority(proposal, ticket)) => match ticket.poll() {
-                None if location_review_remaining(proposal.until_ns).is_some() => {
+                None if direct_share_remaining(proposal.until_ns).is_some() => {
                     Phase::Authority(proposal, ticket)
                 }
                 Some(Ok(route))
                     if !self.pending()
                         && view.owner.current(ctx, durable, model, worker)
-                        && location_review_remaining(proposal.until_ns).is_some() =>
+                        && direct_share_remaining(proposal.until_ns).is_some() =>
                 {
-                    if let Some(ticket) = worker.send_static_location(
+                    if let Some(ticket) = worker.send_direct_share(
                         view.owner.route,
                         route,
-                        proposal.point,
+                        proposal.body,
                         proposal.until_ns,
                     ) {
                         self.pending = Some(ticket);
                         Phase::Waiting
                     } else {
                         Phase::Note(
-                            "Couldn’t hand the pin to the linked session. Wasabi won’t retry it.",
+                            "Couldn’t hand the request to the linked session. Wasabi won’t retry it.",
                         )
                     }
                 }
-                _ => Phase::Note("The review expired or the chat changed. No location was sent."),
+                _ => Phase::Note("The review expired or the chat changed. Nothing was submitted."),
             },
             (_, phase) => phase,
         };

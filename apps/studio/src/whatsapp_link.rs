@@ -6,6 +6,7 @@ mod contact_block;
 mod contact_card;
 mod contacts;
 mod delete_for_me;
+mod direct_share;
 mod download;
 mod group_create;
 mod group_info;
@@ -32,7 +33,6 @@ mod shared_wallpaper;
 pub(super) use shared_wallpaper::Choice as SharedWallpaperChoice;
 mod star_action;
 mod starred;
-mod static_location_send;
 mod unread;
 pub(crate) mod wire;
 
@@ -302,8 +302,8 @@ struct Session {
     change_read_privacy_sequence: Cell<u64>,
     poll_publish_results: Receiver<(u64, Scope, SendOutcome)>,
     poll_publish_sequence: Cell<u64>,
-    static_location_results: Receiver<wire::StaticLocationReply>,
-    static_location_sequence: Cell<u64>,
+    direct_share_results: Receiver<wire::DirectShareReply>,
+    direct_share_sequence: Cell<u64>,
     poll_vote_results: Receiver<wire::PollVoteReply>,
     poll_vote_sequence: Cell<u64>,
     group_rows: Receiver<GroupFactsBatch>,
@@ -393,7 +393,7 @@ impl Session {
         let (read_privacy_pipe, read_privacy_results) = sync_channel(1);
         let (change_read_privacy_pipe, change_read_privacy_results) = sync_channel(1);
         let (poll_publish_pipe, poll_publish_results) = sync_channel(1);
-        let (static_location_pipe, static_location_results) = sync_channel(1);
+        let (direct_share_pipe, direct_share_results) = sync_channel(1);
         let (poll_vote_pipe, poll_vote_results) = sync_channel(1);
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
@@ -746,10 +746,10 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
-                        Frame::StaticLocationResult(reply)
+                        Frame::DirectShareResult(reply)
                             if ready && account == Some(reply.ticket.account) =>
                         {
-                            if static_location_pipe.try_send(reply).is_err() {
+                            if direct_share_pipe.try_send(reply).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -1145,8 +1145,8 @@ impl Session {
             change_read_privacy_sequence: Cell::new(0),
             poll_publish_results,
             poll_publish_sequence: Cell::new(0),
-            static_location_results,
-            static_location_sequence: Cell::new(0),
+            direct_share_results,
+            direct_share_sequence: Cell::new(0),
             poll_vote_results,
             poll_vote_sequence: Cell::new(0),
             group_rows,
@@ -1471,36 +1471,36 @@ impl Session {
         Some(sequence)
     }
 
-    fn send_static_location(
+    fn send_direct_share(
         &self,
         target: wasabi_backend::whatsapp_text::compose_drafts::Route,
         route: Vec<u8>,
-        point: wire::Location,
+        body: wire::DirectShareBody,
         until_ns: u64,
-    ) -> Option<wire::StaticLocationTicket> {
+    ) -> Option<wire::DirectShareTicket> {
         if target.group
             || !self.live.load(Ordering::Acquire)
-            || wire::location_review_remaining(until_ns).is_none()
+            || wire::direct_share_remaining(until_ns).is_none()
             || !matches!(self.status(), Status::Linked(owner) if owner == target.account)
         {
             return None;
         }
-        let sequence = self.static_location_sequence.get().checked_add(1)?;
-        let ticket = wire::StaticLocationTicket {
+        let sequence = self.direct_share_sequence.get().checked_add(1)?;
+        let ticket = wire::DirectShareTicket {
             sequence,
             account: target.account,
             peer: target.peer,
         };
-        let command = wire::StaticLocationCommand {
+        let command = wire::DirectShareCommand {
             ticket,
             until_ns,
             route,
-            point,
+            body,
         };
-        if !command.valid() || !self.reply(Control::SendStaticLocation(command)) {
+        if !command.valid() || !self.reply(Control::SendDirectShare(command)) {
             return None;
         }
-        self.static_location_sequence.set(sequence);
+        self.direct_share_sequence.set(sequence);
         Some(ticket)
     }
 
@@ -2030,7 +2030,7 @@ pub(crate) struct Link {
     observing_receipts: Option<(u64, Ticket<Vec<i64>>)>,
     send: send_text::Compose,
     poll_publish: poll_publish::Panel,
-    location_publish: static_location_send::Panel,
+    direct_share: direct_share::Panel,
     poll_vote: poll_vote::Panel,
     picker: contacts::Picker,
     download: download::Download,
@@ -2233,7 +2233,7 @@ impl Link {
         self.blocked_contacts.close();
         self.read_privacy.close();
         self.poll_publish.close();
-        self.location_publish.close();
+        self.direct_share.close();
         self.poll_vote.close();
         self.group_info.close();
         self.observed_inbox.close();
@@ -2337,7 +2337,7 @@ impl Link {
         !self.open
             && !self.send_open()
             && !self.poll_publish.pending()
-            && !self.location_publish.pending()
+            && !self.direct_share.pending()
             && !self.poll_vote.pending()
             && !self.group_info.leave_pending()
             && self.can_send(durable, chat)
@@ -2357,7 +2357,7 @@ impl Link {
         }
     }
 
-    pub(super) fn can_share_static_location(
+    pub(super) fn can_share_direct_content(
         &self,
         ctx: &Context,
         durable: &DurableText,
@@ -2370,7 +2370,7 @@ impl Link {
             && self.can_send(durable, chat)
             && !durable.is_whatsapp_self_chat(chat)
             && self
-                .location_publish
+                .direct_share
                 .available(ctx, durable, self.session.as_ref(), chat)
     }
 
@@ -2382,24 +2382,39 @@ impl Link {
     ) {
         if model
             .active_id()
-            .is_some_and(|chat| self.can_share_static_location(ctx, durable, chat))
+            .is_some_and(|chat| self.can_share_direct_content(ctx, durable, chat))
         {
-            self.location_publish
-                .open(ctx, durable, model, self.session.as_ref());
+            self.direct_share
+                .open_location(ctx, durable, model, self.session.as_ref());
         }
     }
 
-    pub(super) fn static_location_open(&self) -> bool {
-        self.location_publish.is_open()
-    }
-
-    pub(super) fn show_static_location(
+    pub(super) fn begin_share_contact(
         &mut self,
         ctx: &Context,
         durable: &DurableText,
         model: &Model,
     ) {
-        self.location_publish
+        if model
+            .active_id()
+            .is_some_and(|chat| self.can_share_direct_content(ctx, durable, chat))
+        {
+            self.direct_share
+                .open_contact(ctx, durable, model, self.session.as_ref());
+        }
+    }
+
+    pub(super) fn direct_share_open(&self) -> bool {
+        self.direct_share.is_open()
+    }
+
+    pub(super) fn show_direct_share(
+        &mut self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) {
+        self.direct_share
             .show(ctx, durable, model, self.session.as_ref());
     }
 
@@ -2617,7 +2632,7 @@ impl Link {
             Some(Status::Linked(_))
                 if self.send.busy()
                     || self.poll_publish.pending()
-                    || self.location_publish.pending()
+                    || self.direct_share.pending()
                     || self.group_info.member_action_pending() =>
             {
                 ComposeState::Busy
@@ -2838,7 +2853,7 @@ impl Link {
             && !self.send.is_open()
             && !self.send.busy()
             && !self.poll_publish.pending()
-            && !self.location_publish.pending()
+            && !self.direct_share.pending()
             && !self.picker.is_open()
             && !self.download.is_open()
             && !self.group_info.is_open()
@@ -3230,7 +3245,7 @@ impl Link {
         self.display_name.poll(ctx, self.session.as_ref());
         self.read_privacy.poll(ctx, self.session.as_ref());
         self.poll_publish.poll(ctx, self.session.as_ref());
-        self.location_publish.poll(ctx, self.session.as_ref());
+        self.direct_share.poll(ctx, self.session.as_ref());
         self.poll_vote.poll(ctx, self.session.as_ref());
         self.contact_card
             .poll(ctx, durable, model, self.session.as_ref());
@@ -3579,8 +3594,8 @@ impl Link {
             || self.read_privacy.is_open()
             || self.poll_publish.is_open()
             || self.poll_publish.pending()
-            || self.location_publish.is_open()
-            || self.location_publish.pending()
+            || self.direct_share.is_open()
+            || self.direct_share.pending()
             || self.poll_vote.is_open()
             || self.poll_vote.pending()
             || self.group_info.leave_pending()

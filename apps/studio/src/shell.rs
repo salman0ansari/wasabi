@@ -664,12 +664,12 @@ impl Studio {
                             .show_saved_unread(ctx, durable, &self.model);
                         return;
                     }
-                    if self.whatsapp_link.static_location_open() {
+                    if self.whatsapp_link.direct_share_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
                             .show(ctx, |_| {});
                         self.whatsapp_link
-                            .show_static_location(ctx, durable, &self.model);
+                            .show_direct_share(ctx, durable, &self.model);
                         return;
                     }
                     if self.whatsapp_link.saved_link_preview_open() {
@@ -2093,6 +2093,9 @@ impl Studio {
                                     linked_composer::Action::ShareStaticLocation => self
                                         .whatsapp_link
                                         .begin_share_static_location(ctx, durable, &self.model),
+                                    linked_composer::Action::ShareContactCard => self
+                                        .whatsapp_link
+                                        .begin_share_contact(ctx, durable, &self.model),
                                     linked_composer::Action::CreateGroupPoll => self
                                         .whatsapp_link
                                         .begin_group_poll(ctx, durable, &self.model),

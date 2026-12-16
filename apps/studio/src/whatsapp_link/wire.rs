@@ -71,10 +71,11 @@ pub(crate) use wire_reaction_details::{
     ReactionActorBindings, ReactionActorReply, ReactionActorRequest, ReactionActorTicket,
 };
 
-#[path = "wire_static_location.rs"]
-mod wire_static_location;
-pub(crate) use wire_static_location::{
-    StaticLocationCommand, StaticLocationReply, StaticLocationTicket, location_review_remaining,
+#[path = "wire_direct_share.rs"]
+mod wire_direct_share;
+pub(crate) use wire_direct_share::{
+    DirectShareBody, DirectShareCommand, DirectShareReply, DirectShareTicket, OutgoingContact,
+    direct_share_remaining,
 };
 
 #[path = "../../../../backend/src/whatsapp_text/link_preview_text.rs"]
@@ -91,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/71\0";
+const START: &[u8] = b"wasabi-studio-link/72\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -2171,7 +2172,7 @@ pub(crate) enum Control {
     ChangeOwnReadPrivacy(ReadPrivacyChange),
     SendDirectPoll(PollPublishCommand),
     SendGroupPoll(GroupPollCommand),
-    SendStaticLocation(StaticLocationCommand),
+    SendDirectShare(DirectShareCommand),
     VotePoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
     ChangeGroupProperty(GroupPropertyRequest),
@@ -2433,9 +2434,7 @@ impl Control {
             36 => Ok(Self::MatchReactionActors(ReactionActorRequest::read(
                 input,
             )?)),
-            37 => Ok(Self::SendStaticLocation(StaticLocationCommand::read(
-                input,
-            )?)),
+            37 => Ok(Self::SendDirectShare(DirectShareCommand::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2581,7 +2580,7 @@ impl Control {
                 output.write_all(&[36])?;
                 request.write(output)?;
             }
-            Self::SendStaticLocation(command) if command.valid() => {
+            Self::SendDirectShare(command) if command.valid() => {
                 output.write_all(&[37])?;
                 command.write(output)?;
             }
@@ -3086,7 +3085,7 @@ pub(crate) enum Frame {
     BlockedContacts(BlockedContactsReply),
     OwnDisplayName(DisplayNameReply),
     ReactionActors(ReactionActorReply),
-    StaticLocationResult(StaticLocationReply),
+    DirectShareResult(DirectShareReply),
     OwnReadPrivacyChanged(ReadPrivacyChangeReply),
     ReadReceiptResult {
         sequence: u64,
@@ -3185,9 +3184,7 @@ impl Frame {
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
-            55 => Ok(Self::StaticLocationResult(StaticLocationReply::read(
-                input,
-            )?)),
+            55 => Ok(Self::DirectShareResult(DirectShareReply::read(input)?)),
             56 => Ok(Self::CallObserved(CallObservation::read(input)?)),
             57 => {
                 let (scope, rows) = wire_shared_wallpaper::read(input)?;
@@ -3761,7 +3758,7 @@ impl Frame {
                 output.write_all(&[54])?;
                 reply.write(output)?;
             }
-            Self::StaticLocationResult(reply) => {
+            Self::DirectShareResult(reply) => {
                 output.write_all(&[55])?;
                 reply.write(output)?;
             }

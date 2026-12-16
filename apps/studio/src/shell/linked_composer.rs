@@ -17,6 +17,7 @@ pub(super) enum Action {
     None,
     Write,
     ShareStaticLocation,
+    ShareContactCard,
     CreateGroupPoll,
     Connection,
     SharedMedia,
@@ -163,9 +164,14 @@ impl Dock {
                             return;
                         }
                     }
-                    if write && !group && link.can_share_static_location(&ctx, durable, chat) {
-                        let button = ui.button("Share static location…");
-                        if crate::whatsapp_link::fresh_link_activation(&ctx, &button) {
+                    if write && !group && !own && link.can_share_direct_content(&ctx, durable, chat) {
+                        let card = ui.button("Share contact card…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &card) {
+                            action = Action::ShareContactCard;
+                            return;
+                        }
+                        let location = ui.button("Share static location…");
+                        if crate::whatsapp_link::fresh_link_activation(&ctx, &location) {
                             action = Action::ShareStaticLocation;
                             return;
                         }
