@@ -98,6 +98,12 @@ impl Routes {
         self.target(client, scope, peer, chat, &author, id)
     }
 
+    // Distinct from every old direct peer actor and from the group actor
+    // domain. Only the authenticated worker publishes this store/account token.
+    pub(crate) fn own_direct_reactor(&self, scope: &Scope) -> Scope {
+        self.digest(b"reaction-actor-own-direct/v1", &[scope])
+    }
+
     pub(crate) fn reaction(
         &self,
         client: &Client,
@@ -108,8 +114,8 @@ impl Routes {
         let src = &info.source;
         let reaction = incoming.message.reaction_message.as_option()?;
         let text = reaction.text.as_deref()?;
+        let own_direct = src.is_from_me && !src.is_group;
         if info.is_status_stanza
-            || (src.is_from_me && !src.is_group)
             || info.unavailable_request_id.is_some()
             || !(matches!(info.edit, EditAttribute::Empty)
                 || (text.is_empty() && matches!(info.edit, EditAttribute::SenderRevoke)))
@@ -143,50 +149,88 @@ impl Routes {
             group_jid(&src.chat)?
         } else {
             let chat = direct(&src.chat)?;
-            if chat != actor || local(client, &actor) {
+            if own_direct {
+                if !src.is_self_fanout()
+                    || !local(client, &actor)
+                    || local(client, &chat)
+                    || src.recipient.as_ref().and_then(direct).as_ref() != Some(&chat)
+                {
+                    return None;
+                }
+            } else if chat != actor || local(client, &actor) {
                 return None;
             }
             chat
         };
         let key = reaction.key.as_option()?;
         let key_chat = chat_field(key.remote_jid.as_deref()?)?;
-        if key_chat != chat && (src.is_group || !local(client, &key_chat)) {
+        if key_chat != chat && (src.is_group || own_direct || !local(client, &key_chat)) {
             return None;
         }
         let key_id = key.id.as_deref().filter(|id| message_id(id))?;
         let peer = self.peer(scope, &chat.to_string());
-        let target = match (key.participant.as_deref(), key.from_me, src.is_group) {
-            (Some(raw), relative, _) => {
-                let author = direct_field(raw)?;
-                if relative.is_some_and(|mine| mine != (author == actor)) {
-                    return None;
-                }
-                self.target(client, scope, &peer, &chat, &author, key_id)?
+        let target = if own_direct {
+            // The key is relative to the authenticated reacting account. For
+            // this feature only a received message from this exact peer fits.
+            if key.from_me != Some(false)
+                || key
+                    .participant
+                    .as_deref()
+                    .is_some_and(|raw| direct_field(raw).as_ref() != Some(&chat))
+            {
+                return None;
             }
-            (None, Some(true), _) => self.target(client, scope, &peer, &chat, &actor, key_id)?,
-            (None, Some(false), false) => Target {
-                outgoing: true,
-                key: self.receipt_key(scope, &peer, key_id),
-            },
-            _ => return None,
+            self.target(client, scope, &peer, &chat, &chat, key_id)?
+        } else {
+            match (key.participant.as_deref(), key.from_me, src.is_group) {
+                (Some(raw), relative, _) => {
+                    let author = direct_field(raw)?;
+                    if relative.is_some_and(|mine| mine != (author == actor)) {
+                        return None;
+                    }
+                    self.target(client, scope, &peer, &chat, &author, key_id)?
+                }
+                (None, Some(true), _) => {
+                    self.target(client, scope, &peer, &chat, &actor, key_id)?
+                }
+                (None, Some(false), false) => Target {
+                    outgoing: true,
+                    key: self.receipt_key(scope, &peer, key_id),
+                },
+                _ => return None,
+            }
         };
         let server_ms = info.timestamp.as_millis();
-        let authored_ms = reaction.sender_timestamp_ms.unwrap_or(server_ms);
+        let authored_ms = if own_direct {
+            // The authored generation must survive transport restamps.
+            reaction.sender_timestamp_ms?
+        } else {
+            reaction.sender_timestamp_ms.unwrap_or(server_ms)
+        };
         if server_ms <= 0 || authored_ms <= 0 || authored_ms > server_ms.saturating_add(600_000) {
             return None;
         }
-        let event = self.digest(
-            b"reaction-event",
-            &[
-                scope,
-                src.chat.to_string().as_bytes(),
-                src.sender.to_string().as_bytes(),
-                info.id.as_str().as_bytes(),
-            ],
-        );
-        // Our own authenticated group echoes may arrive under either linked
-        // address family. Project one local actor; never invent a send echo.
-        let actor = if src.is_from_me {
+        let event = if own_direct {
+            self.digest(
+                b"reaction-event-own-direct/v1",
+                &[scope, &peer, info.id.as_str().as_bytes()],
+            )
+        } else {
+            self.digest(
+                b"reaction-event",
+                &[
+                    scope,
+                    src.chat.to_string().as_bytes(),
+                    src.sender.to_string().as_bytes(),
+                    info.id.as_str().as_bytes(),
+                ],
+            )
+        };
+        // The local actor is explicit, not inferred from an aggregate count
+        // or from an outgoing API's handoff result.
+        let actor = if own_direct {
+            self.own_direct_reactor(scope)
+        } else if src.is_from_me {
             self.digest(b"reaction-actor-own/v1", &[scope, &peer])
         } else {
             self.digest(

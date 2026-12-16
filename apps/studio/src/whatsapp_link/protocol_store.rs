@@ -39,6 +39,8 @@ const GROUP_NAME_FENCES: &std::ffi::CStr = c"group-name-pending-v1";
 const GROUP_NAME_MAGIC: &[u8] = b"wasabi-group-name-pending/1\n";
 const GROUP_REACTION_FENCES: &str = "group-reaction-pending-v1";
 const GROUP_REACTION_MAGIC: &[u8] = b"wasabi-group-reaction-pending/1\n";
+const OWN_DIRECT_REACTION_FENCES: &std::ffi::CStr = c"direct-reaction-remove-pending-v1";
+const OWN_DIRECT_REACTION_MAGIC: &[u8] = b"wasabi-direct-reaction-remove-pending/1\n";
 const MESSAGE_PIN_FENCES: &str = "message-pin-pending-v1";
 const MESSAGE_PIN_MAGIC: &[u8] = b"wasabi-message-pin-pending/1\n";
 const PRIVATE_REMOVAL_FENCES: &std::ffi::CStr = c"direct-delete-for-me-pending-v1";
@@ -154,6 +156,7 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
             GROUP_EDITING_FENCES.to_bytes(),
             GROUP_NAME_FENCES.to_bytes(),
             GROUP_REACTION_FENCES.as_bytes(),
+            OWN_DIRECT_REACTION_FENCES.to_bytes(),
             MESSAGE_PIN_FENCES.as_bytes(),
             PRIVATE_REMOVAL_FENCES.to_bytes(),
             CONTACT_BLOCK_FENCES.to_bytes(),
@@ -538,6 +541,7 @@ impl WorkspaceRoot {
 #[allow(dead_code, reason = "only the worker chooses message action fences")]
 pub(crate) enum MessageFenceKind {
     GroupReaction,
+    OwnDirectReactionRemoval,
     MessagePin,
     DeleteForMe,
 }
@@ -546,6 +550,7 @@ impl MessageFenceKind {
     fn directory(self) -> &'static std::ffi::CStr {
         match self {
             Self::GroupReaction => c"group-reaction-pending-v1",
+            Self::OwnDirectReactionRemoval => OWN_DIRECT_REACTION_FENCES,
             Self::MessagePin => c"message-pin-pending-v1",
             Self::DeleteForMe => PRIVATE_REMOVAL_FENCES,
         }
@@ -553,6 +558,7 @@ impl MessageFenceKind {
     fn magic(self) -> &'static [u8] {
         match self {
             Self::GroupReaction => GROUP_REACTION_MAGIC,
+            Self::OwnDirectReactionRemoval => OWN_DIRECT_REACTION_MAGIC,
             Self::MessagePin => MESSAGE_PIN_MAGIC,
             Self::DeleteForMe => PRIVATE_REMOVAL_MAGIC,
         }
@@ -561,7 +567,7 @@ impl MessageFenceKind {
         match self {
             Self::GroupReaction => tag <= 7,
             Self::MessagePin => (8..=11).contains(&tag),
-            Self::DeleteForMe => tag == 0,
+            Self::DeleteForMe | Self::OwnDirectReactionRemoval => tag == 0,
         }
     }
 }

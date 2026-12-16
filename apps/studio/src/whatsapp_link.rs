@@ -331,6 +331,7 @@ struct Session {
     send_sequence: u64,
     monitor: JoinHandle<()>,
     view: Arc<Mutex<Status>>,
+    own_direct_reactor: Arc<Mutex<Option<Scope>>>,
     unlink_offer: Arc<Mutex<Option<Scope>>>,
     unlink_pending: Arc<Mutex<Option<Scope>>>,
 }
@@ -413,6 +414,8 @@ impl Session {
         let observed_activity = activity.clone();
         let card_notices = Arc::new(Mutex::new(Vec::<wire::ContactCardNotice>::new()));
         let observed_cards = card_notices.clone();
+        let own_direct_reactor = Arc::new(Mutex::new(None));
+        let authenticated_reactor = own_direct_reactor.clone();
         let unlink_offer = Arc::new(Mutex::new(None));
         let unlink_pending = Arc::new(Mutex::new(None));
         let observed_offer = unlink_offer.clone();
@@ -468,10 +471,14 @@ impl Session {
                         }
                         Frame::Linked {
                             scope,
+                            own_direct_reactor,
                             unlink_ticket,
                         } if !ready && account.is_none_or(|known| known == scope) => {
                             account = Some(scope);
                             ready = true;
+                            *authenticated_reactor
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(own_direct_reactor);
                             *observed_offer.lock().unwrap_or_else(|e| e.into_inner()) =
                                 unlink_ticket;
                             Status::Linked(scope)
@@ -1092,6 +1099,7 @@ impl Session {
             send_sequence: 0,
             monitor,
             view,
+            own_direct_reactor,
             unlink_offer,
             unlink_pending,
         })
@@ -1586,11 +1594,42 @@ impl Session {
         Some(sequence)
     }
 
+    fn direct_reactor(&self, account: Scope) -> Option<Scope> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(scope) if scope == account)
+        {
+            return None;
+        }
+        *self
+            .own_direct_reactor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     fn submit_message_action(
         &self,
+        account: Scope,
         plan: wasabi_backend::whatsapp_text::outgoing_reactions::AuthorizedMessageAction,
     ) -> Option<u64> {
         use wasabi_backend::whatsapp_text::outgoing_reactions::{MessageAction, PinAction};
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(scope) if scope == account)
+        {
+            return None;
+        }
+        let direct_removal = if let Some(reviewed) = plan.own_direct_removal {
+            if self.direct_reactor(account) != Some(reviewed.actor) {
+                return None;
+            }
+            Some(wire::DirectReactionRemoval {
+                actor: reviewed.actor,
+                authored_ms: reviewed.authored_ms,
+                server_ms: reviewed.server_ms,
+                glyph: reviewed.glyph as u8,
+            })
+        } else {
+            None
+        };
         let sequence = self.message_action_sequence.get().checked_add(1)?;
         let action = match plan.action {
             MessageAction::Reaction(emoji) => wire::MessageAction::Reaction(emoji as u8),
@@ -1616,6 +1655,7 @@ impl Session {
             route: plan.route,
             action,
             group,
+            direct_removal,
             proof: wire::OutQuote {
                 identity: plan.proof.identity,
                 capsule: plan.proof.capsule,
@@ -2941,7 +2981,14 @@ impl Link {
             .affected_by_lifecycle(received.scope, &received.events);
         let affects_reaction = self
             .reaction_action
-            .affected_by_lifecycle(received.scope, &received.events);
+            .affected_by_lifecycle(received.scope, &received.events)
+            || session.direct_reactor(received.scope).is_some_and(|actor| {
+                self.reaction_action.affected_by_own_direct(
+                    received.scope,
+                    actor,
+                    &received.reactions,
+                )
+            });
         let affect_own = self.own_action.affected(received.scope, &received.events);
         let affect_group_receipts = self
             .group_receipts

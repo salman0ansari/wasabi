@@ -219,8 +219,16 @@ reference, edited or revoked text, media, or an unresolved author don’t
 produce a quoted send. An uncertain submission is never repeated by Wasabi.
 
 
-**React on WhatsApp…** can separately confirm an emoji or removal on a saved,
-intact received group text with an exact protected author and message ID.
+On a saved received direct text, **React on WhatsApp… → Remove my reaction**
+appears only after Wasabi observes a supported active reaction from the
+linked account. Review that reaction and confirm separately. Wasabi rechecks
+the same saved message and observed reaction before handing off one normal
+removal. It doesn’t remove someone else’s reaction or change the visible
+count until a matching WhatsApp event arrives. A request won’t be repeated
+for the same observed reaction, even after reconnecting.
+
+In a group, **React on WhatsApp…** separately confirms an emoji or removal on
+intact received text with an exact protected author and message ID.
 Wasabi checks current ordinary-group membership and uses the normal typed
 reaction call. No source message body is sent as part of the reaction. If
 the outcome is uncertain, the saved target stays blocked even after this

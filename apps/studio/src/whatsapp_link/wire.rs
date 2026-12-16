@@ -58,7 +58,7 @@ pub(crate) use wire_blocked_contacts::{
     MAX_BLOCKED_CONTACTS, blocked_contacts_remaining,
 };
 
-const START: &[u8] = b"wasabi-studio-link/58\0";
+const START: &[u8] = b"wasabi-studio-link/59\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -1402,6 +1402,44 @@ impl MessageAction {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DirectReactionRemoval {
+    pub(crate) actor: Scope,
+    pub(crate) authored_ms: i64,
+    pub(crate) server_ms: i64,
+    pub(crate) glyph: u8,
+}
+
+impl DirectReactionRemoval {
+    pub(crate) fn valid(self) -> bool {
+        self.actor != [0; 32]
+            && self.authored_ms > 0
+            && self.server_ms > 0
+            && self.authored_ms <= self.server_ms.saturating_add(600_000)
+            && (1..=7).contains(&self.glyph)
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let revision = Self {
+            actor: array(input)?,
+            authored_ms: i64::from_be_bytes(array(input)?),
+            server_ms: i64::from_be_bytes(array(input)?),
+            glyph: array::<1>(input)?[0],
+        };
+        revision.valid().then_some(revision).ok_or_else(invalid)
+    }
+
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        if !self.valid() {
+            return Err(invalid());
+        }
+        output.write_all(&self.actor)?;
+        output.write_all(&self.authored_ms.to_be_bytes())?;
+        output.write_all(&self.server_ms.to_be_bytes())?;
+        output.write_all(&[self.glyph])
+    }
+}
+
 pub(crate) struct MessageActionCommand {
     pub(crate) sequence: u64,
     pub(crate) peer: Scope,
@@ -1409,6 +1447,7 @@ pub(crate) struct MessageActionCommand {
     pub(crate) proof: OutQuote,
     pub(crate) action: MessageAction,
     pub(crate) group: Option<GroupMessageTarget>,
+    pub(crate) direct_removal: Option<DirectReactionRemoval>,
 }
 
 impl MessageActionCommand {
@@ -1418,6 +1457,9 @@ impl MessageActionCommand {
             && (29..=96).contains(&self.route.len())
             && self.proof.valid()
             && self.action.valid()
+            && (self.direct_removal.is_some()
+                == (self.group.is_none() && matches!(self.action, MessageAction::Reaction(0))))
+            && self.direct_removal.is_none_or(DirectReactionRemoval::valid)
             && self
                 .group
                 .as_ref()
@@ -1449,6 +1491,11 @@ impl MessageActionCommand {
             }
             _ => return Err(invalid()),
         };
+        let direct_removal = if group.is_none() && matches!(action, MessageAction::Reaction(0)) {
+            Some(DirectReactionRemoval::read(input)?)
+        } else {
+            None
+        };
         let route = bytes(input, 29, 96, &mut budget)?;
         let proof = OutQuote {
             identity: array(input)?,
@@ -1463,6 +1510,7 @@ impl MessageActionCommand {
             proof,
             action,
             group,
+            direct_removal,
         };
         if !command.valid() {
             return Err(invalid());
@@ -1487,6 +1535,9 @@ impl MessageActionCommand {
                     write_bytes(output, subject.as_bytes())?;
                 }
             }
+        }
+        if let Some(reviewed) = self.direct_removal {
+            reviewed.write(output)?;
         }
         write_bytes(output, &self.route)?;
         output.write_all(&self.proof.identity)?;
@@ -2687,6 +2738,7 @@ pub(crate) enum Frame {
     Authenticating,
     Linked {
         scope: Scope,
+        own_direct_reactor: Scope,
         unlink_ticket: Option<Scope>,
     },
     UnlinkResult {
@@ -2835,12 +2887,14 @@ impl Frame {
             2 => Ok(Self::Authenticating),
             3 => {
                 let scope = array(input)?;
-                if scope == [0; 32] {
+                let own_direct_reactor = array(input)?;
+                if scope == [0; 32] || own_direct_reactor == [0; 32] {
                     return Err(invalid());
                 }
                 let ticket: Scope = array(input)?;
                 Ok(Self::Linked {
                     scope,
+                    own_direct_reactor,
                     unlink_ticket: (ticket != [0; 32]).then_some(ticket),
                 })
             }
@@ -3223,13 +3277,18 @@ impl Frame {
             Self::Authenticating => output.write_all(&[2])?,
             Self::Linked {
                 scope,
+                own_direct_reactor,
                 unlink_ticket,
             } => {
-                if *scope == [0; 32] || *unlink_ticket == Some([0; 32]) {
+                if *scope == [0; 32]
+                    || *own_direct_reactor == [0; 32]
+                    || *unlink_ticket == Some([0; 32])
+                {
                     return Err(invalid());
                 }
                 output.write_all(&[3])?;
                 output.write_all(scope)?;
+                output.write_all(own_direct_reactor)?;
                 output.write_all(&unlink_ticket.unwrap_or([0; 32]))?;
             }
             Self::PhoneLookup {

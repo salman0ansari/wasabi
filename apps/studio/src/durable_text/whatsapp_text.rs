@@ -341,11 +341,12 @@ impl DurableText {
         account: Scope,
         chat: u64,
         message: u64,
+        direct_reactor: Option<Scope>,
     ) -> Result<Ticket<outgoing::MessageReview>, Error> {
         let (chat, group) = self.reaction_chat(account, chat)?;
         let message = i64::try_from(message).map_err(|_| StoreError::MissingReference)?;
         self.app
-            .review_whatsapp_message_action(account, chat, message, group)
+            .review_whatsapp_message_action(account, chat, message, group, direct_reactor)
     }
 
     pub(crate) fn authorize_linked_message_action(

@@ -15,7 +15,7 @@ use crate::{durable_text::DurableText, model::Model};
 use super::{
     Session, Status,
     star_action::{Visit, fresh_activation},
-    wire::{Mutation, Scope, SendOutcome},
+    wire::{Mutation, Reaction, Scope, SendOutcome},
 };
 
 const POLL: Duration = Duration::from_millis(45);
@@ -127,17 +127,28 @@ impl Panel {
         message: u64,
         mode: Mode,
     ) {
-        let Some(visit) = session
-            .and_then(|worker| Visit::capture_reaction(ctx, model, durable, worker, message))
-        else {
+        let Some(worker) = session else {
             return;
+        };
+        let Some(visit) = Visit::capture_reaction(ctx, model, durable, worker, message) else {
+            return;
+        };
+        let direct_reactor = if mode == Mode::React && !visit.group() {
+            worker.direct_reactor(visit.account)
+        } else {
+            None
         };
         let phase = if self.unknown.contains(&action_key(visit, mode)) {
             Phase::Note(
                 "A previous action on this message has an unknown outcome. Wasabi won’t retry it.",
             )
         } else {
-            match durable.review_linked_message_action(visit.account, visit.chat, visit.message) {
+            match durable.review_linked_message_action(
+                visit.account,
+                visit.chat,
+                visit.message,
+                direct_reactor,
+            ) {
                 Ok(ticket) => Phase::Read(ticket),
                 Err(_) => Phase::Note("Couldn’t load the protected WhatsApp message reference."),
             }
@@ -165,6 +176,25 @@ impl Panel {
                 && events
                     .iter()
                     .any(|event| event.peer == view.visit.peer && event.group == view.visit.group())
+        })
+    }
+
+    pub(super) fn affected_by_own_direct(
+        &self,
+        account: Scope,
+        actor: Scope,
+        rows: &[Reaction],
+    ) -> bool {
+        self.view.as_ref().is_some_and(|view| {
+            view.mode == Mode::React
+                && !view.visit.group()
+                && view.visit.account == account
+                && rows.iter().any(|row| {
+                    !row.group
+                        && row.peer == view.visit.peer
+                        && row.actor == actor
+                        && !row.target.outgoing
+                })
         })
     }
 
@@ -199,7 +229,7 @@ impl Panel {
                     "Pin request handed to WhatsApp. Wasabi hasn’t confirmed the current pinned list."
                 }
                 SendOutcome::HandedToConnection => {
-                    "Handed to the WhatsApp connection. Delivery isn’t confirmed."
+                    "Request handed to WhatsApp. The displayed reactions change only when WhatsApp reports the result."
                 }
                 SendOutcome::NotStarted => "Wasabi didn’t hand this action to WhatsApp.",
                 SendOutcome::Unknown => {
@@ -273,10 +303,20 @@ impl Panel {
                     preview(ui,review);
                     match mode{
                         Mode::React=>{
-                            ui.label("Choose an emoji, or remove your reaction.");
+                            let can_remove = visit.group() || review.own_direct_emoji.is_some();
+                            ui.label(if can_remove {
+                                "Choose an emoji, or remove your reaction."
+                            } else {
+                                "Choose an emoji. Wasabi only offers removal for a supported reaction it has verified from your account."
+                            });
                             ui.horizontal_wrapped(|ui|{
                                 for (emoji,label) in GLYPHS {
-                                    if ui.button(label).clicked(){action=Action::Choose(MessageAction::Reaction(emoji));}
+                                    if emoji == Emoji::Remove && !can_remove {
+                                        continue;
+                                    }
+                                    if fresh_activation(ctx,&ui.button(label)) {
+                                        action=Action::Choose(MessageAction::Reaction(emoji));
+                                    }
                                 }
                             });
                         }
@@ -295,9 +335,18 @@ impl Panel {
                     match choice {
                         MessageAction::Reaction(emoji)=>{
                             ui.strong(GLYPHS.iter().find(|(value,_)|value==emoji).map_or("Reaction",|(_,label)|*label));
-                            ui.weak(if visit.group(){
-                                "This asks WhatsApp to change your reaction in this group. The group may see it."
-                            }else{"This changes your reaction to the displayed WhatsApp message."});
+                            if *emoji == Emoji::Remove && !visit.group()
+                                && let Some(observed) = review.own_direct_emoji
+                            {
+                                if let Some((_, label)) = GLYPHS.iter().find(|(value,_)| *value == observed) {
+                                    ui.weak(format!("Your last observed reaction: {label}"));
+                                }
+                                ui.weak("This asks WhatsApp to remove only your own reaction to this message.");
+                            } else {
+                                ui.weak(if visit.group(){
+                                    "This asks WhatsApp to change your reaction in this group. The group may see it."
+                                }else{"This asks WhatsApp to change your reaction to the displayed message."});
+                            }
                             ui.weak("The visible count changes only on a matching WhatsApp event.");
                         }
                         MessageAction::Pin(pin)=>{
@@ -344,7 +393,7 @@ impl Panel {
                         && plan.proof.group_actor.is_some() == visit.group()
                         && plan.action == choice =>
                 {
-                    match worker.submit_message_action(plan) {
+                    match worker.submit_message_action(visit.account, plan) {
                         Some(sequence) => {
                             self.handing_off = Some((sequence, action_key(visit, mode)));
                             ctx.request_repaint();

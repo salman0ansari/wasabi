@@ -86,6 +86,13 @@ pub(crate) async fn submit(
         return SendOutcome::NotStarted;
     };
     let group = command.group.is_some();
+    let removal = command.direct_removal;
+    match (group, plan, removal) {
+        (false, Plan::React(""), Some(reviewed))
+            if reviewed.valid() && reviewed.actor == routes.own_direct_reactor(&account) => {}
+        (false, Plan::React(""), _) | (_, _, Some(_)) => return SendOutcome::NotStarted,
+        _ => {}
+    }
     let Some(chat) = routes.open_chat_route(&account, &command.peer, group, command.route) else {
         return SendOutcome::NotStarted;
     };
@@ -120,6 +127,10 @@ pub(crate) async fn submit(
         return SendOutcome::NotStarted;
     }
     let fence_policy: Option<(MessageFenceKind, &[u8])> = match (plan, group) {
+        (Plan::React(""), false) => Some((
+            MessageFenceKind::OwnDirectReactionRemoval,
+            b"own-direct-reaction-removal-generation/v1",
+        )),
         (Plan::React(_), true) => Some((
             MessageFenceKind::GroupReaction,
             b"one-group-reaction-in-flight/v1",
@@ -134,7 +145,18 @@ pub(crate) async fn submit(
         let Some(store) = store.as_ref() else {
             return SendOutcome::NotStarted;
         };
-        let intent = routes.digest(domain, &[&account, &command.peer, &command.proof.identity]);
+        let intent = match removal {
+            Some(reviewed) => routes.digest(
+                domain,
+                &[
+                    &account,
+                    &command.peer,
+                    &command.proof.identity,
+                    &reviewed.authored_ms.to_be_bytes(),
+                ],
+            ),
+            None => routes.digest(domain, &[&account, &command.peer, &command.proof.identity]),
+        };
         match store.message_action_pending(kind, intent) {
             Ok(true) => return SendOutcome::Unknown,
             Ok(false) => (),
@@ -199,9 +221,12 @@ pub(crate) async fn submit(
     {
         return SendOutcome::Unknown;
     }
-    // Release only this verified intent; an unknown result or interrupted
-    // process keeps the hold. Handoff isn't a displayed pin or reaction.
-    if let Some(guard) = fence {
+    // An own-DM removal cannot be reissued against this observed authored
+    // generation, even after a successful handoff. A handoff isn't an echo.
+    // The other actions retain their existing exact-success release policy.
+    if let Some(guard) = fence
+        && removal.is_none()
+    {
         let _ = guard.release();
     }
     SendOutcome::HandedToConnection

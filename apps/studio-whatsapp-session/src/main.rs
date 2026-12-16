@@ -1101,7 +1101,9 @@ async fn run(
                         break (false,None);
                     }
                     message_action_sequence = command.sequence;
-                    if command.group.is_some() && (leaving_group.is_some()||changing_member.is_some()) {
+                    if (command.group.is_some() && (leaving_group.is_some()||changing_member.is_some()))
+                        || (command.direct_removal.is_some()
+                            && (awaiting_store.is_some() || !intake.is_empty() || gate.0.load(SeqCst)!=LINKED)) {
                         if (Frame::MessageActionResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
                             .write(&mut output).is_err(){break(false,None);}
                         continue;
@@ -1687,6 +1689,7 @@ async fn run(
                     unlink_offer=unlink::Offer::current(&client);
                     if (Frame::Linked{
                         scope:account,
+                        own_direct_reactor:routes.own_direct_reactor(&account),
                         unlink_ticket:unlink_offer.as_ref().map(|offer|offer.ticket),
                     }).write(&mut output).is_err() {
                         break (false, None);

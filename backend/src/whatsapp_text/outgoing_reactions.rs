@@ -1,6 +1,6 @@
 //! Read-only authorization to draw an exact received linked reference for a
 //! user-chosen message add-on. No outbox row or optimistic remote state.
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{ConversationId, Error, MessageId, Result, Store};
 
@@ -20,6 +20,29 @@ pub enum Emoji {
     Sad = 5,
     Thanks = 6,
     Fire = 7,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OwnDirectReaction {
+    pub actor: Scope,
+    pub authored_ms: i64,
+    pub server_ms: i64,
+    pub glyph: Emoji,
+}
+
+impl Emoji {
+    fn active(glyph: i64) -> Option<Self> {
+        match glyph {
+            1 => Some(Self::Like),
+            2 => Some(Self::Love),
+            3 => Some(Self::Laugh),
+            4 => Some(Self::Surprise),
+            5 => Some(Self::Sad),
+            6 => Some(Self::Thanks),
+            7 => Some(Self::Fire),
+            _ => None, // A tombstone, unsupported glyph or conflict is not proof.
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +66,7 @@ pub struct MessageChoice {
     chat: ConversationId,
     message: MessageId,
     proof: QuoteChoice,
+    own_direct: Option<OwnDirectReaction>,
 }
 
 pub struct MessageReview {
@@ -50,6 +74,7 @@ pub struct MessageReview {
     pub message: MessageId,
     pub body: String,
     pub group_caption: Option<String>,
+    pub own_direct_emoji: Option<Emoji>,
 }
 
 pub struct AuthorizedMessageAction {
@@ -58,6 +83,44 @@ pub struct AuthorizedMessageAction {
     pub proof: AuthorizedQuote,
     pub action: MessageAction,
     pub group_subject: Option<String>,
+    pub own_direct_removal: Option<OwnDirectReaction>,
+}
+
+fn own_direct_reaction(
+    conn: &Connection,
+    chat: ConversationId,
+    message: MessageId,
+    actor: Scope,
+) -> Result<Option<OwnDirectReaction>> {
+    if actor == [0; 32] {
+        return Err(Error::MissingReference);
+    }
+    let row = conn
+        .query_row(
+            "SELECT authored_ms,server_ms,glyph FROM whatsapp_active_reactions
+             WHERE conversation_id=?1 AND message_id=?2 AND actor=?3",
+            params![chat, message, actor],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((authored_ms, server_ms, glyph)) = row else {
+        return Ok(None);
+    };
+    if authored_ms <= 0 || server_ms <= 0 || authored_ms > server_ms.saturating_add(600_000) {
+        return Err(Error::InboundLedger);
+    }
+    Ok(Emoji::active(glyph).map(|glyph| OwnDirectReaction {
+        actor,
+        authored_ms,
+        server_ms,
+        glyph,
+    }))
 }
 
 impl Store {
@@ -67,13 +130,18 @@ impl Store {
         chat: ConversationId,
         message: MessageId,
         group: bool,
+        direct_reactor: Option<Scope>,
     ) -> Result<MessageReview> {
-        if account == [0; 32] || chat <= 0 || message <= 0 {
+        if account == [0; 32] || chat <= 0 || message <= 0 || (group && direct_reactor.is_some()) {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
         let (proof, row) = relations::reviewed_in(&tx, account, chat, message, group)?;
         let group_caption = relations::group_caption(&tx, proof)?;
+        let own_direct = direct_reactor
+            .map(|actor| own_direct_reaction(&tx, chat, message, actor))
+            .transpose()?
+            .flatten();
         tx.commit()?;
         Ok(MessageReview {
             choice: MessageChoice {
@@ -82,10 +150,12 @@ impl Store {
                 chat,
                 message,
                 proof,
+                own_direct,
             },
             message,
             body: row.body,
             group_caption,
+            own_direct_emoji: own_direct.map(|reaction| reaction.glyph),
         })
     }
 
@@ -105,6 +175,15 @@ impl Store {
         if verified != choice.proof {
             return Err(Error::Conflict);
         }
+        let own_direct_removal = if !group && action == MessageAction::Reaction(Emoji::Remove) {
+            let seen = choice.own_direct.ok_or(Error::MissingReference)?;
+            if own_direct_reaction(&tx, chat, choice.message, seen.actor)? != Some(seen) {
+                return Err(Error::Conflict);
+            }
+            Some(seen)
+        } else {
+            None
+        };
         let (peer, route) = tx
             .query_row(
                 "SELECT peer,route FROM whatsapp_text_routes WHERE account_scope=?1
@@ -127,6 +206,7 @@ impl Store {
             proof,
             action,
             group_subject,
+            own_direct_removal,
         })
     }
 }
