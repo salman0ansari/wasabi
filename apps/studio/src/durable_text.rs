@@ -904,17 +904,21 @@ fn project_row(row: Row) -> Message {
     #[cfg(target_os = "linux")]
     let text = match row.received_media {
         Some(attachment) => {
-            use wasabi_backend::whatsapp_text::media::MediaKind;
-            let kind = match attachment.declared.kind {
-                MediaKind::ImageJpeg => "JPEG image attachment",
-                MediaKind::ImagePng => "PNG image attachment",
-                MediaKind::Pdf => "PDF attachment",
-            };
+            let kind = attachment.declared.kind.label();
             let mut caption = if let Some(n) = attachment.declared.byte_size {
                 format!("{kind} · {n} bytes reported")
             } else {
                 kind.to_owned()
             };
+            if let Some(seconds) = attachment.declared.duration_seconds {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    &mut caption,
+                    " · {}:{:02} reported",
+                    seconds / 60,
+                    seconds % 60
+                );
+            }
             if attachment.has_caption {
                 caption.push('\n');
                 caption.push_str(&row.body);

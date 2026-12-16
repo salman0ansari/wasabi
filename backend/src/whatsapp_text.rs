@@ -107,9 +107,7 @@ pub(crate) fn validate(
             })
             || row
                 .attachment
-                .as_ref()
-                .and_then(|a| a.byte_size)
-                .is_some_and(|size| !(1..=media::MAX_DECLARED_SIZE).contains(&size))
+                .is_some_and(|a| !a.valid(!row.body.is_empty()))
             || (!(row.attachment.is_some() && row.body.is_empty())
                 && crate::validate_message_text(&row.body).is_err())
             || row.reference.as_ref().is_some_and(|r| {

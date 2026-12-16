@@ -581,8 +581,9 @@ fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> 
     use wire::MediaKind;
     let image = message.image_message.as_option();
     let document = message.document_message.as_option();
-    let (tag, size, caption, declared, kind) = match (image, document) {
-        (Some(image), None)
+    let audio = message.audio_message.as_option();
+    let (tag, size, caption, declared, duration_seconds, kind) = match (image, document, audio) {
+        (Some(image), None, None)
             if image.view_once != Some(true)
                 && image
                     .context_info
@@ -599,10 +600,11 @@ fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> 
                 image.encoded_len(),
                 image.caption.as_deref(),
                 image.file_length,
+                None,
                 kind,
             )
         }
-        (None, Some(document))
+        (None, Some(document), None)
             if document.mimetype.as_deref() == Some("application/pdf")
                 && document.contact_vcard != Some(true)
                 && document
@@ -615,7 +617,31 @@ fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> 
                 document.encoded_len(),
                 document.caption.as_deref(),
                 document.file_length,
+                None,
                 MediaKind::Pdf,
+            )
+        }
+        (None, None, Some(audio))
+            if audio.view_once != Some(true)
+                && audio.mimetype.as_deref().is_some_and(ogg_opus_mime)
+                && audio
+                    .context_info
+                    .as_option()
+                    .is_none_or(|c| c.expiration.unwrap_or(0) == 0) =>
+        {
+            (
+                8,
+                audio.encoded_len(),
+                None,
+                audio.file_length,
+                audio
+                    .seconds
+                    .filter(|n| (1..=wire::MAX_AUDIO_SECONDS).contains(n)),
+                if audio.ptt == Some(true) {
+                    MediaKind::VoiceOpus
+                } else {
+                    MediaKind::AudioOpus
+                },
             )
         }
         _ => return None,
@@ -631,7 +657,27 @@ fn media_metadata(message: &wa::Message) -> Option<(&str, wire::DeclaredMedia)> 
     }
     let caption = caption.filter(|s| wire::valid_text(s)).unwrap_or_default();
     let byte_size = declared.filter(|n| (1..=wire::MAX_DECLARED_MEDIA).contains(n));
-    Some((caption, wire::DeclaredMedia { kind, byte_size }))
+    Some((
+        caption,
+        wire::DeclaredMedia {
+            kind,
+            byte_size,
+            duration_seconds,
+        },
+    ))
+}
+
+fn ogg_opus_mime(value: &str) -> bool {
+    let Some((media, parameter)) = value.split_once(';') else {
+        return false;
+    };
+    let Some((key, codec)) = parameter.trim().split_once('=') else {
+        return false;
+    };
+    let codec = codec.trim();
+    media.trim().eq_ignore_ascii_case("audio/ogg")
+        && key.trim().eq_ignore_ascii_case("codecs")
+        && (codec.eq_ignore_ascii_case("opus") || codec.eq_ignore_ascii_case("\"opus\""))
 }
 
 pub(crate) fn display_name(value: &str) -> String {

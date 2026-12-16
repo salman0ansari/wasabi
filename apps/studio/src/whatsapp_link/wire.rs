@@ -14,7 +14,7 @@ pub(crate) use wire_group_info::{
 mod wire_phone_lookup;
 pub(crate) use wire_phone_lookup::{PhoneOutcome, PhoneQuery, PhoneRoute, phone_digits};
 
-const START: &[u8] = b"wasabi-studio-link/27\0";
+const START: &[u8] = b"wasabi-studio-link/28\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -90,6 +90,7 @@ pub(crate) struct GroupAuthor {
 }
 
 pub(crate) const MAX_DECLARED_MEDIA: u64 = 2_147_483_648;
+pub(crate) const MAX_AUDIO_SECONDS: u32 = 86_400;
 pub(crate) const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
 pub(crate) type MediaKey = (Scope, Scope);
 
@@ -99,14 +100,22 @@ pub(crate) enum MediaKind {
     ImageJpeg = 1,
     ImagePng = 2,
     Pdf = 3,
+    AudioOpus = 4,
+    VoiceOpus = 5,
 }
 
 impl MediaKind {
+    fn is_opus(self) -> bool {
+        matches!(self, Self::AudioOpus | Self::VoiceOpus)
+    }
+
     fn read(value: u8) -> io::Result<Self> {
         match value {
             1 => Ok(Self::ImageJpeg),
             2 => Ok(Self::ImagePng),
             3 => Ok(Self::Pdf),
+            4 => Ok(Self::AudioOpus),
+            5 => Ok(Self::VoiceOpus),
             _ => Err(invalid()),
         }
     }
@@ -133,6 +142,18 @@ fn valid_media_key((peer, event): &MediaKey) -> bool {
 pub(crate) struct DeclaredMedia {
     pub(crate) kind: MediaKind,
     pub(crate) byte_size: Option<u64>,
+    pub(crate) duration_seconds: Option<u32>,
+}
+
+impl DeclaredMedia {
+    fn valid(self, has_caption: bool) -> bool {
+        self.byte_size
+            .is_none_or(|n| (1..=MAX_DECLARED_MEDIA).contains(&n))
+            && self
+                .duration_seconds
+                .is_none_or(|n| self.kind.is_opus() && (1..=MAX_AUDIO_SECONDS).contains(&n))
+            && (!self.kind.is_opus() || !has_caption)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1680,16 +1701,19 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
         };
         let attachment = match array::<1>(input)?[0] {
             0 => None,
-            tag @ 1..=3 => {
+            tag @ 1..=5 => {
                 let kind = MediaKind::read(tag)?;
                 let n = u64::from_be_bytes(array(input)?);
-                if n > MAX_DECLARED_MEDIA {
-                    return Err(invalid());
-                }
-                Some(DeclaredMedia {
+                let seconds = u32::from_be_bytes(array(input)?);
+                let media = DeclaredMedia {
                     kind,
                     byte_size: (n > 0).then_some(n),
-                })
+                    duration_seconds: (seconds != 0).then_some(seconds),
+                };
+                if !media.valid(!body.is_empty()) {
+                    return Err(invalid());
+                }
+                Some(media)
             }
             _ => return Err(invalid()),
         };
@@ -1761,8 +1785,7 @@ fn write_batch(
             !(valid_text(&row.body) || row.attachment.is_some() && row.body.is_empty())
                 || row
                     .attachment
-                    .and_then(|media| media.byte_size)
-                    .is_some_and(|n| !(1..=MAX_DECLARED_MEDIA).contains(&n))
+                    .is_some_and(|media| !media.valid(!row.body.is_empty()))
                 || row.label.len() > 120
                 || row.at_ms <= 0
                 || !(29..=96).contains(&row.route.len())
@@ -1800,6 +1823,7 @@ fn write_batch(
         if let Some(media) = row.attachment {
             output.write_all(&[media.kind as u8])?;
             output.write_all(&media.byte_size.unwrap_or(0).to_be_bytes())?;
+            output.write_all(&media.duration_seconds.unwrap_or(0).to_be_bytes())?;
         } else {
             output.write_all(&[0])?;
         }

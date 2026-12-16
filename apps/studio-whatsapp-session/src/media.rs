@@ -64,6 +64,9 @@ impl Capability {
                 (message.image_message.as_option()?, MediaType::Image)
             }
             MediaKind::Pdf => (message.document_message.as_option()?, MediaType::Document),
+            MediaKind::AudioOpus | MediaKind::VoiceOpus => {
+                (message.audio_message.as_option()?, MediaType::Audio)
+            }
         };
         let path = payload.direct_path().filter(|p| cdn_path(p))?;
         let params = DownloadParams::encrypted(

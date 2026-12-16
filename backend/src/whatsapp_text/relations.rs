@@ -244,6 +244,8 @@ pub(super) fn preview(
                WHEN a.content_kind=1 THEN 'JPEG image attachment'
                WHEN a.content_kind=2 THEN 'PNG image attachment'
                WHEN a.content_kind=3 THEN 'PDF attachment'
+               WHEN a.content_kind=4 THEN 'Opus audio attachment'
+               WHEN a.content_kind=5 THEN 'WhatsApp voice note'
                ELSE substr(m.body,1,180)
              END
          FROM messages m LEFT JOIN whatsapp_received_attachments a

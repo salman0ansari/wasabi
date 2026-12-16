@@ -323,6 +323,8 @@ pub(crate) fn publish_linked_copy(
         crate::whatsapp_text::media::MediaKind::ImageJpeg => "jpg",
         crate::whatsapp_text::media::MediaKind::ImagePng => "png",
         crate::whatsapp_text::media::MediaKind::Pdf => "pdf",
+        crate::whatsapp_text::media::MediaKind::AudioOpus
+        | crate::whatsapp_text::media::MediaKind::VoiceOpus => "ogg",
     };
     publish_copy(
         root,

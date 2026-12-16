@@ -374,11 +374,7 @@ impl Download {
                 ui.weak(format!("Message #{}", form.visit.message));
                 match &form.stage {
                     Stage::Ready(reviewed) => {
-                        let name = match reviewed.reference.kind {
-                            MediaKind::ImageJpeg => "JPEG image",
-                            MediaKind::ImagePng => "PNG image",
-                            MediaKind::Pdf => "PDF document",
-                        };
+                        let name = reviewed.reference.kind.label();
                         ui.label(format!("{name} · {} bytes", reviewed.reference.bytes));
                         ui.label(
                             "Download one copy into this Workspace. Wasabi won’t open the file.",
@@ -470,6 +466,8 @@ impl Session {
             MediaKind::ImageJpeg => wire::MediaKind::ImageJpeg,
             MediaKind::ImagePng => wire::MediaKind::ImagePng,
             MediaKind::Pdf => wire::MediaKind::Pdf,
+            MediaKind::AudioOpus => wire::MediaKind::AudioOpus,
+            MediaKind::VoiceOpus => wire::MediaKind::VoiceOpus,
         };
         if !self.reply(Control::ReviewMedia {
             request,

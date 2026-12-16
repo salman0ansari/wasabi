@@ -78,3 +78,9 @@ direct result from the pinned SDK can be opened, and that takes a separate
 **Open chat** action. No contacts are imported or messages sent; a new local
 conversation retains a protected route and only the phone’s last four digits
 as its label, not a readable full address.
+
+Supported incoming Ogg/Opus audio and voice notes show only reported size and
+duration when provided. The existing explicit attachment download may save a
+verified copy (up to 8 MiB) as a no-clobber .ogg file. Wasabi doesn’t decode,
+preview, play, or automatically download the audio. View-once and disappearing
+audio are excluded.

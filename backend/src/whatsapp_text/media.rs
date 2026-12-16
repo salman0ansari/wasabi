@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub(crate) const NO_CAPTION_MARKER: &str = "[WhatsApp attachment]";
 pub(crate) const MAX_DECLARED_SIZE: u64 = 2_147_483_648;
+const MAX_AUDIO_SECONDS: u32 = 86_400;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -16,12 +17,42 @@ pub enum MediaKind {
     ImageJpeg = 1,
     ImagePng = 2,
     Pdf = 3,
+    AudioOpus = 4,
+    VoiceOpus = 5,
+}
+
+impl MediaKind {
+    pub(crate) fn is_opus(self) -> bool {
+        matches!(self, Self::AudioOpus | Self::VoiceOpus)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ImageJpeg => "JPEG image attachment",
+            Self::ImagePng => "PNG image attachment",
+            Self::Pdf => "PDF attachment",
+            Self::AudioOpus => "Opus audio attachment",
+            Self::VoiceOpus => "WhatsApp voice note",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredMedia {
     pub kind: MediaKind,
     pub byte_size: Option<u64>,
+    pub duration_seconds: Option<u32>,
+}
+
+impl DeclaredMedia {
+    pub(crate) fn valid(self, has_caption: bool) -> bool {
+        self.byte_size
+            .is_none_or(|n| (1..=MAX_DECLARED_SIZE).contains(&n))
+            && self
+                .duration_seconds
+                .is_none_or(|n| self.kind.is_opus() && (1..=MAX_AUDIO_SECONDS).contains(&n))
+            && (!self.kind.is_opus() || !has_caption)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,19 +66,27 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReceivedMedia> {
         1_i64 => MediaKind::ImageJpeg,
         2 => MediaKind::ImagePng,
         3 => MediaKind::Pdf,
+        4 => MediaKind::AudioOpus,
+        5 => MediaKind::VoiceOpus,
         n => return Err(rusqlite::Error::IntegralValueOutOfRange(0, n)),
     };
     let byte_size: Option<u64> = row.get(1)?;
-    if byte_size.is_some_and(|n| !(1..=MAX_DECLARED_SIZE).contains(&n)) {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
+    let duration_seconds: Option<u32> = row.get(3)?;
     let has_caption = match row.get(2)? {
         0_i64 => false,
         1 => true,
         n => return Err(rusqlite::Error::IntegralValueOutOfRange(2, n)),
     };
+    let declared = DeclaredMedia {
+        kind,
+        byte_size,
+        duration_seconds,
+    };
+    if !declared.valid(has_caption) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     Ok(ReceivedMedia {
-        declared: DeclaredMedia { kind, byte_size },
+        declared,
         has_caption,
     })
 }
@@ -62,16 +101,18 @@ pub(crate) fn attest(
     if applied {
         if let Some(media) = want {
             tx.execute(
-                "INSERT INTO whatsapp_received_attachments(message_id,conversation_id,content_kind,declared_size,has_caption)
-                 VALUES(?1,?2,?3,?4,?5)",
-                params![message,chat,media.declared.kind as i64,media.declared.byte_size,media.has_caption],
+                "INSERT INTO whatsapp_received_attachments
+                  (message_id,conversation_id,content_kind,declared_size,has_caption,duration_seconds)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![message,chat,media.declared.kind as i64,media.declared.byte_size,media.has_caption,
+                    media.declared.duration_seconds],
             )?;
         }
         return Ok(());
     }
     let prior = tx
         .query_row(
-            "SELECT content_kind,declared_size,has_caption FROM whatsapp_received_attachments
+            "SELECT content_kind,declared_size,has_caption,duration_seconds FROM whatsapp_received_attachments
          WHERE conversation_id=?1 AND message_id=?2",
             params![chat, message],
             decode,
@@ -95,7 +136,7 @@ pub(crate) fn decorate(conn: &Connection, rows: &mut [Message]) -> Result<()> {
         return Ok(());
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT content_kind,declared_size,has_caption FROM whatsapp_received_attachments
+        "SELECT content_kind,declared_size,has_caption,duration_seconds FROM whatsapp_received_attachments
          WHERE conversation_id=?1 AND message_id=?2",
     )?;
     for row in rows.iter_mut().filter(|row| is_media(row)) {
@@ -139,12 +180,33 @@ impl LinkedMediaReference {
             MediaKind::ImageJpeg => bytes.starts_with(&[0xff, 0xd8, 0xff]),
             MediaKind::ImagePng => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             MediaKind::Pdf => bytes.starts_with(b"%PDF-"),
+            MediaKind::AudioOpus | MediaKind::VoiceOpus => opus_header(bytes),
         };
         if !signature || !root.binds(self.directory) || bytes.len() as u64 != self.bytes {
             return Err(PdfCopyUnavailable);
         }
         publish_linked_copy(root, self.message, self.kind, bytes, still_requested)
     }
+}
+
+// Container and Opus identification only. No duration is derived here,
+// and no decoder, player, or external application runs.
+fn opus_header(bytes: &[u8]) -> bool {
+    let Some(page) = bytes.get(..27) else {
+        return false;
+    };
+    if &page[..4] != b"OggS" || page[4] != 0 || page[5] & 0b11 != 0b10 || page[26] == 0 {
+        return false;
+    }
+    let header = 27 + usize::from(page[26]);
+    let Some(lacing) = bytes.get(27..header) else {
+        return false;
+    };
+    let first_page_bytes: usize = lacing.iter().map(|n| usize::from(*n)).sum();
+    if lacing[0] < 19 || bytes.get(header..header + first_page_bytes).is_none() {
+        return false;
+    }
+    bytes.get(header..header + 8) == Some(b"OpusHead".as_slice())
 }
 
 fn opaque_event(text: &str) -> Option<Scope> {
@@ -176,7 +238,7 @@ impl Store {
             .map(AttachmentProfile::identity)
             .ok_or(Error::MissingReference)?;
         let (media, peer, group, stream, event) = self.conn.query_row(
-            "SELECT a.content_kind,a.declared_size,a.has_caption,r.peer,r.kind,e.stream_key,e.event_key
+            "SELECT a.content_kind,a.declared_size,a.has_caption,a.duration_seconds,r.peer,r.kind,e.stream_key,e.event_key
              FROM whatsapp_received_attachments a
              JOIN whatsapp_text_routes r ON r.conversation_id=a.conversation_id
              JOIN messages m ON m.id=a.message_id AND m.conversation_id=a.conversation_id
@@ -188,8 +250,8 @@ impl Store {
                     WHERE l.message_id=m.id AND l.conversation_id=m.conversation_id AND l.kind=2)
                AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)",
             params![message, chat, account, MAX_LINKED_COPY],
-            |r| Ok((decode(r)?, r.get::<_, Scope>(3)?, r.get::<_, i64>(4)?,
-                r.get::<_, String>(5)?, r.get::<_, String>(6)?)),
+            |r| Ok((decode(r)?, r.get::<_, Scope>(4)?, r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, String>(7)?)),
         ).optional()?.ok_or(Error::MissingReference)?;
         let prefix = match group {
             0 => "/whatsapp-in/v1",

@@ -89,8 +89,11 @@ impl DurableText {
                         crate::whatsapp_link::wire::MediaKind::ImageJpeg => MediaKind::ImageJpeg,
                         crate::whatsapp_link::wire::MediaKind::ImagePng => MediaKind::ImagePng,
                         crate::whatsapp_link::wire::MediaKind::Pdf => MediaKind::Pdf,
+                        crate::whatsapp_link::wire::MediaKind::AudioOpus => MediaKind::AudioOpus,
+                        crate::whatsapp_link::wire::MediaKind::VoiceOpus => MediaKind::VoiceOpus,
                     },
                     byte_size: media.byte_size,
+                    duration_seconds: media.duration_seconds,
                 }),
                 reference: row.reference.map(|r| Reference {
                     identity: r.identity,

@@ -6,10 +6,7 @@ use eframe::egui::{self, Context, Id};
 use wasabi_backend::{
     MessageContext,
     application::{Error, Ticket},
-    whatsapp_text::{
-        media::MediaKind,
-        stars::{Choice, Cursor, Page},
-    },
+    whatsapp_text::stars::{Choice, Cursor, Page},
 };
 
 use crate::{durable_text::DurableText, model::Model, shell, timeline};
@@ -332,11 +329,10 @@ impl Panel {
                                 ui.strong("Observed starred message");
                             }
                             if let Some(media) = row.received_media {
-                                ui.weak(match media.declared.kind {
-                                    MediaKind::ImageJpeg => "JPEG image attachment",
-                                    MediaKind::ImagePng => "PNG image attachment",
-                                    MediaKind::Pdf => "PDF attachment",
-                                });
+                                ui.weak(media.declared.kind.label());
+                                if let Some(seconds)=media.declared.duration_seconds {
+                                    ui.weak(format!("{}:{:02} reported",seconds/60,seconds%60));
+                                }
                             }
                             if !row.body.is_empty() {
                                 ui.label(row.body.chars().take(600).collect::<String>());
