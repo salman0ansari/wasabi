@@ -16,7 +16,7 @@ use ring::{
 };
 
 impl Routes {
-    pub(super) fn group_author_key(&self, scope: &Scope, group: &Jid, sender: &Jid) -> Scope {
+    pub(crate) fn group_author_key(&self, scope: &Scope, group: &Jid, sender: &Jid) -> Scope {
         self.digest(
             b"group-author",
             &[

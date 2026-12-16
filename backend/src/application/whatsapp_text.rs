@@ -91,6 +91,13 @@ pub(super) enum Request {
         i64,
         Reply<whatsapp_text::polls::VoteReview>,
     ),
+    ReviewGroupPollVote(
+        Scope,
+        ConversationId,
+        i64,
+        SendTarget,
+        Reply<whatsapp_text::polls::VoteReview>,
+    ),
     BlockContact(
         Scope,
         contacts::BlockContactChoice,
@@ -347,6 +354,9 @@ impl Request {
             }
             Self::ReviewDirectPollVote(scope, peer, chat, message, reply) => {
                 let _ = reply.send(store.review_direct_poll_vote(scope, peer, chat, message));
+            }
+            Self::ReviewGroupPollVote(scope, chat, message, target, reply) => {
+                let _ = reply.send(store.review_group_poll_vote(scope, chat, message, target));
             }
             Self::ReviewedDirectRoute(scope, chat, target, reply) => {
                 let _ = reply.send(store.whatsapp_reviewed_direct_destination(scope, chat, target));
@@ -1064,6 +1074,23 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::ReviewDirectPollVote(
                 scope, peer, chat, message, reply,
+            ))
+        })
+    }
+
+    pub fn review_group_poll_vote(
+        &self,
+        scope: Scope,
+        chat: ConversationId,
+        message: i64,
+        target: SendTarget,
+    ) -> Result<Ticket<whatsapp_text::polls::VoteReview>> {
+        if message <= 0 || !whatsapp_text::polls::eligible_group_destination(scope, chat, &target) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::ReviewGroupPollVote(
+                scope, chat, message, target, reply,
             ))
         })
     }

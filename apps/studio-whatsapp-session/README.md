@@ -99,7 +99,12 @@ direct and group chats. The card shows the saved question, options, and
 selection limit, not vote counts or a ballot. Only bounded plain poll
 creations are saved; protected, expiring, quiz, or mutable-option variants
 aren’t retained. A matching authenticated sender revoke hides the card.
-The separate Workspace-local fixture polls are unchanged.
+The separate Workspace-local fixture polls are unchanged. If this connection
+received and saved an eligible ordinary poll, **Vote on WhatsApp…** lets you
+review your selections, then separately confirm. Group voting also checks
+the original creator, current membership, posting settings and exact group
+routing before a single SDK handoff. Wasabi doesn’t collect vote totals,
+mark your vote accepted, or repeat a vote with an uncertain outcome.
 
 **WhatsApp message info…** on an acknowledged own group message shows a
 local snapshot of distinct observed delivery and read receipt senders from

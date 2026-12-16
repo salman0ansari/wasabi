@@ -795,7 +795,7 @@ async fn run(
                     };
                     break(false,Some(Frame::UnlinkResult{ticket,outcome}));
                 }
-                Some(Control::Committed { batch, stored, new_media, new_direct_polls }) => {
+                Some(Control::Committed { batch, stored, new_media, new_vote_polls }) => {
                     let Some((expected, reply, candidates, vote_candidates, cards)) = awaiting_store.take() else {
                         break (false, None);
                     };
@@ -804,7 +804,7 @@ async fn run(
                     }
                     if stored {
                         media_cache.commit(candidates, &new_media);
-                        vote_cache.commit(vote_candidates, &new_direct_polls);
+                        vote_cache.commit(vote_candidates, &new_vote_polls);
                         if linked && contact_cards.publish(cards,&mut output).is_err() {
                             break(false,None);
                         }
@@ -866,6 +866,7 @@ async fn run(
                         && changing_group_property.is_none() && leaving_group.is_none() && creating_group.is_none()
                         && !contacts_disabled && !*contact_gap.borrow()
                         && !sending_poll.as_ref().is_some_and(|op|op.group)
+                        && !voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         && sending.is_none() && prepared_text.is_none() && outbound_message_action.is_none()
                         && !mutating_own.as_ref().is_some_and(|(_, group, _)| *group)){
                         changing_member=Some((sequence,scope,peer,change,tokio::spawn(group_member::submit(
@@ -1094,6 +1095,7 @@ async fn run(
                     let (sequence,peer)=(command.target.sequence,command.target.peer);
                     if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()
                         &&!sending_poll.as_ref().is_some_and(|op|op.group)
+                        &&!voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
                         &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
@@ -1116,6 +1118,7 @@ async fn run(
                         || (command.change.kind()==wire::GroupPropertyKind::Editing && reading_group_join_requests.is_some())
                         || (command.change.kind()!=wire::GroupPropertyKind::Description && (sending.is_some() || prepared_text.is_some()
                             || sending_poll.as_ref().is_some_and(|op|op.group)
+                            || voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                             || creating_group.is_some() || outbound_message_action.is_some()
                             || mutating_own.as_ref().is_some_and(|(_, group, _)| *group)))
                         || !reviewed_group_properties.insert((command.target.peer,command.revision)) {
@@ -1223,7 +1226,7 @@ async fn run(
                         tokio::spawn(chat_settings::submit(client.clone(), routes.clone(), account, command)),
                     ));
                 }
-                Some(Control::VoteDirectPoll(command)) => {
+                Some(Control::VotePoll(command)) => {
                     use wire::PollVoteOutcome::{Available, Unavailable};
                     if !linked || account_scope!=Some(command.target.account) || voting.is_some()
                         || vote_sequence.checked_add(1)!=Some(command.sequence){break(false,None);}
@@ -1235,12 +1238,18 @@ async fn run(
                             && let Some(store)=leave_store.as_ref()
                             && vote_cache.available(&client,&routes,store,&command)
                         {
-                            reviewed_vote=Some(command.target);
+                            reviewed_vote=Some((command.target,command.group_subject));
                             reply.outcome=Available;
                         }
-                    } else if reviewed_vote.take()==Some(command.target) && awaiting_store.is_none() && intake.is_empty()
+                    } else if reviewed_vote.take().is_some_and(|(target,subject)|{
+                            target==command.target && subject==command.group_subject
+                        })
+                        && awaiting_store.is_none() && intake.is_empty()
                         && sending.is_none() && sending_poll.is_none() && sending_location.is_none()
                         && prepared_text.is_none() && outbound_message_action.is_none() && mutating_own.is_none()
+                        && (!command.target.is_group() || (gate.0.load(SeqCst)==LINKED
+                            && held.verify_cwd().is_ok() && wire::member_review_live(command.group_until_ns)
+                            && leaving_group.is_none() && changing_member.is_none() && changing_group_property.is_none()))
                         && let Some(store)=leave_store.clone()
                         && let Some(capability)=vote_cache.take(&command)
                     {
@@ -1794,7 +1803,7 @@ async fn run(
                     task.abort();
                 }
                 vote_candidates.retain(|item| !revoked(item.target()));
-                if reviewed_vote.is_some_and(&revoked) {
+                if reviewed_vote.as_ref().is_some_and(|(target,_)|revoked(*target)) {
                     reviewed_vote = None;
                 }
                 if let Some((reply, task)) = voting.as_ref() && revoked(reply.target) {

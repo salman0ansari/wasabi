@@ -1,5 +1,5 @@
-//! Vote only on an exact ordinary received direct poll. Review is entirely
-//! local until explicit confirmation; neither a result nor a tally is guessed.
+//! Vote on an exact ordinary received poll. Review is local; a group
+//! vote verifies current posting rights only after explicit confirmation.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
@@ -10,11 +10,14 @@ use crate::{durable_text::DurableText, inbox, model::Model, shell, timeline};
 use super::{
     Session, Status,
     star_action::fresh_activation,
-    wire::{Mutation, MutationAction, Poll, PollVoteOutcome, PollVoteTarget, Scope},
+    wire::{
+        MEMBER_REVIEW_NS, Mutation, MutationAction, Poll, PollVoteOutcome, PollVoteTarget, Scope,
+        boot_ns, member_review_live,
+    },
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(55);
-const UNAVAILABLE: &str = "This poll isn’t available for voting in this connection. Only supported direct polls received and saved during this connection can be used.";
+const UNAVAILABLE: &str = "This poll isn’t available for voting in this connection. Only supported polls received and saved during this connection can be used.";
 const UNKNOWN: &str = "Couldn’t confirm what happened to this vote. Wasabi won’t retry it.";
 
 #[derive(Clone, Copy)]
@@ -27,6 +30,7 @@ struct Visit {
     selection: u64,
     chat: u64,
     message: u64,
+    group: bool,
 }
 
 impl Visit {
@@ -51,7 +55,9 @@ impl Visit {
             && durable.context_chat(self.chat).is_none()
             && !durable.history_pending(self.chat)
             && durable.whatsapp_chat_route(self.chat).is_some_and(|route| {
-                !route.group && route.account == self.account && route.peer == self.peer
+                route.group == self.group
+                    && route.account == self.account
+                    && route.peer == self.peer
             })
             && model.active_chat().is_some_and(|chat| {
                 chat.messages.iter().any(|row| {
@@ -64,10 +70,22 @@ impl Visit {
             && !ctx.input(|i| i.viewport().close_requested())
     }
 
-    fn read(self, durable: &DurableText) -> Option<Ticket<VoteReview>> {
-        durable
-            .review_direct_poll_vote(self.account, self.peer, self.chat, self.message)
-            .ok()
+    fn read(self, durable: &DurableText, group_title: Option<&str>) -> Option<Ticket<VoteReview>> {
+        if self.group {
+            durable
+                .review_group_poll_vote(
+                    self.account,
+                    self.peer,
+                    self.chat,
+                    self.message,
+                    group_title?,
+                )
+                .ok()
+        } else {
+            durable
+                .review_direct_poll_vote(self.account, self.peer, self.chat, self.message)
+                .ok()
+        }
     }
 
     fn target(self, review: &VoteReview) -> PollVoteTarget {
@@ -75,6 +93,7 @@ impl Visit {
             account: self.account,
             peer: self.peer,
             identity: review.identity,
+            group_author: review.group.as_ref().map(|group| group.author),
         }
     }
 }
@@ -83,8 +102,8 @@ enum Stage {
     Read(Ticket<VoteReview>),
     Checking(VoteReview),
     Choose(VoteReview, u16),
-    Confirm(VoteReview, u16),
-    Recheck(VoteReview, u16, Ticket<VoteReview>),
+    Confirm(VoteReview, u16, u64),
+    Recheck(VoteReview, u16, u64, Ticket<VoteReview>),
     Sending,
     Note(&'static str),
 }
@@ -94,8 +113,8 @@ impl Stage {
         match self {
             Self::Checking(review)
             | Self::Choose(review, _)
-            | Self::Confirm(review, _)
-            | Self::Recheck(review, _, _) => Some(review),
+            | Self::Confirm(review, _, _)
+            | Self::Recheck(review, _, _, _) => Some(review),
             _ => None,
         }
     }
@@ -103,6 +122,7 @@ impl Stage {
 
 struct View {
     visit: Visit,
+    group_title: Option<String>,
     stage: Stage,
     armed: bool,
 }
@@ -135,10 +155,14 @@ impl Panel {
         durable: &DurableText,
         chat: u64,
     ) -> bool {
-        self.view.is_none() && self.pending.is_none() && !durable.archived_locally(chat)
-            && session.is_some_and(|worker| worker.live.load(Ordering::Acquire)
-                && matches!(worker.status(), Status::Linked(account) if
-                    durable.whatsapp_chat_route(chat).is_some_and(|r| r.account==account && !r.group)))
+        self.view.is_none()
+            && self.pending.is_none()
+            && !durable.archived_locally(chat)
+            && session.is_some_and(|worker| {
+                worker.live.load(Ordering::Acquire)
+                    && matches!(worker.status(), Status::Linked(account) if
+                    durable.whatsapp_chat_route(chat).is_some_and(|r| r.account==account))
+            })
     }
 
     pub(super) fn open(
@@ -164,13 +188,16 @@ impl Panel {
             selection: shell::selection_generation(ctx),
             chat,
             message,
+            group: route.group,
         };
         if self.available(session, durable, chat) && visit.current(ctx, model, durable, worker) {
+            let group_title = route.group.then(|| model.selected().name.clone());
             let stage = visit
-                .read(durable)
+                .read(durable, group_title.as_deref())
                 .map_or(Stage::Note(UNAVAILABLE), Stage::Read);
             self.view = Some(View {
                 visit,
+                group_title,
                 stage,
                 armed: false,
             });
@@ -202,7 +229,7 @@ impl Panel {
         self.view.as_ref().is_some_and(|view| {
             view.visit.account == account
                 && events.iter().any(|item| {
-                    !item.group
+                    item.group == view.visit.group
                         && !item.own
                         && item.peer == view.visit.peer
                         && matches!(&item.action, MutationAction::Revoke)
@@ -220,12 +247,22 @@ impl Panel {
         visit: Visit,
         review: &VoteReview,
         choices: u16,
+        until_ns: u64,
     ) -> bool {
         if self.pending.is_some() {
             return false;
         }
         let target = visit.target(review);
-        let Some(sequence) = worker.request_poll_vote(target, choices, wire_poll(review)) else {
+        if target.is_group() != visit.group {
+            return false;
+        }
+        let subject = review
+            .group
+            .as_ref()
+            .and_then(|group| group.subject.as_deref());
+        let Some(sequence) =
+            worker.request_poll_vote(target, choices, wire_poll(review), subject, until_ns)
+        else {
             return false;
         };
         self.pending = Some(Pending {
@@ -296,7 +333,12 @@ impl Panel {
         else {
             return;
         };
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(Key::Escape))
+            || view
+                .group_title
+                .as_deref()
+                .is_some_and(|name| model.selected().name != name)
+        {
             return;
         }
         let mut advance = false;
@@ -304,8 +346,11 @@ impl Panel {
         let dialog=egui::Modal::new(Id::new(("linked-poll-vote",visit.window,visit.chat,visit.message)))
             .show(ctx,|ui| {
                 ui.set_width(420.);
-                ui.heading("Vote on WhatsApp");
+                ui.heading(if visit.group { "Vote in WhatsApp group" } else { "Vote on WhatsApp" });
                 ui.label(&model.selected().name);
+                if visit.group {
+                    ui.weak(format!("Saved group #{}", visit.chat));
+                }
                 match &mut view.stage {
                     Stage::Read(_) | Stage::Checking(_) | Stage::Recheck(..) => {
                         ui.spinner();
@@ -336,7 +381,10 @@ impl Panel {
                         let review=ui.add_enabled(view.armed && *mask!=0,egui::Button::new("Review vote"));
                         advance=fresh_activation(ctx,&review);
                     }
-                    Stage::Confirm(review, mask) => {
+                    Stage::Confirm(review, mask, until_ns) => {
+                        if visit.group && let Some(remaining) = boot_ns().and_then(|now| until_ns.checked_sub(now)) {
+                            ctx.request_repaint_after(Duration::from_nanos(remaining));
+                        }
                         ui.label(&review.definition.question);
                         egui::ScrollArea::vertical().max_height(175.).show(ui, |ui| {
                             for (index, label) in review.definition.options.iter().enumerate() {
@@ -345,8 +393,15 @@ impl Panel {
                                 }
                             }
                         });
-                        ui.label("This shares your selected answers on WhatsApp. Wasabi won’t send another vote for this poll.");
-                        let confirm=ui.add_enabled(view.armed,egui::Button::new("Confirm vote"));
+                        ui.label(if visit.group {
+                            "This shares your selected answers with this WhatsApp group. Wasabi won’t send another vote for this poll."
+                        } else {
+                            "This shares your selected answers on WhatsApp. Wasabi won’t send another vote for this poll."
+                        });
+                        let confirm=ui.add_enabled(
+                            view.armed && (!visit.group || member_review_live(*until_ns)),
+                            egui::Button::new(if visit.group { "Confirm group vote" } else { "Confirm vote" }),
+                        );
                         advance=fresh_activation(ctx,&confirm);
                     }
                 }
@@ -358,33 +413,53 @@ impl Panel {
         view.stage = match view.stage {
             Stage::Read(ticket) => match ticket.poll() {
                 None => Stage::Read(ticket),
-                Some(Ok(review)) if self.request(worker, visit, &review, 0) => {
+                Some(Ok(review)) if self.request(worker, visit, &review, 0, 0) => {
                     Stage::Checking(review)
                 }
                 _ => Stage::Note(UNAVAILABLE),
             },
             Stage::Choose(review, choices) if advance && choices != 0 => {
                 view.armed = false;
-                Stage::Confirm(review, choices)
+                if visit.group {
+                    match boot_ns().and_then(|now| now.checked_add(MEMBER_REVIEW_NS)) {
+                        Some(until_ns) => Stage::Confirm(review, choices, until_ns),
+                        None => Stage::Note(UNAVAILABLE),
+                    }
+                } else {
+                    Stage::Confirm(review, choices, 0)
+                }
             }
-            Stage::Confirm(review, choices) if advance => {
+            Stage::Confirm(review, choices, until_ns)
+                if visit.group && !member_review_live(until_ns) =>
+            {
                 view.armed = false;
-                match visit.read(durable) {
-                    Some(ticket) => Stage::Recheck(review, choices, ticket),
+                ctx.request_repaint();
+                Stage::Choose(review, choices)
+            }
+            Stage::Confirm(review, choices, until_ns) if advance => {
+                view.armed = false;
+                match visit.read(durable, view.group_title.as_deref()) {
+                    Some(ticket) => Stage::Recheck(review, choices, until_ns, ticket),
                     None => Stage::Note(UNAVAILABLE),
                 }
             }
-            Stage::Recheck(review, choices, ticket) => match ticket.poll() {
-                None => Stage::Recheck(review, choices, ticket),
-                Some(Ok(exact))
-                    if exact == review
-                        && visit.current(ctx, model, durable, worker)
-                        && self.request(worker, visit, &exact, choices) =>
-                {
-                    Stage::Sending
+            Stage::Recheck(review, choices, until_ns, ticket) => {
+                if visit.group && !member_review_live(until_ns) {
+                    Stage::Note("This group vote review expired. Nothing was sent.")
+                } else {
+                    match ticket.poll() {
+                        None => Stage::Recheck(review, choices, until_ns, ticket),
+                        Some(Ok(exact))
+                            if exact == review
+                                && visit.current(ctx, model, durable, worker)
+                                && self.request(worker, visit, &exact, choices, until_ns) =>
+                        {
+                            Stage::Sending
+                        }
+                        _ => Stage::Note(UNAVAILABLE),
+                    }
                 }
-                _ => Stage::Note(UNAVAILABLE),
-            },
+            }
             prior => prior,
         };
         if !view.armed

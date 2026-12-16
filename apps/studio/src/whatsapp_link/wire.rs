@@ -83,7 +83,7 @@ pub(crate) mod link_preview_lexical;
 mod wire_link_preview;
 pub(crate) use wire_link_preview::LinkPreview;
 
-const START: &[u8] = b"wasabi-studio-link/64\0";
+const START: &[u8] = b"wasabi-studio-link/65\0";
 
 pub(crate) enum LinkIntent {
     Pair,
@@ -1971,6 +1971,13 @@ impl PollPublishCommand {
     }
 }
 
+fn valid_poll_group_subject(s: &str) -> bool {
+    (1..=120).contains(&s.len()) && s.trim() == s && !s.chars().any(|ch| {
+        ch.is_control() || matches!(ch,
+            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
 pub(crate) struct GroupPollCommand {
     pub(crate) publish: PollPublishCommand,
     pub(crate) account: Scope,
@@ -1982,12 +1989,7 @@ impl GroupPollCommand {
         self.publish.valid()
             && self.account != [0; 32]
             && self.until_ns != 0
-            && self.subject.as_deref().is_none_or(|s| {
-                (1..=120).contains(&s.len()) && s.trim()==s && !s.chars().any(|ch| {
-                    ch.is_control() || matches!(ch,
-                        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-            })
+            && self.subject.as_deref().is_none_or(valid_poll_group_subject)
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
@@ -2031,7 +2033,7 @@ pub(crate) enum Control {
         batch: u64,
         stored: bool,
         new_media: Vec<MediaKey>,
-        new_direct_polls: Vec<MediaKey>,
+        new_vote_polls: Vec<MediaKey>,
     },
     Send(SendText),
     SetChat(SetChat),
@@ -2054,7 +2056,7 @@ pub(crate) enum Control {
     SendDirectPoll(PollPublishCommand),
     SendGroupPoll(GroupPollCommand),
     SendStaticLocation(StaticLocationCommand),
-    VoteDirectPoll(PollVoteCommand),
+    VotePoll(PollVoteCommand),
     ReadContactCard(ContactCardQuery),
     ChangeGroupProperty(GroupPropertyRequest),
     LeaveGroup(GroupLeaveRequest),
@@ -2115,19 +2117,19 @@ impl Control {
                 if polls > MAX_BATCH - count || (stored == 0 && polls != 0) {
                     return Err(invalid());
                 }
-                let mut new_direct_polls = Vec::with_capacity(polls);
+                let mut new_vote_polls = Vec::with_capacity(polls);
                 for _ in 0..polls {
                     let key = (array(input)?, array(input)?);
                     if !valid_media_key(&key) {
                         return Err(invalid());
                     }
-                    new_direct_polls.push(key);
+                    new_vote_polls.push(key);
                 }
                 Ok(Self::Committed {
                     batch,
                     stored: stored == 1,
                     new_media,
-                    new_direct_polls,
+                    new_vote_polls,
                 })
             }
             2 => {
@@ -2300,7 +2302,7 @@ impl Control {
             26 => Ok(Self::SendDirectPoll(PollPublishCommand::read(input)?)),
             38 => Ok(Self::SendGroupPoll(GroupPollCommand::read(input)?)),
             27 => Ok(Self::ReadGroupInvite(GroupInviteRequest::read(input)?)),
-            28 => Ok(Self::VoteDirectPoll(PollVoteCommand::read(input)?)),
+            28 => Ok(Self::VotePoll(PollVoteCommand::read(input)?)),
             29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
             30 => Ok(Self::RemoveDirectForMe(ReadReceiptCommand::read(input)?)),
             31 => Ok(Self::ReadGroupJoinRequests(GroupJoinRequestsQuery::read(
@@ -2339,14 +2341,11 @@ impl Control {
                 batch,
                 stored,
                 new_media,
-                new_direct_polls,
+                new_vote_polls,
             } if *batch != 0
-                && new_media.len().saturating_add(new_direct_polls.len()) <= MAX_BATCH
-                && (*stored || (new_media.is_empty() && new_direct_polls.is_empty()))
-                && new_media
-                    .iter()
-                    .chain(new_direct_polls)
-                    .all(valid_media_key) =>
+                && new_media.len().saturating_add(new_vote_polls.len()) <= MAX_BATCH
+                && (*stored || (new_media.is_empty() && new_vote_polls.is_empty()))
+                && new_media.iter().chain(new_vote_polls).all(valid_media_key) =>
             {
                 output.write_all(&[1])?;
                 output.write_all(&batch.to_be_bytes())?;
@@ -2356,8 +2355,8 @@ impl Control {
                     output.write_all(peer)?;
                     output.write_all(event)?;
                 }
-                output.write_all(&(new_direct_polls.len() as u16).to_be_bytes())?;
-                for (peer, event) in new_direct_polls {
+                output.write_all(&(new_vote_polls.len() as u16).to_be_bytes())?;
+                for (peer, event) in new_vote_polls {
                     output.write_all(peer)?;
                     output.write_all(event)?;
                 }
@@ -2430,7 +2429,7 @@ impl Control {
                 output.write_all(&[29])?;
                 query.write(output)?;
             }
-            Self::VoteDirectPoll(command) if command.valid() => {
+            Self::VotePoll(command) if command.valid() => {
                 output.write_all(&[28])?;
                 command.write(output)?;
             }

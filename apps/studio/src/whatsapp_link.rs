@@ -1397,6 +1397,8 @@ impl Session {
         target: wire::PollVoteTarget,
         choices: u16,
         poll: wire::Poll,
+        group_subject: Option<&str>,
+        group_until_ns: u64,
     ) -> Option<u64> {
         if !self.live.load(Ordering::Acquire)
             || !matches!(self.status(), Status::Linked(account) if account==target.account)
@@ -1409,8 +1411,10 @@ impl Session {
             target,
             choices,
             poll,
+            group_subject: group_subject.map(str::to_owned),
+            group_until_ns,
         };
-        if !command.valid() || !self.reply(Control::VoteDirectPoll(command)) {
+        if !command.valid() || !self.reply(Control::VotePoll(command)) {
             return None;
         }
         self.poll_vote_sequence.set(sequence);
@@ -2690,6 +2694,8 @@ impl Link {
 
     pub(super) fn can_review_poll_vote(&self, durable: &DurableText, chat: u64) -> bool {
         !self.open
+            && (!durable.is_whatsapp_group(chat)
+                || (!self.group_info.leave_pending() && !self.group_info.member_action_pending()))
             && !self.send.is_open()
             && !self.send.busy()
             && !self.poll_publish.pending()
@@ -3222,7 +3228,7 @@ impl Link {
             let batch = *batch;
             let notify = *notify;
             self.importing = None;
-            let (stored, new_media, new_direct_polls) = if let Ok(committed) = result {
+            let (stored, new_media, new_vote_polls) = if let Ok(committed) = result {
                 if !committed.chats.is_empty() || !committed.lifecycle.is_empty() {
                     self.stars.invalidate();
                 }
@@ -3276,7 +3282,7 @@ impl Link {
                     self.notifications
                         .committed(ctx, durable, session, notify, committed.arrivals);
                 }
-                (true, committed.new_media, committed.new_direct_polls)
+                (true, committed.new_media, committed.new_vote_polls)
             } else {
                 (false, Vec::new(), Vec::new())
             };
@@ -3284,7 +3290,7 @@ impl Link {
                 batch,
                 stored,
                 new_media,
-                new_direct_polls,
+                new_vote_polls,
             }) {
                 session.stop();
             }
@@ -3386,7 +3392,7 @@ impl Link {
                     batch: received.batch,
                     stored: false,
                     new_media: Vec::new(),
-                    new_direct_polls: Vec::new(),
+                    new_vote_polls: Vec::new(),
                 }) {
                     session.stop();
                 }

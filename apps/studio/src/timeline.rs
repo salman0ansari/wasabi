@@ -1854,7 +1854,6 @@ fn draw_timeline(
                         && !m.mine,
                     vote_poll: linked_poll_vote
                         && m.is_linked_poll()
-                        && !chat.group
                         && historical.is_none()
                         && !m.mine
                         && !m.edited_on_whatsapp,

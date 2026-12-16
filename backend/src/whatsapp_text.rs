@@ -76,8 +76,8 @@ pub struct LinkedCommit {
     // Only newly committed media, never an existing or a replayed message.
     // These opaque keys authorize no network effect by themselves.
     pub new_media: Vec<(Scope, Scope)>,
-    // Newly committed ordinary received direct poll envelopes, not replayed.
-    pub new_direct_polls: Vec<(Scope, Scope)>,
+    // Newly committed ordinary received direct/group polls, never replays.
+    pub new_vote_polls: Vec<(Scope, Scope)>,
     pub reaction_chats: Vec<ConversationId>,
     pub lifecycle: Vec<lifecycle::Delta>,
     // Bodyless, scoped notices only for newly committed, non-revoked input.
@@ -433,7 +433,7 @@ impl Store {
                 {
                     new_media.push((row.peer, row.event, chat.conversation, message));
                 }
-                if !revoked && !is_group && row.poll.is_some() {
+                if !revoked && row.poll.is_some() {
                     new_polls.push((row.peer, row.event, chat.conversation, message));
                 }
                 if !revoked
@@ -464,10 +464,10 @@ impl Store {
                 added.push((peer, event));
             }
         }
-        let mut new_direct_polls = Vec::new();
+        let mut new_vote_polls = Vec::new();
         for (peer, event, chat, message) in new_polls {
             if !lifecycle::revoked(&tx, chat, message)? {
-                new_direct_polls.push((peer, event));
+                new_vote_polls.push((peer, event));
             }
         }
         let mut arrivals = Vec::new();
@@ -493,7 +493,7 @@ impl Store {
         Ok(LinkedCommit {
             chats: changed.into_values().collect(),
             new_media: added,
-            new_direct_polls,
+            new_vote_polls,
             reaction_chats,
             lifecycle,
             arrivals,

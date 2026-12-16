@@ -33,6 +33,13 @@ impl fmt::Debug for Definition {
 pub struct VoteReview {
     pub identity: Scope,
     pub definition: Definition,
+    pub group: Option<GroupVoteReview>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct GroupVoteReview {
+    pub author: Scope,
+    pub subject: Option<String>,
 }
 
 /// Fresh local authority for one already reviewed group. No poll text,
@@ -131,6 +138,72 @@ impl Store {
         Ok(VoteReview {
             identity,
             definition,
+            group: None,
+        })
+    }
+
+    pub(crate) fn review_group_poll_vote(
+        &self,
+        account: Scope,
+        chat: ConversationId,
+        message: MessageId,
+        target: SendTarget,
+    ) -> Result<VoteReview> {
+        if message <= 0 || !eligible_group_destination(account, chat, &target) {
+            return Err(Error::MissingReference);
+        }
+        let (identity, encoded, author, subject) = self.conn.query_row(
+            "SELECT x.own_key,d.definition,a.actor,g.subject
+               FROM whatsapp_text_routes r
+               JOIN conversations c ON c.id=r.conversation_id
+               JOIN messages m ON m.id=?4 AND m.conversation_id=c.id
+               JOIN inbound_events i ON i.message_id=m.id
+               JOIN whatsapp_message_references x ON x.conversation_id=c.id AND x.message_id=m.id
+               JOIN whatsapp_received_polls d ON d.conversation_id=c.id AND d.message_id=m.id
+               JOIN whatsapp_group_authors a ON a.conversation_id=c.id AND a.message_id=m.id
+               LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+               LEFT JOIN whatsapp_group_observations g ON g.account_scope=r.account_scope AND g.peer=r.peer
+               WHERE r.account_scope=?1 AND r.peer=?2 AND c.id=?3 AND r.kind=1
+                 AND c.label=?5 AND coalesce(p.archived,0)=0
+                 AND coalesce(g.posting,0)=0 AND coalesce(g.expiration,0)=0
+                 AND (g.subject IS NULL OR length(CAST(g.subject AS BLOB)) BETWEEN 1 AND 120)
+                 AND m.created_ms>0 AND m.body='WhatsApp poll' AND m.reply_message_id IS NULL
+                 AND i.stream_key='/whatsapp-group-in/v1/' || lower(hex(r.peer))
+                 AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/poll'
+                 AND i.sequence>0 AND length(i.event_key)=64 AND i.event_key NOT GLOB '*[^0-9a-f]*'
+                 AND i.event_key GLOB '*[1-9a-f]*'
+                 AND x.forwarded=0 AND x.quote_kind IS NULL AND x.quote_key IS NULL AND x.reply_capsule IS NULL
+                 AND length(d.definition) BETWEEN ?6 AND ?7
+                 AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
+                 AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments f WHERE f.message_id=m.id)
+                 AND NOT EXISTS(SELECT 1 FROM whatsapp_received_locations l WHERE l.message_id=m.id)
+                 AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me f WHERE f.message_id=m.id)
+                 AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle t WHERE t.message_id=m.id)
+                 AND NOT EXISTS(SELECT 1 FROM whatsapp_message_references y
+                      WHERE y.conversation_id=c.id AND y.own_key=x.own_key AND y.message_id<>m.id)",
+            params![account,target.peer,chat,message,target.label,MIN_BLOB,MAX_BLOB],
+            |row| Ok((row.get::<_,Scope>(0)?,row.get::<_,Vec<u8>>(1)?,
+                      row.get::<_,Scope>(2)?,row.get::<_,Option<String>>(3)?)),
+        ).optional()?.ok_or(Error::MissingReference)?;
+        if identity == [0; 32]
+            || author == [0; 32]
+            || !subject.as_deref().is_none_or(label_valid)
+            || target.label
+                != groups::group_title(
+                    &groups::GroupFacts {
+                        subject: subject.clone(),
+                        ..Default::default()
+                    },
+                    chat,
+                )
+        {
+            return Err(Error::MissingReference);
+        }
+        let definition = Definition::decode(&encoded).ok_or(Error::InboundLedger)?;
+        Ok(VoteReview {
+            identity,
+            definition,
+            group: Some(GroupVoteReview { author, subject }),
         })
     }
 }

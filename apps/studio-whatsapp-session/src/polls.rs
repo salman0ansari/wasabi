@@ -263,7 +263,7 @@ pub(crate) async fn send_group(
     create(&client, &routes, account, &chat, &poll, Some(creator)).await
 }
 
-async fn matching_group_routing(
+pub(crate) async fn matching_group_routing(
     client: &Client,
     chat: &Jid,
     metadata: &whatsapp_rust::features::GroupMetadata,
