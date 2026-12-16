@@ -15,6 +15,13 @@ use wasabi_backend::{
 use super::wire::MediaPurpose;
 use crate::{durable_text::DurableText, model::Model, shell};
 
+const CATEGORIES: [(shelf::Filter, &str); 4] = [
+    (shelf::Filter::All, "All"),
+    (shelf::Filter::PhotosVideos, "Photos & videos"),
+    (shelf::Filter::Audio, "Audio"),
+    (shelf::Filter::Documents, "Documents"),
+];
+
 #[derive(Clone, Copy)]
 struct Visit {
     actor: u128,
@@ -93,23 +100,50 @@ enum OriginalPage {
     Unavailable,
 }
 
-fn request(durable: &DurableText, visit: Visit, cursor: Option<shelf::Cursor>) -> Page {
+fn request(
+    durable: &DurableText,
+    visit: Visit,
+    filter: shelf::Filter,
+    cursor: Option<shelf::Cursor>,
+) -> Page {
     durable
-        .whatsapp_shared_media(visit.route, cursor)
+        .whatsapp_shared_media(visit.route, filter, cursor)
         .map_or(Page::Failed, Page::Reading)
 }
 
 struct View {
     visit: Visit,
+    filter: shelf::Filter,
     page: Page,
     original: Option<OriginalPage>,
     armed: bool,
-    window: u32,
+    older: bool,
+    list_revision: u64,
+}
+
+impl View {
+    fn browse(
+        &mut self,
+        durable: &DurableText,
+        filter: shelf::Filter,
+        cursor: Option<shelf::Cursor>,
+        revision: &mut u64,
+    ) {
+        // Dropping the previous ticket prevents an old result from being
+        // adopted even if the user switches A → B → A before it finishes.
+        self.page = request(durable, self.visit, filter, cursor);
+        self.filter = filter;
+        self.older = cursor.is_some();
+        self.armed = false;
+        *revision = (*revision).wrapping_add(1);
+        self.list_revision = *revision;
+    }
 }
 
 #[derive(Default)]
 pub(super) struct SharedMedia {
     view: Option<View>,
+    list_revision: u64,
 }
 
 impl SharedMedia {
@@ -132,12 +166,15 @@ impl SharedMedia {
         else {
             return;
         };
+        self.list_revision = self.list_revision.wrapping_add(1);
         self.view = Some(View {
             visit,
-            page: request(durable, visit, None),
+            filter: shelf::Filter::All,
+            page: request(durable, visit, shelf::Filter::All, None),
             original: None,
             armed: false,
-            window: 0,
+            older: false,
+            list_revision: self.list_revision,
         });
         ctx.request_repaint();
     }
@@ -210,7 +247,10 @@ impl SharedMedia {
         }
         if let Page::Reading(ticket) = &view.page {
             if let Some(result) = ticket.poll() {
-                view.page = result.map_or(Page::Failed, Page::Ready);
+                view.page = match result {
+                    Ok(page) if page.filter == view.filter => Page::Ready(page),
+                    _ => Page::Failed,
+                };
                 view.armed = false;
                 ctx.request_repaint();
             } else {
@@ -226,6 +266,7 @@ impl SharedMedia {
         enum Action {
             None,
             Close,
+            Category(shelf::Filter),
             Newest,
             Older(shelf::Cursor),
             OpenOriginal(i64, shelf::OriginalChoice),
@@ -268,27 +309,37 @@ impl SharedMedia {
             if let Some(chat) = model.active_chat() {
                 ui.label(&chat.name);
             }
-            ui.weak("Only attachments already saved in this chat. Viewing and saving are separate; nothing downloads automatically.");
+            ui.weak("Browse attachment details already saved in this chat. Nothing downloads automatically.");
+            let mut action = Action::None;
+            ui.horizontal_wrapped(|ui| {
+                for (category, label) in CATEGORIES {
+                    let selected = view.filter == category;
+                    let tab = ui.selectable_label(selected, label);
+                    if !selected && matches!(action, Action::None)
+                        && super::star_action::fresh_activation(ctx, &tab)
+                    {
+                        action = Action::Category(category);
+                    }
+                }
+            });
+            if view.filter == shelf::Filter::Documents {
+                ui.weak("Documents currently shows PDF attachments.");
+            }
             if !can_review_copy {
                 ui.weak("Saving copies is unavailable in the current connection or chat view.");
             }
             if !can_open_original {
                 ui.weak("The original context is unavailable because Wasabi may have missed a removal update.");
             }
-            let mut action = Action::None;
             match &view.page {
                 Page::Reading(_) => { ui.label("Reading saved attachment details…"); }
                 Page::Failed => { ui.label("Couldn’t read this chat’s saved attachments."); }
                 Page::Changed => { ui.label("This chat’s saved attachments changed. Refresh to see the current list."); }
                 Page::Ready(page) => {
                     if page.rows.is_empty() {
-                        ui.label(if page.next.is_some() {
-                            "No attachments in this window. Older saved history may contain more."
-                        } else {
-                            "No attachments in this saved window."
-                        });
+                        ui.label(empty_category(view.filter, view.older, page.next.is_some()));
                     }
-                    egui::ScrollArea::vertical().id_salt(("shared-media-window", view.window)).max_height(276.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("shared-media-list", view.list_revision)).max_height(276.0).show(ui, |ui| {
                         let clock = durable.activity_clock();
                         for row in &page.rows {
                             ui.push_id(row.message, |ui| {
@@ -334,7 +385,7 @@ impl SharedMedia {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Close").clicked() { return Action::Close; }
                 let newest = ui.add_enabled(view.armed && !matches!(&view.page, Page::Reading(_)),
-                    egui::Button::new(if view.window == 0 { "Refresh" } else { "Back to newest" }));
+                    egui::Button::new(if view.older { "Back to newest" } else { "Refresh" }));
                 if super::star_action::fresh_activation(ctx, &newest) { return Action::Newest; }
                 if let Page::Ready(page) = &view.page
                     && let Some(cursor) = page.next
@@ -357,16 +408,16 @@ impl SharedMedia {
                     ctx.request_repaint();
                 }
             }
+            Action::Category(filter) => {
+                view.browse(durable, filter, None, &mut self.list_revision);
+                ctx.request_repaint();
+            }
             Action::Newest => {
-                view.page = request(durable, view.visit, None);
-                view.window = 0;
-                view.armed = false;
+                view.browse(durable, view.filter, None, &mut self.list_revision);
                 ctx.request_repaint();
             }
             Action::Older(cursor) => {
-                view.page = request(durable, view.visit, Some(cursor));
-                view.window = view.window.saturating_add(1);
-                view.armed = false;
+                view.browse(durable, view.filter, Some(cursor), &mut self.list_revision);
                 ctx.request_repaint();
             }
             Action::OpenOriginal(anchor, choice) => {
@@ -399,6 +450,22 @@ impl SharedMedia {
             }
         }
         None
+    }
+}
+
+fn empty_category(filter: shelf::Filter, older: bool, more: bool) -> String {
+    let noun = match filter {
+        shelf::Filter::All => "attachments",
+        shelf::Filter::PhotosVideos => "photos or videos",
+        shelf::Filter::Audio => "audio attachments or voice notes",
+        shelf::Filter::Documents => "PDF documents",
+    };
+    if more {
+        format!("No {noun} in this part of saved history. Load older to continue.")
+    } else if older {
+        format!("No {noun} in the remaining saved history.")
+    } else {
+        format!("No {noun} in this chat’s saved history.")
     }
 }
 

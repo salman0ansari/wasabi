@@ -46,7 +46,10 @@ pub(super) enum Request {
     DraftPresence(Reply<Vec<Route>>),
     SaveComposeDraft(Box<SaveCompose>, Reply<Version>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
-    SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
+    SharedMedia(
+        Box<(Route, shelf::Filter, Option<shelf::Cursor>)>,
+        Reply<shelf::Page>,
+    ),
     SharedMediaOriginal(Box<(Route, shelf::OriginalChoice)>, Reply<shelf::Original>),
     ReadLocation(Route, i64, Reply<Coordinates>),
     RecentContactCard(Route, Scope, Reply<()>),
@@ -382,8 +385,8 @@ impl Request {
                 let _ = reply.send(store.whatsapp_unread_page(route, cursor));
             }
             Self::SharedMedia(scope, reply) => {
-                let (route, cursor) = *scope;
-                let _ = reply.send(store.whatsapp_shared_media(route, cursor));
+                let (route, filter, cursor) = *scope;
+                let _ = reply.send(store.whatsapp_shared_media(route, filter, cursor));
             }
             Self::SharedMediaOriginal(request, reply) => {
                 let (route, choice) = *request;
@@ -542,11 +545,15 @@ impl LocalApplication {
     pub fn whatsapp_shared_media(
         &self,
         route: Route,
+        filter: shelf::Filter,
         cursor: Option<shelf::Cursor>,
     ) -> Result<Ticket<shelf::Page>> {
-        shelf::validate(route, cursor)?;
+        shelf::validate(route, filter, cursor)?;
         self.submit(|reply| {
-            Command::WhatsAppText(Request::SharedMedia(Box::new((route, cursor)), reply))
+            Command::WhatsAppText(Request::SharedMedia(
+                Box::new((route, filter, cursor)),
+                reply,
+            ))
         })
     }
 

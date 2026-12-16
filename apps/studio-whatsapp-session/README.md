@@ -173,11 +173,13 @@ direct result from the pinned SDK can be opened, and that takes a separate
 conversation retains a protected route and only the phone’s last four digits
 as its label, not a readable full address.
 
-In a saved linked chat, **Shared media & files…** lists saved JPEG, PNG,
-PDF, and Opus attachment details without downloading or opening anything.
-**Load older** reads the next bounded window of saved history. **Jump to
-original** opens the exact attachment message and nearby saved chat context,
-even offline. **Back to shared media & files** returns to the same list page.
+In a saved linked chat, **Shared media & files…** lists attachment details
+already saved in that chat without downloading or opening anything. Choose
+**Photos & videos** (JPEG, PNG, MP4), **Audio** (Opus clips and voice notes),
+or **Documents** (PDF). **All** also includes static stickers. **Load older**
+continues through saved history in the selected category. **Jump to original**
+opens the exact message and nearby saved context, even offline. **Back to shared
+media & files** returns to the same category and page.
 Neither action downloads the attachment or changes read state or drafts.
 For an eligible attachment, **Check save availability…** checks the matching
 connection’s temporary capability; only then can you separately confirm

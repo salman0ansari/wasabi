@@ -19,14 +19,40 @@ const PAGE: usize = 24;
 const ORIGINAL_RADIUS: usize = 8;
 const NEIGHBOR_TEXT_BYTES: usize = 1_200;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    PhotosVideos,
+    Audio,
+    Documents,
+}
+
+impl Filter {
+    fn kinds(self) -> [Option<i64>; 3] {
+        use MediaKind::{AudioOpus, ImageJpeg, ImagePng, Pdf, VideoMp4, VoiceOpus};
+        match self {
+            Self::All => [None, None, None],
+            Self::PhotosVideos => [
+                Some(ImageJpeg as i64),
+                Some(ImagePng as i64),
+                Some(VideoMp4 as i64),
+            ],
+            Self::Audio => [Some(AudioOpus as i64), Some(VoiceOpus as i64), None],
+            Self::Documents => [Some(Pdf as i64), None, None],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Cursor {
     profile: [u8; 16],
     route: Route,
-    before: MessageId,
+    filter: Filter,
+    through: MessageId,
 }
 
 pub struct Page {
+    pub filter: Filter,
     pub rows: Vec<Item>,
     pub next: Option<Cursor>,
 }
@@ -79,10 +105,12 @@ impl Item {
     }
 }
 
-pub(crate) fn validate(route: Route, cursor: Option<Cursor>) -> Result<()> {
+pub(crate) fn validate(route: Route, filter: Filter, cursor: Option<Cursor>) -> Result<()> {
     route.validate()?;
-    if cursor.is_some_and(|cursor| cursor.route != route || cursor.before <= 0) {
-        return Err(Error::Invalid("shared media cursor scope"));
+    if cursor.is_some_and(|cursor| {
+        cursor.route != route || cursor.filter != filter || cursor.through <= 0
+    }) {
+        return Err(Error::Invalid("shared media cursor scope or category"));
     }
     Ok(())
 }
@@ -114,32 +142,39 @@ fn attest_route(conn: &Connection, route: Route) -> Result<()> {
     }
 }
 
-// The inner seek uses the existing (conversation_id,id DESC) timeline index
-// and stops before joins. A sparse chat may require another explicit older
-// window, but it never scans the rest of a profile or exposes other chats.
+// A work budget, not an attachment page: take the first unchecked message
+// ID after at most SCAN indexed IDs from this conversation. The bounded
+// range is then joined and filtered in the same SQLite read transaction.
+const NEXT_WINDOW_SQL: &str = "
+    SELECT id FROM messages INDEXED BY messages_conversation_timeline
+    WHERE conversation_id=?1 AND id<=?2
+    ORDER BY id DESC LIMIT 1 OFFSET ?3";
+
+// Keep the bounded chat range outermost. Both joined tables have exact
+// message-ID lookups; a missing category can't trigger an attachment scan.
 const SQL: &str = "
     WITH scanned_messages AS MATERIALIZED (
         SELECT id,created_ms,conversation_id,request_key
         FROM messages INDEXED BY messages_conversation_timeline
-        WHERE conversation_id=?1 AND id<=?2
-        ORDER BY id DESC LIMIT ?3
+        WHERE conversation_id=?1 AND id<=?2 AND id>?3
+        ORDER BY id DESC
     )
     SELECT a.content_kind,a.declared_size,a.has_caption,a.duration_seconds,w.id,w.created_ms,
-           CASE WHEN a.message_id IS NOT NULL
-             AND w.request_key='/inbound/' || e.stream_key || '/' || e.sequence || '/attachment'
+           CASE WHEN w.request_key='/inbound/' || e.stream_key || '/' || e.sequence || '/attachment'
              THEN e.event_key END
     FROM scanned_messages w
-    LEFT JOIN inbound_events e ON e.message_id=w.id AND e.stream_key=?4 AND length(e.event_key)=64
+    CROSS JOIN whatsapp_received_attachments a
+    CROSS JOIN inbound_events e
+    WHERE a.message_id=w.id AND a.conversation_id=w.conversation_id
+        AND e.message_id=w.id AND e.stream_key=?4 AND length(e.event_key)=64
         AND e.event_key NOT GLOB '*[^0-9a-f]*' AND e.event_key GLOB '*[1-9a-f]*'
-    LEFT JOIN whatsapp_received_attachments a
-        ON a.message_id=w.id AND a.conversation_id=w.conversation_id
-        AND e.message_id IS NOT NULL
+        AND (?5 IS NULL OR a.content_kind IN (?5,?6,?7))
         AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=w.id)
         AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
             WHERE l.conversation_id=w.conversation_id AND l.message_id=w.id AND l.kind=2)
         AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me h
             WHERE h.conversation_id=w.conversation_id AND h.message_id=w.id)
-    ORDER BY w.id DESC";
+    ORDER BY w.id DESC LIMIT ?8";
 
 const ORIGINAL_SQL: &str = "
     SELECT a.content_kind,a.declared_size,a.has_caption,a.duration_seconds,m.created_ms,e.event_key
@@ -210,70 +245,89 @@ impl Store {
     pub(crate) fn whatsapp_shared_media(
         &self,
         route: Route,
+        filter: Filter,
         cursor: Option<Cursor>,
     ) -> Result<Page> {
-        validate(route, cursor)?;
+        validate(route, filter, cursor)?;
         if cursor.is_some_and(|cursor| cursor.profile != self.profile) {
             return Err(Error::Invalid("shared media cursor scope"));
         }
         let tx = self.conn.unchecked_transaction()?;
         attest_route(&tx, route)?;
-        let before = cursor.map_or(i64::MAX, |cursor| cursor.before - 1);
+        let through = cursor.map_or(i64::MAX, |cursor| cursor.through);
+        let next_window: Option<MessageId> = tx
+            .query_row(
+                NEXT_WINDOW_SQL,
+                params![route.conversation, through, SCAN],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if next_window.is_some_and(|id| id <= 0 || id > through) {
+            return Err(Error::InboundLedger);
+        }
         let stream = stream_key(route);
+        let [first, second, third] = filter.kinds();
+        let floor = next_window.unwrap_or(0);
         let mut rows = Vec::new();
-        let mut last = None;
-        let mut more = false;
+        let mut next_through = next_window;
         {
             let mut stmt = tx.prepare_cached(SQL)?;
-            let mut found = stmt.query(params![route.conversation, before, SCAN + 1, stream])?;
-            let mut scanned = 0;
+            // Only matching attachments count toward PAGE. The extra
+            // match, if any, is the first unchecked item on the next page.
+            let mut found = stmt.query(params![
+                route.conversation,
+                through,
+                floor,
+                stream,
+                first,
+                second,
+                third,
+                PAGE + 1
+            ])?;
             while let Some(row) = found.next()? {
-                if scanned == SCAN || rows.len() == PAGE {
-                    more = true;
-                    break;
-                }
-                scanned += 1;
                 let message: MessageId = row.get(4)?;
-                if message <= 0 {
+                if message <= floor || message > through {
                     return Err(Error::InboundLedger);
                 }
-                last = Some(message);
-                if row.get::<_, Option<i64>>(0)?.is_some() {
-                    let created_ms = row.get(5)?;
-                    if created_ms <= 0 {
-                        return Err(Error::InboundLedger);
-                    }
-                    let media = decode(row)?;
-                    // Keep the previous metadata/copy path for any legacy
-                    // attachment that lacks the exact current row marker.
-                    let original = if let Some(event) = row.get::<_, Option<String>>(6)? {
-                        Some(OriginalChoice {
-                            profile: self.profile,
-                            route,
-                            message,
-                            created_ms,
-                            event: opaque_event(&event).ok_or(Error::InboundLedger)?,
-                            media,
-                        })
-                    } else {
-                        None
-                    };
-                    rows.push(Item {
+                if rows.len() == PAGE {
+                    next_through = Some(message);
+                    break;
+                }
+                let created_ms = row.get(5)?;
+                if created_ms <= 0 {
+                    return Err(Error::InboundLedger);
+                }
+                let media = decode(row)?;
+                // Preserve listing/copy eligibility for an older row with
+                // no exact original-message marker; only Jump is withheld.
+                let original = if let Some(event) = row.get::<_, Option<String>>(6)? {
+                    Some(OriginalChoice {
+                        profile: self.profile,
+                        route,
                         message,
                         created_ms,
-                        declared: media.declared,
-                        original,
-                    });
-                }
+                        event: opaque_event(&event).ok_or(Error::InboundLedger)?,
+                        media,
+                    })
+                } else {
+                    None
+                };
+                rows.push(Item {
+                    message,
+                    created_ms,
+                    declared: media.declared,
+                    original,
+                });
             }
         }
         tx.commit()?;
-        let next = last.filter(|_| more).map(|before| Cursor {
+        let next = next_through.map(|through| Cursor {
             profile: self.profile,
             route,
-            before,
+            filter,
+            through,
         });
-        Ok(Page { rows, next })
+        Ok(Page { filter, rows, next })
     }
 
     pub(crate) fn whatsapp_shared_media_original(
