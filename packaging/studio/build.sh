@@ -14,6 +14,16 @@ crate=$repo/apps/studio
 companion=$repo/apps/studio-whatsapp-session
 helper=wasabi-studio-whatsapp-session
 triple=x86_64-unknown-linux-gnu
+studio_features=()
+case ${WASABI_STUDIO_VOICE_PLAYBACK:-0} in
+    0) ;;
+    1)
+        command -v pkg-config >/dev/null && pkg-config --exists alsa \
+            || fail "audio-enabled builds need pkg-config and ALSA development files (libasound2-dev / alsa-lib)"
+        studio_features+=(--features voice-playback)
+        ;;
+    *) fail "WASABI_STUDIO_VOICE_PLAYBACK must be 0 or 1" ;;
+esac
 sdk_pin=e198b99849fd67638107e724153962e1a2174876
 grep -Fq -- "rev = \"$sdk_pin\"" "$companion/Cargo.toml" \
     || fail "update the bundled upstream notices with the WhatsApp SDK pin"
@@ -44,7 +54,7 @@ worker_bytes=$(stat -c %s -- "$stage/$name/$helper")
 ((worker_bytes >= 64 && worker_bytes <= 128 * 1024 * 1024)) || fail "bundled companion exceeds its accepted executable size"
 hash=$(sha256sum < "$stage/$name/$helper")
 WASABI_STUDIO_COMPANION_SHA256=${hash%% *} cargo build --manifest-path "$repo/Cargo.toml" --locked --offline --release \
-    --target "$triple" --target-dir "$studio_target" --bin wasabi-studio
+    --target "$triple" --target-dir "$studio_target" "${studio_features[@]}" --bin wasabi-studio
 install -m 0755 -- "$studio_target/$triple/release/wasabi-studio" "$stage/$name/wasabi-studio"
 exec {build_lock}<&-
 install -m 0755 -- "$script_dir/setup.sh" "$stage/$name/setup.sh"
@@ -66,6 +76,10 @@ ui_assets="$crate/assets/ui"
     cat -- "$script_dir/licenses/WAPROTO-NOTICE.txt" "$script_dir/licenses/BUFFA-APACHE-2.0.txt"
     printf '\nwacore/libsignal: retained curve BSD license\n\n'
     cat -- "$script_dir/licenses/CURVE-BSD-3-CLAUSE.txt"
+    if (( ${#studio_features[@]} )); then
+        printf '\nOptional Linux voice playback\n\n'
+        cat -- "$script_dir/licenses/OPTIONAL-AUDIO-NOTICES.txt"
+    fi
 ) > "$stage/$name/THIRD-PARTY-NOTICES.txt"
 
 (

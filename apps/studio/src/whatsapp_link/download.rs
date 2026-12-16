@@ -1,6 +1,9 @@
 //! Isolated in-window review. Only a selected committed attachment on its
 //! current authenticated session can be fetched. A review authorizes either an
-//! in-memory still PNG raster or a separate explicit Workspace copy, not both.
+//! in-memory PNG raster, in-memory voice playback, or a separate Workspace copy.
+#[cfg(feature = "voice-playback")]
+mod voice;
+
 use std::{
     sync::{
         Arc,
@@ -28,6 +31,45 @@ use super::{
     Session, Status, shared_media,
     wire::{self, Control, MediaPurpose, Mutation, MutationAction, Scope},
 };
+
+pub(super) fn accepts(purpose: MediaPurpose, kind: MediaKind, bytes: u64) -> bool {
+    match purpose {
+        MediaPurpose::Save => true,
+        MediaPurpose::ViewPng => kind == MediaKind::ImagePng,
+        MediaPurpose::PlayVoice => {
+            cfg!(feature = "voice-playback")
+                && kind == MediaKind::VoiceOpus
+                && (1..=wire::MAX_VOICE_PLAY_BYTES).contains(&bytes)
+        }
+    }
+}
+
+#[cfg(feature = "voice-playback")]
+pub(super) struct VoiceWatch {
+    account: Scope,
+    peer: Scope,
+    permit: std::sync::Weak<AtomicBool>,
+}
+
+#[cfg(feature = "voice-playback")]
+impl VoiceWatch {
+    pub(super) fn revoke_if_changed(&self, account: Scope, events: &[Mutation]) {
+        if self.account == account
+            && events.iter().any(|event| {
+                !event.own
+                    && !event.group
+                    && event.peer == self.peer
+                    && matches!(
+                        &event.action,
+                        MutationAction::Revoke | MutationAction::RemovedForMe
+                    )
+            })
+            && let Some(permit) = self.permit.upgrade()
+        {
+            permit.store(false, Ordering::Release);
+        }
+    }
+}
 
 pub(super) enum Reply {
     Ready(u64, bool),
@@ -69,10 +111,15 @@ impl Visit {
             && model.query.trim().is_empty()
             && !crate::timeline::find_open(ctx, self.chat)
             && durable.whatsapp_compose_route(self.chat) == Some(self.route)
-            && (purpose != MediaPurpose::ViewPng
+            && (purpose == MediaPurpose::Save
                 || (crate::inbox::ordinary_linked_route(ctx, durable, self.chat)
                     && durable.context_chat(self.chat).is_none()
                     && !durable.history_pending(self.chat)))
+            && (purpose != MediaPurpose::PlayVoice
+                || (!self.route.group
+                    && self.route.account != self.route.peer
+                    && !worker.private_removals_incomplete.load(Ordering::Acquire)
+                    && !durable.linked_date_open(self.chat)))
             && !durable.archived_locally(self.chat)
             && worker.epoch == self.epoch
             && worker.live.load(Ordering::Acquire)
@@ -96,6 +143,12 @@ enum Stage {
     Decode(Reviewed, Arc<AtomicBool>, Receiver<Option<ImagePreview>>),
     BeforeDisplay(Reviewed, ImagePreview, Ticket<LinkedMediaReference>),
     Photo(egui::TextureHandle),
+    #[cfg(feature = "voice-playback")]
+    VoiceDecode(Reviewed, Receiver<Option<voice::Clip>>),
+    #[cfg(feature = "voice-playback")]
+    BeforePlayback(Reviewed, voice::Clip, Ticket<LinkedMediaReference>),
+    #[cfg(feature = "voice-playback")]
+    Playing(Receiver<voice::Played>),
     Save(
         Arc<AtomicBool>,
         Receiver<Result<PdfCopyOutcome, PdfCopyUnavailable>>,
@@ -104,9 +157,31 @@ enum Stage {
 }
 
 impl Stage {
+    fn job_pending_without_session(&self) -> bool {
+        match self {
+            Self::Decode(_, _, done) => matches!(done.try_recv(), Err(TryRecvError::Empty)),
+            #[cfg(feature = "voice-playback")]
+            Self::VoiceDecode(_, done) => matches!(done.try_recv(), Err(TryRecvError::Empty)),
+            #[cfg(feature = "voice-playback")]
+            Self::Playing(done) => matches!(done.try_recv(), Err(TryRecvError::Empty)),
+            _ => false,
+        }
+    }
+
+    fn outstanding(&self) -> bool {
+        match self {
+            Self::Fetch(_) | Self::Save(..) | Self::Decode(..) => true,
+            #[cfg(feature = "voice-playback")]
+            Self::VoiceDecode(..) | Self::Playing(_) => true,
+            _ => false,
+        }
+    }
+
     fn revoke(&self) -> bool {
         match self {
             Self::Fetch(_) => true, // Drain this one result; never authorize another automatically.
+            #[cfg(feature = "voice-playback")]
+            Self::VoiceDecode(..) | Self::Playing(_) => true,
             Self::Save(permit, _) | Self::Decode(_, permit, _) => {
                 permit.store(false, Ordering::Release);
                 true
@@ -133,6 +208,37 @@ struct Form {
     stage: Stage,
     visible: bool,
     armed: bool,
+    #[cfg(feature = "voice-playback")]
+    voice_permit: Option<Arc<AtomicBool>>,
+}
+
+impl Form {
+    fn revoke(&self) -> bool {
+        #[cfg(feature = "voice-playback")]
+        if let Some(permit) = &self.voice_permit {
+            permit.store(false, Ordering::Release);
+        }
+        self.stage.revoke()
+    }
+
+    fn permit_live(&self) -> bool {
+        #[cfg(feature = "voice-playback")]
+        if let Some(permit) = &self.voice_permit {
+            return permit.load(Ordering::Acquire);
+        }
+        true
+    }
+
+    #[cfg(feature = "voice-playback")]
+    fn watch_playback(&mut self, worker: &Session) {
+        let permit = Arc::new(AtomicBool::new(true));
+        *worker.voice_watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(VoiceWatch {
+            account: self.visit.route.account,
+            peer: self.visit.route.peer,
+            permit: Arc::downgrade(&permit),
+        });
+        self.voice_permit = Some(permit);
+    }
 }
 
 #[derive(Default)]
@@ -160,10 +266,17 @@ impl Download {
         purpose: MediaPurpose,
     ) -> bool {
         self.form.is_none()
-            && durable.whatsapp_compose_route(chat).is_some()
+            && durable.whatsapp_compose_route(chat).is_some_and(|route| {
+                purpose != MediaPurpose::PlayVoice
+                    || (cfg!(feature = "voice-playback")
+                        && !route.group
+                        && route.account != route.peer)
+            })
             && (purpose != MediaPurpose::Save || durable.pdf_copy_root().is_some())
             && session.is_some_and(|worker| {
-                worker.live.load(Ordering::Acquire)
+                (purpose != MediaPurpose::PlayVoice
+                    || !worker.private_removals_incomplete.load(Ordering::Acquire))
+                    && worker.live.load(Ordering::Acquire)
                     && matches!(worker.status(), Status::Linked(account)
                     if durable.whatsapp_chat_scope(chat) == Some(account))
             })
@@ -261,12 +374,39 @@ impl Download {
             stage,
             visible: true,
             armed: false,
+            #[cfg(feature = "voice-playback")]
+            voice_permit: None,
         });
         ctx.request_repaint();
     }
 
     pub(super) fn is_open(&self) -> bool {
         self.form.as_ref().is_some_and(|form| form.visible)
+    }
+
+    #[cfg(feature = "voice-playback")]
+    pub(super) fn prune_voice(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: Option<&DurableText>,
+        worker: Option<&Session>,
+    ) {
+        if self.form.as_ref().is_some_and(|form| {
+            form.purpose == MediaPurpose::PlayVoice
+                && !durable.zip(worker).is_some_and(|(durable, worker)| {
+                    form.permit_live()
+                        && !durable.linked_find_open()
+                        && !durable.linked_send_review_open()
+                        && form
+                            .visit
+                            .current(ctx, model, durable, worker, form.purpose)
+                })
+        }) {
+            // Stop even if a competing cover wins this frame and normal
+            // media polling/painting below it never runs.
+            self.revoke();
+        }
     }
 
     pub(super) fn revoke_message(&mut self, chat: u64, message: u64) {
@@ -282,24 +422,26 @@ impl Download {
     pub(super) fn revoke_preview_on_pending(&mut self, account: Scope, events: &[Mutation]) {
         if self.form.as_ref().is_some_and(|form| {
             let route = form.visit.route;
-            form.purpose == MediaPurpose::ViewPng
+            form.purpose != MediaPurpose::Save
                 && route.account == account
                 && events.iter().any(|event| {
                     !event.own
                         && event.peer == route.peer
                         && event.group == route.group
-                        && matches!(&event.action, MutationAction::Revoke)
+                        && (matches!(&event.action, MutationAction::Revoke)
+                            || form.purpose == MediaPurpose::PlayVoice
+                                && matches!(&event.action, MutationAction::RemovedForMe))
                 })
         }) {
-            // Do not paint a preview across an older read while a potentially
-            // matching tombstone in this exact chat is still being recorded.
+            // Stop in-memory use before a possibly matching tombstone
+            // from this exact selected chat has finished committing.
             self.revoke();
         }
     }
 
     pub(super) fn revoke(&mut self) {
         if let Some(form) = &mut self.form {
-            if form.stage.revoke() {
+            if form.revoke() {
                 form.visible = false;
             } else {
                 self.form = None;
@@ -322,10 +464,8 @@ impl Download {
             return;
         };
         let Some(worker) = session else {
-            form.stage.revoke();
-            if let Stage::Decode(_, _, done) = &form.stage
-                && matches!(done.try_recv(), Err(TryRecvError::Empty))
-            {
+            form.revoke();
+            if form.stage.job_pending_without_session() {
                 form.visible = false;
                 self.form = Some(form);
                 ctx.request_repaint_after(Duration::from_millis(40));
@@ -333,27 +473,33 @@ impl Download {
             return;
         };
         let current = form.visible
+            && form.permit_live()
             && form
                 .visit
                 .current(ctx, model, durable, worker, form.purpose);
         if !current {
-            let _ = form.stage.revoke();
+            let _ = form.revoke();
             form.visible = false;
         }
         let exact_session = worker.epoch == form.visit.epoch
             && matches!(worker.status(), Status::Linked(account) if account == form.visit.route.account);
         let visit = form.visit;
         let preview = form.purpose == MediaPurpose::ViewPng;
+        let playing_voice = form.purpose == MediaPurpose::PlayVoice;
         let waiting = !matches!(
             &form.stage,
             Stage::Ready(_) | Stage::Done(..) | Stage::Photo(_)
         );
-        let unavailable = if preview {
+        let unavailable = if playing_voice {
+            "Playback isn’t available for this voice note. Only a short ordinary voice note received on this connection can be played."
+        } else if preview {
             "This connection can’t verify a viewable original PNG. Only ordinary PNGs received in this connection are eligible, while the preview remains available."
         } else {
             "This connection doesn’t have a downloadable copy of this attachment. Only supported attachments up to 8 MiB may be available."
         };
-        let changed = if preview {
+        let changed = if playing_voice {
+            "This voice note or conversation changed. Playback didn’t start."
+        } else if preview {
             "This attachment or conversation changed. The photo wasn’t opened."
         } else {
             "This attachment or conversation changed. Nothing was saved."
@@ -365,7 +511,7 @@ impl Download {
                 None => Stage::Read(ticket),
                 Some(Ok(reference))
                     if reference.peer == visit.route.peer
-                        && (!preview || reference.kind == MediaKind::ImagePng)
+                        && accepts(form.purpose, reference.kind, reference.bytes)
                         && form.declared.is_none_or(|expected| {
                             expected == (reference.kind, reference.bytes)
                         }) =>
@@ -432,32 +578,67 @@ impl Download {
                         Stage::note("Couldn’t start the in-app PNG viewer. No file was saved.")
                     }
                 }
-                Some(Ok(reference)) if !preview && reference == reviewed.reference => match durable
-                    .pdf_copy_root()
+                #[cfg(feature = "voice-playback")]
+                Some(Ok(reference))
+                    if playing_voice
+                        && reference == reviewed.reference
+                        && bytes.len() as u64 == reference.bytes =>
                 {
-                    Some(root) => {
-                        let working = Arc::new(AtomicBool::new(true));
-                        let permit = working.clone();
+                    if let Some(permit) = form.voice_permit.clone() {
                         let linked = worker.live.clone();
+                        let gap = worker.private_removals_incomplete.clone();
                         let (send, done) = sync_channel(1);
                         let repaint = ctx.clone();
                         let start = thread::Builder::new()
-                            .name("wasabi-linked-copy".into())
+                            .name("wasabi-voice-decode".into())
                             .spawn(move || {
-                                let result = reference.save_copy(&root, &bytes, || {
-                                    permit.load(Ordering::Acquire) && linked.load(Ordering::Acquire)
-                                });
-                                let _ = send.send(result);
+                                let live = || {
+                                    permit.load(Ordering::Acquire)
+                                        && linked.load(Ordering::Acquire)
+                                        && !gap.load(Ordering::Acquire)
+                                };
+                                let clip = voice::Clip::decode(&bytes, live);
+                                let _ = send.send(clip);
                                 repaint.request_repaint();
                             });
                         if start.is_ok() {
-                            Stage::Save(working, done)
+                            Stage::VoiceDecode(reviewed, done)
                         } else {
-                            Stage::note("Couldn’t save the downloaded copy.")
+                            Stage::note("Couldn’t prepare the voice note. Playback didn’t start.")
                         }
+                    } else {
+                        Stage::note(changed)
                     }
-                    None => Stage::note("This Workspace can’t safely save a downloaded copy."),
-                },
+                }
+                Some(Ok(reference))
+                    if form.purpose == MediaPurpose::Save && reference == reviewed.reference =>
+                {
+                    match durable.pdf_copy_root() {
+                        Some(root) => {
+                            let working = Arc::new(AtomicBool::new(true));
+                            let permit = working.clone();
+                            let linked = worker.live.clone();
+                            let (send, done) = sync_channel(1);
+                            let repaint = ctx.clone();
+                            let start = thread::Builder::new()
+                                .name("wasabi-linked-copy".into())
+                                .spawn(move || {
+                                    let result = reference.save_copy(&root, &bytes, || {
+                                        permit.load(Ordering::Acquire)
+                                            && linked.load(Ordering::Acquire)
+                                    });
+                                    let _ = send.send(result);
+                                    repaint.request_repaint();
+                                });
+                            if start.is_ok() {
+                                Stage::Save(working, done)
+                            } else {
+                                Stage::note("Couldn’t save the downloaded copy.")
+                            }
+                        }
+                        None => Stage::note("This Workspace can’t safely save a downloaded copy."),
+                    }
+                }
                 _ => Stage::note(changed),
             },
             Stage::Decode(reviewed, permit, done) => match done.try_recv() {
@@ -488,6 +669,64 @@ impl Download {
                     _ => Stage::note(changed),
                 }
             }
+            #[cfg(feature = "voice-playback")]
+            Stage::VoiceDecode(reviewed, done) => match done.try_recv() {
+                Err(TryRecvError::Empty) => Stage::VoiceDecode(reviewed, done),
+                _ if !current => return,
+                Ok(Some(clip)) => match check() {
+                    Ok(ticket) => Stage::BeforePlayback(reviewed, clip, ticket),
+                    Err(_) => Stage::note(changed),
+                },
+                _ => Stage::note(
+                    "This voice note couldn’t be verified as one complete, short mono Opus stream.",
+                ),
+            },
+            #[cfg(feature = "voice-playback")]
+            Stage::BeforePlayback(reviewed, clip, ticket) if current && playing_voice => {
+                match ticket.poll() {
+                    None => Stage::BeforePlayback(reviewed, clip, ticket),
+                    Some(Ok(reference)) if reference == reviewed.reference => {
+                        if let Some(permit) = form.voice_permit.clone() {
+                            let linked = worker.live.clone();
+                            let gap = worker.private_removals_incomplete.clone();
+                            let (send, done) = sync_channel(1);
+                            let repaint = ctx.clone();
+                            let start = thread::Builder::new()
+                                .name("wasabi-voice-play".into())
+                                .spawn(move || {
+                                    let outcome = clip.play(|| {
+                                        permit.load(Ordering::Acquire)
+                                            && linked.load(Ordering::Acquire)
+                                            && !gap.load(Ordering::Acquire)
+                                    });
+                                    let _ = send.send(outcome);
+                                    repaint.request_repaint();
+                                });
+                            if start.is_ok() {
+                                Stage::Playing(done)
+                            } else {
+                                Stage::note("Couldn’t start the Linux audio output.")
+                            }
+                        } else {
+                            Stage::note(changed)
+                        }
+                    }
+                    _ => Stage::note(changed),
+                }
+            }
+            #[cfg(feature = "voice-playback")]
+            Stage::Playing(done) => match done.try_recv() {
+                Err(TryRecvError::Empty) => Stage::Playing(done),
+                _ if !current => return,
+                Ok(voice::Played::Finished) => Stage::note("Playback ended. No copy was saved."),
+                Ok(voice::Played::Stopped) => Stage::note("Playback stopped. No copy was saved."),
+                Ok(voice::Played::NoOutput) => Stage::note(
+                    "No compatible default Linux audio output is available. No copy was saved.",
+                ),
+                _ => Stage::note(
+                    "The Linux audio output stopped accepting the voice note. No copy was saved.",
+                ),
+            },
             Stage::Save(permit, done) => match done.try_recv() {
                 Err(TryRecvError::Empty) => Stage::Save(permit, done),
                 _ if !current => return,
@@ -508,12 +747,7 @@ impl Download {
             state @ (Stage::Ready(_) | Stage::Done(..) | Stage::Photo(_)) if current => state,
             _ => return,
         };
-        if form.visible
-            || matches!(
-                form.stage,
-                Stage::Fetch(_) | Stage::Save(..) | Stage::Decode(..)
-            )
-        {
+        if form.visible || form.stage.outstanding() {
             if !matches!(
                 form.stage,
                 Stage::Ready(_) | Stage::Done(..) | Stage::Photo(_)
@@ -535,8 +769,10 @@ impl Download {
     ) {
         if self.form.as_ref().is_some_and(|form| {
             !session.is_some_and(|worker| {
-                form.visit
-                    .current(ctx, model, durable, worker, form.purpose)
+                form.permit_live()
+                    && form
+                        .visit
+                        .current(ctx, model, durable, worker, form.purpose)
             })
         }) {
             self.revoke();
@@ -552,10 +788,16 @@ impl Download {
                 && !input.pointer.any_down()
         });
         let preview = form.purpose == MediaPurpose::ViewPng;
+        let playing_voice = form.purpose == MediaPurpose::PlayVoice;
+        #[cfg(feature = "voice-playback")]
+        let stopping = matches!(&form.stage, Stage::Playing(_));
+        #[cfg(not(feature = "voice-playback"))]
+        let stopping = false;
         let modal =
             egui::Modal::new(Id::new(("whatsapp-download", form.visit.view))).show(ctx, |ui| {
                 ui.set_width(420.0);
-                ui.heading(if preview {"View WhatsApp PNG"} else {"Download WhatsApp attachment"});
+                ui.heading(if playing_voice {"Play WhatsApp voice note"}
+                    else if preview {"View WhatsApp PNG"} else {"Download WhatsApp attachment"});
                 if let Some(chat) = model.active_chat() {
                     ui.label(&chat.name);
                 }
@@ -564,7 +806,9 @@ impl Download {
                     Stage::Ready(reviewed) => {
                         let name = reviewed.reference.kind.label();
                         ui.label(format!("{name} · {} bytes", reviewed.reference.bytes));
-                        ui.label(if preview {
+                        ui.label(if playing_voice {
+                            "Download this original once into memory and play it on your default audio output. Wasabi won’t save a file or send a played receipt."
+                        } else if preview {
                             "Fetch this original once and show it inside Wasabi. No file will be saved or opened in another app."
                         } else {
                             "Download one copy into this Workspace. Wasabi won’t open the file."
@@ -574,13 +818,19 @@ impl Download {
                         ui.label("Checking availability…");
                     }
                     Stage::BeforeFetch(..) | Stage::Fetch(_) => {
-                        ui.label(if preview {"Fetching this photo… Closing discards it."}
+                        ui.label(if playing_voice {"Fetching this voice note once. Closing discards it."}
+                            else if preview {"Fetching this photo… Closing discards it."}
                             else {"Downloading… Closing discards any result that hasn’t been saved."});
                     }
                     Stage::BeforeUse(..) | Stage::Save(..) => {
-                        ui.label(if preview {"Rechecking the exact saved photo…"} else {"Saving verified copy…"});
+                        ui.label(if playing_voice {"Rechecking this saved voice note…"}
+                            else if preview {"Rechecking the exact saved photo…"} else {"Saving verified copy…"});
                     }
                     Stage::Decode(..) | Stage::BeforeDisplay(..) => {ui.label("Preparing the verified still PNG…");}
+                    #[cfg(feature = "voice-playback")]
+                    Stage::VoiceDecode(..) | Stage::BeforePlayback(..) => {ui.label("Preparing the verified voice note…");}
+                    #[cfg(feature = "voice-playback")]
+                    Stage::Playing(_) => {ui.label("Voice note playback on the default Linux audio output.");}
                     Stage::Photo(texture) => {
                         let size=texture.size_vec2();
                         let screen=ctx.screen_rect().size();
@@ -597,15 +847,20 @@ impl Download {
                     }
                 }
                 ui.horizontal(|ui| {
-                    let label = if form.declared.is_some() {
+                    let label = if stopping {
+                        "Stop playback"
+                    } else if form.declared.is_some() {
                         "Back to shared media"
                     } else {
                         "Close"
                     };
-                    let close = ui.button(label).clicked_by(PointerButton::Primary);
+                    let close = ui.button(label);
+                    let close = if stopping { super::star_action::fresh_activation(ctx, &close) }
+                        else { close.clicked_by(PointerButton::Primary) };
                     let start = if matches!(&form.stage, Stage::Ready(_)) {
                         let confirm =
-                            ui.add_enabled(form.armed, egui::Button::new(if preview {"Download and view PNG"} else {"Download and save copy"}));
+                            ui.add_enabled(form.armed, egui::Button::new(if playing_voice {"Download and play voice note"}
+                                else if preview {"Download and view PNG"} else {"Download and save copy"}));
                         super::star_action::fresh_activation(ctx, &confirm)
                     } else {
                         false
@@ -627,7 +882,13 @@ impl Download {
                     visit.chat,
                     visit.message,
                 ) {
-                    Ok(ticket) => Stage::BeforeFetch(reviewed, ticket),
+                    Ok(ticket) => {
+                        #[cfg(feature = "voice-playback")]
+                        if playing_voice && let Some(worker) = session {
+                            form.watch_playback(worker);
+                        }
+                        Stage::BeforeFetch(reviewed, ticket)
+                    }
                     Err(_) => {
                         Stage::note("Couldn’t recheck this attachment. Nothing was downloaded.")
                     }

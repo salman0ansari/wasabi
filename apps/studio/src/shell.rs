@@ -619,8 +619,14 @@ impl Studio {
                     durable.cancel_linked_quote_jump();
                 }
             } else {
+                #[cfg(feature = "voice-playback")]
+                self.whatsapp_link
+                    .prune_voice_playback(ctx, self.durable.as_ref(), &self.model);
                 if let Some(durable) = &mut self.durable {
                     self.whatsapp_link.pump(ctx, durable, &mut self.model);
+                    #[cfg(feature = "voice-playback")]
+                    self.whatsapp_link
+                        .prune_voice_playback(ctx, Some(durable), &self.model);
                     if durable.linked_find_open() {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))

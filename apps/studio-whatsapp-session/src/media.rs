@@ -1,7 +1,7 @@
 //! Only freshly committed supported attachments leave a short-lived, one-use
 //! reference here. Nothing capable of issuing a CDN request crosses to Studio.
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     io::Cursor,
     sync::Arc,
     time::{Duration, Instant},
@@ -14,26 +14,39 @@ use whatsapp_rust::{
         MediaHost, MediaRoute, MediaType,
     },
     http::UreqHttpClient,
-    prelude::wa,
+    prelude::{MessageExt, ProtoMessage, wa},
 };
 
 use crate::{
-    text::{Routes, ordinary_video, ordinary_viewable_png, static_sticker},
-    wire::{MediaKey, MediaKind, MediaLookup, MediaPurpose, Mutation, MutationAction, Scope, Text},
+    text::{Routes, length_delimited, ordinary_video, ordinary_viewable_png, static_sticker},
+    wire::{
+        MAX_VOICE_PLAY_BYTES, MAX_VOICE_PLAY_SECONDS, MediaKey, MediaKind, MediaLookup,
+        MediaPurpose, Mutation, MutationAction, Scope, Text,
+    },
 };
 
 pub(crate) const CAPACITY: usize = 32;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
+const HIDDEN_VOICE_CAP: usize = 256;
 
 #[derive(Clone, Copy)]
-pub(crate) struct PhotoScope {
+pub(crate) struct MemoryScope {
     account: Scope,
     peer: Scope,
     group: bool,
     reference: Scope,
+    purpose: MediaPurpose,
 }
 
-impl PhotoScope {
+impl MemoryScope {
+    pub(crate) fn voice(self) -> bool {
+        self.purpose == MediaPurpose::PlayVoice
+    }
+
+    fn voice_key(self) -> (Scope, Scope, Scope) {
+        (self.account, self.peer, self.reference)
+    }
+
     pub(crate) fn revoked(self, account: Scope, events: &[Mutation]) -> bool {
         self.account == account
             && events.iter().any(|event| {
@@ -41,7 +54,8 @@ impl PhotoScope {
                     && event.peer == self.peer
                     && event.group == self.group
                     && event.target == self.reference
-                    && matches!(&event.action, MutationAction::Revoke)
+                    && (matches!(&event.action, MutationAction::Revoke)
+                        || self.voice() && matches!(&event.action, MutationAction::RemovedForMe))
             })
     }
 }
@@ -55,7 +69,7 @@ pub(crate) struct Capability {
     // Neither a fetch result nor private content is retained here.
     params: Arc<DownloadParams>,
     may_save: bool,
-    preview: Option<PhotoScope>,
+    preview: Option<MemoryScope>,
 }
 
 fn cdn_path(path: &str) -> bool {
@@ -76,7 +90,45 @@ fn cdn_path(path: &str) -> bool {
     })
 }
 
+fn ordinary_voice(message: &wa::Message, bytes: u64) -> bool {
+    let Some(audio) = message.audio_message.as_option() else {
+        return false;
+    };
+    if !(1..=MAX_VOICE_PLAY_BYTES).contains(&bytes)
+        || audio.ptt != Some(true)
+        || audio.file_length != Some(bytes)
+        || audio.view_once == Some(true)
+        || audio
+            .seconds
+            .is_some_and(|seconds| !(1..=MAX_VOICE_PLAY_SECONDS).contains(&seconds))
+        || message.is_view_once()
+        || message.is_forwarded()
+        || audio
+            .context_info
+            .as_option()
+            .is_some_and(|info| info.encoded_len() != 0)
+    {
+        return false;
+    }
+    let meta = match message.message_context_info.as_option() {
+        None => 0,
+        Some(meta) => {
+            let Some(size) = crate::polls::ordinary_context(meta) else {
+                return false;
+            };
+            length_delimited(35, size)
+        }
+    };
+    message.encoded_len() == length_delimited(8, audio.encoded_len()) + meta
+}
+
 impl Capability {
+    pub(crate) fn withhold_voice(&mut self) {
+        if self.preview.is_some_and(MemoryScope::voice) {
+            self.preview = None;
+        }
+    }
+
     pub(crate) fn capture(
         scope: Scope,
         lookup: MediaLookup,
@@ -119,23 +171,33 @@ impl Capability {
             ty,
         )
         .ok()?;
-        let preview = row
-            .reference
-            .as_ref()
-            .filter(|key| {
-                lookup.kind == MediaKind::ImagePng
-                    && !key.forwarded
-                    && key.quote.is_none()
-                    && key.reply_capsule.is_none()
-                    && key.identity != [0; 32]
-                    && ordinary_viewable_png(message, lookup.bytes)
-            })
-            .map(|key| PhotoScope {
+        let preview = row.reference.as_ref().and_then(|key| {
+            if key.forwarded
+                || key.quote.is_some()
+                || key.reply_capsule.is_some()
+                || key.identity == [0; 32]
+            {
+                return None;
+            }
+            let purpose = match lookup.kind {
+                MediaKind::ImagePng if ordinary_viewable_png(message, lookup.bytes) => {
+                    MediaPurpose::ViewPng
+                }
+                MediaKind::VoiceOpus
+                    if row.group_author.is_none() && ordinary_voice(message, lookup.bytes) =>
+                {
+                    MediaPurpose::PlayVoice
+                }
+                _ => return None,
+            };
+            Some(MemoryScope {
                 account: scope,
                 peer: lookup.key.0,
                 group: row.group_author.is_some(),
                 reference: key.identity,
-            });
+                purpose,
+            })
+        });
         Some(Self {
             scope,
             lookup,
@@ -149,16 +211,14 @@ impl Capability {
     fn supports(&self, purpose: MediaPurpose) -> bool {
         match purpose {
             MediaPurpose::Save => self.may_save,
-            MediaPurpose::ViewPng => self.preview.is_some(),
+            MediaPurpose::ViewPng | MediaPurpose::PlayVoice => {
+                self.preview_scope(purpose).is_some()
+            }
         }
     }
 
-    pub(crate) fn preview_scope(&self, purpose: MediaPurpose) -> Option<PhotoScope> {
-        if purpose == MediaPurpose::ViewPng {
-            self.preview
-        } else {
-            None
-        }
+    pub(crate) fn preview_scope(&self, purpose: MediaPurpose) -> Option<MemoryScope> {
+        self.preview.filter(|scope| scope.purpose == purpose)
     }
 
     pub(crate) async fn fetch(self, client: Arc<Client>, routes: Arc<Routes>) -> Option<Vec<u8>> {
@@ -209,41 +269,86 @@ impl Capability {
 }
 
 #[derive(Default)]
-pub(crate) struct Cache(VecDeque<Capability>);
+pub(crate) struct Cache {
+    entries: VecDeque<Capability>,
+    voice_hidden: BTreeSet<(Scope, Scope, Scope)>,
+    voice_closed: bool,
+}
 
 impl Cache {
     pub(crate) fn prune(&mut self) {
         let now = Instant::now();
-        self.0.retain(|entry| entry.expires > now);
+        self.entries.retain(|entry| entry.expires > now);
     }
 
     pub(crate) fn commit(&mut self, candidates: Vec<Capability>, committed: &[MediaKey]) {
         self.prune();
-        for item in candidates {
+        for mut item in candidates {
+            if self.voice_closed
+                || item.preview.is_some_and(|scope| {
+                    scope.voice() && self.voice_hidden.contains(&scope.voice_key())
+                })
+            {
+                item.withhold_voice();
+            }
             if !committed.contains(&item.lookup.key)
                 || self
-                    .0
+                    .entries
                     .iter()
                     .any(|prior| prior.lookup.key == item.lookup.key)
             {
                 continue;
             }
-            if self.0.len() == CAPACITY {
-                self.0.pop_front();
+            if self.entries.len() == CAPACITY {
+                self.entries.pop_front();
             }
-            self.0.push_back(item);
+            self.entries.push_back(item);
         }
     }
 
     pub(crate) fn has(&mut self, scope: Scope, lookup: MediaLookup, purpose: MediaPurpose) -> bool {
         self.prune();
-        self.0
+        self.entries
             .iter()
             .any(|entry| entry.scope == scope && entry.lookup == lookup && entry.supports(purpose))
     }
 
+    pub(crate) fn voice_enabled(&self) -> bool {
+        !self.voice_closed
+    }
+
+    pub(crate) fn withhold_voice(&mut self) {
+        self.voice_closed = true;
+        self.voice_hidden.clear();
+        for entry in &mut self.entries {
+            entry.withhold_voice();
+        }
+        self.entries
+            .retain(|entry| entry.preview.is_some() || entry.may_save);
+    }
+
     pub(crate) fn revoke_previews(&mut self, account: Scope, events: &[Mutation]) {
-        for entry in &mut self.0 {
+        // Private removal of media isn't durable in the Workspace schema.
+        // Don't resurrect a known hidden voice note from a later same-session commit.
+        if !self.voice_closed {
+            for event in events.iter().filter(|event| {
+                !event.own
+                    && !event.group
+                    && matches!(
+                        &event.action,
+                        MutationAction::Revoke | MutationAction::RemovedForMe
+                    )
+            }) {
+                let key = (account, event.peer, event.target);
+                if self.voice_hidden.len() >= HIDDEN_VOICE_CAP && !self.voice_hidden.contains(&key)
+                {
+                    self.withhold_voice();
+                    break;
+                }
+                self.voice_hidden.insert(key);
+            }
+        }
+        for entry in &mut self.entries {
             if entry
                 .preview
                 .is_some_and(|scope| scope.revoked(account, events))
@@ -251,7 +356,7 @@ impl Cache {
                 entry.preview = None;
             }
         }
-        self.0
+        self.entries
             .retain(|entry| entry.preview.is_some() || entry.may_save);
     }
 
@@ -262,17 +367,17 @@ impl Cache {
         purpose: MediaPurpose,
     ) -> Option<Capability> {
         self.prune();
-        let position = self.0.iter().position(|entry| {
+        let position = self.entries.iter().position(|entry| {
             entry.scope == scope && entry.lookup == lookup && entry.supports(purpose)
         })?;
-        let entry = self.0.get_mut(position)?;
+        let entry = self.entries.get_mut(position)?;
         let grant = entry.clone();
         match purpose {
             MediaPurpose::Save => entry.may_save = false,
-            MediaPurpose::ViewPng => entry.preview = None,
+            MediaPurpose::ViewPng | MediaPurpose::PlayVoice => entry.preview = None,
         }
         if !entry.may_save && entry.preview.is_none() {
-            self.0.remove(position);
+            self.entries.remove(position);
         }
         Some(grant)
     }

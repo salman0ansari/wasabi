@@ -278,6 +278,8 @@ struct Session {
     results: Receiver<TransmitReply>,
     downloads: Receiver<download::Reply>,
     download_sequence: u64,
+    #[cfg(feature = "voice-playback")]
+    voice_watch: Arc<Mutex<Option<download::VoiceWatch>>>,
     receipt_rows: Receiver<ReceiptBatch>,
     call_rows: Receiver<wire::CallObservation>,
     contact_rows: Receiver<contacts::Batch>,
@@ -449,6 +451,10 @@ impl Session {
         let unlink_pending = Arc::new(Mutex::new(None));
         let observed_offer = unlink_offer.clone();
         let observed_unlink = unlink_pending.clone();
+        #[cfg(feature = "voice-playback")]
+        let voice_watch: Arc<Mutex<Option<download::VoiceWatch>>> = Arc::new(Mutex::new(None));
+        #[cfg(feature = "voice-playback")]
+        let observed_voice = voice_watch.clone();
         let monitor = thread::Builder::new()
             .name("wasabi-studio-link".into())
             .spawn(move || {
@@ -533,6 +539,15 @@ impl Session {
                             events,
                         } if account.is_some() => {
                             let scope = account.expect("authenticated scope");
+                            #[cfg(feature = "voice-playback")]
+                            if !events.is_empty()
+                                && let Some(voice) = observed_voice
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                            {
+                                voice.revoke_if_changed(scope, &events);
+                            }
                             if !events.is_empty() {
                                 observed_cards
                                     .lock()
@@ -1126,6 +1141,8 @@ impl Session {
             results,
             downloads,
             download_sequence: 0,
+            #[cfg(feature = "voice-playback")]
+            voice_watch,
             receipt_rows,
             call_rows,
             contact_rows,
@@ -2559,16 +2576,31 @@ impl Link {
                 && durable.context_chat(chat).is_none()
                 && !durable.history_pending(chat)
         });
+        let can_play_voice = cfg!(feature = "voice-playback")
+            && model.active_id().is_some_and(|chat| {
+                self.download.can_open(
+                    self.session.as_ref(),
+                    durable,
+                    chat,
+                    wire::MediaPurpose::PlayVoice,
+                ) && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+                    && durable.context_chat(chat).is_none()
+                    && !durable.history_pending(chat)
+                    && !durable.linked_date_open(chat)
+            });
         let can_open_original = model.active_id()
             .and_then(|chat| durable.whatsapp_saved_route(chat))
             .is_some_and(|route| self.session.as_ref().is_none_or(|session| {
                 !matches!(session.status(), Status::Linked(scope) | Status::Capturing(scope) if scope == route.account)
                     || !session.private_removals_incomplete.load(Ordering::Acquire)
             }));
-        if let Some(choice) =
-            self.shared_media
-                .show(ctx, durable, model, can_review, can_view, can_open_original)
-        {
+        let actions = shared_media::OpenActions {
+            review_copy: can_review,
+            view_photo: can_view,
+            play_voice: can_play_voice,
+            open_original: can_open_original,
+        };
+        if let Some(choice) = self.shared_media.show(ctx, durable, model, actions) {
             self.download
                 .open_saved(ctx, model, durable, self.session.as_ref(), choice);
         }
@@ -2592,6 +2624,18 @@ impl Link {
     ) {
         self.download
             .open(ctx, model, durable, self.session.as_ref(), id);
+    }
+
+    #[cfg(feature = "voice-playback")]
+    pub(super) fn prune_voice_playback(
+        &mut self,
+        ctx: &Context,
+        durable: Option<&DurableText>,
+        model: &Model,
+    ) {
+        let allowed = if self.is_open() { None } else { durable };
+        self.download
+            .prune_voice(ctx, model, allowed, self.session.as_ref());
     }
 
     pub(super) fn download_open(&self) -> bool {

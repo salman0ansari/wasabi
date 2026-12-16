@@ -92,7 +92,7 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 
-const START: &[u8] = b"wasabi-studio-link/72\0";
+const START: &[u8] = b"wasabi-studio-link/73\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -203,6 +203,8 @@ pub(crate) struct GroupAuthor {
 
 pub(crate) const MAX_DECLARED_MEDIA: u64 = 2_147_483_648;
 pub(crate) const MAX_AUDIO_SECONDS: u32 = 86_400;
+pub(crate) const MAX_VOICE_PLAY_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_VOICE_PLAY_SECONDS: u32 = 120;
 pub(crate) const MAX_VIDEO_SECONDS: u32 = 7_200;
 pub(crate) const MAX_DOWNLOAD: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_STATIC_STICKER_BYTES: u64 = 512 * 1024;
@@ -262,6 +264,7 @@ impl MediaKind {
 pub(crate) enum MediaPurpose {
     Save = 0,
     ViewPng = 1,
+    PlayVoice = 2,
 }
 
 impl MediaPurpose {
@@ -269,12 +272,21 @@ impl MediaPurpose {
         match value {
             0 => Ok(Self::Save),
             1 => Ok(Self::ViewPng),
+            2 => Ok(Self::PlayVoice),
             _ => Err(invalid()),
         }
     }
 
     fn allows(self, lookup: MediaLookup) -> bool {
-        lookup.valid() && (self == Self::Save || lookup.kind == MediaKind::ImagePng)
+        lookup.valid()
+            && match self {
+                Self::Save => true,
+                Self::ViewPng => lookup.kind == MediaKind::ImagePng,
+                Self::PlayVoice => {
+                    lookup.kind == MediaKind::VoiceOpus
+                        && (1..=MAX_VOICE_PLAY_BYTES).contains(&lookup.bytes)
+                }
+            }
     }
 }
 

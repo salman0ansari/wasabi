@@ -754,7 +754,7 @@ async fn run(
     let mut reviewed_media = None;
     type MediaJob = (
         u64,
-        Option<media::PhotoScope>,
+        Option<media::MemoryScope>,
         tokio::task::JoinHandle<Option<Vec<u8>>>,
     );
     let mut fetching: Option<MediaJob> = None;
@@ -1389,7 +1389,9 @@ async fn run(
                         break (false,None);
                     }
                     media_request = request;
-                    let available = fetching.is_none() && client.is_logged_in()
+                    let voice_ok=purpose!=wire::MediaPurpose::PlayVoice
+                        || (!private_removal_disabled && !*removal_gap.borrow() && private_removals.is_empty());
+                    let available = voice_ok && fetching.is_none() && client.is_logged_in()
                         && client.is_socket_connected() && routes.account_scope(&client) == Some(account)
                         && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
                         && media_cache.has(account, media, purpose);
@@ -1405,7 +1407,9 @@ async fn run(
                     if !linked || request != expected || fetching.is_some() {
                         break (false,None);
                     }
-                    if (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
+                    let voice_ok=purpose!=wire::MediaPurpose::PlayVoice
+                        || (!private_removal_disabled && !*removal_gap.borrow() && private_removals.is_empty());
+                    if voice_ok && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
                         && let Some(capability)=media_cache.take(account,media,purpose) {
                         let preview=capability.preview_scope(purpose);
                         fetching=Some((request,preview,tokio::spawn(capability.fetch(client.clone(),routes.clone()))));
@@ -1610,8 +1614,12 @@ async fn run(
                 }
             },
             done = async { (&mut fetching.as_mut().expect("armed download").2).await }, if fetching.is_some() => {
-                let (request, _, _) = fetching.take().expect("completed download");
-                let data = done.ok().flatten();
+                let (request, preview, _) = fetching.take().expect("completed download");
+                let data = done.ok().flatten().filter(|_| preview.is_none_or(|scope|
+                    !scope.voice() || (media_cache.voice_enabled()
+                        && !private_removal_disabled && !*removal_gap.borrow()
+                        && private_removals.is_empty() && intake.is_empty() && awaiting_store.is_none())));
+
                 if (Frame::MediaData{request,data}).write(&mut output).is_err() {
                     break (false,None);
                 }
@@ -1758,6 +1766,10 @@ async fn run(
             gap=removal_gap.changed(), if linked && !private_removal_disabled=>{
                 if gap.is_err() || *removal_gap.borrow_and_update() {
                     private_removal_disabled=true;
+                    media_cache.withhold_voice();
+                    if let Some((_,Some(scope),task))=fetching.as_ref() && scope.voice() {
+                        task.abort();
+                    }
                     if Frame::PrivateRemovalsIncomplete.write(&mut output).is_err(){break(false,None);}
                 }
             },
@@ -1774,6 +1786,10 @@ async fn run(
                 }
                 let Some(next)=batch_number.checked_add(1) else {break(false,None);};
                 batch_number=next;
+                media_cache.revoke_previews(account,&changes);
+                if let Some((_,Some(scope),task))=fetching.as_ref() && scope.revoked(account,&changes) {
+                    task.abort();
+                }
                 if (Frame::Inbound{batch:next,rows:Vec::new(),reactions:Vec::new(),events:changes})
                     .write(&mut output).is_err(){break(false,None);}
                 // The pin already applies the authenticated sync action. The
@@ -1781,7 +1797,7 @@ async fn run(
                 awaiting_store=Some((next,None,Vec::new(),Vec::new(),Vec::new()));
             },
             pending = intake.recv(), if awaiting_store.is_none() => {
-                let Some(text::PendingBatch { account, mut rows, reactions, events, candidates, voting: mut vote_candidates, mut cards, mentions, durable }) = pending else {
+                let Some(text::PendingBatch { account, mut rows, reactions, events, mut candidates, voting: mut vote_candidates, mut cards, mentions, durable }) = pending else {
                     break (false, Some(Frame::StoragePaused));
                 };
                 if durable.is_closed() { continue; }
@@ -1864,6 +1880,12 @@ async fn run(
                 let revoked = |target| poll_vote::invalidated(target, account, &events);
                 vote_cache.revoke(&revoked);
                 media_cache.revoke_previews(account, &events);
+                // Startup backlog can still save metadata, but must not mint playback.
+                if !linked || gate.0.load(SeqCst)!=LINKED || private_removal_disabled || *removal_gap.borrow() {
+                    for candidate in &mut candidates {
+                        candidate.withhold_voice();
+                    }
+                }
                 contact_cards.revoke(account,&events);
                 if let Some((_,Some(preview),task))=fetching.as_ref() && preview.revoked(account,&events) {
                     task.abort();

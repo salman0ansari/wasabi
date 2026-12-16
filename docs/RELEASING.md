@@ -34,6 +34,25 @@ Open **Wasabi** from the app launcher to create or reopen
 are separate explicit choices in **Link**. `wasabi-studio --local-preview`
 still opens the sample app without a Workspace.
 
+## Optional Linux voice playback
+
+The usual build and bundle keep voice playback disabled. To make an
+audio-enabled bundle, supply `WASABI_STUDIO_VOICE_PLAYBACK=1` to
+`packaging/studio/build.sh` after fetching the locked dependencies. The
+equivalent Studio Cargo feature is `voice-playback`. Audio-enabled builds
+need `pkg-config` and the system ALSA development package (`libasound2-dev`
+on Debian/Ubuntu or `alsa-lib` on Arch). An audio-enabled desktop needs a
+configured ALSA default playback endpoint and its distro runtime library.
+The bundle does not install or provide ALSA, or start an audio service.
+
+In a linked direct chat, **Shared media & files → Audio → Play voice note**
+checks whether the currently connected companion still has an authorized
+one-use original. Confirm **Download and play voice note** to fetch into
+memory. Only ordinary received mono Ogg Opus notes up to 2 MiB and two
+minutes are eligible. **Stop playback** or closing the panel stops output;
+there is no automatic playback, file export or played receipt. A note
+saved earlier as a file is not reopened for playback.
+
 Before distributing an archive, check the release prerequisites and notices.
 `packaging/studio/verify.sh ARCHIVE.tar.gz` checks the archive and installer
 with disposable local data. Its checks do not establish live account linking

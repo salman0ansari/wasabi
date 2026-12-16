@@ -92,11 +92,26 @@ impl Choice {
             return None;
         }
         let media = self.row.copy_candidate()?;
-        if self.purpose == MediaPurpose::ViewPng && media.0 != MediaKind::ImagePng {
+        if !super::download::accepts(self.purpose, media.0, media.1)
+            || self.purpose == MediaPurpose::PlayVoice && !voice_duration_supported(self.row)
+        {
             return None;
         }
         Some((u64::try_from(self.row.message).ok()?, media, self.purpose))
     }
+}
+
+pub(super) struct OpenActions {
+    pub(super) review_copy: bool,
+    pub(super) view_photo: bool,
+    pub(super) play_voice: bool,
+    pub(super) open_original: bool,
+}
+
+fn voice_duration_supported(row: shelf::Item) -> bool {
+    row.declared
+        .duration_seconds
+        .is_none_or(|duration| duration <= super::wire::MAX_VOICE_PLAY_SECONDS)
 }
 
 enum Page {
@@ -280,10 +295,14 @@ impl SharedMedia {
         ctx: &Context,
         durable: &DurableText,
         model: &Model,
-        can_review_copy: bool,
-        can_view_photo: bool,
-        can_open_original: bool,
+        actions: OpenActions,
     ) -> Option<Choice> {
+        let OpenActions {
+            review_copy: can_review_copy,
+            view_photo: can_view_photo,
+            play_voice: can_play_voice,
+            open_original: can_open_original,
+        } = actions;
         if self
             .view
             .as_ref()
@@ -472,7 +491,17 @@ impl SharedMedia {
                                             action=Action::OpenOriginal(row.message, original);
                                         }
                                     }
-                                    if let Some((kind, _)) = row.copy_candidate() {
+                                    if let Some((kind, bytes)) = row.copy_candidate() {
+                                        if can_play_voice && super::download::accepts(MediaPurpose::PlayVoice, kind, bytes)
+                                            && voice_duration_supported(*row)
+                                        {
+                                            let play=ui.add_enabled(view.armed,egui::Button::new("Play voice note…"));
+                                            if matches!(action,Action::None) && ui.is_rect_visible(play.rect)
+                                                && super::star_action::fresh_activation(ctx,&play)
+                                            {
+                                                action=Action::Review(*row,MediaPurpose::PlayVoice);
+                                            }
+                                        }
                                         if can_view_photo && kind==MediaKind::ImagePng {
                                             let photo=ui.add_enabled(view.armed,egui::Button::new("View PNG…"));
                                             if matches!(action,Action::None) && super::star_action::fresh_activation(ctx,&photo) {
