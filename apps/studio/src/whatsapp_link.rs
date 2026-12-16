@@ -266,6 +266,8 @@ struct Session {
     group_info_results: Receiver<(u64, Scope, Option<wire::GroupInfoData>)>,
     group_invite_results: Receiver<GroupInviteReply>,
     group_invite_sequence: Cell<u64>,
+    group_join_requests_results: Receiver<wire::GroupJoinRequestsReply>,
+    group_join_requests_sequence: Cell<u64>,
     group_receipt_results: Receiver<(wire::GroupReceiptQuery, Option<wire::GroupReceiptCounts>)>,
     group_receipt_sequence: Cell<u64>,
     group_create_results: Receiver<(u64, Scope, wire::GroupCreateOutcome)>,
@@ -341,6 +343,7 @@ impl Session {
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_invite_pipe, group_invite_results) = sync_channel(1);
+        let (group_join_requests_pipe, group_join_requests_results) = sync_channel(1);
         let (group_receipt_pipe, group_receipt_results) = sync_channel(1);
         let (group_create_pipe, group_create_results) = sync_channel(1);
         let (group_property_pipe, group_property_results) = sync_channel(1);
@@ -537,6 +540,15 @@ impl Session {
                                 *observed_activity.lock().unwrap_or_else(|e| e.into_inner()) = rows;
                                 ctx.request_repaint();
                             }
+                            continue;
+                        }
+                        Frame::GroupJoinRequests(reply)
+                            if ready && account == Some(reply.scope) =>
+                        {
+                            if group_join_requests_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
                             continue;
                         }
                         Frame::GroupInvite {
@@ -948,6 +960,8 @@ impl Session {
             group_info_results,
             group_invite_results,
             group_invite_sequence: Cell::new(0),
+            group_join_requests_results,
+            group_join_requests_sequence: Cell::new(0),
             group_info_sequence: Cell::new(0),
             group_receipt_results,
             group_receipt_sequence: Cell::new(0),
@@ -1101,6 +1115,36 @@ impl Session {
             return None;
         }
         self.group_invite_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn read_group_join_requests(
+        &self,
+        scope: Scope,
+        target: wasabi_backend::whatsapp_text::group_details::Target,
+        offer: wire::GroupJoinRequestsOffer,
+    ) -> Option<u64> {
+        if !offer.live()
+            || !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == scope)
+        {
+            return None;
+        }
+        let sequence = self.group_join_requests_sequence.get().checked_add(1)?;
+        if !self.reply(Control::ReadGroupJoinRequests(
+            wire::GroupJoinRequestsQuery {
+                target: wire::GroupInfoRequest {
+                    sequence,
+                    peer: target.peer,
+                    route: target.route,
+                },
+                scope,
+                offer,
+            },
+        )) {
+            return None;
+        }
+        self.group_join_requests_sequence.set(sequence);
         Some(sequence)
     }
 

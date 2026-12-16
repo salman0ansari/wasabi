@@ -11,6 +11,7 @@ mod contacts;
 mod delete_for_me;
 mod group_create;
 mod group_details;
+mod group_join_requests;
 mod group_leave;
 mod group_member;
 mod group_name;
@@ -446,6 +447,7 @@ async fn run(
         None;
     let mut group_info_sequence = 0_u64;
     let mut group_invite_sequence = 0_u64;
+    let mut group_join_requests_sequence = 0_u64;
     let mut direct_poll_sequence = 0_u64;
     let mut vote_sequence = 0_u64;
     let mut reviewed_vote = None;
@@ -502,6 +504,13 @@ async fn run(
         tokio::task::JoinHandle<Option<wire::InviteLink>>,
     );
     let mut reading_group_invite: Option<InviteJob> = None;
+    type JoinRequestsJob = (
+        u64,
+        wire::Scope,
+        wire::Scope,
+        tokio::task::JoinHandle<wire::GroupJoinRequestsOutcome>,
+    );
+    let mut reading_group_join_requests: Option<JoinRequestsJob> = None;
     let mut group_property_sequence = 0_u64;
     let mut reviewed_group_properties = std::collections::BTreeSet::new();
     let mut changing_group_property: Option<(
@@ -580,7 +589,8 @@ async fn run(
                         || mutating_own.is_some() || outbound_message_action.is_some() || sharing_read.is_some()
                         || changing_group_property.is_some() || reading_group.is_some() || fetching.is_some() || removing_for_me.is_some()
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
-                        || changing_member.is_some() || blocking_contact.is_some() || changing_about.is_some()
+                        || reading_group_join_requests.is_some() || changing_member.is_some()
+                        || blocking_contact.is_some() || changing_about.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
@@ -719,6 +729,24 @@ async fn run(
                             group_details::read_invite(client.clone(),routes.clone(),command))));
                     }else if (Frame::GroupInvite{sequence,scope,peer,invite:None}).write(&mut output).is_err(){
                         break (false,None);
+                    }
+                }
+                Some(Control::ReadGroupJoinRequests(command)) => {
+                    if !linked || account_scope != Some(command.scope) || reading_group_join_requests.is_some()
+                        || group_join_requests_sequence.checked_add(1) != Some(command.target.sequence) {
+                        break (false,None);
+                    }
+                    let (sequence,scope,peer)=(command.target.sequence, command.scope, command.target.peer);
+                    group_join_requests_sequence=sequence;
+                    if command.offer.live() && reading_group.is_none() && reading_group_invite.is_none()
+                        && changing_group_property.is_none() && leaving_group.is_none()
+                        && changing_member.is_none() && creating_group.is_none() {
+                        reading_group_join_requests=Some((sequence,scope,peer,tokio::spawn(
+                            group_join_requests::read(client.clone(),routes.clone(),command))));
+                    } else if Frame::GroupJoinRequests(wire::GroupJoinRequestsReply{
+                        sequence,scope,peer,outcome:wire::GroupJoinRequestsOutcome::Unavailable,
+                    }).write(&mut output).is_err(){
+                        break(false,None);
                     }
                 }
                 Some(Control::ReadGroupInfo(command)) => {
@@ -1026,6 +1054,18 @@ async fn run(
                 let invite=done.ok().flatten().filter(|invite| invite.live()
                     && group_details::connected(&client,&routes,scope));
                 if (Frame::GroupInvite{sequence,scope,peer,invite}).write(&mut output).is_err(){break(false,None);}
+            },
+            done=async{(&mut reading_group_join_requests.as_mut().expect("armed join requests read").3).await},
+                if reading_group_join_requests.is_some()=>{
+                let (sequence,scope,peer,_)=reading_group_join_requests.take().expect("completed join requests read");
+                let mut outcome=done.unwrap_or(wire::GroupJoinRequestsOutcome::Unavailable);
+                if !group_details::connected(&client,&routes,scope)
+                    || matches!(&outcome,wire::GroupJoinRequestsOutcome::Snapshot{until_ns,..}
+                        if wire::join_requests_remaining(*until_ns).is_none()) {
+                    outcome=wire::GroupJoinRequestsOutcome::Unavailable;
+                }
+                if Frame::GroupJoinRequests(wire::GroupJoinRequestsReply{sequence,scope,peer,outcome})
+                    .write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut reading_group.as_mut().expect("armed group detail").2).await }, if reading_group.is_some() => {
                 let (sequence,peer,_)=reading_group.take().expect("completed group detail");
@@ -1418,6 +1458,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, _, task)) = reading_group_invite {
+        task.abort();
+    }
+    if let Some((_, _, _, task)) = reading_group_join_requests {
         task.abort();
     }
     if let Some((_, task)) = removing_for_me {

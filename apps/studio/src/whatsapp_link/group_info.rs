@@ -1,6 +1,7 @@
 //! Deliberately loaded live group details. Snapshot, current role and roster
 //! never move to another selection, actor, session or Workspace.
 mod member_picker;
+mod pending_join_requests;
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
@@ -18,15 +19,16 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        GroupInfoData, GroupLeaveOutcome, GroupMemberChange, GroupMemberOutcome, GroupNameEdit,
-        GroupPropertyChange, GroupPropertyKind, GroupPropertyOutcome, INVITE_PREVIEW_NS,
-        INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_NEW_GROUP_NAME, MEMBER_REVIEW_NS,
-        RosterRole, Scope, boot_ns, member_review_live, new_group_name_valid,
-        valid_group_description, valid_invite_code,
+        GroupInfoData, GroupJoinRequestsOffer, GroupJoinRequestsOutcome, GroupLeaveOutcome,
+        GroupMemberChange, GroupMemberOutcome, GroupNameEdit, GroupPropertyChange,
+        GroupPropertyKind, GroupPropertyOutcome, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
+        MAX_GROUP_DESCRIPTION, MAX_NEW_GROUP_NAME, MEMBER_REVIEW_NS, RosterRole, Scope, boot_ns,
+        member_review_live, new_group_name_valid, valid_group_description, valid_invite_code,
     },
 };
 
 use member_picker::Picker;
+use pending_join_requests::{Names as JoinRequestNames, ResultView as JoinRequestsView};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Visit {
@@ -97,6 +99,11 @@ enum Stage {
     AuthorizeInvite(Loaded, Ticket<Target>),
     WaitingInvite(Loaded),
     InviteResult(Loaded, Invitation),
+    ReviewJoinRequests(Loaded),
+    AuthorizeJoinRequests(Loaded, Ticket<Target>),
+    WaitingJoinRequests(Loaded),
+    JoinRequestNames(Loaded, JoinRequestNames),
+    JoinRequestResult(Loaded, JoinRequestsView),
     Edit(Loaded, String),
     EditName(Loaded, String),
     Confirm(Loaded, GroupPropertyChange),
@@ -145,6 +152,10 @@ impl Loaded {
             names,
             roster_query: String::new(),
         }
+    }
+
+    fn join_requests_offer(&self) -> Option<GroupJoinRequestsOffer> {
+        self.snapshot.join_requests.filter(|offer| offer.live())
     }
 
     fn invite_subject(&self) -> Option<&str> {
@@ -226,6 +237,8 @@ enum Action {
     Load,
     ReviewInvite,
     RequestInvite,
+    ReviewJoinRequests,
+    LoadJoinRequests,
     ShowInvite,
     CopyInvite,
     Edit,
@@ -256,6 +269,7 @@ pub(super) struct Panel {
     view: Option<View>,
     pending: Option<(Visit, u64)>,
     pending_invite: Option<(Visit, u64)>,
+    pending_join_requests: Option<(Visit, u64)>,
     pending_property: Option<(Visit, u64, GroupPropertyKind)>,
     pending_leave: Option<(Visit, u64)>,
     pending_member_action: Option<(Visit, u64, GroupMemberChange)>,
@@ -334,6 +348,7 @@ impl Panel {
     fn idle(&self) -> bool {
         self.pending.is_none()
             && self.pending_invite.is_none()
+            && self.pending_join_requests.is_none()
             && self.pending_property.is_none()
             && self.pending_leave.is_none()
             && self.pending_member_action.is_none()
@@ -352,6 +367,7 @@ impl Panel {
             self.close();
             self.pending = None;
             self.pending_invite = None;
+            self.pending_join_requests = None;
             self.pending_property = None;
             self.pending_leave = None;
             self.pending_member_action = None;
@@ -436,6 +452,69 @@ impl Panel {
                                 shown: false,
                             });
                     view.stage = Stage::InviteResult(loaded, status);
+                    view.armed = false;
+                }
+                ctx.request_repaint();
+            }
+        }
+        if let Some((visit, sequence)) = self.pending_join_requests {
+            let result = match worker.group_join_requests_results.try_recv() {
+                Ok(reply)
+                    if reply.sequence == sequence
+                        && reply.scope == visit.account
+                        && reply.peer == visit.peer =>
+                {
+                    Some(reply.outcome)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if worker.live.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                _ => Some(GroupJoinRequestsOutcome::Unavailable),
+            };
+            if let Some(result) = result {
+                self.pending_join_requests = None;
+                if let Some(view) = self.view.as_mut()
+                    && view.visit == visit
+                    && matches!(&view.stage, Stage::WaitingJoinRequests(_))
+                    && let Stage::WaitingJoinRequests(loaded) =
+                        std::mem::replace(&mut view.stage, Stage::Unavailable)
+                {
+                    view.stage = match result {
+                        GroupJoinRequestsOutcome::TooMany => {
+                            Stage::JoinRequestResult(loaded, JoinRequestsView::TooMany)
+                        }
+                        GroupJoinRequestsOutcome::Snapshot { until_ns, peers }
+                            if super::wire::join_requests_remaining(until_ns).is_some()
+                                && loaded
+                                    .snapshot
+                                    .join_requests
+                                    .and_then(super::wire::join_requests_expiry)
+                                    .is_some_and(|limit| until_ns <= limit) =>
+                        {
+                            let len = peers.len();
+                            if peers.is_empty()
+                                || worker.contacts_incomplete.load(Ordering::Acquire)
+                            {
+                                let result = JoinRequestsView::snapshot(until_ns, vec![None; len]);
+                                Stage::JoinRequestResult(loaded, result)
+                            } else if let Ok(ticket) = durable.known_group_names(
+                                visit.chat,
+                                visit.account,
+                                visit.peer,
+                                peers.into_iter().map(Some).collect(),
+                            ) {
+                                Stage::JoinRequestNames(
+                                    loaded,
+                                    JoinRequestNames::new(until_ns, len, ticket),
+                                )
+                            } else {
+                                Stage::JoinRequestResult(loaded, JoinRequestsView::Unavailable)
+                            }
+                        }
+                        _ => Stage::JoinRequestResult(loaded, JoinRequestsView::Unavailable),
+                    };
                     view.armed = false;
                 }
                 ctx.request_repaint();
@@ -654,6 +733,7 @@ impl Panel {
                 }
                 Stage::Authorize(_)|Stage::Waiting|Stage::Names(..)|
                 Stage::AuthorizeInvite(..)|Stage::WaitingInvite(..)|
+                Stage::AuthorizeJoinRequests(..)|Stage::WaitingJoinRequests(..)|Stage::JoinRequestNames(..)|
                 Stage::AuthorizeProperty(..)|Stage::WaitingProperty|Stage::AuthorizeLeave(..)|Stage::WaitingLeave|
                 Stage::AddDirectory(..)|Stage::AuthorizeMember(..)|Stage::WaitingMember=>{
                     ui.spinner();
@@ -673,6 +753,10 @@ impl Panel {
                     if self.idle() && loaded.invite_subject().is_some() {
                         let invite = ui.add_enabled(view.armed, egui::Button::new("Group invite link…"));
                         if fresh_activation(ctx, &invite) { action = Action::ReviewInvite; }
+                    }
+                    if self.idle() && loaded.join_requests_offer().is_some() {
+                        let requests = ui.add_enabled(view.armed, egui::Button::new("Pending join requests…"));
+                        if fresh_activation(ctx, &requests) { action = Action::ReviewJoinRequests; }
                     }
                     if member_live && loaded.addition().is_some() {
                         let button=ui.add_enabled(view.armed,egui::Button::new("Add member…"));
@@ -718,6 +802,23 @@ impl Panel {
                     let request = ui.add_enabled(view.armed && self.idle() && loaded.invite_subject().is_some(),
                         egui::Button::new("Get invite link"));
                     if fresh_activation(ctx, &request) { action = Action::RequestInvite; }
+                    if ui.button("Back to group info").clicked() { action = Action::Cancel; }
+                }
+                Stage::ReviewJoinRequests(loaded) => {
+                    ui.strong("Load pending join requests?");
+                    if let Some(subject) = loaded.snapshot.subject.as_deref() {
+                        ui.add(egui::Label::new(subject).selectable(false));
+                    }
+                    ui.label("Wasabi will check your admin access for this group and load its pending requests from WhatsApp.");
+                    ui.weak("Nothing is approved or rejected. The list is temporary and not saved.");
+                    let allowed = self.idle() && loaded.join_requests_offer().is_some();
+                    if !allowed { ui.weak("This review is no longer current. Close and load group info again."); }
+                    let button = ui.add_enabled(view.armed && allowed, egui::Button::new("Load pending requests"));
+                    if fresh_activation(ctx, &button) { action = Action::LoadJoinRequests; }
+                    if ui.button("Back to group info").clicked() { action = Action::Cancel; }
+                }
+                Stage::JoinRequestResult(_, result) => {
+                    result.show(ui);
                     if ui.button("Back to group info").clicked() { action = Action::Cancel; }
                 }
                 Stage::InviteResult(_, status) => {
@@ -1006,6 +1107,46 @@ impl Panel {
                 }
                 _ => Stage::InviteResult(loaded, Invitation::Unavailable),
             },
+            (Action::ReviewJoinRequests, Stage::Show(loaded)) => {
+                if self.idle() && loaded.join_requests_offer().is_some() {
+                    Stage::ReviewJoinRequests(loaded)
+                } else {
+                    Stage::Show(loaded)
+                }
+            }
+            (Action::LoadJoinRequests, Stage::ReviewJoinRequests(loaded)) => {
+                if self.idle()
+                    && loaded.join_requests_offer().is_some()
+                    && let Ok(ticket) =
+                        durable.reviewed_group_route(visit.chat, visit.account, visit.peer)
+                {
+                    Stage::AuthorizeJoinRequests(loaded, ticket)
+                } else {
+                    Stage::JoinRequestResult(loaded, JoinRequestsView::Unavailable)
+                }
+            }
+            (_, Stage::AuthorizeJoinRequests(loaded, ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeJoinRequests(loaded, ticket),
+                Some(Ok(target))
+                    if target.peer == visit.peer
+                        && self.idle()
+                        && visit.current(ctx, model, durable, worker) =>
+                {
+                    if let Some(sequence) = loaded.join_requests_offer().and_then(|offer| {
+                        worker.read_group_join_requests(visit.account, target, offer)
+                    }) {
+                        self.pending_join_requests = Some((visit, sequence));
+                        Stage::WaitingJoinRequests(loaded)
+                    } else {
+                        Stage::JoinRequestResult(loaded, JoinRequestsView::Unavailable)
+                    }
+                }
+                _ => Stage::JoinRequestResult(loaded, JoinRequestsView::Unavailable),
+            },
+            (_, Stage::JoinRequestNames(loaded, names)) => match names.poll() {
+                None => Stage::JoinRequestNames(loaded, names),
+                Some(result) => Stage::JoinRequestResult(loaded, result),
+            },
             (Action::ShowInvite, Stage::InviteResult(loaded, Invitation::Ready { link, .. })) => {
                 if visit.current(ctx, model, durable, worker) && link.live() {
                     Stage::InviteResult(loaded, Invitation::Ready { link, shown: true })
@@ -1069,6 +1210,8 @@ impl Panel {
                 | Stage::EditName(loaded, _)
                 | Stage::ReviewInvite(loaded)
                 | Stage::InviteResult(loaded, _)
+                | Stage::ReviewJoinRequests(loaded)
+                | Stage::JoinRequestResult(loaded, _)
                 | Stage::Confirm(loaded, _)
                 | Stage::ReviewLeave(loaded)
                 | Stage::ReviewMember(loaded, _, _)

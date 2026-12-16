@@ -15,7 +15,7 @@ use whatsapp_rust::{
 };
 
 use crate::{
-    group_leave,
+    group_join_requests, group_leave,
     group_member::RosterProof,
     group_name,
     protocol_store::WorkerStore,
@@ -179,6 +179,7 @@ pub(crate) async fn load(
 ) -> Option<GroupInfoData> {
     let (_, metadata, own) = current(&client, &routes, scope, command.peer, command.route).await?;
     let description_revision = description_revision(&routes, &scope, &command.peer, &metadata, own);
+    let join_requests = group_join_requests::offer(&routes, scope, command.peer, &metadata, own);
     let posting = leave_store.as_ref().and_then(|store| {
         let until = boot_ns()?.checked_add(MEMBER_REVIEW_NS)?;
         let authority = posting_authority(&routes, &scope, &command.peer, &metadata, own, until)?;
@@ -292,6 +293,7 @@ pub(crate) async fn load(
         leave_attempted,
         member_until_ns,
         add_proof,
+        join_requests,
         excerpt,
         admin_posting: metadata.is_announcement,
         disappearing_seconds: metadata

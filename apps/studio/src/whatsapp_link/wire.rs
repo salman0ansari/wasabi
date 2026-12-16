@@ -5,11 +5,13 @@ use std::io::{self, Read, Write};
 #[path = "wire_group_info.rs"]
 mod wire_group_info;
 pub(crate) use wire_group_info::{
-    GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupLeaveOutcome, GroupLeaveRequest,
-    GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, GroupNameEdit, GroupPropertyChange,
-    GroupPropertyKind, GroupPropertyOutcome, GroupPropertyRequest, INVITE_PREVIEW_NS,
-    INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember,
-    RosterRole, member_review_live, valid_group_description, valid_invite_code,
+    GroupInfoData, GroupInfoRequest, GroupInviteRequest, GroupJoinRequestsOffer,
+    GroupJoinRequestsOutcome, GroupJoinRequestsQuery, GroupJoinRequestsReply, GroupLeaveOutcome,
+    GroupLeaveRequest, GroupMemberChange, GroupMemberOutcome, GroupMemberRequest, GroupNameEdit,
+    GroupPropertyChange, GroupPropertyKind, GroupPropertyOutcome, GroupPropertyRequest,
+    INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER,
+    MAX_JOIN_REQUESTS, RosterMember, RosterRole, join_requests_expiry, join_requests_remaining,
+    member_review_live, valid_group_description, valid_invite_code,
 };
 
 #[path = "wire_phone_lookup.rs"]
@@ -36,7 +38,7 @@ pub(crate) use wire_contact_card::{
     ContactCardQuery, ContactCardReply, valid_card_name,
 };
 
-const START: &[u8] = b"wasabi-studio-link/52\0";
+const START: &[u8] = b"wasabi-studio-link/53\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1858,6 +1860,7 @@ pub(crate) enum Control {
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
     ReadGroupInvite(GroupInviteRequest),
+    ReadGroupJoinRequests(GroupJoinRequestsQuery),
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
     ChangeOwnAbout(AboutCommand),
@@ -2110,6 +2113,9 @@ impl Control {
             28 => Ok(Self::VoteDirectPoll(PollVoteCommand::read(input)?)),
             29 => Ok(Self::ReadContactCard(ContactCardQuery::read(input)?)),
             30 => Ok(Self::RemoveDirectForMe(ReadReceiptCommand::read(input)?)),
+            31 => Ok(Self::ReadGroupJoinRequests(GroupJoinRequestsQuery::read(
+                input,
+            )?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -2245,6 +2251,10 @@ impl Control {
             Self::ReadGroupInvite(request) if request.valid() => {
                 output.write_all(&[27])?;
                 request.write(output)?;
+            }
+            Self::ReadGroupJoinRequests(query) if query.valid() => {
+                output.write_all(&[31])?;
+                query.write(output)?;
             }
             Self::ReadGroupInfo(request) if request.valid() => {
                 output.write_all(&[15])?;
@@ -2663,6 +2673,7 @@ pub(crate) enum Frame {
         outcome: SendOutcome,
     },
     PrivateRemovalsIncomplete,
+    GroupJoinRequests(GroupJoinRequestsReply),
     ReadReceiptResult {
         sequence: u64,
         outcome: SendOutcome,
@@ -2926,6 +2937,9 @@ impl Frame {
                 Ok(Self::DirectRemovalResult { sequence, outcome })
             }
             46 => Ok(Self::PrivateRemovalsIncomplete),
+            47 => Ok(Self::GroupJoinRequests(GroupJoinRequestsReply::read(
+                input,
+            )?)),
             40 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let peer = array(input)?;
@@ -3260,6 +3274,10 @@ impl Frame {
                 output.write_all(scope)?;
                 output.write_all(peer)?;
                 output.write_all(&[*change as u8, *outcome as u8])?;
+            }
+            Self::GroupJoinRequests(reply) => {
+                output.write_all(&[47])?;
+                reply.write(output)?;
             }
             Self::GroupInvite {
                 sequence,

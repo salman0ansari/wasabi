@@ -7,6 +7,8 @@ use super::{
 };
 
 pub(crate) const MAX_GROUP_ROSTER: usize = 64;
+pub(crate) const MAX_JOIN_REQUESTS: usize = 32;
+const JOIN_REQUESTS_VIEW_NS: u64 = 30_000_000_000;
 pub(crate) const MAX_GROUP_DESCRIPTION: usize = 1024;
 pub(crate) const MAX_GROUP_SUBJECT: usize = 120;
 const DESC_BUDGET: usize = MAX_GROUP_DESCRIPTION + MAX_GROUP_SUBJECT;
@@ -127,6 +129,163 @@ impl InviteLink {
     }
 }
 
+// Only a scoped, short-lived review proof; no applicant data in Group Info.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupJoinRequestsOffer {
+    pub(crate) proof: Scope,
+    pub(crate) until_ns: u64,
+}
+
+impl GroupJoinRequestsOffer {
+    fn valid(self) -> bool {
+        self.proof != [0; 32] && self.until_ns != 0
+    }
+
+    pub(crate) fn live(self) -> bool {
+        self.valid() && member_review_live(self.until_ns)
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let offer = Self {
+            proof: array(input)?,
+            until_ns: u64::from_be_bytes(array(input)?),
+        };
+        offer.valid().then_some(offer).ok_or_else(invalid)
+    }
+
+    fn write(self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.proof)?;
+        out.write_all(&self.until_ns.to_be_bytes())
+    }
+}
+
+pub(crate) struct GroupJoinRequestsQuery {
+    pub(crate) target: GroupInfoRequest,
+    pub(crate) scope: Scope,
+    pub(crate) offer: GroupJoinRequestsOffer,
+}
+
+impl GroupJoinRequestsQuery {
+    pub(super) fn valid(&self) -> bool {
+        self.target.valid() && self.scope != [0; 32] && self.offer.valid()
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let query = Self {
+            target: GroupInfoRequest::read(input)?,
+            scope: array(input)?,
+            offer: GroupJoinRequestsOffer::read(input)?,
+        };
+        query.valid().then_some(query).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.target.write(out)?;
+        out.write_all(&self.scope)?;
+        self.offer.write(out)
+    }
+}
+
+// Only opaque same-account directory keys cross the pipe. They are used for
+// one local read, never stored, copied, or shown to the user.
+pub(crate) enum GroupJoinRequestsOutcome {
+    Unavailable,
+    TooMany,
+    Snapshot { until_ns: u64, peers: Vec<Scope> },
+}
+
+// The worker checks this before delivery, and Studio rechecks it before paint.
+pub(crate) fn join_requests_remaining(until_ns: u64) -> Option<u64> {
+    until_ns
+        .checked_sub(boot_ns()?)
+        .filter(|remaining| (1..=JOIN_REQUESTS_VIEW_NS).contains(remaining))
+}
+
+pub(crate) fn join_requests_expiry(offer: GroupJoinRequestsOffer) -> Option<u64> {
+    let now = boot_ns()?;
+    let cap = now.checked_add(JOIN_REQUESTS_VIEW_NS)?;
+    let limit = offer.until_ns.min(cap);
+    (limit > now).then_some(limit)
+}
+
+pub(crate) struct GroupJoinRequestsReply {
+    pub(crate) sequence: u64,
+    pub(crate) scope: Scope,
+    pub(crate) peer: Scope,
+    pub(crate) outcome: GroupJoinRequestsOutcome,
+}
+
+impl GroupJoinRequestsReply {
+    fn valid(&self) -> bool {
+        self.sequence != 0
+            && self.scope != [0; 32]
+            && self.peer != [0; 32]
+            && match &self.outcome {
+                GroupJoinRequestsOutcome::Snapshot { until_ns, peers } => {
+                    *until_ns != 0
+                        && peers.len() <= MAX_JOIN_REQUESTS
+                        && peers
+                            .iter()
+                            .enumerate()
+                            .all(|(i, peer)| *peer != [0; 32] && !peers[..i].contains(peer))
+                }
+                _ => true,
+            }
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let sequence = u64::from_be_bytes(array(input)?);
+        let scope = array(input)?;
+        let peer = array(input)?;
+        let outcome = match array::<1>(input)?[0] {
+            0 => GroupJoinRequestsOutcome::Unavailable,
+            1 => GroupJoinRequestsOutcome::TooMany,
+            2 => {
+                let until_ns = u64::from_be_bytes(array(input)?);
+                let count = usize::from(array::<1>(input)?[0]);
+                if count > MAX_JOIN_REQUESTS {
+                    return Err(invalid());
+                }
+                let mut peers = Vec::with_capacity(count);
+                for _ in 0..count {
+                    peers.push(array(input)?);
+                }
+                GroupJoinRequestsOutcome::Snapshot { until_ns, peers }
+            }
+            _ => return Err(invalid()),
+        };
+        let reply = Self {
+            sequence,
+            scope,
+            peer,
+            outcome,
+        };
+        reply.valid().then_some(reply).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        if !self.valid() {
+            return Err(invalid());
+        }
+        out.write_all(&self.sequence.to_be_bytes())?;
+        out.write_all(&self.scope)?;
+        out.write_all(&self.peer)?;
+        match &self.outcome {
+            GroupJoinRequestsOutcome::Unavailable => out.write_all(&[0]),
+            GroupJoinRequestsOutcome::TooMany => out.write_all(&[1]),
+            GroupJoinRequestsOutcome::Snapshot { until_ns, peers } => {
+                out.write_all(&[2])?;
+                out.write_all(&until_ns.to_be_bytes())?;
+                out.write_all(&[peers.len() as u8])?;
+                for peer in peers {
+                    out.write_all(peer)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum RosterRole {
@@ -180,6 +339,7 @@ pub(crate) struct GroupInfoData {
     pub(crate) leave_attempted: bool,
     pub(crate) member_until_ns: Option<u64>,
     pub(crate) add_proof: Option<Scope>,
+    pub(crate) join_requests: Option<GroupJoinRequestsOffer>,
     pub(crate) excerpt: bool,
     pub(crate) admin_posting: bool,
     pub(crate) disappearing_seconds: Option<u32>,
@@ -287,6 +447,14 @@ impl GroupInfoData {
                             && GroupMemberChange::for_role(row.role).is_some()
                     })
             })
+            && self.join_requests.is_none_or(|offer| {
+                offer.valid()
+                    && self.subject.is_some()
+                    && self
+                        .roster
+                        .iter()
+                        .any(|row| row.mine && row.role.can_edit_group())
+            })
             && self.add_proof != Some([0; 32])
             && self.member_until_ns.is_some()
                 == (self.add_proof.is_some()
@@ -330,6 +498,11 @@ impl GroupInfoData {
         let leave_revision: Scope = array(input)?;
         let member_until_ns = u64::from_be_bytes(array(input)?);
         let add_proof: Scope = array(input)?;
+        let join_requests = match array::<1>(input)?[0] {
+            0 => None,
+            1 => Some(GroupJoinRequestsOffer::read(input)?),
+            _ => return Err(invalid()),
+        };
         let mut budget = DESC_BUDGET;
         let subject = optional_text(input, MAX_GROUP_SUBJECT, &mut budget)?;
         let description = optional_text(input, MAX_GROUP_DESCRIPTION, &mut budget)?;
@@ -377,6 +550,7 @@ impl GroupInfoData {
             posting_pending: flags & 8 != 0,
             member_until_ns: (member_until_ns != 0).then_some(member_until_ns),
             add_proof: (add_proof != [0; 32]).then_some(add_proof),
+            join_requests,
             excerpt: flags & 2 != 0,
             admin_posting: flags & 1 != 0,
             disappearing_seconds: (expiration != u32::MAX).then_some(expiration),
@@ -415,6 +589,12 @@ impl GroupInfoData {
         out.write_all(&self.leave_revision.unwrap_or([0; 32]))?;
         out.write_all(&self.member_until_ns.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.add_proof.unwrap_or([0; 32]))?;
+        if let Some(offer) = self.join_requests {
+            out.write_all(&[1])?;
+            offer.write(out)?;
+        } else {
+            out.write_all(&[0])?;
+        }
         write_bytes(out, self.subject.as_deref().unwrap_or("").as_bytes())?;
         write_bytes(out, self.description.as_deref().unwrap_or("").as_bytes())?;
         out.write_all(&[self.roster.len() as u8])?;
