@@ -7,6 +7,7 @@ mod contact_card;
 mod contacts;
 mod content_share;
 mod delete_for_me;
+mod device_inventory;
 mod download;
 mod group_create;
 mod group_info;
@@ -290,6 +291,8 @@ struct Session {
         wire::ContactBlockOutcome,
     )>,
     contact_block_sequence: Cell<u64>,
+    device_inventory_results: Receiver<wire::DeviceInventoryReply>,
+    device_inventory_sequence: Cell<u64>,
     blocked_contacts_results: Receiver<wire::BlockedContactsReply>,
     blocked_contacts_sequence: Cell<u64>,
     about_results: Receiver<(u64, Scope, wire::AboutKind, wire::AboutOutcome)>,
@@ -389,6 +392,7 @@ impl Session {
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
+        let (device_inventory_pipe, device_inventory_results) = sync_channel(1);
         let (blocked_contacts_pipe, blocked_contacts_results) = sync_channel(1);
         let (about_pipe, about_results) = sync_channel(1);
         let (display_name_pipe, display_name_results) = sync_channel(1);
@@ -798,6 +802,15 @@ impl Session {
                             ctx.request_repaint();
                             continue;
                         }
+                        Frame::DeviceInventory(reply)
+                            if ready && account == Some(reply.query.scope) =>
+                        {
+                            if device_inventory_pipe.try_send(reply).is_err() {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
                         Frame::BlockedContacts(reply)
                             if ready && account == Some(reply.query.scope) =>
                         {
@@ -1182,6 +1195,8 @@ impl Session {
             contact_rows,
             contact_block_results,
             contact_block_sequence: Cell::new(0),
+            device_inventory_results,
+            device_inventory_sequence: Cell::new(0),
             blocked_contacts_results,
             blocked_contacts_sequence: Cell::new(0),
             about_results,
@@ -1728,6 +1743,21 @@ impl Session {
         Some(sequence)
     }
 
+    fn read_device_inventory(&self, scope: Scope) -> Option<wire::DeviceInventoryQuery> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(account) if account == scope)
+        {
+            return None;
+        }
+        let sequence = self.device_inventory_sequence.get().checked_add(1)?;
+        let query = wire::DeviceInventoryQuery { scope, sequence };
+        if !self.reply(Control::ReadDeviceInventory(query)) {
+            return None;
+        }
+        self.device_inventory_sequence.set(sequence);
+        Some(query)
+    }
+
     fn read_blocked_contacts(&self, scope: Scope) -> Option<wire::BlockedContactsQuery> {
         if !self.live.load(Ordering::Acquire)
             || self.contacts_incomplete.load(Ordering::Acquire)
@@ -2122,6 +2152,7 @@ pub(crate) struct Link {
     group_receipts: group_receipts::Panel,
     about: about::Panel,
     display_name: own_display_name::Panel,
+    device_inventory: device_inventory::Panel,
     blocked_contacts: blocked_contacts::Panel,
     read_privacy: read_privacy::Panel,
     group_info: group_info::Panel,
@@ -2301,6 +2332,7 @@ impl Link {
         self.group_receipts.close();
         self.about.close();
         self.display_name.close();
+        self.device_inventory.close();
         self.blocked_contacts.close();
         self.read_privacy.close();
         self.poll_publish.close();
@@ -3412,6 +3444,8 @@ impl Link {
             .reconcile(ctx, model, durable, self.session.as_ref());
         self.send.poll(ctx, self.session.as_mut(), durable, model);
         self.picker.poll(ctx, self.session.as_mut(), durable);
+        self.device_inventory
+            .poll(ctx, durable, self.session.as_ref());
         self.blocked_contacts.poll(
             ctx,
             durable,
@@ -3784,6 +3818,8 @@ impl Link {
             || self.picker.phone_pending()
             || self.picker.group_create_pending()
             || self.picker.blocking_pending()
+            || self.device_inventory.pending()
+            || self.device_inventory.is_open()
             || self.blocked_contacts.pending()
             || self.about.pending()
             || self.about.is_open()
@@ -4016,6 +4052,15 @@ impl Link {
             ctx.request_repaint();
         }
         let status = self.session.as_ref().map(Session::status);
+        if self.device_inventory.is_open() {
+            if let Some(store) = store.filter(|_| self.root.is_some()) {
+                self.device_inventory
+                    .show(ctx, store, self.session.as_ref());
+            } else {
+                self.device_inventory.close();
+            }
+            return;
+        }
         if self.blocked_contacts.is_open() {
             if let Some(store) = store {
                 self.blocked_contacts.show(
@@ -4121,6 +4166,7 @@ impl Link {
             ReviewFresh(ConfirmedUnlink),
             ReviewAbout,
             ReviewDisplayName,
+            ReviewDeviceInventory,
             ReviewBlockedContacts,
             ReviewReadPrivacy,
         }
@@ -4216,6 +4262,11 @@ impl Link {
                         ui.weak("Use Linked Devices on your phone to remove this device if unlink here is unavailable.");
                     }
                     if self.root.is_some() && store.is_some_and(DurableText::is_workspace) {
+                        let devices = ui.add_enabled(self.armed && !self.device_inventory.pending(),
+                            egui::Button::new("Linked devices…"));
+                        if star_action::fresh_activation(ctx, &devices) {
+                            return Action::ReviewDeviceInventory;
+                        }
                         let name=ui.add_enabled(self.armed && !self.display_name.pending() && !self.about.pending(),
                             egui::Button::new("My WhatsApp display name…"));
                         if star_action::fresh_activation(ctx,&name){return Action::ReviewDisplayName;}
@@ -4317,6 +4368,12 @@ impl Link {
             Action::ReviewAbout if self.root.is_some() => {
                 if let Some(session) = &self.session {
                     self.about.open(ctx, session);
+                }
+            }
+            Action::ReviewDeviceInventory if self.armed && self.root.is_some() => {
+                if let (Some(store), Some(session)) = (store, self.session.as_ref()) {
+                    self.armed = false;
+                    self.device_inventory.open(ctx, store, session);
                 }
             }
             Action::ReviewBlockedContacts

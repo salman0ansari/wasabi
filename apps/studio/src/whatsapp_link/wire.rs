@@ -96,7 +96,15 @@ pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
 mod wire_direct_timer;
 pub(crate) use wire_direct_timer::{DirectTimer, DirectTimerMode, MAX_DIRECT_TIMERS};
 
-const START: &[u8] = b"wasabi-studio-link/82\0";
+#[path = "wire_device_inventory.rs"]
+mod wire_device_inventory;
+pub(crate) use wire_device_inventory::{
+    DeviceInventoryQuery, DeviceInventoryReply, DeviceSnapshot,
+};
+
+pub(crate) const MAX_DEVICE_ENTRIES: u8 = 32;
+
+const START: &[u8] = b"wasabi-studio-link/83\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -2306,6 +2314,7 @@ pub(crate) enum Control {
     ReadGroupReceipts(GroupReceiptQuery),
     ChangeContactBlock(ContactBlockCommand),
     ReadBlockedContacts(BlockedContactsQuery),
+    ReadDeviceInventory(DeviceInventoryQuery),
     ChangeOwnAbout(AboutCommand),
     OwnDisplayName(DisplayNameRequest),
     MatchReactionActors(ReactionActorRequest),
@@ -2592,6 +2601,9 @@ impl Control {
             34 => Ok(Self::ReadBlockedContacts(BlockedContactsQuery::read(
                 input,
             )?)),
+            42 => Ok(Self::ReadDeviceInventory(DeviceInventoryQuery::read(
+                input,
+            )?)),
             35 => Ok(Self::OwnDisplayName(DisplayNameRequest::read(input)?)),
             36 => Ok(Self::MatchReactionActors(ReactionActorRequest::read(
                 input,
@@ -2764,6 +2776,10 @@ impl Control {
             }
             Self::ReadBlockedContacts(query) if query.valid() => {
                 output.write_all(&[34])?;
+                query.write(output)?;
+            }
+            Self::ReadDeviceInventory(query) if query.valid() => {
+                output.write_all(&[42])?;
                 query.write(output)?;
             }
             Self::OwnDisplayName(request) if request.valid() => {
@@ -3282,6 +3298,7 @@ pub(crate) enum Frame {
     GroupJoinRequests(GroupJoinRequestsReply),
     OwnReadPrivacy(ReadPrivacyReply),
     BlockedContacts(BlockedContactsReply),
+    DeviceInventory(DeviceInventoryReply),
     OwnDisplayName(DisplayNameReply),
     ReactionActors(ReactionActorReply),
     ContentShareResult(ContentShareReply),
@@ -3389,6 +3406,7 @@ impl Frame {
             50 => Ok(Self::PhoneCode(PhoneCode::read(input)?)),
             51 => Ok(Self::PhonePairEnded(PhonePairEnd::read(input)?)),
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
+            60 => Ok(Self::DeviceInventory(DeviceInventoryReply::read(input)?)),
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
             55 => Ok(Self::ContentShareResult(ContentShareReply::read(input)?)),
@@ -3966,6 +3984,10 @@ impl Frame {
             }
             Self::OwnReadPrivacyChanged(reply) => {
                 output.write_all(&[49])?;
+                reply.write(output)?;
+            }
+            Self::DeviceInventory(reply) => {
+                output.write_all(&[60])?;
                 reply.write(output)?;
             }
             Self::BlockedContacts(reply) => {

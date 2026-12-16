@@ -13,6 +13,7 @@ mod contacts;
 mod content_share;
 mod delete_for_me;
 mod device_echo;
+mod device_inventory;
 mod direct_timer;
 mod group_add_mode;
 mod group_create;
@@ -351,6 +352,7 @@ fn qr(payload: &str, timeout: Duration) -> Option<Update> {
     })
 }
 
+#[derive(Clone)]
 struct SelectedStore {
     database: SqliteDatabase,
     id: i32,
@@ -687,6 +689,13 @@ async fn run(
     )> = None;
     let mut block_sequence = 0_u64;
     let mut blocked_contacts_sequence = 0_u64;
+    let mut device_inventory_sequence = 0_u64;
+    type InventoryRead = (
+        wire::DeviceInventoryQuery,
+        Jid,
+        tokio::task::JoinHandle<Option<wire::DeviceSnapshot>>,
+    );
+    let mut reading_device_inventory: Option<InventoryRead> = None;
     let mut echo_blocks = device_echo::BlockVeto::default();
     let mut reading_blocked_contacts: Option<(
         wire::BlockedContactsQuery,
@@ -866,6 +875,7 @@ async fn run(
                         || looking_up_phone.is_some() || leaving_group.is_some() || creating_group.is_some()
                         || reading_group_join_requests.is_some() || changing_member.is_some()
                         || blocking_contact.is_some() || reading_blocked_contacts.is_some()
+                        || reading_device_inventory.is_some()
                         || changing_about.is_some() || reading_privacy.is_some()
                         || changing_read_privacy.is_some() || changing_display_name.is_some()
                         || held.verify_cwd().is_err() {
@@ -1095,6 +1105,23 @@ async fn run(
                             about::submit(client.clone(),routes.clone(),store,command))));
                     }else if (Frame::AboutResult{sequence,scope,kind,outcome:wire::AboutOutcome::NotStarted})
                         .write(&mut output).is_err(){break(false,None);}
+                }
+                Some(Control::ReadDeviceInventory(query)) => {
+                    if !linked || account_scope != Some(query.scope) || reading_device_inventory.is_some()
+                        || device_inventory_sequence.checked_add(1) != Some(query.sequence) {
+                        break(false,None);
+                    }
+                    device_inventory_sequence = query.sequence;
+                    if gate.0.load(SeqCst) == LINKED && held.verify_cwd().is_ok()
+                        && let Some(device) = device_inventory::current(&client, &routes, query.scope)
+                    {
+                        let task = tokio::spawn(device_inventory::read(
+                            client.clone(), routes.clone(), query.scope, device.clone(), store.clone()));
+                        reading_device_inventory = Some((query, device, task));
+                    } else if Frame::DeviceInventory(wire::DeviceInventoryReply { query, snapshot:None })
+                        .write(&mut output).is_err() {
+                        break(false,None);
+                    }
                 }
                 Some(Control::ReadBlockedContacts(query)) => {
                     if !linked || account_scope!=Some(query.scope) || reading_blocked_contacts.is_some()
@@ -1707,6 +1734,17 @@ async fn run(
                 let outcome=done.unwrap_or(wire::AboutOutcome::Unknown);
                 if (Frame::AboutResult{sequence,scope,kind,outcome}).write(&mut output).is_err(){break(false,None);}
             },
+            done = async { (&mut reading_device_inventory.as_mut().expect("armed inventory read").2).await },
+                if reading_device_inventory.is_some()=>{
+                let (query,device,_)=reading_device_inventory.take().expect("completed inventory read");
+                let snapshot = done.ok().flatten().filter(|snapshot|
+                    gate.0.load(SeqCst)==LINKED && account_scope==Some(query.scope)
+                        && held.verify_cwd().is_ok()
+                        && device_inventory::current(&client,&routes,query.scope).as_ref()==Some(&device)
+                        && snapshot.remaining().is_some());
+                if Frame::DeviceInventory(wire::DeviceInventoryReply { query, snapshot })
+                    .write(&mut output).is_err() {break(false,None);}
+            },
             done=async{(&mut reading_blocked_contacts.as_mut().expect("armed blocked contacts read").1).await},
                 if reading_blocked_contacts.is_some()=>{
                 let (query,_)=reading_blocked_contacts.take().expect("completed blocked contacts read");
@@ -2228,6 +2266,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, _, _, task)) = changing_about {
+        task.abort();
+    }
+    if let Some((_, _, task)) = reading_device_inventory {
         task.abort();
     }
     if let Some((_, task)) = reading_blocked_contacts {
