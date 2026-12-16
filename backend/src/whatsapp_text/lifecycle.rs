@@ -62,6 +62,7 @@ pub struct Event {
     pub group: bool,
     pub own: bool,
     pub device_revoke: bool,
+    pub group_echo_target: Option<(Scope, bool)>,
     pub server_ms: i64,
     pub authored_ms: i64,
     pub action: Action,
@@ -77,10 +78,11 @@ impl Event {
     }
 
     pub(crate) fn charge(&self) -> usize {
-        120 + match &self.action {
-            Action::Edit(body) => body.len(),
-            Action::Revoke | Action::RemovedForMe => 0,
-        }
+        120 + 32 * usize::from(self.group_echo_target.is_some())
+            + match &self.action {
+                Action::Edit(body) => body.len(),
+                Action::Revoke | Action::RemovedForMe => 0,
+            }
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -90,6 +92,13 @@ impl Event {
             && (!self.own || !self.group || matches!(&self.action, Action::Revoke))
             && (!self.device_revoke
                 || (self.own && !self.group && matches!(&self.action, Action::Revoke)))
+            && self.group_echo_target.is_none_or(|(key, _)| {
+                self.own
+                    && self.group
+                    && key != self.target
+                    && key != [0; 32]
+                    && matches!(&self.action, Action::Revoke)
+            })
             && self.server_ms > 0
             && self.authored_ms > 0
             && self.authored_ms <= self.server_ms.saturating_add(600_000)
@@ -374,15 +383,42 @@ pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> 
             server: event.server_ms,
             authored: event.authored_ms,
         };
-        let found = if event.own {
+        let mut found = if event.own {
             own_parent(tx, scope, &event.peer, event.group, &event.target)?
         } else {
             parent(tx, scope, &event.peer, event.group, &event.target)?
         };
-        // Ordinary app-authored DMs reserve their exact identity. An own
-        // note from another device may arrive only after its exact revoke.
+        let mut target = event.target;
+        let mut remember_group = false;
+        if matches!(found, Found::Missing)
+            && let Some((authored, may_hold)) = event.group_echo_target
+        {
+            target = authored;
+            if let Some(row) = super::group_device_echo::original(
+                tx,
+                scope,
+                &event.peer,
+                &event.target,
+                &authored,
+            )? {
+                found = Found::Exact(Parent {
+                    chat: row.conversation,
+                    message: row.message,
+                    key: authored,
+                    created_ms: row.created_ms,
+                    body: row.body,
+                    forwarded: Some(false),
+                    media: None,
+                });
+            } else {
+                // This bodyless tombstone can only suppress an identically
+                // authored echo in a group we already saved. No new route.
+                remember_group =
+                    may_hold && super::group_device_echo::known_group(tx, scope, &event.peer)?;
+            }
+        }
         let own_chat = event.own && !event.group && event.peer == *scope;
-        let pending = (!event.own || own_chat || event.device_revoke)
+        let pending = (!event.own || own_chat || event.device_revoke || remember_group)
             && revoke
             && matches!(found, Found::Missing);
         if !pending && !matches!(found, Found::Exact(_)) {
@@ -399,7 +435,7 @@ pub(crate) fn apply(tx: &Transaction<'_>, scope: &Scope, events: Vec<Event>) -> 
                 scope,
                 event.peer,
                 event.key,
-                event.target,
+                target,
                 event.group,
                 time.server,
                 time.authored,
@@ -607,6 +643,53 @@ pub(super) fn on_device_echo(
         )?;
     }
     if let Some(time) = approved {
+        change(tx, &parent, time, Action::Revoke)
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn on_group_device_echo(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    peer: &Scope,
+    row: Arrival<'_>,
+) -> Result<Option<Delta>> {
+    let approved = tx
+        .query_row(
+            "SELECT server_ms,authored_ms FROM whatsapp_lifecycle_events
+          WHERE account_scope=?1 AND peer=?2 AND target=?3 AND group_chat=1 AND pending=1
+            AND kind=2 AND server_ms>=?4 AND server_ms<=?5 ORDER BY server_ms LIMIT 1",
+            params![
+                scope,
+                peer,
+                row.target,
+                row.created_ms,
+                row.created_ms.saturating_add(REVOKE_WINDOW)
+            ],
+            |r| {
+                Ok(Time {
+                    server: r.get(0)?,
+                    authored: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    tx.execute(
+        "UPDATE whatsapp_lifecycle_events SET pending=0
+          WHERE account_scope=?1 AND peer=?2 AND target=?3 AND group_chat=1 AND pending=1",
+        params![scope, peer, row.target],
+    )?;
+    if let Some(time) = approved {
+        let parent = Parent {
+            chat: row.chat,
+            message: row.message,
+            key: row.target,
+            created_ms: row.created_ms,
+            body: row.body.to_owned(),
+            forwarded: Some(false),
+            media: None,
+        };
         change(tx, &parent, time, Action::Revoke)
     } else {
         Ok(None)

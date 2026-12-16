@@ -53,6 +53,8 @@ impl EventHandler for Observer {
         let Some(group) = group_jid(&update.group_jid) else {
             return;
         };
+        let peer = self.routes.peer(&scope, &group.to_string());
+        self.routes.group_echo.invalidate(scope, peer);
         let at = update.timestamp.as_millis();
         let (at_ms, fact) = match &*update.action {
             GroupNotificationAction::Remove { participants, .. }
@@ -71,7 +73,7 @@ impl EventHandler for Observer {
                 {
                     self.membership.send_replace(Some(Membership {
                         scope,
-                        peer: self.routes.peer(&scope, &group.to_string()),
+                        peer,
                         at_ms: at,
                         joined: matches!(&*update.action, GroupNotificationAction::Add { .. }),
                     }));
@@ -104,7 +106,6 @@ impl EventHandler for Observer {
         if at_ms <= 0 {
             return;
         }
-        let peer = self.routes.peer(&scope, &group.to_string());
         // Presentation only: no message receipt or permission is granted by
         // these optional facts. Pressure may leave last-observed values stale.
         let _ = self.updates.try_send(Observed {

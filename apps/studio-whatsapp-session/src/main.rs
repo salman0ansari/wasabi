@@ -13,6 +13,7 @@ mod delete_for_me;
 mod device_echo;
 mod group_create;
 mod group_details;
+mod group_device_echo;
 mod group_editing;
 mod group_join_requests;
 mod group_leave;
@@ -1070,8 +1071,10 @@ async fn run(
                         break(false,None);
                     }
                     group_info_sequence=command.sequence;
+                    let review=routes.group_echo.begin(account,command.peer);
                     reading_group=Some((command.sequence,command.peer,
-                        tokio::spawn(group_details::load(client.clone(),routes.clone(),account,command,leave_store.clone()))));
+                        tokio::spawn(group_details::load(
+                            client.clone(),routes.clone(),account,command,leave_store.clone(),review))));
                 }
                 Some(Control::CreateGroup(request))=>{
                     if !linked || account_scope!=Some(request.scope) || creating_group.is_some()
@@ -1101,6 +1104,7 @@ async fn run(
                         &&!voting.as_ref().is_some_and(|(reply,_)|reply.target.is_group())
                         &&creating_group.is_none()&&changing_member.is_none()&&outbound_message_action.is_none()
                         &&!mutating_own.as_ref().is_some_and(|(_, group, _)| *group)) {
+                        routes.group_echo.invalidate(account,peer);
                         leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
                             client.clone(),routes.clone(),account,command,store,observed_membership.clone()))));
                     }else if (Frame::GroupLeaveResult{sequence,peer,outcome:wire::GroupLeaveOutcome::NotStarted})
@@ -1131,6 +1135,7 @@ async fn run(
                         }).write(&mut output).is_err(){break(false,None);}
                         continue;
                     }
+                    routes.group_echo.invalidate(account,command.target.peer);
                     changing_group_property=Some((command.target.sequence,command.target.peer,
                         tokio::spawn(group_details::change_property(client.clone(),routes.clone(),account,command,leave_store.clone()))));
                 }
@@ -1772,6 +1777,14 @@ async fn run(
                 });
                 rows.retain(|row| row.direct_echo.is_none_or(|echo| {
                     linked && account_scope==Some(account) && !echo_blocks.refuses(row, echo, pending_block)
+                }));
+                rows.retain(|row| row.group_echo.is_none_or(|echo| {
+                    linked && account_scope==Some(account) && gate.0.load(SeqCst)==LINKED
+                        && held.verify_cwd().is_ok()
+                        && !leaving_group.as_ref().is_some_and(|(_,peer,_)| *peer==row.peer)
+                        && !changing_member.as_ref().is_some_and(|(_,_,peer,_,_)| *peer==row.peer)
+                        && !changing_group_property.as_ref().is_some_and(|(_,peer,_)| *peer==row.peer)
+                        && routes.group_echo.allows(account,row.peer,echo,row.at_ms)
                 }));
                 // Contact-only data is transient. It neither needs nor causes
                 // any Studio write, transport setup, or background replay.

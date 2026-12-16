@@ -164,6 +164,21 @@ impl Routes {
             device_revoke: matches!(&action, MutationAction::Revoke)
                 && !own_chat
                 && crate::device_echo::may_hold_revoke(client, incoming),
+            group_echo_target: if source.is_group
+                && source.is_from_me
+                && matches!(&action, MutationAction::Revoke)
+            {
+                crate::group_device_echo::revoke_target(
+                    client,
+                    self,
+                    scope,
+                    &peer,
+                    incoming,
+                    key.id.as_deref()?,
+                )
+            } else {
+                None
+            },
             server_ms,
             authored_ms,
             action,

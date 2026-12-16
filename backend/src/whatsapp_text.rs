@@ -14,6 +14,7 @@ pub mod device_echo;
 pub mod find;
 pub mod group_create;
 pub mod group_details;
+mod group_device_echo;
 pub mod groups;
 pub mod inbox_settings;
 pub mod lifecycle;
@@ -61,6 +62,7 @@ pub struct LinkedText {
     pub link_preview: Option<link_previews::Preview>,
     pub reference: Option<relations::Reference>,
     pub direct_echo: Option<device_echo::DirectEcho>,
+    pub group_echo: Option<Scope>,
     pub at_ms: i64,
     pub body: String,
 }
@@ -122,10 +124,12 @@ pub(crate) fn validate(
     for row in rows {
         if row.peer == [0; 32]
             || row.event == [0; 32]
-            || row.direct_echo.map_or_else(
-                || !(29..=96).contains(&row.route.len()),
-                |echo| !echo.valid(account, row),
-            )
+            || match (row.direct_echo, row.group_echo) {
+                (None, None) => !(29..=96).contains(&row.route.len()),
+                (Some(echo), None) => !echo.valid(account, row),
+                (None, Some(target)) => !group_device_echo::valid(account, row, target),
+                (Some(_), Some(_)) => true,
+            }
             || !label_valid(&row.label)
             || (row.peer == *account
                 && (row.label != self_chat::TITLE
@@ -207,7 +211,9 @@ pub(crate) fn validate(
                     + row.route.len()
                     + row.label.len()
                     + 99
-                    + if row.direct_echo.is_some_and(|echo| echo.lid.is_some()) {
+                    + if row.direct_echo.is_some_and(|echo| echo.lid.is_some())
+                        || row.group_echo.is_some()
+                    {
                         64
                     } else {
                         0
@@ -346,6 +352,14 @@ impl Store {
         let mut lifecycle = Vec::new();
         let mut notify = Vec::new();
         for row in rows {
+            if let Some(target) = row.group_echo {
+                if let Some((chat, delta)) = group_device_echo::record(&tx, &account, row, target)?
+                {
+                    lifecycle.extend(delta);
+                    changed.insert(chat.conversation, chat);
+                }
+                continue; // No group receive/unread/receipt/notification event.
+            }
             if let Some(echo) = row.direct_echo {
                 if let Some((chat, delta)) = device_echo::record(&tx, &account, row, echo)? {
                     lifecycle.extend(delta);

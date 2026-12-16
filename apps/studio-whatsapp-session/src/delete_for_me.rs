@@ -80,6 +80,7 @@ impl EventHandler for Observer {
             group: false,
             own: false,
             device_revoke: false,
+            group_echo_target: None,
             server_ms: version,
             authored_ms: version,
             action: MutationAction::RemovedForMe,

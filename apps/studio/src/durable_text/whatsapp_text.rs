@@ -154,6 +154,7 @@ impl DurableText {
                         other_device: echo.other_device,
                     }
                 }),
+                group_echo: row.group_echo.map(|echo| echo.authored_key),
                 at_ms: row.at_ms,
                 body: row.body,
             })
@@ -180,6 +181,7 @@ impl DurableText {
                 group: event.group,
                 own: event.own,
                 device_revoke: event.device_revoke,
+                group_echo_target: event.group_echo_target,
                 server_ms: event.server_ms,
                 authored_ms: event.authored_ms,
                 action: match event.action {

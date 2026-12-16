@@ -196,6 +196,7 @@ impl Routes {
             link_preview: None,
             reference: None,
             direct_echo: None,
+            group_echo: None,
             at_ms,
             body: body.to_owned(),
         }))

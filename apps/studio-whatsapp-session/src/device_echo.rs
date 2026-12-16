@@ -201,6 +201,7 @@ impl Routes {
                 lid,
                 other_device: recipient.other_device,
             }),
+            group_echo: None,
             at_ms,
             body: body.to_owned(),
         })

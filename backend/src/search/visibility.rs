@@ -129,6 +129,11 @@ macro_rules! visible_sql {
                            AND length(m.request_key)=88
                            AND substr(m.request_key,25) NOT GLOB '*[^0-9a-f]*'
                            AND substr(m.request_key,25) GLOB '*[1-9a-f]*' THEN 23
+                      WHEN i.message_id IS NULL AND o.message_id IS NULL
+                           AND m.request_key GLOB '/whatsapp-group-device-out/v1/*'
+                           AND length(m.request_key)=94
+                           AND substr(m.request_key,31) NOT GLOB '*[^0-9a-f]*'
+                           AND substr(m.request_key,31) GLOB '*[1-9a-f]*' THEN 23
                       WHEN i.stream_key GLOB '/whatsapp-group-in/v1/*' AND o.message_id IS NULL
                            AND m.request_key GLOB '*/attachment' THEN 17
                       WHEN i.stream_key GLOB '/whatsapp-in/v1/*' AND o.message_id IS NULL
@@ -190,6 +195,11 @@ const WHATSAPP_SQL: &str = visible_sql!(
                     WHERE e.message_id=m.id AND e.conversation_id=r.conversation_id
                       AND e.account_scope=r.account_scope AND r.peer IN (e.pn_peer,e.lid_peer)
                       AND m.request_key=('/whatsapp-device-out/v1/' || lower(hex(e.pn_key)))))
+              OR (i.message_id IS NULL AND r.kind=1 AND r.peer<>r.account_scope
+                  AND EXISTS(SELECT 1 FROM whatsapp_group_device_echoes e
+                    WHERE e.message_id=m.id AND e.conversation_id=r.conversation_id
+                      AND e.account_scope=r.account_scope AND e.peer=r.peer
+                      AND m.request_key=('/whatsapp-group-device-out/v1/' || lower(hex(e.message_key)))))
               OR (i.message_id IS NULL AND EXISTS(SELECT 1 FROM whatsapp_text_attempts s
                   WHERE s.conversation_id=r.conversation_id AND s.message_id=m.id
                     AND m.request_key GLOB ('/whatsapp-out/v1/' || lower(hex(s.attempt)) || '/[0-5]')))

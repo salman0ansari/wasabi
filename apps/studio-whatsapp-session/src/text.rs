@@ -40,6 +40,7 @@ pub(crate) struct PreparedText {
 }
 
 pub(crate) struct Routes {
+    pub(crate) group_echo: crate::group_device_echo::Book,
     opaque: hmac::Key,
     encryption: aead::LessSafeKey,
     quote_encryption: aead::LessSafeKey,
@@ -58,6 +59,7 @@ impl Routes {
         let quotes = hmac::sign(&master, b"wasabi/whatsapp/quote-reference-capsule/v1");
         let own = hmac::sign(&master, b"wasabi/whatsapp/own-id-capsule/v1");
         Ok(Self {
+            group_echo: Default::default(),
             opaque: hmac::Key::new(hmac::HMAC_SHA256, opaque.as_ref()),
             encryption: aead::LessSafeKey::new(
                 aead::UnboundKey::new(&aead::CHACHA20_POLY1305, encryption.as_ref())
@@ -523,6 +525,9 @@ impl Routes {
             return Ok(None);
         }
         if src.is_from_me {
+            if src.is_group {
+                return Ok(self.project_group_device_echo(client, account, incoming));
+            }
             let own_chat = self.project_self_text(client, account, incoming)?;
             return Ok(own_chat.or_else(|| self.project_direct_echo(client, account, incoming)));
         }
@@ -650,6 +655,7 @@ impl Routes {
             link_preview,
             reference,
             direct_echo: None,
+            group_echo: None,
             at_ms,
             body: body.to_owned(),
         }))

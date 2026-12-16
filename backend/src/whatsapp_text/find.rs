@@ -101,6 +101,10 @@ macro_rules! linked_saved_row {
                 WHERE e.message_id=m.id AND e.conversation_id=:chat AND e.account_scope=:account
                   AND :peer IN (e.pn_peer,e.lid_peer)
                   AND m.request_key=('/whatsapp-device-out/v1/' || lower(hex(e.pn_key)))))
+            OR (i.message_id IS NULL AND :group_echo AND EXISTS(
+                SELECT 1 FROM whatsapp_group_device_echoes e
+                WHERE e.message_id=m.id AND e.conversation_id=:chat AND e.account_scope=:account
+                  AND e.peer=:peer AND m.request_key=('/whatsapp-group-device-out/v1/' || lower(hex(e.message_key)))))
             OR (i.message_id IS NULL AND EXISTS(
                 SELECT 1 FROM whatsapp_text_attempts s
                 WHERE s.conversation_id=:chat AND s.message_id=m.id
@@ -144,6 +148,7 @@ fn linked_row_with_locations(
             ":locations": locations,
             ":own": !route.group && route.peer == route.account,
             ":device_echo": !route.group && route.peer != route.account,
+            ":group_echo": route.group && route.peer != route.account,
             ":account": route.account,
             ":peer": route.peer,
         },
@@ -258,6 +263,7 @@ impl Store {
                     ":locations": true,
                     ":own": !route.group && route.peer == route.account,
                     ":device_echo": !route.group && route.peer != route.account,
+                    ":group_echo": route.group && route.peer != route.account,
                     ":account": route.account,
                     ":peer": route.peer,
                 },

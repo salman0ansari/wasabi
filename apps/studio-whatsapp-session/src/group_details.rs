@@ -240,8 +240,13 @@ pub(crate) async fn load(
     scope: Scope,
     command: GroupInfoRequest,
     leave_store: Option<Arc<WorkerStore>>,
+    review: Option<crate::group_device_echo::Review>,
 ) -> Option<GroupInfoData> {
-    let (_, metadata, own) = current(&client, &routes, scope, command.peer, command.route).await?;
+    // One explicit Group Details read, never a second data request for
+    // mirroring. Its full answer must postdate the user's read, not coalesce
+    // behind an action's older in-flight roster.
+    let chat = routes.open_chat_route(&scope, &command.peer, true, command.route)?;
+    let (metadata, own) = fresh_metadata(&client, &routes, scope, &chat).await?;
     let description_revision = description_revision(&routes, &scope, &command.peer, &metadata, own);
     let join_requests = group_join_requests::offer(&routes, scope, command.peer, &metadata, own);
     let posting = leave_store.as_ref().and_then(|store| {
@@ -346,6 +351,13 @@ pub(crate) async fn load(
                     .any(|row| row.remove_proof.is_some() || row.role_proof.is_some())
         })
         .map(|(_, until, _)| until);
+    if matches!(leave_state, Some(Ok(false)))
+        && let Some(review) = review
+    {
+        routes
+            .group_echo
+            .observe(&client, &routes, review, &chat, &metadata, own);
+    }
     Some(GroupInfoData {
         fetched_ms,
         subject,

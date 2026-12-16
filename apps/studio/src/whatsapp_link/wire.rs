@@ -83,7 +83,7 @@ pub(crate) mod link_preview_lexical;
 mod wire_link_preview;
 pub(crate) use wire_link_preview::LinkPreview;
 
-const START: &[u8] = b"wasabi-studio-link/67\0";
+const START: &[u8] = b"wasabi-studio-link/68\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -589,6 +589,8 @@ pub(crate) struct Mutation {
     pub(crate) group: bool,
     pub(crate) own: bool,
     pub(crate) device_revoke: bool,
+    // Exact original-author key; the flag only permits a pending live tombstone.
+    pub(crate) group_echo_target: Option<(Scope, bool)>,
     pub(crate) server_ms: i64,
     pub(crate) authored_ms: i64,
     pub(crate) action: MutationAction,
@@ -599,6 +601,7 @@ const MUTATION_CHARGE: usize = 120;
 impl Mutation {
     pub(crate) fn charge(&self) -> usize {
         MUTATION_CHARGE
+            + 32 * usize::from(self.group_echo_target.is_some())
             + match &self.action {
                 MutationAction::Edit(body) => body.len(),
                 MutationAction::Revoke | MutationAction::RemovedForMe => 0,
@@ -612,6 +615,13 @@ impl Mutation {
             && (!self.own || !self.group || matches!(&self.action, MutationAction::Revoke))
             && (!self.device_revoke
                 || (self.own && !self.group && matches!(&self.action, MutationAction::Revoke)))
+            && self.group_echo_target.is_none_or(|(key, _)| {
+                self.own
+                    && self.group
+                    && key != self.target
+                    && key != [0; 32]
+                    && matches!(&self.action, MutationAction::Revoke)
+            })
             && self.server_ms > 0
             && self.authored_ms > 0
             && self.authored_ms <= self.server_ms.saturating_add(600_000)
@@ -634,10 +644,14 @@ impl Mutation {
             1 => true,
             _ => return Err(invalid()),
         };
-        let (own, device_revoke) = match array::<1>(input)?[0] {
-            0 => (false, false),
-            1 => (true, false),
-            2 => (true, true),
+        let (own, device_revoke, group_echo_target) = match array::<1>(input)?[0] {
+            0 => (false, false, None),
+            1 => (true, false, None),
+            2 => (true, true, None),
+            tag @ (3 | 4) => {
+                *budget = budget.checked_sub(32).ok_or_else(invalid)?;
+                (true, false, Some((array(input)?, tag == 4)))
+            }
             _ => return Err(invalid()),
         };
         let server_ms = i64::from_be_bytes(array(input)?);
@@ -657,6 +671,7 @@ impl Mutation {
             group,
             own,
             device_revoke,
+            group_echo_target,
             server_ms,
             authored_ms,
             action,
@@ -673,12 +688,17 @@ impl Mutation {
         output.write_all(&self.target)?;
         output.write_all(&[
             u8::from(self.group),
-            if self.device_revoke {
+            if let Some((_, pending)) = self.group_echo_target {
+                3 + u8::from(pending)
+            } else if self.device_revoke {
                 2
             } else {
                 u8::from(self.own)
             },
         ])?;
+        if let Some((target, _)) = self.group_echo_target {
+            output.write_all(&target)?;
+        }
         output.write_all(&self.server_ms.to_be_bytes())?;
         output.write_all(&self.authored_ms.to_be_bytes())?;
         match &self.action {
@@ -795,6 +815,12 @@ pub(crate) struct DirectEcho {
     pub(crate) other_device: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GroupDeviceEcho {
+    pub(crate) authority: Scope, // current worker proof; not persisted
+    pub(crate) authored_key: Scope,
+}
+
 #[derive(Clone)]
 pub(crate) struct Text {
     pub(crate) peer: Scope,
@@ -808,6 +834,7 @@ pub(crate) struct Text {
     pub(crate) link_preview: Option<LinkPreview>,
     pub(crate) reference: Option<Reference>,
     pub(crate) direct_echo: Option<DirectEcho>,
+    pub(crate) group_echo: Option<GroupDeviceEcho>,
     pub(crate) at_ms: i64,
     pub(crate) body: String,
 }
@@ -831,7 +858,9 @@ impl Text {
             + self.poll.as_ref().map_or(0, Poll::charge)
             + self.location.map_or(0, |_| 8)
             + self.link_preview.as_ref().map_or(0, LinkPreview::charge)
-            + if self.direct_echo.is_some_and(|echo| echo.lid.is_some()) {
+            + if self.direct_echo.is_some_and(|echo| echo.lid.is_some())
+                || self.group_echo.is_some()
+            {
                 64
             } else {
                 0
@@ -839,8 +868,9 @@ impl Text {
     }
 
     fn content_valid(&self) -> bool {
-        if let Some(echo) = self.direct_echo {
-            return self.route.is_empty()
+        if self.direct_echo.is_some() || self.group_echo.is_some() {
+            return !(self.direct_echo.is_some() && self.group_echo.is_some())
+                && self.route.is_empty()
                 && self.label.is_empty()
                 && self.group_author.is_none()
                 && self.attachment.is_none()
@@ -849,8 +879,16 @@ impl Text {
                 && self.link_preview.is_none()
                 && self.reference.is_none()
                 && valid_text(&self.body)
-                && echo.lid.is_none_or(|(peer, key)| {
-                    peer != [0; 32] && key != [0; 32] && peer != self.peer && key != self.event
+                && self
+                    .direct_echo
+                    .and_then(|echo| echo.lid)
+                    .is_none_or(|(peer, key)| {
+                        peer != [0; 32] && key != [0; 32] && peer != self.peer && key != self.event
+                    })
+                && self.group_echo.is_none_or(|echo| {
+                    echo.authority != [0; 32]
+                        && echo.authored_key != [0; 32]
+                        && echo.authored_key != self.event
                 });
         }
         if !(29..=96).contains(&self.route.len()) {
@@ -2664,8 +2702,8 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
         let peer = array(input)?;
         let event = array(input)?;
         let at_ms = i64::from_be_bytes(array(input)?);
-        let direct_echo = match array::<1>(input)?[0] {
-            0 => None,
+        let (direct_echo, group_echo) = match array::<1>(input)?[0] {
+            0 => (None, None),
             tag @ 1..=4 => {
                 let lid = if tag >= 3 {
                     budget = budget.checked_sub(64).ok_or_else(invalid)?;
@@ -2673,14 +2711,27 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
                 } else {
                     None
                 };
-                Some(DirectEcho {
-                    lid,
-                    other_device: tag % 2 == 0,
-                })
+                (
+                    Some(DirectEcho {
+                        lid,
+                        other_device: tag % 2 == 0,
+                    }),
+                    None,
+                )
+            }
+            5 => {
+                budget = budget.checked_sub(64).ok_or_else(invalid)?;
+                (
+                    None,
+                    Some(GroupDeviceEcho {
+                        authority: array(input)?,
+                        authored_key: array(input)?,
+                    }),
+                )
             }
             _ => return Err(invalid()),
         };
-        let (min, max) = if direct_echo.is_some() {
+        let (min, max) = if direct_echo.is_some() || group_echo.is_some() {
             (0, 0)
         } else {
             (29, 96)
@@ -2755,6 +2806,7 @@ fn read_batch(input: &mut impl Read) -> io::Result<Frame> {
             link_preview,
             reference,
             direct_echo,
+            group_echo,
             at_ms,
             body,
         };
@@ -2843,6 +2895,10 @@ fn write_batch(
                 output.write_all(&peer)?;
                 output.write_all(&key)?;
             }
+        } else if let Some(echo) = row.group_echo {
+            output.write_all(&[5])?;
+            output.write_all(&echo.authority)?;
+            output.write_all(&echo.authored_key)?;
         } else {
             output.write_all(&[0])?;
         }

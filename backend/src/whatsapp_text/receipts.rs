@@ -101,6 +101,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if (scope == peer && super::self_chat::lookup(&tx, &scope, &key)?.is_some())
             || (scope != peer && super::device_echo::lookup(&tx, &scope, &(peer, key))?.is_some())
+            || (scope != peer && super::group_device_echo::has_stanza(&tx, &scope, &peer, &key)?)
         {
             return Err(Error::Conflict);
         }
