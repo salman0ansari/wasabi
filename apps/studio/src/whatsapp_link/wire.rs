@@ -10,7 +10,11 @@ pub(crate) use wire_group_info::{
     valid_group_description,
 };
 
-const START: &[u8] = b"wasabi-studio-link/26\0";
+#[path = "wire_phone_lookup.rs"]
+mod wire_phone_lookup;
+pub(crate) use wire_phone_lookup::{PhoneOutcome, PhoneQuery, PhoneRoute, phone_digits};
+
+const START: &[u8] = b"wasabi-studio-link/27\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1226,6 +1230,7 @@ impl UnlinkOutcome {
 }
 
 pub(crate) enum Control {
+    LookupPhone(PhoneQuery),
     Unlink {
         scope: Scope,
         ticket: Scope,
@@ -1447,6 +1452,7 @@ impl Control {
             14 => Ok(Self::MutateOwnMessage(OwnCommand::read(input)?)),
             15 => Ok(Self::ReadGroupInfo(GroupInfoRequest::read(input)?)),
             17 => Ok(Self::SendReadReceipt(ReadReceiptCommand::read(input)?)),
+            19 => Ok(Self::LookupPhone(PhoneQuery::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1507,6 +1513,10 @@ impl Control {
                 output.write_all(&[4])?;
                 output.write_all(&batch.to_be_bytes())?;
                 output.write_all(&[u8::from(*stored)])?;
+            }
+            Self::LookupPhone(query) if query.valid() => {
+                output.write_all(&[19])?;
+                query.write(output)?;
             }
             Self::Unlink { scope, ticket } if *scope != [0; 32] && *ticket != [0; 32] => {
                 output.write_all(&[18])?;
@@ -1808,6 +1818,11 @@ fn write_batch(
 
 #[derive(Clone)]
 pub(crate) enum Frame {
+    PhoneLookup {
+        sequence: u64,
+        scope: Scope,
+        outcome: PhoneOutcome,
+    },
     Qr {
         side: u16,
         valid_ms: u32,
@@ -2091,6 +2106,18 @@ impl Frame {
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
                 })
             }
+            33 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let scope = array(input)?;
+                if sequence == 0 || scope == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::PhoneLookup {
+                    sequence,
+                    scope,
+                    outcome: PhoneOutcome::read(input)?,
+                })
+            }
             32 => {
                 let ticket = array(input)?;
                 if ticket == [0; 32] {
@@ -2181,6 +2208,19 @@ impl Frame {
                 output.write_all(&[3])?;
                 output.write_all(scope)?;
                 output.write_all(&unlink_ticket.unwrap_or([0; 32]))?;
+            }
+            Self::PhoneLookup {
+                sequence,
+                scope,
+                outcome,
+            } => {
+                if *sequence == 0 || *scope == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[33])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(scope)?;
+                outcome.write(output)?;
             }
             Self::UnlinkResult { ticket, outcome } => {
                 if *ticket == [0; 32] {

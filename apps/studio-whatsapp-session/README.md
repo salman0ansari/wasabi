@@ -71,3 +71,10 @@ local name and make room for a fresh one. This review does not start the
 worker; **Start QR linking** is a separate choice. A suspended or uncertain
 unlink never enables store rotation or reuse. Old linked chats stay saved
 locally and aren’t automatically attached to the fresh identity.
+
+**New WhatsApp chat → Find by phone number…** can explicitly check one
+international number with the connected account. Only an exact registered
+direct result from the pinned SDK can be opened, and that takes a separate
+**Open chat** action. No contacts are imported or messages sent; a new local
+conversation retains a protected route and only the phone’s last four digits
+as its label, not a readable full address.

@@ -1,5 +1,7 @@
 use super::{Command, LocalApplication, Reply, Result, Ticket};
-use crate::whatsapp_text::contacts::{self, ContactChange, ContactChoice, LinkedDirectory};
+use crate::whatsapp_text::contacts::{
+    self, ContactChange, ContactChoice, LinkedDirectory, LookedUpDirect,
+};
 use crate::whatsapp_text::group_details;
 use crate::whatsapp_text::groups::{self, GroupChange};
 use crate::whatsapp_text::inbox_settings as observed_inbox;
@@ -118,6 +120,7 @@ pub(super) enum Request {
     ContactChanges(Scope, Vec<ContactChange>, Reply<()>),
     ContactGap(Scope, Reply<()>),
     Directory(Scope, Reply<LinkedDirectory>),
+    OpenLookedUpDirect(Scope, LookedUpDirect, Reply<LinkedChat>),
     OpenContact(Scope, ContactChoice, Reply<LinkedChat>),
     Authorize(AuthorizeText, Reply<AuthorizedText>),
     Settle(Scope, ConversationId, Attempt, Submission, Reply<()>),
@@ -144,6 +147,9 @@ impl Request {
             }
             Self::Directory(scope, reply) => {
                 let _ = reply.send(store.whatsapp_directory(scope));
+            }
+            Self::OpenLookedUpDirect(scope, verified, reply) => {
+                let _ = reply.send(store.open_looked_up_direct(scope, verified));
             }
             Self::OpenContact(scope, contact, reply) => {
                 let _ = reply.send(store.open_whatsapp_contact(scope, contact));
@@ -304,6 +310,19 @@ impl LocalApplication {
 
     pub fn whatsapp_directory(&self, scope: Scope) -> Result<Ticket<LinkedDirectory>> {
         self.submit(|reply| Command::WhatsAppText(Request::Directory(scope, reply)))
+    }
+
+    pub fn open_looked_up_direct(
+        &self,
+        scope: Scope,
+        verified: LookedUpDirect,
+    ) -> Result<Ticket<LinkedChat>> {
+        if !verified.valid(scope) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::OpenLookedUpDirect(scope, verified, reply))
+        })
     }
 
     pub fn open_whatsapp_contact(

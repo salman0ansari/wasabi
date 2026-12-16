@@ -40,6 +40,27 @@ pub struct ContactRow {
     pub existing_chat: bool,
 }
 
+/// Open one already verified route supplied by the currently bound worker
+/// after the user reviews its exact lookup. Never a raw addressing request.
+pub struct LookedUpDirect {
+    pub peer: Scope,
+    pub proven_alias: Option<Scope>,
+    pub route: Vec<u8>,
+    pub ending: [u8; 4],
+}
+
+impl LookedUpDirect {
+    pub(crate) fn valid(&self, scope: Scope) -> bool {
+        scope != [0; 32]
+            && self.peer != [0; 32]
+            && (29..=96).contains(&self.route.len())
+            && self.ending.iter().all(u8::is_ascii_digit)
+            && self
+                .proven_alias
+                .is_none_or(|peer| peer != [0; 32] && peer != self.peer)
+    }
+}
+
 pub struct LinkedDirectory {
     pub rows: Vec<ContactRow>,
     pub contacts_incomplete: bool,
@@ -197,6 +218,73 @@ impl Store {
             rows,
             contacts_incomplete,
         })
+    }
+
+    pub(crate) fn open_looked_up_direct(
+        &mut self,
+        scope: Scope,
+        verified: LookedUpDirect,
+    ) -> Result<LinkedChat> {
+        if !verified.valid(scope) {
+            return Err(Error::MissingReference);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = {
+            let mut stmt = tx.prepare(
+                "SELECT r.account_scope,r.peer,r.kind,c.id,c.label,coalesce(p.archived,0)
+                 FROM whatsapp_text_routes r JOIN conversations c ON c.id=r.conversation_id
+                 LEFT JOIN conversation_preferences p ON p.conversation_id=c.id
+                 WHERE r.peer IN (?1,?2) LIMIT 2",
+            )?;
+            let mut rows = stmt.query(params![verified.peer, verified.proven_alias])?;
+            let found = rows
+                .next()?
+                .map(|r| -> rusqlite::Result<_> {
+                    Ok((
+                        r.get::<_, Scope>(0)?,
+                        r.get::<_, Scope>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, ConversationId>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                })
+                .transpose()?;
+            if rows.next()?.is_some() {
+                return Err(Error::Conflict);
+            }
+            found
+        };
+        let chat = match existing {
+            Some((account, peer, false, conversation, label, false)) if account == scope => {
+                // Prefer the single already-saved, positively identified
+                // route without retitling, merging or unarchiving it.
+                LinkedChat {
+                    conversation,
+                    scope,
+                    peer,
+                    label,
+                    group: None,
+                }
+            }
+            Some(_) => return Err(Error::Conflict),
+            None => {
+                let ending =
+                    std::str::from_utf8(&verified.ending).map_err(|_| Error::MissingReference)?;
+                persist_route(
+                    &tx,
+                    &scope,
+                    &verified.peer,
+                    &format!("Number ending in {ending}"),
+                    &verified.route,
+                    false,
+                )?
+            }
+        };
+        tx.commit()?;
+        Ok(chat)
     }
 
     pub(crate) fn open_whatsapp_contact(

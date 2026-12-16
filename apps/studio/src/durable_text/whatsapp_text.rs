@@ -422,6 +422,17 @@ impl DurableText {
         self.app.whatsapp_directory(scope)
     }
 
+    pub(crate) fn open_looked_up_direct(
+        &self,
+        scope: Scope,
+        verified: wasabi_backend::whatsapp_text::contacts::LookedUpDirect,
+    ) -> Result<Ticket<LinkedChat>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.open_looked_up_direct(scope, verified)
+    }
+
     pub(crate) fn open_whatsapp_contact(
         &self,
         scope: Scope,

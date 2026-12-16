@@ -12,6 +12,7 @@ mod lifecycle;
 mod media;
 mod message_star;
 mod own_send;
+mod phone_lookup;
 #[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
 mod protocol_store;
 mod reaction_send;
@@ -403,6 +404,12 @@ async fn run(
     let mut modifying_setting: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
     let mut star_action_sequence = 0_u64;
     let mut modifying_star: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
+    let mut phone_sequence = 0_u64;
+    let mut looking_up_phone: Option<(
+        u64,
+        wire::Scope,
+        tokio::task::JoinHandle<wire::PhoneOutcome>,
+    )> = None;
     let mut receipt_sequence = 0_u64;
     let mut shared_reads = std::collections::BTreeSet::new();
     let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
@@ -462,6 +469,15 @@ async fn run(
             },
             _ = &mut deadline, if !linked => break (false, Some(Frame::TimedOut)),
             control = controls.recv() => match control {
+                Some(Control::LookupPhone(request))=>{
+                    if !linked || account_scope!=Some(request.scope) || looking_up_phone.is_some()
+                        || phone_sequence.checked_add(1)!=Some(request.sequence){
+                        break(false,None);
+                    }
+                    phone_sequence=request.sequence;
+                    looking_up_phone=Some((request.sequence,request.scope,
+                        tokio::spawn(phone_lookup::find(client.clone(),routes.clone(),request))));
+                }
                 Some(Control::Unlink {scope,ticket})=>{
                     if !linked || account_scope!=Some(scope) || gate.0.load(SeqCst)!=LINKED {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
@@ -474,6 +490,7 @@ async fn run(
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_reaction.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
+                        || looking_up_phone.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
@@ -711,6 +728,14 @@ async fn run(
                 let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
                 if (Frame::OwnMutationResult { sequence, outcome }).write(&mut output).is_err() {
                     break (false,None);
+                }
+            },
+            done=async{(&mut looking_up_phone.as_mut().expect("armed phone lookup").2).await},
+                if looking_up_phone.is_some()=>{
+                let (sequence,scope,_)=looking_up_phone.take().expect("completed phone lookup");
+                let outcome=done.unwrap_or(wire::PhoneOutcome::Unavailable);
+                if (Frame::PhoneLookup{sequence,scope,outcome}).write(&mut output).is_err(){
+                    break(false,None);
                 }
             },
             done=async { (&mut sharing_read.as_mut().expect("armed read receipt").1).await },
@@ -994,6 +1019,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, task)) = mutating_own {
+        task.abort();
+    }
+    if let Some((_, _, task)) = looking_up_phone {
         task.abort();
     }
     if let Some((_, task)) = sharing_read {

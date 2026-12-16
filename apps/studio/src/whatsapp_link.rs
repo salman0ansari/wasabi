@@ -5,6 +5,7 @@ mod group_info;
 mod notifications;
 mod observed_inbox;
 mod own_action;
+mod phone_lookup;
 pub(crate) mod protocol_store;
 mod reaction_action;
 mod read_receipt;
@@ -138,6 +139,8 @@ struct Session {
     reaction_sequence: Cell<u64>,
     read_receipt_results: Receiver<(u64, wire::SendOutcome)>,
     read_receipt_sequence: Cell<u64>,
+    phone_results: Receiver<(u64, Scope, wire::PhoneOutcome)>,
+    phone_sequence: Cell<u64>,
     own_results: Receiver<(u64, wire::SendOutcome)>,
     own_sequence: Cell<u64>,
     activity: Arc<Mutex<Vec<wire::ActiveChat>>>,
@@ -209,6 +212,7 @@ impl Session {
         let (star_action_pipe, star_action_results) = sync_channel(1);
         let (reaction_pipe, reaction_results) = sync_channel(1);
         let (read_receipt_pipe, read_receipt_results) = sync_channel(1);
+        let (phone_pipe, phone_results) = sync_channel(1);
         let (own_pipe, own_results) = sync_channel(1);
         let contacts_incomplete = Arc::new(AtomicBool::new(false));
         let gap = contacts_incomplete.clone();
@@ -373,6 +377,17 @@ impl Session {
                                 })
                                 .is_err()
                             {
+                                break;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::PhoneLookup {
+                            sequence,
+                            scope,
+                            outcome,
+                        } if ready && account == Some(scope) => {
+                            if phone_pipe.try_send((sequence, scope, outcome)).is_err() {
                                 break;
                             }
                             ctx.request_repaint();
@@ -603,6 +618,8 @@ impl Session {
             reaction_sequence: Cell::new(0),
             read_receipt_results,
             read_receipt_sequence: Cell::new(0),
+            phone_results,
+            phone_sequence: Cell::new(0),
             own_results,
             own_sequence: Cell::new(0),
             activity,
@@ -731,6 +748,25 @@ impl Session {
             return None;
         }
         self.own_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn lookup_phone(&self, scope: Scope, number: String) -> Option<u64> {
+        if !self.live.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(current) if current==scope)
+            || wire::phone_digits(&number).is_none()
+        {
+            return None;
+        }
+        let sequence = self.phone_sequence.get().checked_add(1)?;
+        if !self.reply(Control::LookupPhone(wire::PhoneQuery {
+            sequence,
+            scope,
+            number,
+        })) {
+            return None;
+        }
+        self.phone_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -988,6 +1024,7 @@ impl Link {
         self.star_action.close();
         self.reaction_action.close();
         self.read_receipt.close();
+        self.picker.retire_phone();
         self.own_action.close();
         self.group_info.close();
         self.observed_inbox.close();
@@ -1666,6 +1703,7 @@ impl Link {
             || self.own_action.is_open()
             || self.star_action.is_open()
             || self.reaction_action.is_open()
+            || self.picker.phone_pending()
             || ctx.input(|i| i.viewport().close_requested())
         {
             return None;

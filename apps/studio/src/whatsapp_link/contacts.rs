@@ -10,7 +10,8 @@ use wasabi_backend::{
 };
 
 use super::{
-    Session, Status,
+    Session, Status, phone_lookup,
+    star_action::fresh_activation,
     wire::{Contact, Control, Scope},
 };
 
@@ -30,6 +31,7 @@ pub(super) struct Picker {
     gap_recorded: bool,
     generation: u64,
     form: Option<Form>,
+    phone: phone_lookup::Panel,
 }
 
 struct Form {
@@ -61,6 +63,7 @@ impl Picker {
         session: Option<&mut Session>,
         store: &DurableText,
     ) {
+        self.phone.poll(ctx, session.as_deref(), store);
         let Some(session) = session else {
             return;
         };
@@ -148,6 +151,7 @@ impl Picker {
             return;
         };
         ctx.memory_mut(|memory| memory.close_popup());
+        self.phone.close();
         self.form = Some(Form {
             scope,
             epoch: session.epoch,
@@ -171,9 +175,18 @@ impl Picker {
 
     pub(super) fn close(&mut self, ctx: &Context) {
         self.form = None;
+        self.phone.close();
         ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
         egui::text_edit::TextEditState::default().store(ctx, query_id());
         ctx.request_repaint();
+    }
+
+    pub(super) fn retire_phone(&mut self) {
+        self.phone.close();
+    }
+
+    pub(super) fn phone_pending(&self) -> bool {
+        self.phone.pending()
     }
 
     pub(super) fn show(
@@ -182,6 +195,13 @@ impl Picker {
         session: Option<&Session>,
         store: &DurableText,
     ) -> Option<LinkedChat> {
+        if self.phone.is_open() {
+            let opened = self.phone.show(ctx, store, session);
+            if opened.is_some() {
+                self.close(ctx);
+            }
+            return opened;
+        }
         let Some(form) = &mut self.form else {
             return None;
         };
@@ -299,11 +319,22 @@ impl Picker {
                 ui.weak("Loading local contacts…");
             }
             ui.weak("Choosing a contact opens a blank composer. It does not send anything.");
-            (choice, ui.button("Cancel").clicked())
+            let find=ui.add_enabled(!self.phone.pending() && form.opening.is_none(),
+                egui::Button::new("Find by phone number…"));
+            (choice, ui.button("Cancel").clicked(), fresh_activation(ctx,&find))
         });
-        let (choice, cancel) = modal.inner;
+        let (choice, cancel, find_phone) = modal.inner;
         if cancel || modal.should_close() {
             self.close(ctx);
+            return None;
+        }
+        if find_phone {
+            if let Some(worker) = session {
+                ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
+                egui::text_edit::TextEditState::default().store(ctx, query_id());
+                self.phone.open(ctx, store, worker);
+                ctx.request_repaint();
+            }
             return None;
         }
         if let Some((choice, existing)) = choice {
