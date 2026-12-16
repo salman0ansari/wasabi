@@ -23,6 +23,9 @@ const UNLINK_LEN: usize = UNLINK_MAGIC.len() + Binding::LEN + 32 + 8;
 const RETIRED_PREFIX: &str = "whatsapp-protocol-retired-v1-";
 const MAGIC: &[u8] = b"wasabi-studio-protocol-store/1\n";
 const DB: &str = "protocol.sqlite3";
+const LEAVE_FENCES: &str = "group-leave-intents-v1";
+const LEAVE_MAGIC: &[u8] = b"wasabi-review-group-leave/1\n";
+const MAX_LEAVE_FENCES: usize = 256;
 const KEY: &str = ".studio-text-key";
 const SIDECARS: &[&[u8]] = &[
     b"protocol.sqlite3-wal",
@@ -111,6 +114,10 @@ fn verify(dir: &OwnedFd, workspace: Identity) -> io::Result<Binding> {
         let name = entry.file_name();
         let bytes = name.to_bytes();
         if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        if bytes == LEAVE_FENCES.as_bytes() {
+            directory(child(dir, name, DIRECTORY_FLAGS, Mode::empty())?)?;
             continue;
         }
         if bytes != DB.as_bytes()
@@ -567,6 +574,104 @@ impl WorkerStore {
             UNLINKED,
             RenameFlags::NOREPLACE,
         )?;
+        fs::fsync(&self.directory)?;
+        Ok(())
+    }
+
+    /// Duplicate the inherited, locked protocol-store capability, without
+    /// touching files until a user opens group info or confirms Leave.
+    #[allow(dead_code, reason = "only the linked worker can reserve a group leave")]
+    pub(crate) fn share_group_leave(&self) -> io::Result<Self> {
+        Ok(Self {
+            directory: self.directory.as_fd().try_clone_to_owned()?,
+            binding: self.binding,
+        })
+    }
+
+    fn group_leave_directory(&self) -> io::Result<OwnedFd> {
+        let dir = child(
+            &self.directory,
+            c"group-leave-intents-v1",
+            DIRECTORY_FLAGS,
+            Mode::empty(),
+        )?;
+        directory(&dir)?;
+        Ok(dir)
+    }
+
+    fn leave_leaf(peer: Scope) -> io::Result<std::ffi::CString> {
+        use std::fmt::Write as _;
+        if peer == [0; 32] {
+            return Err(invalid());
+        }
+        let mut name = String::with_capacity(64);
+        for byte in peer {
+            let _ = write!(&mut name, "{byte:02x}");
+        }
+        std::ffi::CString::new(name).map_err(|_| invalid())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "only the worker consults its one-shot group leave fences"
+    )]
+    pub(crate) fn group_leave_attempted(&self, peer: Scope) -> io::Result<bool> {
+        self.verify_cwd()?;
+        let leaf = Self::leave_leaf(peer)?;
+        match self.group_leave_directory() {
+            Ok(dir) => unlink_entry_exists(&dir, &leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A partial or lost-ack fence blocks reuse across process restarts. No
+    /// group data is removed; only a new explicit server command is gated.
+    #[allow(
+        dead_code,
+        reason = "only the worker can create a durable group leave fence"
+    )]
+    pub(crate) fn reserve_group_leave(
+        &self,
+        scope: Scope,
+        peer: Scope,
+        revision: Scope,
+    ) -> io::Result<()> {
+        self.verify_cwd()?;
+        if scope == [0; 32] || revision == [0; 32] {
+            return Err(invalid());
+        }
+        let leaf = Self::leave_leaf(peer)?;
+        match fs::mkdirat(
+            &self.directory,
+            LEAVE_FENCES,
+            Mode::RUSR | Mode::WUSR | Mode::XUSR,
+        ) {
+            Ok(()) => fs::fsync(&self.directory)?,
+            Err(rustix::io::Errno::EXIST) => (),
+            Err(error) => return Err(error.into()),
+        }
+        let dir = self.group_leave_directory()?;
+        let mut entries = fs::Dir::read_from(&dir)?;
+        let mut count = 0;
+        while let Some(entry) = entries.read() {
+            if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+                count += 1;
+                if count >= MAX_LEAVE_FENCES {
+                    return Err(invalid());
+                }
+            }
+        }
+        let fd = child(&dir, &leaf, FILE_NEW, Mode::RUSR | Mode::WUSR)?;
+        checked_file(&fd)?;
+        let mut file = File::from(fd);
+        file.write_all(LEAVE_MAGIC)?;
+        file.write_all(&self.binding.0)?;
+        file.write_all(&scope)?;
+        file.write_all(&peer)?;
+        file.write_all(&revision)?;
+        file.sync_all()?;
+        fs::fsync(&dir)?;
         fs::fsync(&self.directory)?;
         Ok(())
     }

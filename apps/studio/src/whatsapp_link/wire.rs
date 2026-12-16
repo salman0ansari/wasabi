@@ -6,15 +6,15 @@ use std::io::{self, Read, Write};
 mod wire_group_info;
 pub(crate) use wire_group_info::{
     GroupDescriptionChange, GroupDescriptionOutcome, GroupDescriptionRequest, GroupInfoData,
-    GroupInfoRequest, MAX_GROUP_DESCRIPTION, MAX_GROUP_ROSTER, RosterMember, RosterRole,
-    valid_group_description,
+    GroupInfoRequest, GroupLeaveOutcome, GroupLeaveRequest, MAX_GROUP_DESCRIPTION,
+    MAX_GROUP_ROSTER, RosterMember, RosterRole, valid_group_description,
 };
 
 #[path = "wire_phone_lookup.rs"]
 mod wire_phone_lookup;
 pub(crate) use wire_phone_lookup::{PhoneOutcome, PhoneQuery, PhoneRoute, phone_digits};
 
-const START: &[u8] = b"wasabi-studio-link/28\0";
+const START: &[u8] = b"wasabi-studio-link/29\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkIntent {
@@ -1269,6 +1269,7 @@ pub(crate) enum Control {
     MutateOwnMessage(OwnCommand),
     ReadGroupInfo(GroupInfoRequest),
     ChangeGroupDescription(GroupDescriptionRequest),
+    LeaveGroup(GroupLeaveRequest),
     Dispatch {
         attempt: Attempt,
         key: Scope,
@@ -1474,6 +1475,7 @@ impl Control {
             15 => Ok(Self::ReadGroupInfo(GroupInfoRequest::read(input)?)),
             17 => Ok(Self::SendReadReceipt(ReadReceiptCommand::read(input)?)),
             19 => Ok(Self::LookupPhone(PhoneQuery::read(input)?)),
+            20 => Ok(Self::LeaveGroup(GroupLeaveRequest::read(input)?)),
             18 => {
                 let scope = array(input)?;
                 let ticket = array(input)?;
@@ -1546,6 +1548,10 @@ impl Control {
             }
             Self::SendReadReceipt(request) if request.valid() => {
                 output.write_all(&[17])?;
+                request.write(output)?;
+            }
+            Self::LeaveGroup(request) if request.valid() => {
+                output.write_all(&[20])?;
                 request.write(output)?;
             }
             Self::ChangeGroupDescription(request) if request.valid() => {
@@ -1910,6 +1916,11 @@ pub(crate) enum Frame {
         peer: Scope,
         view: Option<GroupInfoData>,
     },
+    GroupLeaveResult {
+        sequence: u64,
+        peer: Scope,
+        outcome: GroupLeaveOutcome,
+    },
     GroupDescriptionResult {
         sequence: u64,
         peer: Scope,
@@ -2130,6 +2141,18 @@ impl Frame {
                     outcome: SendOutcome::read(array::<1>(input)?[0])?,
                 })
             }
+            34 => {
+                let sequence = u64::from_be_bytes(array(input)?);
+                let peer = array(input)?;
+                if sequence == 0 || peer == [0; 32] {
+                    return Err(invalid());
+                }
+                Ok(Self::GroupLeaveResult {
+                    sequence,
+                    peer,
+                    outcome: GroupLeaveOutcome::read(input)?,
+                })
+            }
             33 => {
                 let sequence = u64::from_be_bytes(array(input)?);
                 let scope = array(input)?;
@@ -2329,6 +2352,19 @@ impl Frame {
                 output.write_all(&[31])?;
                 output.write_all(&sequence.to_be_bytes())?;
                 output.write_all(&[*outcome as u8])?;
+            }
+            Self::GroupLeaveResult {
+                sequence,
+                peer,
+                outcome,
+            } => {
+                if *sequence == 0 || *peer == [0; 32] {
+                    return Err(invalid());
+                }
+                output.write_all(&[34])?;
+                output.write_all(&sequence.to_be_bytes())?;
+                output.write_all(peer)?;
+                outcome.write(output)?;
             }
             Self::GroupDescriptionResult {
                 sequence,

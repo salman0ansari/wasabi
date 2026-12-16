@@ -11,8 +11,8 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        GroupDescriptionChange, GroupDescriptionOutcome, GroupInfoData, MAX_GROUP_DESCRIPTION,
-        RosterRole, Scope, valid_group_description,
+        GroupDescriptionChange, GroupDescriptionOutcome, GroupInfoData, GroupLeaveOutcome,
+        MAX_GROUP_DESCRIPTION, RosterRole, Scope, valid_group_description,
     },
 };
 
@@ -86,6 +86,10 @@ enum Stage {
     AuthorizeDescription(Scope, GroupDescriptionChange, Ticket<Target>),
     WaitingDescription,
     DescriptionResult(GroupDescriptionOutcome),
+    ReviewLeave(Loaded),
+    AuthorizeLeave(Scope, Ticket<Target>),
+    WaitingLeave,
+    LeaveResult(GroupLeaveOutcome),
     Unavailable,
 }
 
@@ -109,6 +113,8 @@ enum Action {
     Remove,
     Review,
     Confirm,
+    ReviewLeave,
+    ConfirmLeave,
     Cancel,
 }
 
@@ -123,6 +129,7 @@ pub(super) struct Panel {
     view: Option<View>,
     pending: Option<(Visit, u64)>,
     pending_description: Option<(Visit, u64)>,
+    pending_leave: Option<(Visit, u64)>,
     used_revisions: BTreeSet<(Scope, Scope)>,
     editor: Option<(Context, Id)>,
     epoch: Option<u64>,
@@ -142,6 +149,7 @@ impl Panel {
         chat: u64,
     ) -> bool {
         self.view.is_none() && self.pending.is_none() && self.pending_description.is_none()
+            && self.pending_leave.is_none()
             && !durable.archived_locally(chat) && worker.is_some_and(|worker|
                 worker.live.load(Ordering::Acquire) && matches!(worker.status(),Status::Linked(account)
                     if durable.whatsapp_chat_route(chat).is_some_and(|route|route.group && route.account==account)))
@@ -186,6 +194,10 @@ impl Panel {
         self.view.is_some()
     }
 
+    pub(super) fn leave_pending(&self) -> bool {
+        self.pending_leave.is_some()
+    }
+
     pub(super) fn poll(
         &mut self,
         ctx: &Context,
@@ -199,6 +211,7 @@ impl Panel {
             self.close();
             self.pending = None;
             self.pending_description = None;
+            self.pending_leave = None;
             self.used_revisions.clear();
         }
         let Some(worker) = worker else {
@@ -271,7 +284,33 @@ impl Panel {
                 ctx.request_repaint();
             }
         }
-        if self.pending.is_some() || self.pending_description.is_some() {
+        if let Some((visit, sequence)) = self.pending_leave {
+            let result = match worker.group_leave_results.try_recv() {
+                Ok((seen, peer, outcome)) if sequence == seen && peer == visit.peer => {
+                    Some(outcome)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if worker.live.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                _ => Some(GroupLeaveOutcome::Unknown),
+            };
+            if let Some(outcome) = result {
+                self.pending_leave = None;
+                if let Some(view) = self.view.as_mut()
+                    && view.visit == visit
+                    && matches!(view.stage, Stage::WaitingLeave)
+                {
+                    view.stage = Stage::LeaveResult(outcome);
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.pending.is_some()
+            || self.pending_description.is_some()
+            || self.pending_leave.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
@@ -279,6 +318,7 @@ impl Panel {
     fn can_change(&self, peer: Scope, snapshot: &GroupInfoData) -> bool {
         self.pending.is_none()
             && self.pending_description.is_none()
+            && self.pending_leave.is_none()
             && self.used_revisions.len() < MAX_DESCRIPTION_ATTEMPTS
             && snapshot
                 .description_revision
@@ -319,12 +359,19 @@ impl Panel {
                     if fresh_activation(ctx,&button) {action=Action::Load;}
                 }
                 Stage::Authorize(_)|Stage::Waiting|Stage::Names(..)|
-                Stage::AuthorizeDescription(..)|Stage::WaitingDescription=>{
+                Stage::AuthorizeDescription(..)|Stage::WaitingDescription|Stage::AuthorizeLeave(..)|Stage::WaitingLeave=>{
                     ui.spinner();
                     ctx.request_repaint_after(Duration::from_millis(60));
                 }
                 Stage::Show(loaded)=>{
                     roster(ui,&loaded.snapshot,&loaded.names);
+                    if loaded.snapshot.leave_attempted {
+                        ui.weak("A leave attempt is already recorded for this saved group. Wasabi won’t repeat it. Check membership in WhatsApp.");
+                    }else if loaded.snapshot.leave_revision.is_some(){
+                        let review=ui.add_enabled(view.armed && self.pending_leave.is_none(),
+                            egui::Button::new("Leave group on WhatsApp…"));
+                        if fresh_activation(ctx,&review){action=Action::ReviewLeave;}
+                    }
                     if self.can_change(visit.peer,&loaded.snapshot) {
                         ui.horizontal_wrapped(|ui|{
                             let edit=ui.add_enabled(view.armed,egui::Button::new("Edit group description…"));
@@ -369,6 +416,37 @@ impl Panel {
                     let control=ui.add_enabled(view.armed&&self.can_change(visit.peer,&loaded.snapshot),egui::Button::new(label));
                     if fresh_activation(ctx,&control){action=Action::Confirm;}
                     if ui.button("Cancel change").clicked(){action=Action::Cancel;}
+                }
+                Stage::ReviewLeave(loaded)=>{
+                    ui.strong("Leave this group on WhatsApp?");
+                    if let Some(subject)=&loaded.snapshot.subject{ui.label(subject);}
+                    ui.label("This asks WhatsApp to remove your account from this group. You may need a new invitation to rejoin.");
+                    ui.weak("Your saved messages and drafts stay in Wasabi. The app will not repeat a leave request with an uncertain result.");
+                    let confirm=ui.add_enabled(view.armed && loaded.snapshot.leave_revision.is_some()
+                        && self.pending_leave.is_none(),egui::Button::new("Confirm leave group"));
+                    if fresh_activation(ctx,&confirm){action=Action::ConfirmLeave;}
+                    if ui.button("Stay in group").clicked(){action=Action::Cancel;}
+                }
+                Stage::LeaveResult(outcome)=>{
+                    match outcome{
+                        GroupLeaveOutcome::NotStarted=>{
+                            ui.label("The leave request was not started. Couldn’t verify the exact group and safely reserve the action.");
+                        }
+                        GroupLeaveOutcome::Acknowledged=>{
+                            ui.label("WhatsApp acknowledged the request. Wasabi hasn’t observed a membership removal.");
+                        }
+                        GroupLeaveOutcome::ObservedRemoved(at)=>{
+                            if let Ok(time)=jiff::Timestamp::from_millisecond(*at){
+                                ui.label(format!("WhatsApp reported this account’s removal from the group at {time} (UTC)."));
+                            }else{
+                                ui.label("WhatsApp reported this account’s removal from the group.");
+                            }
+                        }
+                        GroupLeaveOutcome::Unknown=>{
+                            ui.label("Couldn’t confirm the outcome. Wasabi won’t replay the leave request. Check the group in WhatsApp.");
+                        }
+                    }
+                    ui.weak("Saved messages and drafts were not deleted.");
                 }
                 Stage::DescriptionResult(outcome)=>{
                     ui.label(match outcome {
@@ -428,10 +506,42 @@ impl Panel {
             (Action::Remove, Stage::Show(loaded)) => {
                 Stage::Confirm(loaded, GroupDescriptionChange::Clear)
             }
-            (Action::Cancel, Stage::Edit(loaded, _) | Stage::Confirm(loaded, _)) => {
+            (
+                Action::Cancel,
+                Stage::Edit(loaded, _) | Stage::Confirm(loaded, _) | Stage::ReviewLeave(loaded),
+            ) => {
                 self.clear_editor();
                 Stage::Show(loaded)
             }
+            (Action::ReviewLeave, Stage::Show(loaded)) => Stage::ReviewLeave(loaded),
+            (Action::ConfirmLeave, Stage::ReviewLeave(loaded)) => {
+                if let Some(revision) = loaded.snapshot.leave_revision
+                    && let Ok(ticket) =
+                        durable.reviewed_group_route(visit.chat, visit.account, visit.peer)
+                {
+                    Stage::AuthorizeLeave(revision, ticket)
+                } else {
+                    Stage::LeaveResult(GroupLeaveOutcome::NotStarted)
+                }
+            }
+            (_, Stage::AuthorizeLeave(revision, ticket)) => match ticket.poll() {
+                None => Stage::AuthorizeLeave(revision, ticket),
+                Some(Ok(target))
+                    if target.peer == visit.peer
+                        && self.pending.is_none()
+                        && self.pending_description.is_none()
+                        && self.pending_leave.is_none()
+                        && visit.current(ctx, model, durable, worker) =>
+                {
+                    if let Some(sequence) = worker.leave_group(target, revision) {
+                        self.pending_leave = Some((visit, sequence));
+                        Stage::WaitingLeave
+                    } else {
+                        Stage::LeaveResult(GroupLeaveOutcome::NotStarted)
+                    }
+                }
+                _ => Stage::LeaveResult(GroupLeaveOutcome::NotStarted),
+            },
             (Action::Review, Stage::Edit(loaded, body)) => {
                 self.clear_editor();
                 Stage::Confirm(loaded, GroupDescriptionChange::Set(body.trim().to_owned()))

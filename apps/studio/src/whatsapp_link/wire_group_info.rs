@@ -73,6 +73,8 @@ pub(crate) struct GroupInfoData {
     pub(crate) subject_version_ms: Option<i64>,
     pub(crate) description: Option<String>,
     pub(crate) description_revision: Option<Scope>,
+    pub(crate) leave_revision: Option<Scope>,
+    pub(crate) leave_attempted: bool,
     pub(crate) excerpt: bool,
     pub(crate) admin_posting: bool,
     pub(crate) disappearing_seconds: Option<u32>,
@@ -126,6 +128,9 @@ impl GroupInfoData {
                         .iter()
                         .any(|row| row.mine && row.role.can_edit_group())
             })
+            && self.leave_revision.is_none_or(|revision| {
+                revision != [0; 32] && self.subject.is_some() && !self.leave_attempted
+            })
             && (!self.excerpt || self.description.is_some())
             && self
                 .disappearing_seconds
@@ -145,7 +150,7 @@ impl GroupInfoData {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         let fetched_ms = i64::from_be_bytes(array(input)?);
         let flags = array::<1>(input)?[0];
-        if flags > 3 {
+        if flags > 7 {
             return Err(invalid());
         }
         let expiration = u32::from_be_bytes(array(input)?);
@@ -153,6 +158,7 @@ impl GroupInfoData {
         let total = u32::from_be_bytes(array(input)?);
         let version = i64::from_be_bytes(array(input)?);
         let description_revision: Scope = array(input)?;
+        let leave_revision: Scope = array(input)?;
         let mut budget = DESC_BUDGET;
         let subject = optional_text(input, MAX_GROUP_SUBJECT, &mut budget)?;
         let description = optional_text(input, MAX_GROUP_DESCRIPTION, &mut budget)?;
@@ -182,6 +188,8 @@ impl GroupInfoData {
             subject_version_ms: (version != 0).then_some(version),
             description,
             description_revision: (description_revision != [0; 32]).then_some(description_revision),
+            leave_revision: (leave_revision != [0; 32]).then_some(leave_revision),
+            leave_attempted: flags & 4 != 0,
             excerpt: flags & 2 != 0,
             admin_posting: flags & 1 != 0,
             disappearing_seconds: (expiration != u32::MAX).then_some(expiration),
@@ -197,12 +205,15 @@ impl GroupInfoData {
             return Err(invalid());
         }
         out.write_all(&self.fetched_ms.to_be_bytes())?;
-        out.write_all(&[u8::from(self.admin_posting) | (u8::from(self.excerpt) << 1)])?;
+        out.write_all(&[u8::from(self.admin_posting)
+            | (u8::from(self.excerpt) << 1)
+            | (u8::from(self.leave_attempted) << 2)])?;
         out.write_all(&self.disappearing_seconds.unwrap_or(u32::MAX).to_be_bytes())?;
         out.write_all(&self.returned.to_be_bytes())?;
         out.write_all(&self.reported.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.subject_version_ms.unwrap_or(0).to_be_bytes())?;
         out.write_all(&self.description_revision.unwrap_or([0; 32]))?;
+        out.write_all(&self.leave_revision.unwrap_or([0; 32]))?;
         write_bytes(out, self.subject.as_deref().unwrap_or("").as_bytes())?;
         write_bytes(out, self.description.as_deref().unwrap_or("").as_bytes())?;
         out.write_all(&[self.roster.len() as u8])?;
@@ -293,6 +304,68 @@ impl GroupDescriptionOutcome {
             2 => Ok(Self::Acknowledged),
             3 => Ok(Self::ChangedElsewhere),
             4 => Ok(Self::Unknown),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+pub(crate) struct GroupLeaveRequest {
+    pub(crate) target: GroupInfoRequest,
+    pub(crate) revision: Scope,
+}
+
+impl GroupLeaveRequest {
+    pub(super) fn valid(&self) -> bool {
+        self.target.valid() && self.revision != [0; 32]
+    }
+
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let request = Self {
+            target: GroupInfoRequest::read(input)?,
+            revision: array(input)?,
+        };
+        request.valid().then_some(request).ok_or_else(invalid)
+    }
+
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        self.target.write(out)?;
+        out.write_all(&self.revision)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GroupLeaveOutcome {
+    NotStarted,
+    Acknowledged,
+    ObservedRemoved(i64),
+    Unknown,
+}
+
+impl GroupLeaveOutcome {
+    pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
+        match array::<1>(input)?[0] {
+            1 => Ok(Self::NotStarted),
+            2 => Ok(Self::Acknowledged),
+            3 => {
+                let at = i64::from_be_bytes(array(input)?);
+                (at > 0)
+                    .then_some(Self::ObservedRemoved(at))
+                    .ok_or_else(invalid)
+            }
+            4 => Ok(Self::Unknown),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn write(self, out: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::NotStarted => out.write_all(&[1]),
+            Self::Acknowledged => out.write_all(&[2]),
+            Self::ObservedRemoved(at) if at > 0 => {
+                out.write_all(&[3])?;
+                out.write_all(&at.to_be_bytes())
+            }
+            Self::Unknown => out.write_all(&[4]),
             _ => Err(invalid()),
         }
     }

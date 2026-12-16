@@ -15,6 +15,8 @@ use whatsapp_rust::{
 };
 
 use crate::{
+    group_leave,
+    protocol_store::WorkerStore,
     relations::local,
     text::{Routes, direct, display_name, group_jid},
     wire::{
@@ -107,9 +109,19 @@ pub(crate) async fn load(
     routes: Arc<Routes>,
     scope: Scope,
     command: GroupInfoRequest,
+    leave_store: Option<Arc<WorkerStore>>,
 ) -> Option<GroupInfoData> {
     let (_, metadata, own) = current(&client, &routes, scope, command.peer, command.route).await?;
     let description_revision = description_revision(&routes, &scope, &command.peer, &metadata, own);
+    let leave_state = leave_store
+        .as_ref()
+        .map(|store| store.group_leave_attempted(command.peer));
+    let leave_attempted = matches!(leave_state, Some(Ok(true)));
+    let leave_revision = if matches!(leave_state, Some(Ok(false))) {
+        group_leave::revision(&routes, &scope, &command.peer, &metadata, own)
+    } else {
+        None
+    };
     let fetched_ms = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -160,6 +172,8 @@ pub(crate) async fn load(
         subject_version_ms,
         description,
         description_revision,
+        leave_revision,
+        leave_attempted,
         excerpt,
         admin_posting: metadata.is_announcement,
         disappearing_seconds: metadata

@@ -84,3 +84,12 @@ duration when provided. The existing explicit attachment download may save a
 verified copy (up to 8 MiB) as a no-clobber .ogg file. Wasabi doesn’t decode,
 preview, play, or automatically download the audio. View-once and disappearing
 audio are excluded.
+
+A currently enrolled standalone group with exact verified details can be left
+through **WhatsApp group info → Leave group on WhatsApp…**, then a separate
+confirmation. Wasabi rechecks membership and records an at-most-once intent
+before calling the normal SDK verb. A successful request acknowledgement is not
+proof of removal; only a matching authenticated self-removal notification is
+reported as observed. The group’s local history and drafts remain untouched.
+Wasabi will not repeat an admitted leave for that saved group in the same
+protocol store; check WhatsApp if the outcome is uncertain.

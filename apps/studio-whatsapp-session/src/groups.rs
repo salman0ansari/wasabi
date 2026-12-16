@@ -1,11 +1,12 @@
 //! Small passive facts about the exact authenticated group, never a roster
 //! or a query. Group subjects are not guessed from sender or push names.
 use crate::{
-    text::{Routes, display_name, group_jid},
+    relations::local,
+    text::{Routes, direct, display_name, group_jid},
     wire::{GroupChange, GroupFact, Scope},
 };
 use std::sync::{Arc, Weak};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use whatsapp_rust::{
     prelude::{Client, Event, EventHandler, EventInterest, EventKind},
     wacore::stanza::groups::GroupNotificationAction,
@@ -16,10 +17,19 @@ pub(crate) struct Observed {
     pub(crate) change: GroupChange,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Membership {
+    pub(crate) scope: Scope,
+    pub(crate) peer: Scope,
+    pub(crate) at_ms: i64,
+    pub(crate) joined: bool,
+}
+
 pub(crate) struct Observer {
     pub(crate) client: Weak<Client>,
     pub(crate) routes: Arc<Routes>,
     pub(crate) updates: mpsc::Sender<Observed>,
+    pub(crate) membership: watch::Sender<Option<Membership>>,
 }
 
 impl EventHandler for Observer {
@@ -45,6 +55,29 @@ impl EventHandler for Observer {
         };
         let at = update.timestamp.as_millis();
         let (at_ms, fact) = match &*update.action {
+            GroupNotificationAction::Remove { participants, .. }
+            | GroupNotificationAction::Add { participants, .. } => {
+                // A canonical primary participant matching our exact live
+                // account is sufficient evidence. Do not infer from aliases
+                // carried in a different participant's payload.
+                if at > 0
+                    && (1..=1024).contains(&participants.len())
+                    && participants
+                        .iter()
+                        .filter(|p| direct(&p.jid).is_some_and(|jid| local(&client, &jid)))
+                        .take(2)
+                        .count()
+                        == 1
+                {
+                    self.membership.send_replace(Some(Membership {
+                        scope,
+                        peer: self.routes.peer(&scope, &group.to_string()),
+                        at_ms: at,
+                        joined: matches!(&*update.action, GroupNotificationAction::Add { .. }),
+                    }));
+                }
+                return;
+            }
             GroupNotificationAction::Subject {
                 subject,
                 subject_time,

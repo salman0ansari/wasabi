@@ -6,6 +6,7 @@ mod activity;
 mod chat_settings;
 mod contacts;
 mod group_details;
+mod group_leave;
 mod groups;
 mod inbox_settings;
 mod lifecycle;
@@ -329,6 +330,7 @@ async fn run(
     };
     held.verify_cwd()?;
     let client = bot.client();
+    let leave_store = held.share_group_leave().ok().map(Arc::new);
     // Pairing alone can authorize the standard transition to an authenticated
     // socket. Resume has one attempt; the admission gate denies any extra dial.
     client.set_auto_reconnect(intent == LinkIntent::Pair);
@@ -348,10 +350,12 @@ async fn run(
     }));
 
     let (group_updates, mut observations) = mpsc::channel(256);
+    let (membership, observed_membership) = watch::channel(None);
     let _observe_groups = client.subscribe_handler(Arc::new(groups::Observer {
         client: Arc::downgrade(&client),
         routes: routes.clone(),
         updates: group_updates,
+        membership,
     }));
 
     let (receipt_updates, mut receipts) = mpsc::channel(256);
@@ -416,6 +420,12 @@ async fn run(
     let mut reaction_sequence = 0_u64;
     let mut outbound_reaction: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut group_info_sequence = 0_u64;
+    let mut group_leave_sequence = 0_u64;
+    let mut leaving_group: Option<(
+        u64,
+        wire::Scope,
+        tokio::task::JoinHandle<wire::GroupLeaveOutcome>,
+    )> = None;
     let mut reading_group: Option<(
         u64,
         wire::Scope,
@@ -490,7 +500,7 @@ async fn run(
                         || modifying_setting.is_some() || modifying_star.is_some()
                         || mutating_own.is_some() || outbound_reaction.is_some() || sharing_read.is_some()
                         || describing_group.is_some() || reading_group.is_some() || fetching.is_some()
-                        || looking_up_phone.is_some()
+                        || looking_up_phone.is_some() || leaving_group.is_some()
                         || held.verify_cwd().is_err() {
                         break(false,Some(Frame::UnlinkResult{ticket,outcome:wire::UnlinkOutcome::NotStarted}));
                     }
@@ -561,17 +571,33 @@ async fn run(
                 }
                 Some(Control::ReadGroupInfo(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
-                    if !linked || reading_group.is_some() || describing_group.is_some()
+                    if !linked || reading_group.is_some() || describing_group.is_some() || leaving_group.is_some()
                         || group_info_sequence.checked_add(1)!=Some(command.sequence) {
                         break(false,None);
                     }
                     group_info_sequence=command.sequence;
                     reading_group=Some((command.sequence,command.peer,
-                        tokio::spawn(group_details::load(client.clone(),routes.clone(),account,command))));
+                        tokio::spawn(group_details::load(client.clone(),routes.clone(),account,command,leave_store.clone()))));
+                }
+                Some(Control::LeaveGroup(command))=>{
+                    let Some(account)=account_scope else{break(false,None);};
+                    if !linked || reading_group.is_some() || describing_group.is_some()
+                        || leaving_group.is_some() || group_leave_sequence.checked_add(1)!=Some(command.target.sequence) {
+                        break(false,None);
+                    }
+                    group_leave_sequence=command.target.sequence;
+                    let (sequence,peer)=(command.target.sequence,command.target.peer);
+                    if let Some(store)=leave_store.clone().filter(|_|sending.is_none()&&prepared_text.is_none()) {
+                        leaving_group=Some((sequence,peer,tokio::spawn(group_leave::submit(
+                            client.clone(),routes.clone(),account,command,store,observed_membership.clone()))));
+                    }else if (Frame::GroupLeaveResult{sequence,peer,outcome:wire::GroupLeaveOutcome::NotStarted})
+                        .write(&mut output).is_err(){
+                        break(false,None);
+                    }
                 }
                 Some(Control::ChangeGroupDescription(command)) => {
                     let Some(account)=account_scope else {break(false,None);};
-                    if !linked || describing_group.is_some() || reading_group.is_some()
+                    if !linked || describing_group.is_some() || reading_group.is_some() || leaving_group.is_some()
                         || group_description_sequence.checked_add(1)!=Some(command.target.sequence) {
                         break(false,None);
                     }
@@ -711,6 +737,12 @@ async fn run(
                     }
                 }
                 None => break (false, None),
+            },
+            done=async{(&mut leaving_group.as_mut().expect("armed group leave").2).await},
+                if leaving_group.is_some()=>{
+                let (sequence,peer,_)=leaving_group.take().expect("completed group leave");
+                let outcome=done.unwrap_or(wire::GroupLeaveOutcome::Unknown);
+                if (Frame::GroupLeaveResult{sequence,peer,outcome}).write(&mut output).is_err(){break(false,None);}
             },
             done = async { (&mut describing_group.as_mut().expect("armed group description").2).await }, if describing_group.is_some() => {
                 let (sequence,peer,_)=describing_group.take().expect("completed group description");
@@ -1010,6 +1042,9 @@ async fn run(
         task.abort();
     }
     if let Some((_, task)) = modifying_star {
+        task.abort();
+    }
+    if let Some((_, _, task)) = leaving_group {
         task.abort();
     }
     if let Some((_, _, task)) = describing_group {

@@ -127,6 +127,8 @@ struct Session {
     group_info_sequence: Cell<u64>,
     group_description_results: Receiver<(u64, Scope, wire::GroupDescriptionOutcome)>,
     group_description_sequence: Cell<u64>,
+    group_leave_results: Receiver<(u64, Scope, wire::GroupLeaveOutcome)>,
+    group_leave_sequence: Cell<u64>,
     star_rows: Receiver<starred::Batch>,
     stars_incomplete: Arc<AtomicBool>,
     inbox_rows: Receiver<observed_inbox::Batch>,
@@ -202,6 +204,7 @@ impl Session {
         let (group_pipe, group_rows) = sync_channel(1);
         let (group_info_pipe, group_info_results) = sync_channel(1);
         let (group_description_pipe, group_description_results) = sync_channel(1);
+        let (group_leave_pipe, group_leave_results) = sync_channel(1);
         let (star_pipe, star_rows) = sync_channel(1);
         let stars_incomplete = Arc::new(AtomicBool::new(false));
         let star_gap = stars_incomplete.clone();
@@ -338,6 +341,20 @@ impl Session {
                                 *observed_activity.lock().unwrap_or_else(|e| e.into_inner()) = rows;
                                 ctx.request_repaint();
                             }
+                            continue;
+                        }
+                        Frame::GroupLeaveResult {
+                            sequence,
+                            peer,
+                            outcome,
+                        } if ready => {
+                            if group_leave_pipe
+                                .try_send((sequence, peer, outcome))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx.request_repaint();
                             continue;
                         }
                         Frame::GroupDescriptionResult {
@@ -606,6 +623,8 @@ impl Session {
             group_info_sequence: Cell::new(0),
             group_description_results,
             group_description_sequence: Cell::new(0),
+            group_leave_results,
+            group_leave_sequence: Cell::new(0),
             star_rows,
             stars_incomplete,
             inbox_rows,
@@ -700,6 +719,26 @@ impl Session {
             return None;
         }
         self.group_info_sequence.set(sequence);
+        Some(sequence)
+    }
+
+    fn leave_group(
+        &self,
+        target: wasabi_backend::whatsapp_text::group_details::Target,
+        revision: Scope,
+    ) -> Option<u64> {
+        let sequence = self.group_leave_sequence.get().checked_add(1)?;
+        if !self.reply(Control::LeaveGroup(wire::GroupLeaveRequest {
+            target: wire::GroupInfoRequest {
+                sequence,
+                peer: target.peer,
+                route: target.route,
+            },
+            revision,
+        })) {
+            return None;
+        }
+        self.group_leave_sequence.set(sequence);
         Some(sequence)
     }
 
@@ -1704,6 +1743,7 @@ impl Link {
             || self.star_action.is_open()
             || self.reaction_action.is_open()
             || self.picker.phone_pending()
+            || self.group_info.leave_pending()
             || ctx.input(|i| i.viewport().close_requested())
         {
             return None;
