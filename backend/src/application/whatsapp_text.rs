@@ -42,6 +42,7 @@ pub(super) enum Request {
     RecentChat(Reply<Option<Route>>),
     RememberChat(Option<Route>, Reply<()>),
     ComposeDraft(Route, Reply<Snapshot>),
+    DraftPresence(Reply<Vec<Route>>),
     SaveComposeDraft(Box<SaveCompose>, Reply<Version>),
     MediaReference(Scope, ConversationId, i64, Reply<LinkedMediaReference>),
     SharedMedia(Box<(Route, Option<shelf::Cursor>)>, Reply<shelf::Page>),
@@ -188,6 +189,9 @@ impl Request {
             }
             Self::RememberChat(route, reply) => {
                 let _ = reply.send(store.remember_whatsapp_chat(route));
+            }
+            Self::DraftPresence(reply) => {
+                let _ = reply.send(store.whatsapp_draft_presence());
             }
             Self::ComposeDraft(route, reply) => {
                 let _ = reply.send(store.whatsapp_compose_draft(route));
@@ -499,6 +503,10 @@ impl LocalApplication {
             route.validate()?;
         }
         self.submit(|reply| Command::WhatsAppText(Request::RememberChat(route, reply)))
+    }
+
+    pub fn whatsapp_draft_presence(&self) -> Result<Ticket<Vec<Route>>> {
+        self.submit(|reply| Command::WhatsAppText(Request::DraftPresence(reply)))
     }
 
     pub fn whatsapp_compose_draft(&self, route: Route) -> Result<Ticket<Snapshot>> {

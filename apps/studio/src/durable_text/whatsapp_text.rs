@@ -40,6 +40,22 @@ use crate::{
 
 use super::DurableText;
 
+pub(super) struct DraftBadges {
+    dirty: std::cell::Cell<bool>,
+    pending: Option<Ticket<Vec<ComposeRoute>>>,
+    known: std::collections::BTreeMap<i64, ComposeRoute>,
+}
+
+impl Default for DraftBadges {
+    fn default() -> Self {
+        Self {
+            dirty: std::cell::Cell::new(true),
+            pending: None,
+            known: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkedRoute {
     pub(crate) account: Scope,
@@ -704,6 +720,53 @@ impl DurableText {
         }
     }
 
+    pub(crate) fn has_saved_whatsapp_draft(&self, chat: u64) -> bool {
+        let badges = &self.whatsapp_draft_badges;
+        !badges.dirty.get()
+            && badges.pending.is_none()
+            && self.archive_contains(chat, false)
+            && self
+                .whatsapp_saved_route(chat)
+                .is_some_and(|route| badges.known.get(&route.conversation) == Some(&route))
+    }
+
+    pub(crate) fn poll_whatsapp_draft_badges(&mut self, ctx: &eframe::egui::Context) {
+        if !self.is_workspace() || self.broken || self.whatsapp_chats.is_empty() {
+            return;
+        }
+        let badges = &mut self.whatsapp_draft_badges;
+        if let Some(ticket) = &badges.pending {
+            let Some(result) = ticket.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                return;
+            };
+            badges.pending = None;
+            // A newer admitted save, discard or draft consumption ordered
+            // behind this read requires a fresh FIFO snapshot.
+            if !badges.dirty.get() {
+                badges.known = result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|route| (route.conversation, route))
+                    .collect();
+                ctx.request_repaint();
+                return;
+            }
+        }
+        if badges.dirty.get() {
+            badges.known.clear();
+            match self.app.whatsapp_draft_presence() {
+                Ok(ticket) => {
+                    badges.dirty.set(false);
+                    badges.pending = Some(ticket);
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(Error::QueueFull) => ctx.request_repaint_after(Duration::from_millis(75)),
+                Err(_) => badges.dirty.set(false),
+            }
+        }
+    }
+
     pub(crate) fn read_whatsapp_compose(
         &self,
         route: ComposeRoute,
@@ -724,7 +787,9 @@ impl DurableText {
         if self.whatsapp_compose_route(route.conversation as u64) != Some(route) {
             return Err(StoreError::MissingReference.into());
         }
-        self.app.save_whatsapp_compose(draft, body, quote)
+        let ticket = self.app.save_whatsapp_compose(draft, body, quote)?;
+        self.whatsapp_draft_badges.dirty.set(true);
+        Ok(ticket)
     }
 
     pub(crate) fn authorize_whatsapp_text(
@@ -743,7 +808,7 @@ impl DurableText {
             return Err(StoreError::MissingReference.into());
         }
         let created_ms = super::now_millis().ok_or(StoreError::Invalid("local clock"))?;
-        self.app.authorize_whatsapp_text(AuthorizeText {
+        let ticket = self.app.authorize_whatsapp_text(AuthorizeText {
             account: route.account,
             conversation: route.conversation,
             target,
@@ -752,7 +817,9 @@ impl DurableText {
             created_ms,
             quote,
             draft,
-        })
+        })?;
+        self.whatsapp_draft_badges.dirty.set(true);
+        Ok(ticket)
     }
 
     pub(crate) fn bind_whatsapp_receipt(

@@ -161,6 +161,40 @@ pub(super) fn consume(conn: &Connection, profile: [u8; 16], expected: Version) -
 }
 
 impl Store {
+    /// Return presence for exact linked routes only; neither draft text nor
+    /// a reply target is selected. An authorized attempt clears this row's
+    /// content atomically and never contributes a marker of its own.
+    pub(crate) fn whatsapp_draft_presence(&self) -> Result<Vec<Route>> {
+        let mut read = self.conn.prepare_cached(
+            "SELECT r.conversation_id,r.account_scope,r.peer,r.kind
+               FROM whatsapp_compose_drafts d
+               JOIN whatsapp_text_routes r ON r.conversation_id=d.conversation_id
+                 AND r.account_scope=d.account_scope AND r.peer=d.peer AND r.kind=d.kind
+               WHERE d.revision>0 AND length(CAST(d.body AS BLOB))<=16384
+                 AND instr(CAST(d.body AS BLOB),x'00')=0
+                 AND (d.body<>'' OR d.quote_message_id IS NOT NULL)
+                 AND (d.quote_message_id IS NULL OR EXISTS(SELECT 1 FROM messages q
+                      WHERE q.id=d.quote_message_id AND q.conversation_id=d.conversation_id))
+               ORDER BY r.conversation_id LIMIT ?1",
+        )?;
+        let mut rows = read.query([super::MAX_ROUTES + 1])?;
+        let mut routes = Vec::new();
+        while let Some(row) = rows.next()? {
+            if routes.len() == super::MAX_ROUTES {
+                return Err(Error::Invalid("linked draft presence limit"));
+            }
+            let route = Route {
+                conversation: row.get(0)?,
+                account: row.get(1)?,
+                peer: row.get(2)?,
+                group: row.get(3)?,
+            };
+            route.validate()?;
+            routes.push(route);
+        }
+        Ok(routes)
+    }
+
     pub(crate) fn whatsapp_recent_chat(&self) -> Result<Option<Route>> {
         let result = self.conn
             .query_row(

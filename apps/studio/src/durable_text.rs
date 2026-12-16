@@ -232,6 +232,8 @@ pub(crate) struct DurableText {
     #[cfg(target_os = "linux")]
     whatsapp_chats: HashMap<u64, whatsapp_text::LinkedRoute>,
     #[cfg(target_os = "linux")]
+    whatsapp_draft_badges: whatsapp_text::DraftBadges,
+    #[cfg(target_os = "linux")]
     whatsapp_recent_write: Option<Option<wasabi_backend::whatsapp_text::compose_drafts::Route>>,
     archive: archive::Archive,
     favourites: favourites::Favourites,
@@ -376,6 +378,8 @@ impl DurableText {
             closed_outbound: closed_outbound::ClosedOutbound::default(),
             #[cfg(target_os = "linux")]
             whatsapp_chats: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            whatsapp_draft_badges: whatsapp_text::DraftBadges::default(),
             #[cfg(target_os = "linux")]
             whatsapp_recent_write: None,
             archive: archive::Archive::default(),

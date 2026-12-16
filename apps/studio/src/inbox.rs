@@ -555,6 +555,8 @@ fn render(
     let mut visible_ids = None;
     let mut unread_unknown = false;
     if let Some(store) = &mut durable {
+        #[cfg(target_os = "linux")]
+        store.poll_whatsapp_draft_badges(ui.ctx());
         if state.favourites {
             store.favourites_page_controls(ui, interactive);
         } else if state.archived {
@@ -1140,7 +1142,15 @@ fn paint_row(
         Badge::None
     };
     let unread = badge.visible();
-    let draft = hit.is_none() && !chat.draft.trim().is_empty();
+    let linked = durable.is_some_and(|paint| paint.store.is_whatsapp_chat(chat.id));
+    let draft = hit.is_none() && !linked && !chat.draft.trim().is_empty();
+    #[cfg(target_os = "linux")]
+    let linked_draft = hit.is_none()
+        && needle.is_empty()
+        && linked
+        && durable.is_some_and(|paint| paint.store.has_saved_whatsapp_draft(chat.id));
+    #[cfg(not(target_os = "linux"))]
+    let linked_draft = false;
     let message = hit.or_else(|| chat.messages.last());
     let preview = if draft {
         format!("Draft: {}", excerpt(&chat.draft, ""))
@@ -1179,6 +1189,9 @@ fn paint_row(
             Badge::Manual => format!("{}, marked unread locally, {}", chat.name, preview),
             Badge::None => format!("{}, {}", chat.name, preview),
         };
+        if linked_draft {
+            label.push_str(", saved draft");
+        }
         if let Some(iso) = exact_time {
             use std::fmt::Write as _;
             let _ = write!(label, ", message time {iso}");
@@ -1280,6 +1293,17 @@ fn paint_row(
             );
         }
         end -= 20.0;
+    }
+    if linked_draft {
+        let label = painter.layout_no_wrap("Draft".into(), FontId::proportional(11.5), p.accent);
+        let width = label.size().x + 10.0;
+        if end - width >= left {
+            let pill =
+                Rect::from_center_size(pos2(end - width / 2.0, preview_y), vec2(width, 19.0));
+            painter.rect_filled(pill, 7, p.accent.gamma_multiply(0.12));
+            painter.galley(pill.center() - label.size() / 2.0, label, p.accent);
+            end -= width + 7.0;
+        }
     }
     let color = if draft {
         p.accent
