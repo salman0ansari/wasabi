@@ -13,6 +13,7 @@ mod contacts;
 mod content_share;
 mod delete_for_me;
 mod device_echo;
+mod direct_timer;
 mod group_add_mode;
 mod group_create;
 mod group_details;
@@ -576,6 +577,15 @@ async fn run(
         routes: routes.clone(),
         ready: verified_wallpaper_session,
         latest: wallpapers,
+    }));
+
+    let (timer_ready, verified_timer_session) = watch::channel(None);
+    let (timers, mut timer_updates) = watch::channel(direct_timer::Snapshot::default());
+    let _observe_direct_timer = client.subscribe_handler(Arc::new(direct_timer::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        ready: verified_timer_session,
+        latest: timers,
     }));
 
     let (star_changes, mut star_observations) = mpsc::channel(256);
@@ -2123,6 +2133,7 @@ async fn run(
                     linked = true;
                     call_ready.send_replace(call_observations::Ready::current(account));
                     wallpaper_ready.send_replace(shared_wallpaper::Ready::current(account));
+                    timer_ready.send_replace(direct_timer::Ready::current(account));
                 } else if let Some(frame) = update.frame() {
                     if matches!(frame, Frame::ReconnectRefused | Frame::Failed | Frame::PhonePairEnded(_)) {
                         break (false, Some(frame));
@@ -2140,6 +2151,17 @@ async fn run(
                     let rows=wallpaper_updates.borrow_and_update().for_account(scope);
                     if (Frame::SharedWallpapers { scope, rows }).write(&mut output).is_err() {
                         break(false,None);
+                    }
+                }
+            },
+            Ok(())=timer_updates.changed(), if linked => {
+                let Some(scope) = account_scope else { continue; };
+                if gate.0.load(SeqCst) == LINKED && group_details::connected(&client,&routes,scope)
+                    && held.verify_cwd().is_ok()
+                {
+                    let rows = timer_updates.borrow_and_update().for_account(scope);
+                    if (Frame::DirectTimers { scope, rows }).write(&mut output).is_err() {
+                        break (false, None);
                     }
                 }
             },

@@ -92,8 +92,11 @@ pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcom
 #[path = "wire_shared_wallpaper.rs"]
 mod wire_shared_wallpaper;
 pub(crate) use wire_shared_wallpaper::{MAX_SHARED_WALLPAPERS, SharedWallpaper};
+#[path = "wire_direct_timer.rs"]
+mod wire_direct_timer;
+pub(crate) use wire_direct_timer::{DirectTimer, DirectTimerMode, MAX_DIRECT_TIMERS};
 
-const START: &[u8] = b"wasabi-studio-link/81\0";
+const START: &[u8] = b"wasabi-studio-link/82\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -3328,6 +3331,10 @@ pub(crate) enum Frame {
         scope: Scope,
         rows: Vec<SharedWallpaper>,
     },
+    DirectTimers {
+        scope: Scope,
+        rows: Vec<DirectTimer>,
+    },
     MediaReady {
         request: u64,
         available: bool,
@@ -3389,6 +3396,10 @@ impl Frame {
             57 => {
                 let (scope, rows) = wire_shared_wallpaper::read(input)?;
                 Ok(Self::SharedWallpapers { scope, rows })
+            }
+            59 => {
+                let (scope, rows) = wire_direct_timer::read(input)?;
+                Ok(Self::DirectTimers { scope, rows })
             }
             58 => {
                 let request = u64::from_be_bytes(array(input)?);
@@ -3980,6 +3991,10 @@ impl Frame {
             Self::SharedWallpapers { scope, rows } => {
                 output.write_all(&[57])?;
                 wire_shared_wallpaper::write(output, *scope, rows)?;
+            }
+            Self::DirectTimers { scope, rows } => {
+                output.write_all(&[59])?;
+                wire_direct_timer::write(output, *scope, rows)?;
             }
             Self::OwnReadPrivacy(reply) => {
                 output.write_all(&[48])?;

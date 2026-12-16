@@ -143,6 +143,7 @@ pub fn header(
     input_owned: bool,
     ordinary_visible: bool,
     activity: Option<&str>,
+    observed_timer: Option<&str>,
 ) {
     let p = palette(model.dark);
     let area = ui.available_rect_before_wrap();
@@ -209,9 +210,21 @@ pub fn header(
     let x = face.x + 32.;
     let max = lens.x - x - 20.;
     caption(ui, pos2(x, y - 19.), max, &chat.name, 16., p.ink);
-    let (subtitle, color) =
-        activity.map_or((chat.about.as_str(), p.muted), |note| (note, p.accent));
-    caption(ui, pos2(x, y + 3.), max, subtitle, 13., color);
+    let (subtitle, color) = activity.map_or(
+        (observed_timer.unwrap_or(chat.about.as_str()), p.muted),
+        |note| (note, p.accent),
+    );
+    let subtitle_pos = pos2(x, y + 3.);
+    caption(ui, subtitle_pos, max, subtitle, 13., color);
+    if activity.is_none() && observed_timer.is_some() && !input_owned && max > 0. {
+        let _ = ui.interact(
+            Rect::from_min_size(subtitle_pos, vec2(max, 17.)),
+            id.with("observed-direct-timer"),
+            Sense::hover(),
+        ).on_hover_text(format!(
+            "{subtitle}\nLast timer setting received from this contact during this connection. Not a check of the current setting, a message deadline or a read receipt. Wasabi doesn’t show disappearing messages.",
+        ));
+    }
     let search = control(ui, lens, "Find in this chat (Ctrl+F)", &p);
     let pen = Stroke::new(1.7_f32, p.ink);
     ui.painter().circle_stroke(lens - vec2(2., 2.), 6., pen);

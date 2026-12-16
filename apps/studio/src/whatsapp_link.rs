@@ -346,6 +346,7 @@ struct Session {
     own_sequence: Cell<u64>,
     activity: Arc<Mutex<Vec<wire::ActiveChat>>>,
     shared_wallpapers: Arc<Mutex<Vec<wire::SharedWallpaper>>>,
+    direct_timers: Arc<Mutex<Vec<wire::DirectTimer>>>,
     card_notices: Arc<Mutex<Vec<wire::ContactCardNotice>>>,
     card_results: Receiver<wire::ContactCardReply>,
     card_sequence: Cell<u64>,
@@ -441,6 +442,8 @@ impl Session {
         let observed_activity = activity.clone();
         let shared_wallpapers = Arc::new(Mutex::new(Vec::new()));
         let observed_wallpapers = shared_wallpapers.clone();
+        let direct_timers = Arc::new(Mutex::new(Vec::with_capacity(wire::MAX_DIRECT_TIMERS)));
+        let observed_timers = direct_timers.clone();
         let card_notices = Arc::new(Mutex::new(Vec::<wire::ContactCardNotice>::new()));
         let observed_cards = card_notices.clone();
         let own_direct_reactor = Arc::new(Mutex::new(None));
@@ -649,6 +652,17 @@ impl Session {
                                 };
                                 *latest = rows;
                                 drop(latest);
+                                ctx.request_repaint();
+                            }
+                            continue;
+                        }
+                        Frame::DirectTimers { scope, rows } if ready && account == Some(scope) => {
+                            if monitoring.load(Ordering::Acquire) {
+                                let Ok(mut current) = observed_timers.lock() else {
+                                    break;
+                                };
+                                *current = rows;
+                                drop(current);
                                 ctx.request_repaint();
                             }
                             continue;
@@ -1131,6 +1145,9 @@ impl Session {
                 if let Ok(mut latest) = observed_wallpapers.lock() {
                     latest.clear();
                 }
+                if let Ok(mut latest) = observed_timers.lock() {
+                    latest.clear();
+                }
                 drop(worker);
                 *next.lock().unwrap_or_else(|e| e.into_inner()) = if observed_unlink
                     .lock()
@@ -1221,6 +1238,7 @@ impl Session {
             own_sequence: Cell::new(0),
             activity,
             shared_wallpapers,
+            direct_timers,
             card_notices,
             card_results,
             card_sequence: Cell::new(0),
@@ -2352,6 +2370,53 @@ impl Link {
             (false, wire::ChatActivity::Recording) => "Recording audio…",
             (true, wire::ChatActivity::Composing) => "Someone is composing…",
             (true, wire::ChatActivity::Recording) => "Someone is recording audio…",
+        })
+    }
+
+    pub(super) fn observed_direct_timer(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        model: &Model,
+    ) -> Option<&'static str> {
+        let chat = model.active_id()?;
+        let route = durable.whatsapp_compose_route(chat)?;
+        if !durable.is_workspace()
+            || route.group
+            || route.peer == route.account
+            || !model.query.trim().is_empty()
+            || !crate::inbox::ordinary_linked_route(ctx, durable, chat)
+            || durable.context_chat(chat).is_some()
+            || durable.linked_date_open(chat)
+            || durable.history_pending(chat)
+            || durable.archived_locally(chat)
+            || ctx.input(|i| i.viewport().close_requested())
+        {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        if !session.live.load(Ordering::Acquire)
+            || !matches!(session.status(), Status::Linked(account) if route.account == account)
+        {
+            return None;
+        }
+        let mode = session
+            .direct_timers
+            .lock()
+            .ok()?
+            .iter()
+            .find(|row| row.peer == route.peer)?
+            .mode;
+        if !session.live.load(Ordering::Acquire)
+            || !matches!(session.status(), Status::Linked(account) if route.account == account)
+        {
+            return None;
+        }
+        Some(match mode {
+            wire::DirectTimerMode::Off => "Disappearing timer seen: Off",
+            wire::DirectTimerMode::Day => "Disappearing timer seen: 24 hours",
+            wire::DirectTimerMode::Week => "Disappearing timer seen: 7 days",
+            wire::DirectTimerMode::NinetyDays => "Disappearing timer seen: 90 days",
         })
     }
 

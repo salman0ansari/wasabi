@@ -1450,6 +1450,17 @@ impl Studio {
                     };
                     #[cfg(not(target_os = "linux"))]
                     let activity = None;
+                    #[cfg(target_os = "linux")]
+                    let direct_timer = if !input_owned && !self.starred_sidebar {
+                        self.durable.as_ref().and_then(|durable| {
+                            self.whatsapp_link
+                                .observed_direct_timer(ctx, durable, &self.model)
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let direct_timer = None;
                     timeline::header(
                         &mut child(ui, "identity", top),
                         &mut self.model,
@@ -1457,6 +1468,7 @@ impl Studio {
                         input_owned,
                         !self.starred_sidebar,
                         activity,
+                        direct_timer,
                     );
                     #[cfg(target_os = "linux")]
                     if self.durable.as_ref().is_some_and(|durable| {
