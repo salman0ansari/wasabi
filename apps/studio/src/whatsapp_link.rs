@@ -2016,7 +2016,9 @@ impl Session {
         account: Scope,
         plan: wasabi_backend::whatsapp_text::outgoing_reactions::AuthorizedMessageAction,
     ) -> Option<u64> {
-        use wasabi_backend::whatsapp_text::outgoing_reactions::{MessageAction, PinAction};
+        use wasabi_backend::whatsapp_text::outgoing_reactions::{
+            MessageAction, MessageProof, PinAction,
+        };
         if !self.live.load(Ordering::Acquire)
             || !matches!(self.status(), Status::Linked(scope) if scope == account)
         {
@@ -2045,15 +2047,25 @@ impl Session {
                 PinAction::Unpin => wire::PinAction::Unpin,
             }),
         };
-        let group = plan
-            .proof
-            .group_actor
-            .map(|actor| wire::GroupMessageTarget {
-                actor,
-                destination: wire::GroupDestination {
-                    observed_subject: plan.group_subject,
-                },
-            });
+        let (group, proof) = match plan.proof {
+            MessageProof::Received(proof) => (
+                proof.group_actor.map(|actor| wire::GroupMessageTarget {
+                    actor,
+                    destination: wire::GroupDestination {
+                        observed_subject: plan.group_subject,
+                    },
+                }),
+                wire::MessageActionProof::Received(wire::OutQuote {
+                    identity: proof.identity,
+                    capsule: proof.capsule,
+                    body: proof.body,
+                }),
+            ),
+            MessageProof::OwnDirectPin { key, capsule } => (
+                None,
+                wire::MessageActionProof::OwnDirectPin { key, capsule },
+            ),
+        };
         if !self.reply(Control::ApplyMessageAction(wire::MessageActionCommand {
             sequence,
             peer: plan.peer,
@@ -2061,11 +2073,7 @@ impl Session {
             action,
             group,
             direct_removal,
-            proof: wire::OutQuote {
-                identity: plan.proof.identity,
-                capsule: plan.proof.capsule,
-                body: plan.proof.body,
-            },
+            proof,
         })) {
             return None;
         }

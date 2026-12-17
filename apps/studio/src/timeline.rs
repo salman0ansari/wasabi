@@ -1000,6 +1000,7 @@ struct DurableActionMenu {
     linked_reply: bool,
     linked_star: bool,
     linked_react: bool,
+    linked_pin: bool,
     linked_group_sender: bool,
     linked_reaction_details: bool,
     linked_read_receipt: bool,
@@ -1028,6 +1029,7 @@ struct DurableMessageMenu {
     linked_reply: Option<u64>,
     linked_star: Option<u64>,
     linked_react: Option<u64>,
+    linked_pin: Option<u64>,
     linked_group_sender: Option<u64>,
     linked_reaction_details: Option<u64>,
     linked_read_receipt: Option<u64>,
@@ -1055,6 +1057,7 @@ impl DurableActionMenu {
             linked_reply: self.linked_reply.then_some(row),
             linked_star: self.linked_star.then_some(row),
             linked_react: self.linked_react.then_some(row),
+            linked_pin: self.linked_pin.then_some(row),
             linked_group_sender: self.linked_group_sender.then_some(row),
             linked_reaction_details: self.linked_reaction_details.then_some(row),
             linked_read_receipt: self.linked_read_receipt.then_some(row),
@@ -1309,6 +1312,7 @@ fn actions(
                 linked_reply,
                 linked_star,
                 linked_react,
+                linked_pin,
                 linked_group_sender,
                 linked_reaction_details,
                 linked_read_receipt,
@@ -1508,30 +1512,44 @@ fn actions(
                         }
                     }
                 }
-                if linked_react {
+                for (enabled, label, intent) in [
+                    (
+                        linked_react,
+                        "React on WhatsApp…",
+                        Action::LinkedReact(m.id),
+                    ),
+                    (
+                        linked_pin,
+                        "Pin or unpin on WhatsApp…",
+                        Action::LinkedPin(m.id),
+                    ),
+                ] {
+                    if !enabled {
+                        continue;
+                    }
                     let owner = message_menu_id(ui.ctx());
                     let scoped = ui
                         .data(|data| data.get_temp::<DurableMessageMenu>(owner))
                         .is_some_and(|state| {
+                            let target = if matches!(&intent, Action::LinkedPin(_)) {
+                                state.linked_pin
+                            } else {
+                                state.linked_react
+                            };
                             state.chat == chat
                                 && state.selection == selection
                                 && state.popup == popup
-                                && state.linked_react == Some(m.id)
+                                && target == Some(m.id)
                         });
                     if scoped {
-                        for (label, intent) in [
-                            ("React on WhatsApp…", Action::LinkedReact(m.id)),
-                            ("Pin or unpin on WhatsApp…", Action::LinkedPin(m.id)),
-                        ] {
-                            let button = menu_response(ui, label, p);
-                            if !opened && local_reactions::menu_activated(ui, button) {
-                                ui.memory_mut(|memory| {
-                                    if memory.is_popup_open(popup) {
-                                        memory.close_popup();
-                                    }
-                                });
-                                action = Some(intent);
-                            }
+                        let button = menu_response(ui, label, p);
+                        if !opened && local_reactions::menu_activated(ui, button) {
+                            ui.memory_mut(|memory| {
+                                if memory.is_popup_open(popup) {
+                                    memory.close_popup();
+                                }
+                            });
+                            action = Some(intent);
                         }
                     }
                 }
@@ -2219,6 +2237,11 @@ fn draw_timeline(
                             linked_react: linked
                                 && linked_react
                                 && session.can_linked_reply(m)
+                                && ui.is_rect_visible(bubble),
+                            linked_pin: linked
+                                && linked_react
+                                && (session.can_linked_reply(m)
+                                    || session.linked_own_copy_candidate(chat.id, m))
                                 && ui.is_rect_visible(bubble),
                             linked_delete_for_me: linked
                                 && linked_delete_for_me

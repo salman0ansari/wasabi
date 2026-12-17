@@ -22,6 +22,7 @@ const MAX_PENDING: usize = 64;
 enum Kind {
     ReceivedDirect,
     OwnDirectStar,
+    OwnDirectPin,
     GroupOwnStar,
     Own { group: bool },
     GroupReaction,
@@ -76,6 +77,20 @@ impl Visit {
             Kind::ReceivedDirect
         };
         Self::capture_kind(ctx, model, durable, worker, message, kind)
+    }
+
+    pub(super) fn capture_own_pin(
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        worker: &Session,
+        message: u64,
+    ) -> Option<Self> {
+        Self::capture_kind(ctx, model, durable, worker, message, Kind::OwnDirectPin)
+    }
+
+    pub(super) fn own_pin(self) -> bool {
+        matches!(self.kind, Kind::OwnDirectPin)
     }
 
     pub(super) fn capture_reaction_details(
@@ -154,7 +169,7 @@ impl Visit {
                     !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
                 }
                 Kind::ReceivedDirect => durable.is_linked_incoming_text(self.message),
-                Kind::OwnDirectStar | Kind::GroupOwnStar => {
+                Kind::OwnDirectStar | Kind::OwnDirectPin | Kind::GroupOwnStar => {
                     !durable.history_pending(self.chat)
                         && model
                             .active_chat()
@@ -162,7 +177,7 @@ impl Visit {
                                 chat.messages.iter().find(|row| row.id == self.message)
                             })
                             .is_some_and(|row| {
-                                if matches!(self.kind, Kind::OwnDirectStar) {
+                                if matches!(self.kind, Kind::OwnDirectStar | Kind::OwnDirectPin) {
                                     durable.linked_own_copy_candidate(self.chat, row)
                                 } else {
                                     durable.linked_intact_own_group_text(self.chat, row)

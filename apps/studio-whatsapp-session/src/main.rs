@@ -756,6 +756,7 @@ async fn run(
     let mut sharing_read: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> = None;
     let mut message_action_sequence = 0_u64;
     let mut reaction_actor_sequence = 0_u64;
+    let mut pinning_own_direct = false;
     let mut outbound_message_action: Option<(u64, tokio::task::JoinHandle<wire::SendOutcome>)> =
         None;
     let mut group_info_sequence = 0_u64;
@@ -1436,7 +1437,7 @@ async fn run(
                     let group = command.group.is_some();
                     if sharing_content.as_ref().is_some_and(|op|op.forwarding)
                         || (!group && (removing_for_me.as_ref().is_some_and(|(_,own,_)|*own)
-                             || modifying_own_direct_star))
+                             || modifying_own_direct_star || pinning_own_direct))
                         || (group && (leaving_group.is_some() || changing_member.is_some()
                             || modifying_star.as_ref().is_some_and(|(_, group, _)| *group)))
                     {
@@ -1471,7 +1472,7 @@ async fn run(
                     if let Some(store)=leave_store.clone().filter(|_|gate.0.load(SeqCst)==LINKED
                         && !private_removal_disabled && !*removal_gap.borrow()
                         && mutating_own.is_none() && !sharing_content.as_ref().is_some_and(|op|op.forwarding)
-                        && !modifying_own_direct_star
+                        && !modifying_own_direct_star && !pinning_own_direct
                         && intake.is_empty() && awaiting_store.is_none() && private_removals.is_empty())
                     {
                         removing_for_me=Some((command.sequence,true,tokio::spawn(delete_for_me::submit_own(
@@ -1505,17 +1506,25 @@ async fn run(
                         break (false,None);
                     }
                     message_action_sequence = command.sequence;
-                    if (command.group.is_some() && (leaving_group.is_some()||changing_member.is_some()))
+                    let own_pin = command.own_pin();
+                    let own_pin_blocked = own_pin
+                        && (gate.0.load(SeqCst)!=LINKED || private_removal_disabled || *removal_gap.borrow()
+                            || !private_removals.is_empty() || !intake.is_empty() || awaiting_store.is_some()
+                            || removing_for_me.as_ref().is_some_and(|(_,own,_)|*own)
+                            || mutating_own.as_ref().is_some_and(|(_, group, _)| !*group)
+                            || modifying_own_direct_star);
+                    if own_pin_blocked || (command.group.is_some() && (leaving_group.is_some()||changing_member.is_some()))
                         || (command.direct_removal.is_some()
                             && (awaiting_store.is_some() || !intake.is_empty() || gate.0.load(SeqCst)!=LINKED)) {
                         if (Frame::MessageActionResult{sequence:command.sequence,outcome:wire::SendOutcome::NotStarted})
                             .write(&mut output).is_err(){break(false,None);}
                         continue;
                     }
+                    pinning_own_direct = own_pin;
                     outbound_message_action = Some((
                         command.sequence,
                         tokio::spawn(message_action_send::submit(
-                            client.clone(),routes.clone(),account,command,leave_store.clone())),
+                            client.clone(),routes.clone(),account,command,leave_store.clone(),removal_gap.clone())),
                     ));
                 }
                 Some(Control::SetMessageStar(command)) => {
@@ -1532,7 +1541,8 @@ async fn run(
                          && (gate.0.load(SeqCst)!=LINKED || private_removal_disabled || *removal_gap.borrow()
                              || !private_removals.is_empty() || !intake.is_empty() || awaiting_store.is_some()
                              || removing_for_me.as_ref().is_some_and(|(_,own,_)|*own)
-                             || mutating_own.as_ref().is_some_and(|(_, group, _)| !*group));
+                             || mutating_own.as_ref().is_some_and(|(_, group, _)| !*group)
+                             || pinning_own_direct);
                      let group_blocked = group && (leaving_group.is_some()
                          || changing_member.is_some() || changing_group_property.is_some()
                          || mutating_own.as_ref().is_some_and(|(_, group, _)| *group));
@@ -1980,6 +1990,7 @@ async fn run(
             done = async { (&mut outbound_message_action.as_mut().expect("armed message action").1).await },
                 if outbound_message_action.is_some() => {
                 let (sequence, _) = outbound_message_action.take().expect("completed message action");
+                pinning_own_direct = false;
                 let outcome = done.unwrap_or(wire::SendOutcome::Unknown);
                 if (Frame::MessageActionResult { sequence, outcome }).write(&mut output).is_err() {
                     break (false,None);
