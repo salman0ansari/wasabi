@@ -2383,6 +2383,7 @@ pub(crate) enum Control {
 }
 
 impl Control {
+    #[deny(unreachable_patterns, reason = "duplicate control tags break decoding")]
     pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
         match array::<1>(input)?[0] {
             1 => {
@@ -3406,6 +3407,7 @@ fn invalid() -> io::Error {
 
 impl Frame {
     #[allow(dead_code, reason = "only Studio receives frame records")]
+    #[deny(unreachable_patterns, reason = "duplicate frame tags break decoding")]
     pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
         match array::<1>(input)?[0] {
             1 => {
