@@ -8,6 +8,9 @@ use std::sync::{
 };
 use wasabi_domain::{AccountId, FixedDispatchKey, LinkGeneration, Scope};
 
+mod closing;
+pub use closing::{JoinedDeviceConflict, RetirementAck, RetirementRequest};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LinkOwner {
     pub account: AccountId,
@@ -26,6 +29,7 @@ pub enum Status {
     Paused,
     Connecting,
     Online,
+    Closing,
     RelinkRequired,
 }
 
@@ -43,6 +47,7 @@ enum Link {
     Paused,
     Connecting(ReconnectTicket),
     Online(ReconnectTicket),
+    Closing(closing::Closing),
     Removed,
 }
 
@@ -82,6 +87,7 @@ impl SessionGate {
             Link::Paused => Status::Paused,
             Link::Connecting(_) => Status::Connecting,
             Link::Online(_) => Status::Online,
+            Link::Closing(_) => Status::Closing,
             Link::Removed => Status::RelinkRequired,
         }
     }
@@ -103,6 +109,7 @@ impl SessionGate {
                 ticket.0.online.store(false, SeqCst);
                 self.link = Link::Paused;
             }
+            Link::Closing(_) => self.link = Link::Paused,
             Link::Paused | Link::Removed => (),
         }
     }
