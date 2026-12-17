@@ -198,6 +198,27 @@ impl View {
             return false;
         }
 
+        // An observed destination change permanently retires this group
+        // review, including any unadmitted local ticket. Returning to the
+        // same label or route never revives it. Waiting needed no new handoff.
+        let stale_group = match &self.phase {
+            Phase::GroupCheck(_, target, _)
+            | Phase::Review(_, target, _)
+            | Phase::Authority(target, _, _)
+                if target.route.group =>
+            {
+                target.current(durable, model).is_none()
+            }
+            _ => false,
+        };
+        if stale_group {
+            self.phase = Phase::Note(
+                "This saved group changed or is unavailable. Open a new review to forward.",
+            );
+            self.armed = false;
+            ctx.request_repaint();
+        }
+
         if let Phase::Reading(ticket) = &self.phase
             && let Some(result) = ticket.poll()
         {
