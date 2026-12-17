@@ -6,6 +6,8 @@ use crate::{ConversationId, Error, MessageId, Result, Store};
 
 use super::{
     Scope,
+    compose_drafts::Route,
+    own_forward,
     relations::{self, AuthorizedQuote, QuoteChoice},
 };
 
@@ -65,8 +67,14 @@ pub struct MessageChoice {
     account: Scope,
     chat: ConversationId,
     message: MessageId,
-    proof: QuoteChoice,
+    proof: MessageProofChoice,
     own_direct: Option<OwnDirectReaction>,
+}
+
+#[derive(Clone, Copy)]
+enum MessageProofChoice {
+    Received(QuoteChoice),
+    OwnDirect(own_forward::Source),
 }
 
 pub struct MessageReview {
@@ -80,10 +88,33 @@ pub struct MessageReview {
 pub struct AuthorizedMessageAction {
     pub peer: Scope,
     pub route: Vec<u8>,
-    pub proof: AuthorizedQuote,
+    pub proof: MessageProof,
     pub action: MessageAction,
     pub group_subject: Option<String>,
     pub own_direct_removal: Option<OwnDirectReaction>,
+}
+
+pub enum MessageProof {
+    Received(AuthorizedQuote),
+    OwnDirectPin { key: Scope, capsule: Vec<u8> },
+}
+
+fn direct_route(conn: &Connection, account: Scope, chat: ConversationId) -> Result<Route> {
+    let peer = conn
+        .query_row(
+            "SELECT peer FROM whatsapp_text_routes
+         WHERE account_scope=?1 AND conversation_id=?2 AND kind=0 AND peer<>account_scope",
+            params![account, chat],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::MissingReference)?;
+    Ok(Route {
+        conversation: chat,
+        account,
+        peer,
+        group: false,
+    })
 }
 
 fn own_direct_reaction(
@@ -136,8 +167,21 @@ impl Store {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let (proof, row) = relations::reviewed_in(&tx, account, chat, message, group)?;
-        let group_caption = relations::group_caption(&tx, proof)?;
+        let (proof, body, group_caption) =
+            match relations::reviewed_in(&tx, account, chat, message, group) {
+                Ok((proof, row)) => (
+                    MessageProofChoice::Received(proof),
+                    row.body,
+                    relations::group_caption(&tx, proof)?,
+                ),
+                Err(Error::MissingReference) if !group && direct_reactor.is_none() => {
+                    let route = direct_route(&tx, account, chat)?;
+                    let (source, _, body) =
+                        own_forward::star_source(&tx, self.profile, route, message)?;
+                    (MessageProofChoice::OwnDirect(source), body, None)
+                }
+                Err(error) => return Err(error),
+            };
         let own_direct = direct_reactor
             .map(|actor| own_direct_reaction(&tx, chat, message, actor))
             .transpose()?
@@ -153,7 +197,7 @@ impl Store {
                 own_direct,
             },
             message,
-            body: row.body,
+            body,
             group_caption,
             own_direct_emoji: own_direct.map(|reaction| reaction.glyph),
         })
@@ -170,11 +214,35 @@ impl Store {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
-        let group = choice.proof.is_group();
-        let (verified, proof) = relations::reviewed_in(&tx, account, chat, choice.message, group)?;
-        if verified != choice.proof {
-            return Err(Error::Conflict);
-        }
+        let (group, proof) = match choice.proof {
+            MessageProofChoice::Received(reviewed) => {
+                let group = reviewed.is_group();
+                let (seen, proof) =
+                    relations::reviewed_in(&tx, account, chat, choice.message, group)?;
+                if seen != reviewed {
+                    return Err(Error::Conflict);
+                }
+                (group, MessageProof::Received(proof))
+            }
+            MessageProofChoice::OwnDirect(reviewed) => {
+                if !matches!(action, MessageAction::Pin(_)) {
+                    return Err(Error::MissingReference);
+                }
+                let route = direct_route(&tx, account, chat)?;
+                let (seen, capsule, _) =
+                    own_forward::star_source(&tx, self.profile, route, choice.message)?;
+                if seen != reviewed {
+                    return Err(Error::Conflict);
+                }
+                (
+                    false,
+                    MessageProof::OwnDirectPin {
+                        key: seen.key(),
+                        capsule,
+                    },
+                )
+            }
+        };
         let own_direct_removal = if !group && action == MessageAction::Reaction(Emoji::Remove) {
             let seen = choice.own_direct.ok_or(Error::MissingReference)?;
             if own_direct_reaction(&tx, chat, choice.message, seen.actor)? != Some(seen) {

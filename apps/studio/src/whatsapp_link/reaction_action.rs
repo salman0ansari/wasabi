@@ -130,7 +130,17 @@ impl Panel {
         let Some(worker) = session else {
             return;
         };
-        let Some(visit) = Visit::capture_reaction(ctx, model, durable, worker, message) else {
+        let own_pin = mode == Mode::Pin
+            && durable.is_linked_own_text(message)
+            && model
+                .active_id()
+                .is_some_and(|chat| !durable.is_whatsapp_group(chat));
+        let visit = if own_pin {
+            Visit::capture_own_pin(ctx, model, durable, worker, message)
+        } else {
+            Visit::capture_reaction(ctx, model, durable, worker, message)
+        };
+        let Some(visit) = visit else {
             return;
         };
         let direct_reactor = if mode == Mode::React && !visit.group() {
@@ -390,7 +400,12 @@ impl Panel {
                     if visit.current(ctx, model, durable, worker)
                         && self.ready(visit, mode)
                         && plan.peer == visit.peer
-                        && plan.proof.group_actor.is_some() == visit.group()
+                        && match &plan.proof {
+                            wasabi_backend::whatsapp_text::outgoing_reactions::MessageProof::Received(proof) =>
+                                !visit.own_pin() && proof.group_actor.is_some() == visit.group(),
+                            wasabi_backend::whatsapp_text::outgoing_reactions::MessageProof::OwnDirectPin { .. } =>
+                                visit.own_pin() && mode == Mode::Pin,
+                        }
                         && plan.action == choice =>
                 {
                     match worker.submit_message_action(visit.account, plan) {

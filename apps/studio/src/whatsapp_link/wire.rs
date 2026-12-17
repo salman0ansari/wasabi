@@ -115,7 +115,7 @@ pub(crate) use wire_contact_about::{
 mod wire_link_end;
 pub(crate) use wire_link_end::LinkEnd;
 
-const START: &[u8] = b"wasabi-studio-link/88\0";
+const START: &[u8] = b"wasabi-studio-link/89\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -1804,22 +1804,40 @@ impl DirectReactionRemoval {
     }
 }
 
+pub(crate) enum MessageActionProof {
+    Received(OutQuote),
+    OwnDirectPin { key: Scope, capsule: Vec<u8> },
+}
+
 pub(crate) struct MessageActionCommand {
     pub(crate) sequence: u64,
     pub(crate) peer: Scope,
     pub(crate) route: Vec<u8>,
-    pub(crate) proof: OutQuote,
+    pub(crate) proof: MessageActionProof,
     pub(crate) action: MessageAction,
     pub(crate) group: Option<GroupMessageTarget>,
     pub(crate) direct_removal: Option<DirectReactionRemoval>,
 }
 
 impl MessageActionCommand {
+    pub(crate) fn own_pin(&self) -> bool {
+        matches!(&self.proof, MessageActionProof::OwnDirectPin { .. })
+    }
+
     fn valid(&self) -> bool {
         self.sequence != 0
             && self.peer != [0; 32]
             && (29..=96).contains(&self.route.len())
-            && self.proof.valid()
+            && match &self.proof {
+                MessageActionProof::Received(proof) => proof.valid(),
+                MessageActionProof::OwnDirectPin { key, capsule } => {
+                    *key != [0; 32]
+                        && (29..=156).contains(&capsule.len())
+                        && self.group.is_none()
+                        && self.direct_removal.is_none()
+                        && matches!(self.action, MessageAction::Pin(_))
+                }
+            }
             && self.action.valid()
             && (self.direct_removal.is_some()
                 == (self.group.is_none() && matches!(self.action, MessageAction::Reaction(0))))
@@ -1837,7 +1855,7 @@ impl MessageActionCommand {
         let mut budget = 96 + 156 + MAX_TEXT + 120;
         let kind = array::<1>(input)?[0];
         let group = match kind {
-            0 => None,
+            0 | 3 => None,
             1 | 2 => {
                 let actor = array(input)?;
                 let observed_subject = if kind == 2 {
@@ -1855,17 +1873,26 @@ impl MessageActionCommand {
             }
             _ => return Err(invalid()),
         };
-        let direct_removal = if group.is_none() && matches!(action, MessageAction::Reaction(0)) {
+        if kind == 3 && !matches!(action, MessageAction::Pin(_)) {
+            return Err(invalid());
+        }
+        let direct_removal = if kind == 0 && matches!(action, MessageAction::Reaction(0)) {
             Some(DirectReactionRemoval::read(input)?)
         } else {
             None
         };
         let route = bytes(input, 29, 96, &mut budget)?;
-        let proof = OutQuote {
-            identity: array(input)?,
-            capsule: bytes(input, 29, 156, &mut budget)?,
-            body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
-                .map_err(|_| invalid())?,
+        let key = array(input)?;
+        let capsule = bytes(input, 29, 156, &mut budget)?;
+        let proof = if kind == 3 {
+            MessageActionProof::OwnDirectPin { key, capsule }
+        } else {
+            MessageActionProof::Received(OutQuote {
+                identity: key,
+                capsule,
+                body: String::from_utf8(bytes(input, 1, MAX_TEXT, &mut budget)?)
+                    .map_err(|_| invalid())?,
+            })
         };
         let command = Self {
             sequence,
@@ -1887,7 +1914,7 @@ impl MessageActionCommand {
         output.write_all(&self.peer)?;
         output.write_all(&[self.action.tag()])?;
         match &self.group {
-            None => output.write_all(&[0])?,
+            None => output.write_all(&[if self.own_pin() { 3 } else { 0 }])?,
             Some(group) => {
                 output.write_all(&[if group.destination.observed_subject.is_some() {
                     2
@@ -1904,9 +1931,17 @@ impl MessageActionCommand {
             reviewed.write(output)?;
         }
         write_bytes(output, &self.route)?;
-        output.write_all(&self.proof.identity)?;
-        write_bytes(output, &self.proof.capsule)?;
-        write_bytes(output, self.proof.body.as_bytes())
+        match &self.proof {
+            MessageActionProof::Received(proof) => {
+                output.write_all(&proof.identity)?;
+                write_bytes(output, &proof.capsule)?;
+                write_bytes(output, proof.body.as_bytes())
+            }
+            MessageActionProof::OwnDirectPin { key, capsule } => {
+                output.write_all(key)?;
+                write_bytes(output, capsule)
+            }
+        }
     }
 }
 

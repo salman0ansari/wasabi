@@ -433,6 +433,7 @@ impl DurableActionMenu {
             || self.linked_reply
             || self.linked_star
             || self.linked_react
+            || self.linked_pin
             || self.linked_group_sender
             || self.linked_reaction_details
             || self.linked_read_receipt
