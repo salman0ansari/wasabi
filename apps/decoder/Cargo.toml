@@ -1,0 +1,19 @@
+[package]
+name = "wasabi-decoder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+
+[dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+png = "=0.18.1"
+rustix = { version = "=1.1.6", features = ["process", "thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+panic = "abort"
