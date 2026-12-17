@@ -970,6 +970,7 @@ enum ActionMenu<'a> {
 // Borrow typed popup scopes from the visible row's stack record. Only the
 // exact copied popup target outlives this draw, without a per-row allocation.
 struct DurableActionMenu {
+    linked_menu_owner: Option<Id>,
     reply: bool,
     local_copy: bool,
     linked_own_copy: bool,
@@ -1026,17 +1027,26 @@ struct DurableMessageMenu {
 }
 
 fn message_menu_id(ctx: &egui::Context) -> Id {
-    Id::new(("durable-message-menu", crate::shell::view_session_id(ctx)))
+    Id::new((
+        "durable-message-menu",
+        crate::shell::view_session_id(ctx),
+        ctx.viewport_id(),
+    ))
 }
 
 pub(crate) fn durable_message_menu_open(ctx: &egui::Context, chat: u64, selection: u64) -> bool {
+    durable_message_popup(ctx, chat, selection).is_some()
+}
+
+fn durable_message_popup(ctx: &egui::Context, chat: u64, selection: u64) -> Option<Id> {
     let id = message_menu_id(ctx);
     ctx.data(|data| data.get_temp::<DurableMessageMenu>(id))
-        .is_some_and(|state| {
+        .filter(|state| {
             state.chat == chat
                 && state.selection == selection
                 && ctx.memory(|memory| memory.is_popup_open(state.popup))
         })
+        .map(|state| state.popup)
 }
 
 #[derive(Clone, Copy)]
@@ -1138,6 +1148,23 @@ fn reaction_color(emoji: &str, p: &Palette) -> Color32 {
     }
 }
 
+fn retire_linked_popup(ui: &Ui, owner: Id) {
+    ui.memory_mut(|memory| {
+        if memory.is_popup_open(owner) {
+            memory.close_popup();
+        }
+    });
+    ui.ctx().request_repaint();
+}
+
+fn message_actions_id(ui: &Ui, row: u64) -> Id {
+    ui.make_persistent_id((
+        "message-actions",
+        crate::shell::view_session_id(ui.ctx()),
+        row,
+    ))
+}
+
 fn actions(
     ui: &Ui,
     p: &Palette,
@@ -1155,12 +1182,15 @@ fn actions(
     };
     let center = pos2(x, bubble.top().max(ui.clip_rect().top()) + 18.);
     let button = Rect::from_center_size(center, vec2(32., 32.));
-    let id = ui.make_persistent_id((
-        "message-actions",
-        crate::shell::view_session_id(ui.ctx()),
-        m.id,
-    ));
+    let id = message_actions_id(ui, m.id);
     let popup = id.with("menu");
+    // The original popup owns this entire pass, including its closing
+    // click. Never let a sibling bubble replace its saved action targets.
+    if let ActionMenu::Durable(menu) = menu
+        && menu.linked_menu_owner.is_some_and(|owner| owner != popup)
+    {
+        return None;
+    }
     let mut response = ui
         .interact(bubble.union(button), id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1869,7 +1899,14 @@ fn draw_timeline(
     let chat = historical
         .map(|(chat, _)| chat)
         .or_else(|| model.chats.iter().find(|c| c.id == model.active));
+    let selection = crate::shell::selection_generation(ui.ctx());
+    let linked_menu_owner = durable
+        .filter(|store| store.is_whatsapp_chat(model.active))
+        .and_then(|_| durable_message_popup(ui.ctx(), model.active, selection));
     let Some(chat) = chat.filter(|chat| !chat.messages.is_empty()) else {
+        if let Some(owner) = linked_menu_owner {
+            retire_linked_popup(ui, owner);
+        }
         let label = if chat.is_some() {
             "No messages yet"
         } else {
@@ -1943,7 +1980,7 @@ fn draw_timeline(
     } else {
         scroll.id_salt(("conversation", chat.id))
     };
-    let selection = crate::shell::selection_generation(ui.ctx());
+    let mut owner_visible = false;
     let mention_scope = historical.is_none()
         && durable
             .is_some_and(|store| crate::inbox::ordinary_linked_route(ui.ctx(), store, chat.id));
@@ -2067,6 +2104,17 @@ fn draw_timeline(
                             .as_mut()
                             .filter(|_| !linked)
                             .map_or((None, None), |rows| session.local_reaction_row(rows, m.id));
+                        let own_device_history = linked && session.is_own_device_history(m.id);
+                        if let Some(owner) = linked_menu_owner
+                            && !own_device_history
+                            && !m.revoked_on_whatsapp
+                            && !m.is_linked_poll()
+                            && !row.linked_location
+                            && ui.is_rect_visible(bubble)
+                            && message_actions_id(ui, m.id).with("menu") == owner
+                        {
+                            owner_visible = true;
+                        }
                         let copy_own = linked
                             && linked_own_copy
                             && ui.is_rect_visible(bubble)
@@ -2075,6 +2123,7 @@ fn draw_timeline(
                             visible_copy_row = Some(m.id);
                         }
                         DurableActionMenu {
+                            linked_menu_owner,
                             local_copy: !session.uses_linked_clipboard_policy(chat.id, m.id),
                             linked_own_copy: copy_own,
                             reaction_target: reaction_target.filter(|_| reactions_allowed),
@@ -2090,7 +2139,7 @@ fn draw_timeline(
                                 .filter(|_| !linked && ui.is_rect_visible(bubble))
                                 .and_then(|visit| session.forward_batch_target(visit, chat.id, m)),
                             linked_chat: linked,
-                            own_device_history: linked && session.is_own_device_history(m.id),
+                            own_device_history,
                             linked_quote_jump: linked_quote_jump && !m.revoked_on_whatsapp,
                             linked_preview: linked
                                 && linked_preview
@@ -2188,6 +2237,13 @@ fn draw_timeline(
                 }
             }
         });
+    // A removal or a scroll can retire the row before its popup widget
+    // runs. Do not strand the workspace lock or close a replacement popup.
+    if let Some(owner) = linked_menu_owner
+        && !owner_visible
+    {
+        retire_linked_popup(ui, owner);
+    }
     if durable.is_some() && restore.is_none() {
         ui.data_mut(|data| {
             let key = Id::new(("timeline-visible", chat.id));
