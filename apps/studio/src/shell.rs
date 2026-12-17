@@ -1629,12 +1629,22 @@ impl Studio {
                         if live_dialog {
                             viewport.disable();
                         }
-                        let eligible = !input_owned
-                            && !live_dialog
+                        let ordinary_timeline = !live_dialog
                             && !self.starred_sidebar
                             && self.model.query.trim().is_empty()
                             && !timeline::find_open(ctx, chat)
                             && !ctx.input(|input| input.viewport().close_requested());
+                        let eligible = !input_owned && ordinary_timeline;
+                        // Opening a message menu intentionally locks the underlying
+                        // workspace. Its own rows still need fresh capability checks
+                        // on later frames: they cannot activate on the opening frame.
+                        // Keep capture, reading, polls and inline jumps on eligible.
+                        #[cfg(target_os = "linux")]
+                        let linked_menu_eligible = eligible
+                            || (message_menu
+                                && ordinary_timeline
+                                && ctx.input(|i| i.focused)
+                                && timeline::durable_message_menu_open(ctx, chat, selection));
                         let ordinary_visible = !self.starred_sidebar;
                         let forward_batch_visit = if !live_dialog {
                             durable.prepare_forward_batch_menu(ctx, &self.model, ordinary_visible)
@@ -1674,7 +1684,7 @@ impl Studio {
                                 None
                             };
                         #[cfg(target_os = "linux")]
-                        let linked_download = eligible
+                        let linked_download = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
@@ -1699,7 +1709,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_location = false;
                         #[cfg(target_os = "linux")]
-                        let linked_preview = eligible
+                        let linked_preview = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.whatsapp_compose_route(chat).is_some()
                             && durable.context_chat(chat).is_none()
@@ -1711,7 +1721,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_preview = false;
                         #[cfg(target_os = "linux")]
-                        let linked_group_sender = eligible
+                        let linked_group_sender = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
@@ -1734,7 +1744,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_quote_jump = false;
                         #[cfg(target_os = "linux")]
-                        let linked_reply = eligible
+                        let linked_reply = linked_menu_eligible
                             && !durable.linked_date_open(chat)
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && !durable.history_pending(chat)
@@ -1746,7 +1756,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_reply = false;
                         #[cfg(target_os = "linux")]
-                        let linked_star = eligible
+                        let linked_star = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
@@ -1758,7 +1768,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_star = false;
                         #[cfg(target_os = "linux")]
-                        let linked_react = eligible
+                        let linked_react = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
@@ -1777,7 +1787,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_reaction_details = false;
                         #[cfg(target_os = "linux")]
-                        let linked_read_receipt = eligible
+                        let linked_read_receipt = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
@@ -1789,7 +1799,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_read_receipt = false;
                         #[cfg(target_os = "linux")]
-                        let linked_delete_for_me = eligible
+                        let linked_delete_for_me = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
@@ -1814,7 +1824,7 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_poll_vote = false;
                         #[cfg(target_os = "linux")]
-                        let linked_own = eligible
+                        let linked_own = linked_menu_eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.context_chat(chat).is_none()
                             && !durable.history_pending(chat)
