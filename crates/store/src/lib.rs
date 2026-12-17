@@ -10,8 +10,11 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use wasabi_application::outbox::{
-    Bubble, DispatchClaim, Draft, EnqueueOutcome, OutboxError, OutboxStore, Result, Snapshot,
+use wasabi_application::{
+    outbox::{
+        Bubble, DispatchClaim, Draft, EnqueueOutcome, OutboxError, OutboxStore, Result, Snapshot,
+    },
+    session::LinkOwner,
 };
 use wasabi_domain::{
     AccountId, ContentId, DirectText, DraftRevision, Enqueue, FixedDispatchKey, LinkGeneration,
@@ -70,30 +73,54 @@ impl CipherStore {
         })
     }
 
+    /// Compatibility open for callers that do not yet hold a selected
+    /// account and generation. New explicit vault unlock must use open_exact.
     pub fn open(path: &Path, key: &[u8; 32], account: AccountId) -> Result<Self> {
-        let (mut conn, lease) = connect(path, key, false)?;
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(cannot_open)?;
-        if !(FIRST_FORMAT..=FORMAT).contains(&version) {
+        let (conn, lease) = connect(path, key, false)?;
+        let profile = read_open_profile(&conn, account, None)?;
+        Self::finish_existing_open(conn, lease, account, profile)
+    }
+
+    /// Open the existing encrypted profile selected for this explicit vault
+    /// action. Before the application applies its write configuration or
+    /// migrates the schema, prove both account and generation on a keyed
+    /// read-only connection. SQLite may still need WAL bookkeeping during
+    /// that read. Keep the same validated app lease and recheck on the
+    /// read-write connection before any application configuration/migration.
+    /// Returning a store is not recovery or read authority.
+    pub fn open_exact(path: &Path, key: &[u8; 32], expected: LinkOwner) -> Result<Self> {
+        let lease = acquire_lease(path, key, false)?;
+        let preflight = {
+            check_selected_lease(path, &lease)?;
+            let probe = keyed_connection(
+                path,
+                key,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            read_open_profile(&probe, expected.account, Some(expected.generation))?
+        };
+        check_selected_lease(path, &lease)?;
+        let conn = keyed_connection(
+            path,
+            key,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let profile = read_open_profile(&conn, expected.account, Some(expected.generation))?;
+        check_selected_lease(path, &lease)?;
+        if profile != preflight {
             return Err(OutboxError::CannotOpen);
         }
-        let (owner, generation): (Vec<u8>, i64) = conn
-            .query_row(
-                "SELECT account, generation FROM profile WHERE slot = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(cannot_open)?;
-        if owner != account.as_bytes() {
-            return Err(OutboxError::CannotOpen);
-        }
-        let generation = u64::try_from(generation)
-            .ok()
-            .and_then(LinkGeneration::new)
-            .ok_or(OutboxError::CannotOpen)?;
+        Self::finish_existing_open(conn, lease, expected.account, profile)
+    }
+
+    fn finish_existing_open(
+        mut conn: Connection,
+        lease: File,
+        account: AccountId,
+        profile: OpenProfile,
+    ) -> Result<Self> {
         configure(&conn)?;
-        if version == FIRST_FORMAT {
+        if profile.version == FIRST_FORMAT {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(cannot_open)?;
@@ -106,7 +133,7 @@ impl CipherStore {
             conn,
             _lease: lease,
             account,
-            generation,
+            generation: profile.generation,
             needs_recovery: true,
         })
     }
@@ -448,7 +475,50 @@ impl OutboxStore for CipherStore {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct OpenProfile {
+    version: i64,
+    generation: LinkGeneration,
+}
+
+fn read_open_profile(
+    conn: &Connection,
+    account: AccountId,
+    expected_generation: Option<LinkGeneration>,
+) -> Result<OpenProfile> {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(cannot_open)?;
+    if !(FIRST_FORMAT..=FORMAT).contains(&version) {
+        return Err(OutboxError::CannotOpen);
+    }
+    let (owner, raw_generation): (Vec<u8>, i64) = conn
+        .query_row(
+            "SELECT account, generation FROM profile WHERE slot = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(cannot_open)?;
+    let generation = u64::try_from(raw_generation)
+        .ok()
+        .and_then(LinkGeneration::new)
+        .ok_or(OutboxError::CannotOpen)?;
+    if owner != account.as_bytes() || expected_generation.is_some_and(|value| value != generation) {
+        return Err(OutboxError::CannotOpen);
+    }
+    Ok(OpenProfile {
+        version,
+        generation,
+    })
+}
+
 fn connect(path: &Path, key: &[u8; 32], create: bool) -> Result<(Connection, File)> {
+    let lease = acquire_lease(path, key, create)?;
+    let conn = keyed_connection(path, key, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    Ok((conn, lease))
+}
+
+fn acquire_lease(path: &Path, key: &[u8; 32], create: bool) -> Result<File> {
     if *key == [0; 32] || !path.is_absolute() {
         return Err(OutboxError::CannotOpen);
     }
@@ -481,8 +551,25 @@ fn connect(path: &Path, key: &[u8; 32], create: bool) -> Result<(Connection, Fil
         Err(TryLockError::WouldBlock) => return Err(OutboxError::Busy),
         Err(TryLockError::Error(_)) => return Err(OutboxError::CannotOpen),
     }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(cannot_open)?;
+    Ok(lease)
+}
+
+fn check_selected_lease(path: &Path, lease: &File) -> Result<()> {
+    let current = fs::symlink_metadata(path).map_err(|_| OutboxError::CannotOpen)?;
+    let held = lease.metadata().map_err(|_| OutboxError::CannotOpen)?;
+    if !current.is_file()
+        || current.nlink() != 1
+        || current.permissions().mode() & 0o077 != 0
+        || current.dev() != held.dev()
+        || current.ino() != held.ino()
+    {
+        return Err(OutboxError::CannotOpen);
+    }
+    Ok(())
+}
+
+fn keyed_connection(path: &Path, key: &[u8; 32], flags: OpenFlags) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags).map_err(cannot_open)?;
     // Do not construct a SQL string with key bytes. Set the key on every
     // connection before touching title, version, schema or any application row.
     conn.key(None::<&str>, key, false).map_err(cannot_open)?;
@@ -511,7 +598,7 @@ fn connect(path: &Path, key: &[u8; 32], create: bool) -> Result<(Connection, Fil
          PRAGMA foreign_keys=ON;",
     )
     .map_err(cannot_open)?;
-    Ok((conn, lease))
+    Ok(conn)
 }
 
 fn configure(conn: &Connection) -> Result<()> {
