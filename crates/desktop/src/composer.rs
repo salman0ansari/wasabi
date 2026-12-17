@@ -11,9 +11,9 @@ pub mod workspace_draft;
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    AccessibleAction, App, Bounds, ClipboardItem, Context, CursorStyle, Div, Entity,
-    EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
-    MouseButton, MouseDownEvent, Pixels, Point, Role, Subscription, TextInputAction,
+    AccessibleAction, App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Div,
+    Entity, EntityInputHandler, FocusHandle, Focusable, IntoElement, KeyBinding, KeyDownEvent,
+    Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Role, Subscription, TextInputAction,
     TextInputConfiguration, UTF16Selection, Window, WindowId, actions, div, prelude::*, px, rgb,
 };
 use wasabi_application::outbox::Draft;
@@ -284,6 +284,41 @@ impl Composer {
             && self.focus.is_focused(window)
     }
 
+    fn may_paste(&self, window: &Window, cx: &App) -> bool {
+        self.workspace_approval.is_some()
+            && self.draft_save.is_some()
+            && window.is_window_active()
+            && self.active(window, cx)
+            && self.input_epoch != u64::MAX
+            && self.buffer.marked_range().is_none()
+    }
+
+    // No clipboard read except on a fresh user command in this exact
+    // focused editor. Even blocked or repeated instances of the same chord
+    // are consumed here instead of falling through to a broader paste.
+    fn paste_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.active(window, cx)
+            || self.workspace_approval.is_none()
+            || event.prefer_character_input
+            || event.keystroke.key != "v"
+            || event.keystroke.modifiers != Modifiers::secondary_key(cx)
+        {
+            return false;
+        }
+        if !event.is_held
+            && self.may_paste(window, cx)
+            && let Some(item) = cx.read_from_clipboard()
+        {
+            self.paste(item, window, cx);
+        }
+        true
+    }
+
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>, text: bool) {
         self.layout = None;
         if text {
@@ -357,6 +392,11 @@ impl Render for Composer {
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.paste_shortcut(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.active(window, cx)
                     && this.draft_save.is_some()
                     && !event.prefer_character_input
@@ -561,10 +601,16 @@ impl EntityInputHandler for Composer {
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active(window, cx)
-            && self.buffer.marked_range().is_none()
-            && let Some(text) = item.text()
-            && self.buffer.edit(None, &text)
+        if !self.may_paste(window, cx) {
+            return;
+        }
+        // ClipboardItem::text() would concatenate entries and can even
+        // stringify an ExternalPaths payload. Accept exactly one plain
+        // string without metadata and never inspect other items or files.
+        let [ClipboardEntry::String(plain)] = item.entries() else {
+            return;
+        };
+        if plain.metadata.is_none() && !plain.text.is_empty() && self.buffer.edit(None, &plain.text)
         {
             self.changed(window, cx, true);
         }

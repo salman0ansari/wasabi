@@ -742,3 +742,140 @@ mod explicit_save {
             .unwrap();
     }
 }
+
+#[gpui::test]
+fn focused_native_paste_is_plain_bounded_and_does_not_save(cx: &mut TestAppContext) {
+    use gpui::{ExternalPaths, Image, ImageFormat, Keystroke};
+    use wasabi_application::desktop::DesktopSnapshot;
+
+    let root = cx.add_window(|_, _| crate::WorkspaceView::new(DesktopSnapshot::unlinked()));
+    let fixture = root
+        .update(cx, |view, window, cx| {
+            window.activate_window();
+            mount_dirty_draft_for_departure(view, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let before = root
+        .update(cx, |_, window, cx| {
+            assert!(window.is_window_active());
+            fixture.editor.update(cx, |editor, cx| {
+                editor.set_selected_text_range(5..10, window, cx);
+                assert!(editor.focus.is_focused(window));
+                assert_eq!(editor.buffer.committed_text(), "kept dirty");
+                editor.input_epoch
+            })
+        })
+        .unwrap();
+    let paste = cx.read(|cx| {
+        if cx.platform_info().is_mac() {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        }
+    });
+    let text = "न🙂\nnext";
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text.into())));
+    cx.simulate_keystrokes(root.into(), paste);
+    let after = format!("kept {text}");
+
+    root.update(cx, |_, window, cx| {
+        fixture.editor.update(cx, |editor, cx| {
+            assert_eq!(editor.buffer.committed_text(), after);
+            assert_eq!(editor.input_epoch, before + 1);
+            assert_eq!(fixture.save_posts.get(), 0);
+
+            let path_entry = ClipboardEntry::ExternalPaths(ExternalPaths(
+                std::iter::once(std::path::PathBuf::from("/synthetic/never-open.txt")).collect(),
+            ));
+            let image = Image {
+                format: ImageFormat::Png,
+                bytes: vec![1, 2],
+                id: 9,
+            };
+            let unsupported = [
+                ClipboardItem {
+                    entries: vec![path_entry.clone()],
+                },
+                ClipboardItem {
+                    entries: vec!["not partial".to_owned().into(), path_entry],
+                },
+                ClipboardItem::new_image(&image),
+                ClipboardItem::new_string_with_metadata("not plain".into(), "metadata".into()),
+                ClipboardItem::new_string(String::new()),
+                ClipboardItem::new_string("contains\0NUL".into()),
+                ClipboardItem::new_string("x".repeat(DirectText::MAX_BYTES + 1)),
+                ClipboardItem::new_string("\n".repeat(buffer::MAX_BREAKS + 1)),
+            ];
+
+            // A refused whole-item edit preserves the original caret/range,
+            // committed bytes and edit epoch even with a useful selection.
+            editor.set_selected_text_range(0..4, window, cx);
+            let expected = editor.selected_text_range(false, window, cx).unwrap().range;
+            let epoch = editor.input_epoch;
+            for item in unsupported {
+                editor.paste(item, window, cx);
+                assert_eq!(editor.buffer.committed_text(), after);
+                assert_eq!(editor.input_epoch, epoch);
+                assert_eq!(
+                    editor.selected_text_range(false, window, cx).unwrap().range,
+                    expected
+                );
+            }
+
+            let held = KeyDownEvent {
+                keystroke: Keystroke::parse_with_os(paste, cx.platform_info().os).unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            };
+            assert!(editor.paste_shortcut(&held, window, cx));
+            assert_eq!(editor.input_epoch, epoch);
+            assert_eq!(editor.buffer.committed_text(), after);
+            let mut foreign_chord = held.clone();
+            foreign_chord.is_held = false;
+            foreign_chord.keystroke.modifiers.shift = true;
+            assert!(!editor.paste_shortcut(&foreign_chord, window, cx));
+            foreign_chord.keystroke.modifiers.shift = false;
+            foreign_chord.prefer_character_input = true;
+            assert!(!editor.paste_shortcut(&foreign_chord, window, cx));
+
+            editor.replace_and_mark_text_in_range(None, "候補", Some(0..2), window, cx);
+            let marking = editor.marked_text_range(window, cx).unwrap();
+            let ime_epoch = editor.input_epoch;
+            editor.paste(
+                ClipboardItem::new_string("not during IME".into()),
+                window,
+                cx,
+            );
+            assert_eq!(editor.marked_text_range(window, cx), Some(marking));
+            assert_eq!(editor.input_epoch, ime_epoch);
+            assert_eq!(editor.buffer.committed_text(), after);
+        });
+    })
+    .unwrap();
+    cx.simulate_keystrokes(root.into(), paste);
+
+    root.update(cx, |_, window, cx| {
+        fixture.editor.update(cx, |editor, cx| {
+            assert!(editor.marked_text_range(window, cx).is_some());
+            assert_eq!(editor.buffer.committed_text(), after);
+        });
+        window.blur(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(root.into(), paste);
+    root.update(cx, |_, window, cx| {
+        fixture.editor.update(cx, |editor, cx| {
+            let remaining = editor.input_epoch;
+            editor.paste(ClipboardItem::new_string("not focused".into()), window, cx);
+            assert_eq!(editor.buffer.committed_text(), after);
+            assert_eq!(editor.input_epoch, remaining);
+            editor.retire(window, cx);
+            editor.paste(ClipboardItem::new_string("retired".into()), window, cx);
+            assert!(editor.committed_draft(fixture.scope).is_none());
+        });
+        assert_eq!(fixture.save_posts.get(), 0);
+    })
+    .unwrap();
+}
