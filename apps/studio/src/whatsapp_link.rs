@@ -295,6 +295,7 @@ struct Session {
     voice_watch: Arc<Mutex<Option<download::VoiceWatch>>>,
     receipt_rows: Receiver<ReceiptBatch>,
     call_rows: Receiver<wire::CallObservation>,
+    own_pins: Arc<Mutex<Vec<wire::PinObservation>>>,
     contact_rows: Receiver<contacts::Batch>,
     contact_block_results: Receiver<(
         u64,
@@ -403,6 +404,8 @@ impl Session {
         let (download_pipe, downloads) = sync_channel(2);
         let (observed, receipt_rows) = sync_channel(4);
         let (call_pipe, call_rows) = sync_channel(wire::CALL_MAILBOX);
+        let own_pins = Arc::new(Mutex::new(Vec::new()));
+        let observed_own_pins = own_pins.clone();
         let (contact_pipe, contact_rows) = sync_channel(1);
         let (card_pipe, card_results) = sync_channel(1);
         let (contact_block_pipe, contact_block_results) = sync_channel(1);
@@ -662,6 +665,19 @@ impl Session {
                                 break;
                             }
                             ctx.request_repaint();
+                            continue;
+                        }
+                        Frame::OwnPinObservations { scope, rows }
+                            if ready && account == Some(scope) =>
+                        {
+                            if monitoring.load(Ordering::Acquire) {
+                                let Ok(mut latest) = observed_own_pins.lock() else {
+                                    break;
+                                };
+                                *latest = rows;
+                                drop(latest);
+                                ctx.request_repaint();
+                            }
                             continue;
                         }
                         Frame::CallObserved(call) if ready && account == Some(call.account) => {
@@ -1238,6 +1254,7 @@ impl Session {
             voice_watch,
             receipt_rows,
             call_rows,
+            own_pins,
             contact_rows,
             contact_block_results,
             contact_block_sequence: Cell::new(0),
@@ -2009,6 +2026,27 @@ impl Session {
             .own_direct_reactor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn observed_own_pin(
+        &self,
+        account: Scope,
+        peer: Scope,
+        key: Scope,
+    ) -> Option<wire::PinObservedAction> {
+        if !self.live.load(Ordering::Acquire)
+            || self.unlink_requested()
+            || self.private_removals_incomplete.load(Ordering::Acquire)
+            || !matches!(self.status(), Status::Linked(scope) if scope == account)
+        {
+            return None;
+        }
+        self.own_pins
+            .lock()
+            .ok()?
+            .iter()
+            .find(|row| row.peer == peer && row.key == key)
+            .map(|row| row.action)
     }
 
     fn submit_message_action(

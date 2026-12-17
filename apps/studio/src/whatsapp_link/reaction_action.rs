@@ -311,6 +311,7 @@ impl Panel {
                 Phase::HandedOff => {ui.label("Handed to the link worker. Waiting for a local result.");}
                 Phase::Pick(review) => {
                     preview(ui,review);
+                    observed_pin(ui, worker, visit, mode, review);
                     match mode{
                         Mode::React=>{
                             let can_remove = visit.group() || review.own_direct_emoji.is_some();
@@ -342,6 +343,7 @@ impl Panel {
                 }
                 Phase::Confirm(review,choice) => {
                     preview(ui,review);
+                    observed_pin(ui, worker, visit, mode, review);
                     match choice {
                         MessageAction::Reaction(emoji)=>{
                             ui.strong(GLYPHS.iter().find(|(value,_)|value==emoji).map_or("Reaction",|(_,label)|*label));
@@ -439,6 +441,32 @@ impl Panel {
         }
         self.view = Some(view);
     }
+}
+
+fn observed_pin(
+    ui: &mut egui::Ui,
+    worker: &Session,
+    visit: Visit,
+    mode: Mode,
+    review: &MessageReview,
+) {
+    use super::wire::PinObservedAction::*;
+    if mode != Mode::Pin || !visit.own_pin() {
+        return;
+    }
+    let observed = review
+        .own_pin_key()
+        .and_then(|key| worker.observed_own_pin(visit.account, visit.peer, key));
+    let Some(observed) = observed else {
+        return;
+    };
+    ui.weak(match observed {
+        Hours24 => "Last observed this session: 24-hour pin.",
+        Days7 => "Last observed this session: 7-day pin.",
+        Days30 => "Last observed this session: 30-day pin.",
+        Unpinned => "Last observed this session: unpin.",
+    });
+    ui.weak("This doesn’t confirm the chat’s current pinned list or any Wasabi request.");
 }
 
 fn preview(ui: &mut egui::Ui, review: &MessageReview) {

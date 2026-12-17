@@ -89,6 +89,11 @@ pub(crate) use wire_link_preview::LinkPreview;
 #[path = "wire_call_observation.rs"]
 mod wire_call_observation;
 pub(crate) use wire_call_observation::{CALL_MAILBOX, CallObservation, CallOutcome};
+#[path = "wire_pin_observation.rs"]
+mod wire_pin_observation;
+#[allow(unused_imports, reason = "worker owns the observation capacity")]
+pub(crate) use wire_pin_observation::PIN_OBSERVATIONS;
+pub(crate) use wire_pin_observation::{PinObservation, PinObservedAction};
 
 #[path = "wire_shared_wallpaper.rs"]
 mod wire_shared_wallpaper;
@@ -115,7 +120,7 @@ pub(crate) use wire_contact_about::{
 mod wire_link_end;
 pub(crate) use wire_link_end::LinkEnd;
 
-const START: &[u8] = b"wasabi-studio-link/89\0";
+const START: &[u8] = b"wasabi-studio-link/90\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";
@@ -3449,6 +3454,10 @@ pub(crate) enum Frame {
         rows: Vec<ActiveChat>,
     },
     CallObserved(CallObservation),
+    OwnPinObservations {
+        scope: Scope,
+        rows: Vec<PinObservation>,
+    },
     SharedWallpapers {
         scope: Scope,
         rows: Vec<SharedWallpaper>,
@@ -3514,6 +3523,10 @@ impl Frame {
             52 => Ok(Self::BlockedContacts(BlockedContactsReply::read(input)?)),
             60 => Ok(Self::DeviceInventory(DeviceInventoryReply::read(input)?)),
             62 => Ok(Self::ContactAbout(ContactAboutReply::read(input)?)),
+            63 => {
+                let (scope, rows) = wire_pin_observation::read(input)?;
+                Ok(Self::OwnPinObservations { scope, rows })
+            }
             53 => Ok(Self::OwnDisplayName(DisplayNameReply::read(input)?)),
             54 => Ok(Self::ReactionActors(ReactionActorReply::read(input)?)),
             55 => Ok(Self::ContentShareResult(ContentShareReply::read(input)?)),
@@ -4121,6 +4134,10 @@ impl Frame {
             Self::ContentShareResult(reply) => {
                 output.write_all(&[55])?;
                 reply.write(output)?;
+            }
+            Self::OwnPinObservations { scope, rows } => {
+                output.write_all(&[63])?;
+                wire_pin_observation::write(output, *scope, rows)?;
             }
             Self::CallObserved(call) => {
                 output.write_all(&[56])?;
