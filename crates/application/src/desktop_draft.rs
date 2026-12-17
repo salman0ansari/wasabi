@@ -1,5 +1,7 @@
 //! The desktop's explicit save path. No transport or provider is accepted here.
 
+pub mod actor;
+
 use std::num::NonZeroU64;
 
 use crate::outbox::{Outbox, OutboxError, OutboxStore};
