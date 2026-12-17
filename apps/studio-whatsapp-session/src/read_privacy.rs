@@ -1,6 +1,6 @@
-//! Explicit own-account GET and one confirmed readreceipts-only SET.
-//! The standard GET returns all categories; only readreceipts can cross the
-//! pipe. It never publishes the result to the SDK gate or any app store.
+//! Explicit own-account GET with disjoint projections. Only a receipts
+//! observation can authorize the existing readreceipts-only SET. The
+//! read-only visibility result never becomes an offer or enters a store.
 use std::{fmt, sync::Arc, time::Duration};
 
 use whatsapp_rust::{
@@ -19,21 +19,32 @@ use crate::{
     protocol_store::WorkerStore,
     text::Routes,
     wire::{
-        ReadPrivacyAccess, ReadPrivacyChange, ReadPrivacyChangeOutcome, ReadPrivacyObservation,
-        ReadPrivacyValue, Scope,
+        LastSeenAudience, OnlineAudience, ReadPrivacyAccess, ReadPrivacyChange,
+        ReadPrivacyChangeOutcome, ReadPrivacyKind, ReadPrivacyObservation, ReadPrivacyQuery,
+        ReadPrivacyValue, Scope, VisibilityObservation,
     },
 };
 
 const MAX_CATEGORIES: usize = 32;
 
-struct OwnPrivacy(PrivacySettingsSpec);
+struct OwnPrivacy(PrivacySettingsSpec, ReadPrivacyKind);
+
+enum Projection {
+    Receipts(ReadPrivacyValue),
+    Visibility(LastSeenAudience, OnlineAudience),
+}
+
+pub(crate) enum Checked {
+    Receipts(ReadPrivacyObservation),
+    Visibility(VisibilityObservation),
+}
 
 #[derive(Debug)]
 struct InvalidPrivacyReply;
 
 impl fmt::Display for InvalidPrivacyReply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("unverified own read receipt privacy")
+        f.write_str("unverified own account privacy")
     }
 }
 
@@ -54,7 +65,7 @@ pub(crate) fn server(node: &NodeRef<'_>, name: &str) -> bool {
 }
 
 impl IqSpec for OwnPrivacy {
-    type Response = ReadPrivacyValue;
+    type Response = Projection;
     type Error = InvalidPrivacyReply;
 
     fn build_iq(&self) -> InfoQuery<'static> {
@@ -96,7 +107,7 @@ impl IqSpec for OwnPrivacy {
         if privacy.tag() != "privacy" || !(1..=MAX_CATEGORIES).contains(&rows.len()) {
             return Err(InvalidPrivacyReply);
         }
-        let mut exact = false;
+        let mut exact = 0_u8;
         for row in rows {
             let name = string_attr(row, "name").ok_or(InvalidPrivacyReply)?;
             let value = string_attr(row, "value").ok_or(InvalidPrivacyReply)?;
@@ -106,29 +117,62 @@ impl IqSpec for OwnPrivacy {
             {
                 return Err(InvalidPrivacyReply);
             }
-            if name == "readreceipts" {
+            let requested = match (self.1, name) {
+                (ReadPrivacyKind::Receipts, "readreceipts")
+                | (ReadPrivacyKind::LastSeenOnline, "last") => 1,
+                (ReadPrivacyKind::LastSeenOnline, "online") => 2,
+                _ => 0,
+            };
+            if requested != 0 {
                 let count = |wanted: &str| {
                     row.attrs_iter()
                         .filter(|(key, _)| key.as_ref() == wanted)
                         .count()
                 };
-                if exact || row.content.is_some() || count("name") != 1 || count("value") != 1 {
+                if exact & requested != 0
+                    || row.content.is_some()
+                    || count("name") != 1
+                    || count("value") != 1
+                {
                     return Err(InvalidPrivacyReply);
                 }
-                exact = true;
+                exact |= requested;
             }
         }
-        if !exact {
+        let expected = match self.1 {
+            ReadPrivacyKind::Receipts => 1,
+            ReadPrivacyKind::LastSeenOnline => 3,
+        };
+        if exact != expected {
             return Err(InvalidPrivacyReply);
         }
         let typed = self
             .0
             .parse_response(response)
             .map_err(|_| InvalidPrivacyReply)?;
-        match typed.get_value(&PrivacyCategory::ReadReceipts) {
-            Some(PrivacyValue::All) => Ok(ReadPrivacyValue::On),
-            Some(PrivacyValue::None) => Ok(ReadPrivacyValue::Off),
-            _ => Err(InvalidPrivacyReply),
+        match self.1 {
+            ReadPrivacyKind::Receipts => match typed.get_value(&PrivacyCategory::ReadReceipts) {
+                Some(PrivacyValue::All) => Ok(Projection::Receipts(ReadPrivacyValue::On)),
+                Some(PrivacyValue::None) => Ok(Projection::Receipts(ReadPrivacyValue::Off)),
+                _ => Err(InvalidPrivacyReply),
+            },
+            ReadPrivacyKind::LastSeenOnline => {
+                let last = match typed.get_value(&PrivacyCategory::Last) {
+                    Some(PrivacyValue::All) => LastSeenAudience::Everyone,
+                    Some(PrivacyValue::Contacts) => LastSeenAudience::Contacts,
+                    Some(PrivacyValue::ContactBlacklist) => {
+                        LastSeenAudience::ContactsWithExceptions
+                    }
+                    Some(PrivacyValue::None) => LastSeenAudience::Nobody,
+                    _ => return Err(InvalidPrivacyReply),
+                };
+                let online = match typed.get_value(&PrivacyCategory::Online) {
+                    Some(PrivacyValue::All) => OnlineAudience::Everyone,
+                    Some(PrivacyValue::MatchLastSeen) => OnlineAudience::SameAsLastSeen,
+                    _ => return Err(InvalidPrivacyReply),
+                };
+                Ok(Projection::Visibility(last, online))
+            }
         }
     }
 }
@@ -136,28 +180,50 @@ impl IqSpec for OwnPrivacy {
 pub(crate) async fn read(
     client: Arc<Client>,
     routes: Arc<Routes>,
-    scope: Scope,
-) -> Option<ReadPrivacyObservation> {
-    fetch(&client, &routes, scope).await
+    query: ReadPrivacyQuery,
+) -> Option<Checked> {
+    match query.kind {
+        ReadPrivacyKind::Receipts => fetch(&client, &routes, query.scope)
+            .await
+            .map(Checked::Receipts),
+        ReadPrivacyKind::LastSeenOnline => {
+            let Projection::Visibility(last, online) =
+                get(&client, &routes, query.scope, query.kind).await?
+            else {
+                return None;
+            };
+            VisibilityObservation::new(last, online).map(Checked::Visibility)
+        }
+    }
 }
 
 async fn fetch(client: &Client, routes: &Routes, scope: Scope) -> Option<ReadPrivacyObservation> {
+    let Projection::Receipts(value) = get(client, routes, scope, ReadPrivacyKind::Receipts).await?
+    else {
+        return None;
+    };
+    ReadPrivacyObservation::new(value)
+}
+
+async fn get(
+    client: &Client,
+    routes: &Routes,
+    scope: Scope,
+    kind: ReadPrivacyKind,
+) -> Option<Projection> {
     if !connected(client, routes, scope) {
         return None;
     }
-    // Same non-mutating IQ as Client::fetch_privacy_settings; the contextual
-    // wrapper limits the projection and keeps normal authenticated routing.
+    // The standard privacy GET returns the account's settings. Project the
+    // explicitly requested fields only, on one authenticated IQ exchange.
     let value = tokio::time::timeout(
         Duration::from_secs(12),
-        client.execute(OwnPrivacy(PrivacySettingsSpec::new())),
+        client.execute(OwnPrivacy(PrivacySettingsSpec::new(), kind)),
     )
     .await
     .ok()?
     .ok()?;
-    if !connected(client, routes, scope) {
-        return None;
-    }
-    ReadPrivacyObservation::new(value)
+    connected(client, routes, scope).then_some(value)
 }
 
 fn hold(routes: &Routes, scope: Scope) -> Scope {

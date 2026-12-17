@@ -1668,14 +1668,23 @@ impl Session {
         Some(sequence)
     }
 
-    fn read_own_privacy(&self, scope: Scope) -> Option<wire::ReadPrivacyQuery> {
+    fn read_own_privacy(
+        &self,
+        scope: Scope,
+        kind: wire::ReadPrivacyKind,
+    ) -> Option<wire::ReadPrivacyQuery> {
         if !self.live.load(Ordering::Acquire)
+            || self.unlink_requested()
             || !matches!(self.status(), Status::Linked(account) if account == scope)
         {
             return None;
         }
         let sequence = self.read_privacy_sequence.get().checked_add(1)?;
-        let query = wire::ReadPrivacyQuery { sequence, scope };
+        let query = wire::ReadPrivacyQuery {
+            sequence,
+            scope,
+            kind,
+        };
         if !self.reply(Control::ReadOwnReadPrivacy(query)) {
             return None;
         }
@@ -1688,7 +1697,8 @@ impl Session {
         query: wire::ReadPrivacyQuery,
         value: wire::ReadPrivacyValue,
     ) -> Option<wire::ReadPrivacyChange> {
-        if !self.live.load(Ordering::Acquire)
+        if query.kind != wire::ReadPrivacyKind::Receipts
+            || !self.live.load(Ordering::Acquire)
             || !matches!(self.status(), Status::Linked(account) if account == query.scope)
         {
             return None;
@@ -4396,7 +4406,7 @@ impl Link {
             ReviewDisplayName,
             ReviewDeviceInventory,
             ReviewBlockedContacts,
-            ReviewReadPrivacy,
+            ReviewReadPrivacy(wire::ReadPrivacyKind),
         }
         let dialog = egui::Modal::new(Id::new("whatsapp-connection-review")).show(ctx, |ui| {
             ui.set_width(420.0);
@@ -4507,7 +4517,16 @@ impl Link {
                     if star_action::fresh_activation(ctx,&about){return Action::ReviewAbout;}
                     let privacy=ui.add_enabled(self.armed && self.root.is_some() && !self.read_privacy.pending(),
                         egui::Button::new("Read receipt privacy…"));
-                    if star_action::fresh_activation(ctx,&privacy){return Action::ReviewReadPrivacy;}
+                    if star_action::fresh_activation(ctx,&privacy) {
+                        return Action::ReviewReadPrivacy(wire::ReadPrivacyKind::Receipts);
+                    }
+                    if self.root.is_some() && store.is_some_and(DurableText::is_workspace) {
+                        let visibility=ui.add_enabled(self.armed && !self.read_privacy.pending(),
+                            egui::Button::new("Last seen and online privacy…"));
+                        if star_action::fresh_activation(ctx,&visibility) {
+                            return Action::ReviewReadPrivacy(wire::ReadPrivacyKind::LastSeenOnline);
+                        }
+                    }
                     if store.is_some_and(DurableText::is_workspace)
                         && self.session.as_ref().is_some_and(|session| !session.contacts_incomplete.load(Ordering::Acquire)) {
                         let blocked=ui.add_enabled(self.armed && !self.blocked_contacts.pending() && !self.picker.blocking_pending(),
@@ -4620,10 +4639,14 @@ impl Link {
                     );
                 }
             }
-            Action::ReviewReadPrivacy if self.root.is_some() => {
+            Action::ReviewReadPrivacy(kind)
+                if self.root.is_some()
+                    && (kind == wire::ReadPrivacyKind::Receipts
+                        || store.is_some_and(DurableText::is_workspace)) =>
+            {
                 if let Some(session) = &self.session {
                     self.armed = false;
-                    self.read_privacy.open(ctx, session);
+                    self.read_privacy.open(ctx, session, kind);
                 }
             }
             Action::Return => self.open = false,

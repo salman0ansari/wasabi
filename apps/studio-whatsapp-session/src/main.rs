@@ -792,7 +792,7 @@ async fn run(
     )> = None;
     let mut reading_privacy: Option<(
         wire::ReadPrivacyQuery,
-        tokio::task::JoinHandle<Option<wire::ReadPrivacyObservation>>,
+        tokio::task::JoinHandle<Option<read_privacy::Checked>>,
     )> = None;
     let mut changing_about: Option<(
         u64,
@@ -1137,9 +1137,9 @@ async fn run(
                         && group_details::connected(&client,&routes,query.scope) {
 
                         reading_privacy=Some((query,tokio::spawn(
-                            read_privacy::read(client.clone(),routes.clone(),query.scope))));
+                            read_privacy::read(client.clone(),routes.clone(),query))));
                     } else if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {
-                        query,observed:None,access:wire::ReadPrivacyAccess::Unavailable,
+                        query,result:wire::ReadPrivacyResult::Unavailable,
                     })
                         .write(&mut output).is_err() {
                         break(false,None);
@@ -1155,7 +1155,8 @@ async fn run(
                     // Consume only this active worker's last authoritative read;
                     // an observation from a former account or older query is not an offer.
                     let review=read_privacy_offer.take().filter(|(query, observation)|{
-                        query.scope==command.scope && query.sequence==command.reviewed_sequence
+                        query.kind == wire::ReadPrivacyKind::Receipts
+                            && query.scope==command.scope && query.sequence==command.reviewed_sequence
                             && observation.remaining().is_some() && observation.value!=command.value
                     });
                     if let (Some((_, reviewed)),Some(store))=(review,leave_store.clone())
@@ -1825,17 +1826,27 @@ async fn run(
             done=async{(&mut reading_privacy.as_mut().expect("armed account privacy read").1).await},
                 if reading_privacy.is_some()=>{
                 let (query,_)=reading_privacy.take().expect("completed account privacy read");
-                let observed=done.ok().flatten().filter(|observation| {
-                    observation.remaining().is_some() && group_details::connected(&client,&routes,query.scope)
+                let checked=done.ok().flatten().filter(|_| {
+                    group_details::connected(&client,&routes,query.scope)
                 });
-                let access=if observed.is_some() {
-                    read_privacy::edit_access(&routes,leave_store.as_deref(),query.scope)
-                } else {
-                    wire::ReadPrivacyAccess::Unavailable
+                let result=match (query.kind,checked) {
+                    (wire::ReadPrivacyKind::Receipts,Some(read_privacy::Checked::Receipts(observed)))
+                        if observed.remaining().is_some() => {
+                        let access=read_privacy::edit_access(&routes,leave_store.as_deref(),query.scope);
+                        if access==wire::ReadPrivacyAccess::Available {
+                            read_privacy_offer=Some((query,observed));
+                        }
+                        wire::ReadPrivacyResult::Receipts {observed,access}
+                    }
+                    (wire::ReadPrivacyKind::LastSeenOnline,Some(read_privacy::Checked::Visibility(observed)))
+                        if gate.0.load(SeqCst)==LINKED && account_scope==Some(query.scope)
+                            && held.verify_cwd().is_ok() && observed.remaining().is_some() => {
+                        // Read-only projection: no receipt edit offer or store write.
+                        wire::ReadPrivacyResult::Visibility(observed)
+                    }
+                    _=>wire::ReadPrivacyResult::Unavailable,
                 };
-                read_privacy_offer=observed.filter(|_|access==wire::ReadPrivacyAccess::Available)
-                    .map(|value|(query,value));
-                if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,observed,access})
+                if Frame::OwnReadPrivacy(wire::ReadPrivacyReply {query,result})
                     .write(&mut output).is_err() { break(false,None); }
             },
             done=async{(&mut changing_read_privacy.as_mut().expect("armed account privacy change").1).await},

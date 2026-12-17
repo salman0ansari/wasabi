@@ -1,4 +1,4 @@
-//! Only the own account's one read-receipt preference crosses the pipe.
+//! Only the requested fixed privacy labels for the authenticated account cross the pipe.
 use std::io::{self, Read, Write};
 
 use super::{Scope, array, boot_ns, invalid};
@@ -6,9 +6,17 @@ use super::{Scope, array, boot_ns, invalid};
 const PRIVACY_VIEW_NS: u64 = 30_000_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ReadPrivacyKind {
+    Receipts = 1,
+    LastSeenOnline = 2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReadPrivacyQuery {
     pub(crate) sequence: u64,
     pub(crate) scope: Scope,
+    pub(crate) kind: ReadPrivacyKind,
 }
 
 impl ReadPrivacyQuery {
@@ -19,6 +27,11 @@ impl ReadPrivacyQuery {
         let query = Self {
             sequence: u64::from_be_bytes(array(input)?),
             scope: array(input)?,
+            kind: match array::<1>(input)?[0] {
+                1 => ReadPrivacyKind::Receipts,
+                2 => ReadPrivacyKind::LastSeenOnline,
+                _ => return Err(invalid()),
+            },
         };
         query.valid().then_some(query).ok_or_else(invalid)
     }
@@ -27,7 +40,8 @@ impl ReadPrivacyQuery {
             return Err(invalid());
         }
         out.write_all(&self.sequence.to_be_bytes())?;
-        out.write_all(&self.scope)
+        out.write_all(&self.scope)?;
+        out.write_all(&[self.kind as u8])
     }
 }
 
@@ -119,40 +133,127 @@ impl ReadPrivacyAccess {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum LastSeenAudience {
+    Everyone = 1,
+    Contacts = 2,
+    ContactsWithExceptions = 3,
+    Nobody = 4,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum OnlineAudience {
+    Everyone = 1,
+    SameAsLastSeen = 2,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VisibilityObservation {
+    pub(crate) last_seen: LastSeenAudience,
+    pub(crate) online: OnlineAudience,
+    until_ns: u64,
+}
+
+impl VisibilityObservation {
+    #[allow(
+        dead_code,
+        reason = "only the authenticated worker creates observations"
+    )]
+    pub(crate) fn new(last_seen: LastSeenAudience, online: OnlineAudience) -> Option<Self> {
+        Some(Self {
+            last_seen,
+            online,
+            until_ns: boot_ns()?.checked_add(PRIVACY_VIEW_NS)?,
+        })
+    }
+
+    pub(crate) fn remaining(self) -> Option<u64> {
+        self.until_ns
+            .checked_sub(boot_ns()?)
+            .filter(|remaining| (1..=PRIVACY_VIEW_NS).contains(remaining))
+    }
+
+    fn read(input: &mut impl Read) -> io::Result<Self> {
+        let [last_seen, online] = array(input)?;
+        let last_seen = match last_seen {
+            1 => LastSeenAudience::Everyone,
+            2 => LastSeenAudience::Contacts,
+            3 => LastSeenAudience::ContactsWithExceptions,
+            4 => LastSeenAudience::Nobody,
+            _ => return Err(invalid()),
+        };
+        let online = match online {
+            1 => OnlineAudience::Everyone,
+            2 => OnlineAudience::SameAsLastSeen,
+            _ => return Err(invalid()),
+        };
+        let until_ns = u64::from_be_bytes(array(input)?);
+        if until_ns == 0 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            last_seen,
+            online,
+            until_ns,
+        })
+    }
+
+    fn write(self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&[self.last_seen as u8, self.online as u8])?;
+        out.write_all(&self.until_ns.to_be_bytes())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadPrivacyResult {
+    Unavailable,
+    Receipts {
+        observed: ReadPrivacyObservation,
+        access: ReadPrivacyAccess,
+    },
+    Visibility(VisibilityObservation),
+}
+
 #[derive(Clone)]
 pub(crate) struct ReadPrivacyReply {
     pub(crate) query: ReadPrivacyQuery,
-    pub(crate) observed: Option<ReadPrivacyObservation>,
-    pub(crate) access: ReadPrivacyAccess,
+    pub(crate) result: ReadPrivacyResult,
 }
 
 impl ReadPrivacyReply {
     pub(super) fn read(input: &mut impl Read) -> io::Result<Self> {
         let query = ReadPrivacyQuery::read(input)?;
-        let observed = match array::<1>(input)?[0] {
-            0 => None,
-            tag => Some(ReadPrivacyObservation::read_value(tag, input)?),
+        let result = match (query.kind, array::<1>(input)?[0]) {
+            (_, 0) => ReadPrivacyResult::Unavailable,
+            (ReadPrivacyKind::Receipts, 1) => ReadPrivacyResult::Receipts {
+                observed: ReadPrivacyObservation::read_value(array::<1>(input)?[0], input)?,
+                access: ReadPrivacyAccess::read(array::<1>(input)?[0])?,
+            },
+            (ReadPrivacyKind::LastSeenOnline, 2) => {
+                ReadPrivacyResult::Visibility(VisibilityObservation::read(input)?)
+            }
+            _ => return Err(invalid()),
         };
-        let access = ReadPrivacyAccess::read(array::<1>(input)?[0])?;
-        if observed.is_none() && access != ReadPrivacyAccess::Unavailable {
-            return Err(invalid());
-        }
-        Ok(Self {
-            query,
-            observed,
-            access,
-        })
+        Ok(Self { query, result })
     }
+
     pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        if self.observed.is_none() && self.access != ReadPrivacyAccess::Unavailable {
-            return Err(invalid());
-        }
         self.query.write(out)?;
-        match self.observed {
-            None => out.write_all(&[0])?,
-            Some(observed) => observed.write(out)?,
+        match (self.query.kind, self.result) {
+            (_, ReadPrivacyResult::Unavailable) => out.write_all(&[0]),
+            (ReadPrivacyKind::Receipts, ReadPrivacyResult::Receipts { observed, access }) => {
+                out.write_all(&[1])?;
+                observed.write(out)?;
+                out.write_all(&[access as u8])
+            }
+            (ReadPrivacyKind::LastSeenOnline, ReadPrivacyResult::Visibility(observed)) => {
+                out.write_all(&[2])?;
+                observed.write(out)
+            }
+            _ => Err(invalid()),
         }
-        out.write_all(&[self.access as u8])
     }
 }
 

@@ -20,8 +20,9 @@ pub(crate) use wire_group_info::{
 #[path = "wire_read_privacy.rs"]
 mod wire_read_privacy;
 pub(crate) use wire_read_privacy::{
-    ReadPrivacyAccess, ReadPrivacyChange, ReadPrivacyChangeOutcome, ReadPrivacyChangeReply,
-    ReadPrivacyObservation, ReadPrivacyQuery, ReadPrivacyReply, ReadPrivacyValue,
+    LastSeenAudience, OnlineAudience, ReadPrivacyAccess, ReadPrivacyChange,
+    ReadPrivacyChangeOutcome, ReadPrivacyChangeReply, ReadPrivacyKind, ReadPrivacyObservation,
+    ReadPrivacyQuery, ReadPrivacyReply, ReadPrivacyResult, ReadPrivacyValue, VisibilityObservation,
 };
 
 #[path = "wire_phone_lookup.rs"]
@@ -114,7 +115,7 @@ pub(crate) use wire_contact_about::{
 mod wire_link_end;
 pub(crate) use wire_link_end::LinkEnd;
 
-const START: &[u8] = b"wasabi-studio-link/86\0";
+const START: &[u8] = b"wasabi-studio-link/87\0";
 
 // A reserved private route: peer == the authenticated account tag.
 pub(crate) const SELF_CHAT_TITLE: &str = "Message yourself";

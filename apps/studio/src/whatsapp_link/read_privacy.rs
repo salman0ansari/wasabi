@@ -1,5 +1,5 @@
-//! An explicit own-account read, and a separately confirmed one-setting
-//! change. A displayed value must come from an authenticated observation.
+//! Explicit own-account privacy reads. Visibility has no edit affordance;
+//! only the separately reviewed read-receipt setting can be changed.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key};
@@ -10,8 +10,9 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        ReadPrivacyAccess, ReadPrivacyChange, ReadPrivacyChangeOutcome, ReadPrivacyObservation,
-        ReadPrivacyQuery, ReadPrivacyValue, Scope,
+        LastSeenAudience, OnlineAudience, ReadPrivacyAccess, ReadPrivacyChange,
+        ReadPrivacyChangeOutcome, ReadPrivacyKind, ReadPrivacyObservation, ReadPrivacyQuery,
+        ReadPrivacyResult, ReadPrivacyValue, Scope, VisibilityObservation,
     },
 };
 
@@ -27,6 +28,7 @@ enum Stage {
     Review,
     WaitingRead,
     Observed(Snapshot),
+    Visibility(VisibilityObservation),
     ReviewChange(Snapshot),
     WaitingChange,
     UnknownRead,
@@ -40,6 +42,7 @@ struct View {
     window: u64,
     epoch: u64,
     scope: Scope,
+    kind: ReadPrivacyKind,
     armed: bool,
     stage: Stage,
 }
@@ -68,26 +71,30 @@ impl Pending {
         }
     }
 
-    fn matches_stage(self, stage: Stage) -> bool {
-        matches!(
-            (self, stage),
-            (Self::Read(_), Stage::WaitingRead) | (Self::Change(_), Stage::WaitingChange)
-        )
+    fn matches_stage(self, kind: ReadPrivacyKind, stage: Stage) -> bool {
+        match (self, stage) {
+            (Self::Read(query), Stage::WaitingRead) => query.kind == kind,
+            (Self::Change(_), Stage::WaitingChange) => kind == ReadPrivacyKind::Receipts,
+            _ => false,
+        }
     }
 
     fn poll(self, worker: &Session) -> Option<Stage> {
         use std::sync::mpsc::TryRecvError;
         match self {
             Self::Read(query) => match worker.read_privacy_results.try_recv() {
-                Ok(reply) if reply.query == query => {
-                    Some(reply.observed.map_or(Stage::UnknownRead, |actual| {
-                        Stage::Observed(Snapshot {
-                            actual,
-                            query: Some(query),
-                            access: reply.access,
-                        })
-                    }))
-                }
+                Ok(reply) if reply.query == query => Some(match reply.result {
+                    ReadPrivacyResult::Receipts {
+                        observed: actual,
+                        access,
+                    } => Stage::Observed(Snapshot {
+                        actual,
+                        query: Some(query),
+                        access,
+                    }),
+                    ReadPrivacyResult::Visibility(snapshot) => Stage::Visibility(snapshot),
+                    ReadPrivacyResult::Unavailable => Stage::UnknownRead,
+                }),
                 Err(TryRecvError::Empty) if worker.live.load(Ordering::Acquire) => None,
                 _ => Some(Stage::UnknownRead),
             },
@@ -139,7 +146,7 @@ impl Panel {
         self.view = None;
     }
 
-    pub(super) fn open(&mut self, ctx: &Context, worker: &Session) {
+    pub(super) fn open(&mut self, ctx: &Context, worker: &Session, kind: ReadPrivacyKind) {
         let Status::Linked(scope) = worker.status() else {
             return;
         };
@@ -150,6 +157,7 @@ impl Panel {
             window: shell::view_session_id(ctx),
             epoch: worker.epoch,
             scope,
+            kind,
             armed: false,
             stage: Stage::Review,
         };
@@ -184,7 +192,7 @@ impl Panel {
             self.pending = None;
             if let Some(view) = self.view.as_mut()
                 && view.scope == pending.scope()
-                && pending.matches_stage(view.stage)
+                && pending.matches_stage(view.kind, view.stage)
             {
                 view.stage = result;
                 view.armed = false;
@@ -204,18 +212,30 @@ impl Panel {
         }
         if matches!(view.stage, Stage::Observed(snapshot) | Stage::ReviewChange(snapshot)
             if snapshot.actual.remaining().is_none())
+            || matches!(view.stage, Stage::Visibility(snapshot) if snapshot.remaining().is_none())
         {
             view.stage = Stage::Expired;
         }
         let dialog = egui::Modal::new(Id::new(("own-whatsapp-read-privacy", view.window, view.epoch))).show(ctx, |ui| {
             ui.set_width(412.);
-            ui.heading("WhatsApp read receipt privacy");
+            ui.heading(match view.kind {
+                ReadPrivacyKind::Receipts => "WhatsApp read receipt privacy",
+                ReadPrivacyKind::LastSeenOnline => "WhatsApp last seen and online privacy",
+            });
             let mut action = Action::None;
             let ready = view.armed && !self.pending();
             match view.stage {
                 Stage::Review => {
-                    ui.label("Check the setting for the WhatsApp account connected to this workspace.");
-                    ui.weak("Checking does not change your setting, mark a chat read, or send a receipt.");
+                    match view.kind {
+                        ReadPrivacyKind::Receipts => {
+                            ui.label("Check the setting for the WhatsApp account connected to this workspace.");
+                            ui.weak("Checking does not change your setting, mark a chat read, or send a receipt.");
+                        }
+                        ReadPrivacyKind::LastSeenOnline => {
+                            ui.label("Check who can see last seen and online for your connected WhatsApp account.");
+                            ui.weak("Nothing is changed or saved. This does not check anyone’s activity.");
+                        }
+                    }
                     if fresh_activation(ctx, &ui.add_enabled(ready, egui::Button::new("Check on WhatsApp"))) {
                         action = Action::Read;
                     }
@@ -257,6 +277,22 @@ impl Panel {
                         }
                     }
                 }
+                Stage::Visibility(snapshot) => {
+                    if let Some(remaining) = snapshot.remaining() {
+                        ctx.request_repaint_after(Duration::from_nanos(remaining));
+                        ui.label(format!("Who can see your last seen: {}", match snapshot.last_seen {
+                            LastSeenAudience::Everyone => "Everyone",
+                            LastSeenAudience::Contacts => "My contacts",
+                            LastSeenAudience::ContactsWithExceptions => "My contacts except…",
+                            LastSeenAudience::Nobody => "Nobody",
+                        }));
+                        ui.label(format!("Who can see when you’re online: {}", match snapshot.online {
+                            OnlineAudience::Everyone => "Everyone",
+                            OnlineAudience::SameAsLastSeen => "Same as last seen",
+                        }));
+                        ui.weak("Reported by WhatsApp at this check. Exception lists aren’t shown, and the result doesn’t refresh by itself.");
+                    }
+                }
                 Stage::ReviewChange(snapshot) => {
                     if let Some(remaining) = snapshot.actual.remaining() {
                         ctx.request_repaint_after(Duration::from_nanos(remaining));
@@ -275,7 +311,12 @@ impl Panel {
                         }
                     }
                 }
-                Stage::UnknownRead => { ui.label("Couldn’t verify the setting. Its current value is unknown."); }
+                Stage::UnknownRead => {
+                    ui.label(match view.kind {
+                        ReadPrivacyKind::Receipts => "Couldn’t verify the setting. Its current value is unknown.",
+                        ReadPrivacyKind::LastSeenOnline => "Couldn’t verify both visibility settings. No values are shown.",
+                    });
+                }
                 Stage::UnknownChange => { ui.label("Couldn’t confirm the result. Wasabi won’t repeat the change. You can check the setting again without changing it."); }
                 Stage::NotStarted => { ui.label("No change was requested. Check the current setting again before reviewing another change."); }
                 Stage::Stale => { ui.label("The reviewed result changed or expired. No change was requested."); }
@@ -288,7 +329,7 @@ impl Panel {
         }
         let next = match (dialog.inner.0, view.stage) {
             (Action::Read, Stage::Review) if view.armed && !self.pending() => {
-                if let Some(query) = worker.read_own_privacy(view.scope) {
+                if let Some(query) = worker.read_own_privacy(view.scope, view.kind) {
                     self.pending = Some(Pending::Read(query));
                     Stage::WaitingRead
                 } else {
@@ -297,6 +338,7 @@ impl Panel {
             }
             (Action::ReviewChange, Stage::Observed(snapshot))
                 if view.armed
+                    && view.kind == ReadPrivacyKind::Receipts
                     && snapshot.query.is_some()
                     && snapshot.access == ReadPrivacyAccess::Available =>
             {
@@ -307,6 +349,7 @@ impl Panel {
             }
             (Action::ConfirmChange, Stage::ReviewChange(snapshot))
                 if view.armed
+                    && view.kind == ReadPrivacyKind::Receipts
                     && !self.pending()
                     && snapshot.access == ReadPrivacyAccess::Available =>
             {
