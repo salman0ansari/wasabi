@@ -2579,7 +2579,18 @@ impl Link {
         durable: &DurableText,
         model: &Model,
     ) {
-        self.saved_unread.show(ctx, durable, model);
+        let can_open_original = model
+            .active_id()
+            .and_then(|chat| durable.whatsapp_compose_route(chat))
+            .is_some_and(|route| {
+                self.session.as_ref().is_none_or(|session| {
+                !session.private_removals_incomplete.load(Ordering::Acquire)
+                    || matches!(session.status(), Status::Linked(scope) | Status::Capturing(scope)
+                        if scope != route.account)
+            })
+            });
+        self.saved_unread
+            .show(ctx, durable, model, can_open_original);
     }
 
     pub(super) fn can_create_group_poll(
@@ -3918,7 +3929,9 @@ impl Link {
         let affects_find = durable.linked_find_affected(received.scope, &received.events);
         let affects_send_review =
             durable.outbound_review_affected(received.scope, &received.events);
-        let affects_unread = self.saved_unread.affected(received.scope, &received.events);
+        if self.saved_unread.affected(received.scope, &received.events) {
+            self.saved_unread.changed();
+        }
         let affects_star = self
             .star_action
             .affected_by_lifecycle(received.scope, &received.events);
@@ -3968,9 +3981,6 @@ impl Link {
                 }
                 if affects_reaction {
                     self.reaction_action.close();
-                }
-                if affects_unread {
-                    self.saved_unread.changed();
                 }
                 if affects_find {
                     durable.invalidate_linked_find();

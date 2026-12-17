@@ -266,7 +266,7 @@ fn opus_header(bytes: &[u8]) -> bool {
     bytes.get(header..header + 8) == Some(b"OpusHead".as_slice())
 }
 
-fn opaque_event(text: &str) -> Option<Scope> {
+pub(super) fn opaque_event(text: &str) -> Option<Scope> {
     let mut out = [0; 32];
     if text.len() != out.len() * 2 {
         return None;

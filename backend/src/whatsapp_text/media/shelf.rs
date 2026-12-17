@@ -185,7 +185,11 @@ const ORIGINAL_SQL: &str = "
       AND m.request_key='/inbound/' || e.stream_key || '/' || e.sequence || '/attachment'
       AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)";
 
-fn original_line(row: Message, anchor: MessageId, group: bool) -> Option<OriginalLine> {
+pub(in crate::whatsapp_text) fn original_line(
+    row: Message,
+    anchor: MessageId,
+    group: bool,
+) -> Option<OriginalLine> {
     let author = match row.delivery {
         Delivery::WhatsAppReceived
         | Delivery::WhatsAppMediaReceived

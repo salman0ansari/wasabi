@@ -65,6 +65,10 @@ pub(super) enum Request {
     ReadLinkPreview(Route, i64, Reply<LinkPreview>),
     RecentContactCard(Route, Scope, Reply<()>),
     UnreadPage(Box<(Route, Option<unread::Cursor>)>, Reply<unread::Page>),
+    UnreadOriginal(
+        Box<(Route, unread::OriginalChoice)>,
+        Reply<unread::Original>,
+    ),
     SendReview(
         Box<(Route, send_review::Filter, Option<send_review::Cursor>)>,
         Reply<send_review::Page>,
@@ -455,6 +459,10 @@ impl Request {
                 let (route, cursor) = *query;
                 let _ = reply.send(store.whatsapp_unread_page(route, cursor));
             }
+            Self::UnreadOriginal(request, reply) => {
+                let (route, choice) = *request;
+                let _ = reply.send(store.whatsapp_unread_original(route, choice));
+            }
             Self::SharedMedia(scope, reply) => {
                 let (route, filter, cursor) = *scope;
                 let _ = reply.send(store.whatsapp_shared_media(route, filter, cursor));
@@ -649,6 +657,17 @@ impl LocalApplication {
         unread::validate(route, cursor)?;
         self.submit(|reply| {
             Command::WhatsAppText(Request::UnreadPage(Box::new((route, cursor)), reply))
+        })
+    }
+
+    pub fn whatsapp_unread_original(
+        &self,
+        route: Route,
+        choice: unread::OriginalChoice,
+    ) -> Result<Ticket<unread::Original>> {
+        unread::validate_original(route, choice)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::UnreadOriginal(Box::new((route, choice)), reply))
         })
     }
 

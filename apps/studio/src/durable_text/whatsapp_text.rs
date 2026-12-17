@@ -568,6 +568,18 @@ impl DurableText {
         self.app.whatsapp_unread_page(route, cursor)
     }
 
+    pub(crate) fn whatsapp_unread_original(
+        &self,
+        route: ComposeRoute,
+        choice: unread::OriginalChoice,
+    ) -> Result<Ticket<unread::Original>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_unread_original(route, choice)
+    }
+
     pub(crate) fn whatsapp_shared_media(
         &self,
         route: ComposeRoute,
