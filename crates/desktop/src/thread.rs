@@ -12,8 +12,8 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, Context, Div, Entity, FocusHandle, List, ListAlignment, ListOffset, ListState,
-    Pixels, Size, Task, Window, WindowId, div, list, prelude::*, px, rgb,
+    App, Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, List, ListAlignment, ListOffset,
+    ListState, Pixels, Size, Task, Window, WindowId, div, list, prelude::*, px, rgb, rgba,
 };
 use wasabi_application::{
     desktop_thread::{PageIntent, PageReply, PageRequest, SavedThreadVisit},
@@ -356,6 +356,46 @@ impl SavedThread {
         self.presented.borrow().rows.len()
     }
 
+    fn scroll_key(&self, current: ViewStamp, generation: u64, window: &Window, key: &str) -> bool {
+        if !matches!(key, "home" | "end" | "pageup" | "pagedown") {
+            return false;
+        }
+        let viewport = self.state.viewport_bounds();
+        if !finite_viewport(viewport) {
+            return false;
+        }
+        {
+            let mut view = self.presented.borrow_mut();
+            if view.scope != Some(current)
+                || view.window != Some(window.window_handle().window_id())
+                || view.viewport != Some(window.viewport_size())
+                || view.generation != generation
+                || view.rows.is_empty()
+                || self.state.item_count() != view.rows.len()
+            {
+                return false;
+            }
+            // A deliberate keyboard movement takes precedence over any
+            // pending anchor correction, just like a user wheel scroll.
+            view.after_paint = None;
+        }
+        match key {
+            "home" => self.state.scroll_to(ListOffset::default()),
+            "end" => self.state.scroll_to_end(),
+            "pageup" => {
+                let height = viewport.size.height;
+                // Bottom alignment keeps a sentinel after the last row.
+                // The visible top is already one viewport above it.
+                let tail = self.state.logical_scroll_top().item_ix == self.state.item_count();
+                self.state
+                    .scroll_by(if tail { -height - height } else { -height });
+            }
+            "pagedown" => self.state.scroll_by(viewport.size.height),
+            _ => unreachable!("unsupported key was rejected before scroll"),
+        }
+        true
+    }
+
     /// Optional when a parent changes pane dimensions without resizing the
     /// window (e.g. changing sidebar width). GPUI owns actual measurement.
     fn remeasure(&mut self, current: ViewStamp) {
@@ -515,6 +555,7 @@ pub struct SavedThreadView {
     attempt: u64,
     task: Option<Task<()>>,
     pagination_focus: FocusHandle,
+    timeline_focus: FocusHandle,
 }
 
 impl SavedThreadView {
@@ -546,6 +587,7 @@ impl SavedThreadView {
                 attempt: 0,
                 task: None,
                 pagination_focus: cx.focus_handle(),
+                timeline_focus: cx.focus_handle(),
             };
             view.thread.set_view(Some(stamp));
             view.load(PageIntent::Latest, cx);
@@ -673,6 +715,27 @@ impl SavedThreadView {
         }
     }
 
+    fn timeline_key(
+        &self,
+        generation: u64,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.timeline_focus.is_focused(window)
+            && self.window == window.window_handle().window_id()
+            && self.live()
+            && !event.keystroke.modifiers.modified()
+            && !event.prefer_character_input
+            && self
+                .thread
+                .scroll_key(self.stamp, generation, window, &event.keystroke.key)
+        {
+            cx.stop_propagation();
+            window.refresh();
+        }
+    }
+
     fn read_control(&self, cx: &Context<Self>) -> Div {
         let base = div().flex().items_center().gap_2().text_sm();
         let label = match self.state {
@@ -732,6 +795,7 @@ impl Render for SavedThreadView {
         let rendered = self
             .thread
             .element(Some(self.stamp), window, Rc::downgrade(&self.visit));
+        let generation = self.thread.presented.borrow().generation;
         pane.child(
             div()
                 .flex_none()
@@ -744,7 +808,23 @@ impl Render for SavedThreadView {
             div()
                 .flex_1()
                 .min_h(px(0.))
-                .when(rows > 0, |body| body.children(rendered))
+                .when_some(rendered.filter(|_| rows > 0), |body, list| {
+                    body.child(
+                        div()
+                            .id("saved-thread-timeline")
+                            .size_full()
+                            .min_h(px(0.))
+                            .track_focus(&self.timeline_focus)
+                            .tab_stop(true)
+                            .border_1()
+                            .border_color(rgba(0))
+                            .focus_visible(|style| style.border_color(rgb(0x62a477)))
+                            .on_key_down(cx.listener(move |thread, event, window, cx| {
+                                thread.timeline_key(generation, event, window, cx);
+                            }))
+                            .child(list),
+                    )
+                })
                 .when(rows == 0 && self.state == ReadState::Ready, |body| {
                     body.px_3()
                         .py_2()
@@ -753,3 +833,6 @@ impl Render for SavedThreadView {
         )
     }
 }
+
+#[cfg(test)]
+mod keyboard_scroll;
