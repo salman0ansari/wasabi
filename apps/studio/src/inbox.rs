@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const INSET: f32 = 20.0;
 const ROW_HEIGHT: f32 = 72.0;
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Hash)]
 enum Filter {
     #[default]
     All,
@@ -20,7 +20,7 @@ enum Filter {
     Groups,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum LinkedKind {
     All,
     Unread,
@@ -73,6 +73,45 @@ struct Inbox {
     favourites: bool,
     linked: Option<LinkedKind>,
     other_query: String,
+    rendered: Option<RenderedList>,
+}
+
+#[derive(Clone, Copy)]
+struct RenderedList {
+    route: egui::Id,
+    area: egui::Id,
+}
+
+/// Only the unsearched list has fixed-height chat rows. Keep a stable chat ID,
+/// not a rank: recency and pinning can change while another tray is open.
+#[derive(Clone, Copy)]
+struct ListAnchor {
+    chat: u64,
+    clipped: f32,
+}
+
+impl ListAnchor {
+    fn capture(rows: &[Row], chats: &[Chat], offset: f32) -> Option<Self> {
+        // At the top, always show the newest list head on return.
+        if !offset.is_finite() || offset <= 0.0 {
+            return None;
+        }
+        let Row::Chat(index) = *rows.get((offset / ROW_HEIGHT).floor() as usize)? else {
+            return None;
+        };
+        Some(Self {
+            chat: chats.get(index)?.id,
+            clipped: offset % ROW_HEIGHT,
+        })
+    }
+
+    fn resolve(self, rows: &[Row], chats: &[Chat], height: f32) -> Option<f32> {
+        let rank = rows
+            .iter()
+            .position(|row| matches!(*row, Row::Chat(index) if chats[index].id == self.chat))?;
+        let last = (rows.len() as f32 * ROW_HEIGHT - height).max(0.0);
+        Some((rank as f32 * ROW_HEIGHT + self.clipped).min(last))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -350,10 +389,10 @@ fn render(
     mut durable: Option<&mut DurableText>,
     interactive: bool,
 ) {
-    // The visual IDs stay stable; only the app-owned state containing the
-    // other tray's query and the pending input flags follow the Studio owner.
+    // Keep row and search widget IDs stable, but isolate tray and list state
+    // when a window or Studio owner shares this egui context.
     let layout_id = ui.make_persistent_id("inbox");
-    let state_id = layout_id.with(shell::view_session_id(ui.ctx()));
+    let state_id = layout_id.with((shell::view_session_id(ui.ctx()), ui.ctx().viewport_id()));
     let mut state = ui
         .data_mut(|d| d.get_temp::<Inbox>(state_id))
         .unwrap_or_default();
@@ -706,6 +745,25 @@ fn render(
         };
     }
 
+    // One temporary position per window, Workspace and tray/filter. Queries
+    // never enter this key or overwrite the resting position of a chat list.
+    let anchor_id = state_id.with((
+        "list-anchor",
+        state.archived,
+        state.favourites,
+        state.linked,
+        filter,
+    ));
+    let list_route = anchor_id.with(needle.is_empty());
+    if (reset || rows.is_empty() || state.rendered.is_some_and(|list| list.route != list_route))
+        && let Some(previous) = state.rendered.take()
+    {
+        // Retire any pending egui scroll animation or inertia on departure.
+        egui::scroll_area::State::default().store(ui.ctx(), previous.area);
+    }
+    if reveal.is_some() {
+        ui.data_mut(|data| data.remove::<ListAnchor>(anchor_id));
+    }
     if rows.is_empty() {
         let has_search_status = !needle.is_empty()
             && durable.as_ref().is_some_and(|store| {
@@ -776,16 +834,23 @@ fn render(
         }
     } else {
         let mut area = egui::ScrollArea::vertical()
-            .id_salt(("inbox-list", state.archived, state.favourites))
+            .id_salt(("inbox-list", list_route))
             .auto_shrink([false, false]);
-        if reset {
-            area = area.vertical_scroll_offset(0.0);
+        if state.rendered.is_none() {
+            // Set only the initial offset. Explicit reveal, keyboard navigation
+            // and the user's wheel/drag are still handled by the live area.
+            let anchor = ui.data(|data| data.get_temp::<ListAnchor>(anchor_id));
+            let offset = anchor
+                .filter(|_| needle.is_empty() && reveal.is_none())
+                .and_then(|saved| saved.resolve(&rows, &model.chats, ui.available_height()))
+                .unwrap_or_default();
+            area = area.vertical_scroll_offset(offset);
         }
-        area.show_viewport(ui, |ui, viewport| {
+        let output = area.show_viewport(ui, |ui, viewport| {
             let origin = ui.max_rect().min;
             let width = ui.available_width();
             let mut y = 0.0;
-            for row in rows {
+            for &row in &rows {
                 let height = row.height();
                 let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, height));
                 let target = row.target(&model.chats);
@@ -843,6 +908,20 @@ fn render(
             }
             ui.set_height(y);
         });
+        state.rendered = Some(RenderedList {
+            route: list_route,
+            area: output.id,
+        });
+        if needle.is_empty() {
+            let anchor = ListAnchor::capture(&rows, &model.chats, output.state.offset.y);
+            ui.data_mut(|data| {
+                if let Some(anchor) = anchor {
+                    data.insert_temp(anchor_id, anchor);
+                } else {
+                    data.remove::<ListAnchor>(anchor_id);
+                }
+            });
+        }
     }
     let ordinary_all = durable.is_some()
         && state.filter == Filter::All

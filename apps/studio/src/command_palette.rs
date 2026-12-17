@@ -22,6 +22,13 @@ struct State {
     selected: Option<Action>,
     previous_focus: Option<Id>,
     composing: bool,
+    guide: Option<GuideOrigin>,
+}
+
+#[derive(Clone, Copy)]
+enum GuideOrigin {
+    Workspace,
+    Palette,
 }
 
 struct Item<'a> {
@@ -125,10 +132,11 @@ struct Navigation {
 }
 
 impl Navigation {
-    fn take(ctx: &Context) -> Self {
+    fn take(ctx: &Context, commands: bool) -> Self {
         ctx.input_mut(|input| Self {
             cancel: input.consume_key(Modifiers::NONE, Key::Escape),
-            accept: input.consume_key(Modifiers::NONE, Key::Enter),
+            // In the guide, leave Enter to the focused Back/Close button.
+            accept: commands && input.consume_key(Modifiers::NONE, Key::Enter),
             previous: input.consume_key(Modifiers::NONE, Key::ArrowUp)
                 || input.consume_key(Modifiers::SHIFT, Key::Tab),
             next: input.consume_key(Modifiers::NONE, Key::ArrowDown)
@@ -163,6 +171,7 @@ fn open(ctx: &Context) -> State {
             selected: None,
             previous_focus,
             composing: false,
+            guide: None,
         }
     })
 }
@@ -224,6 +233,81 @@ fn isolate_input(ctx: &Context) {
     });
 }
 
+// A page of the existing modal, not a second window or command. Keep the
+// query and virtual cursor untouched, and never execute a result on this page.
+fn shortcut_guide(ui: &mut egui::Ui, p: Palette, origin: GuideOrigin, nav: &Navigation) -> bool {
+    ui.heading("Keyboard shortcuts");
+    ui.add_space(6.);
+    let back = ui.button(match origin {
+        GuideOrigin::Workspace => "Close (Esc)",
+        GuideOrigin::Palette => "Back to palette (Esc)",
+    });
+    back.request_focus();
+    ui.add_space(6.);
+    egui::ScrollArea::vertical()
+        .id_salt("keyboard-shortcuts")
+        .max_height((ui.ctx().screen_rect().height() - 220.).clamp(80., 410.))
+        .show(ui, |ui| {
+            if nav.previous != nav.next {
+                ui.scroll_with_delta(vec2(0., if nav.previous { 55. } else { -55. }));
+            }
+            let section = |ui: &mut egui::Ui, title: &str, rows: &[(&str, &str)]| {
+                ui.add_space(4.);
+                ui.label(RichText::new(title).strong().color(p.ink));
+                ui.separator();
+                for &(keys, action) in rows {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(keys).monospace().color(p.accent));
+                        ui.colored_label(p.ink, action);
+                    });
+                }
+            };
+            section(
+                ui,
+                "Workspace",
+                &[
+                    ("F1", "Keyboard shortcuts"),
+                    ("Ctrl+Shift+P", "Command palette"),
+                    ("Ctrl+K", "Search chats"),
+                    ("Ctrl+F", "Find in the open chat"),
+                    ("Ctrl+Tab", "Next visible inbox chat"),
+                    ("Ctrl+Shift+Tab", "Previous visible inbox chat"),
+                ],
+            );
+            section(
+                ui,
+                "Inbox search and command palette",
+                &[
+                    ("↑ / ↓", "Move through results"),
+                    ("Enter", "Open the selection"),
+                    ("Esc", "Dismiss search or close the palette"),
+                ],
+            );
+            #[cfg(target_os = "linux")]
+            section(
+                ui,
+                "Selected WhatsApp draft text",
+                &[
+                    ("Ctrl+B", "Bold"),
+                    ("Ctrl+I", "Italic"),
+                    ("Ctrl+Shift+X", "Strikethrough"),
+                    ("Ctrl+Shift+M", "Monospace"),
+                ],
+            );
+            section(
+                ui,
+                "Focused sidebar divider",
+                &[
+                    ("← / →", "Resize the sidebar"),
+                    ("Shift+← / →", "Resize in larger steps"),
+                    ("Home / End", "Narrowest or widest sidebar"),
+                ],
+            );
+        });
+    ui.label(RichText::new("↑ / ↓ to scroll").size(11.).color(p.muted));
+    back.clicked()
+}
+
 /// Returns only an explicit action. Cancelling restores prior keyboard focus.
 /// Called before other shortcuts; modal text and input are never visible to a composer.
 pub(crate) fn show(
@@ -245,11 +329,37 @@ pub(crate) fn show(
     }
 
     let activate = ctx.input_mut(|input| input.consume_key(SHORTCUT, Key::P));
-    let mut state = existing.or_else(|| activate.then(|| open(ctx)))?;
-    let navigation = Navigation::take(ctx);
+    let help = !existing
+        .as_ref()
+        .is_some_and(|s| s.guide.is_none() && s.composing)
+        && ctx.input(|input| {
+            input.focused
+                && !input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Ime(_)))
+                && input.events.iter().any(|event| {
+                    matches!(event, Event::Key {
+                        key: Key::F1, pressed: true, repeat: false, modifiers, ..
+                    } if *modifiers == Modifiers::NONE)
+                })
+        });
+    let from_palette = existing.is_some();
+    let mut state = existing.or_else(|| (activate || help).then(|| open(ctx)))?;
+    let navigation = Navigation::take(ctx, state.guide.is_none());
+    if state.guide.is_some() && (navigation.cancel || help || activate) {
+        return leave_guide(ctx, state, activate);
+    }
     if navigation.cancel {
         isolate_input(ctx);
         return close(ctx, state, None);
+    }
+    if help {
+        state.guide = Some(if from_palette {
+            GuideOrigin::Palette
+        } else {
+            GuideOrigin::Workspace
+        });
     }
     // An IME commit often arrives in the same frame as Enter. Never use that
     // keystroke to execute a command or let it reach the message composer.
@@ -280,6 +390,7 @@ pub(crate) fn show(
         .corner_radius(11)
         .inner_margin(egui::Margin::same(14));
     let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., 86.));
+    let mut toggle_guide = false;
     let output = egui::Modal::new(id)
         .frame(frame)
         .area(area)
@@ -287,6 +398,10 @@ pub(crate) fn show(
         .show(ctx, |ui| {
             let width = (ctx.screen_rect().width() - 48.).clamp(140., 478.);
             ui.set_width(width);
+            if let Some(origin) = state.guide {
+                toggle_guide = shortcut_guide(ui, p, origin, &navigation);
+                return None;
+            }
             let title = ui
                 .horizontal(|ui| {
                     let heading = ui.label(
@@ -358,11 +473,16 @@ pub(crate) fn show(
             }
             ui.add_space(7.);
             ui.separator();
-            ui.label(
-                RichText::new("Arrow keys to navigate     Enter to run")
-                    .size(11.)
-                    .color(p.muted),
-            );
+            ui.horizontal_wrapped(|ui| {
+                toggle_guide = ui
+                    .add_enabled(!ime_active, egui::Button::new("Shortcuts (F1)"))
+                    .clicked();
+                ui.label(
+                    RichText::new("Arrow keys to navigate     Enter to run")
+                        .size(11.)
+                        .color(p.muted),
+                );
+            });
             pointer
         });
 
@@ -372,6 +492,16 @@ pub(crate) fn show(
     isolate_input(ctx);
     if output.backdrop_response.clicked() {
         close(ctx, state, None)
+    } else if toggle_guide && state.guide.is_some() {
+        leave_guide(ctx, state, false)
+    } else if toggle_guide || state.guide.is_some() {
+        if toggle_guide {
+            state.guide = Some(GuideOrigin::Palette);
+            ctx.request_discard("show keyboard shortcuts");
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|data| data.insert_temp(id, state));
+        None
     } else if let Some(action) = output.inner.or_else(|| {
         (navigation.accept && !ime_active)
             .then_some(state.selected)
@@ -381,6 +511,20 @@ pub(crate) fn show(
     } else {
         ctx.data_mut(|data| data.insert_temp(id, state));
         None
+    }
+}
+
+fn leave_guide(ctx: &Context, mut state: State, open_palette: bool) -> Option<Action> {
+    isolate_input(ctx);
+    if open_palette || matches!(state.guide, Some(GuideOrigin::Palette)) {
+        state.guide = None;
+        state.composing = false;
+        ctx.request_discard("return to command palette");
+        ctx.data_mut(|data| data.insert_temp(state_id(), state));
+        ctx.request_repaint();
+        None
+    } else {
+        close(ctx, state, None)
     }
 }
 

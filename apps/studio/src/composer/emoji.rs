@@ -332,6 +332,69 @@ fn insert(ui: &Ui, model: &mut Model, glyph: char) {
     state.store(ui.ctx(), id);
 }
 
+// The linked editor never borrows the local-outbox Model or its popup.
+// Its owning form retains the query and the original selection only while
+// the exact conversation is still active and the editor is covered.
+#[cfg(target_os = "linux")]
+pub(crate) struct LinkedEmoji {
+    picker: Picker,
+    selection: CCursorRange,
+}
+
+#[cfg(target_os = "linux")]
+impl LinkedEmoji {
+    pub(crate) fn open(ctx: &egui::Context, field: Id, body: &str) -> Self {
+        let selection = TextEditState::load(ctx, field)
+            .and_then(|state| state.cursor.char_range())
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(body.chars().count())));
+        Self {
+            picker: Picker::default(),
+            selection,
+        }
+    }
+
+    pub(crate) fn choose(&mut self, ui: &mut Ui, search: Id, dark: bool) -> Option<char> {
+        contents(ui, &mut self.picker, search, dark)
+    }
+
+    // egui stores character positions, but the linked protocol limits UTF-8
+    // bytes. Reject an over-limit replacement before touching body or undo.
+    pub(crate) fn insert(
+        &self,
+        ctx: &egui::Context,
+        field: Id,
+        body: &mut String,
+        glyph: char,
+        limit: usize,
+    ) -> bool {
+        let [start, end] = self.selection.sorted();
+        let byte_at = |index| {
+            body.char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(body.len()))
+                .nth(index)
+        };
+        let (Some(from), Some(to)) = (byte_at(start.index), byte_at(end.index)) else {
+            return false;
+        };
+        if body.len() - (to - from) + glyph.len_utf8() > limit {
+            return false;
+        }
+        let mut state = TextEditState::load(ctx, field).unwrap_or_default();
+        let mut undo = state.undoer();
+        undo.add_undo(&(self.selection, body.clone()));
+        body.replace_range(from..to, &glyph.to_string());
+        let after = CCursorRange::one(CCursor::new(start.index + 1));
+        let edited = (after, body.clone());
+        undo.feed_state(ctx.input(|input| input.time), &edited);
+        undo.add_undo(&edited);
+        state.set_undoer(undo);
+        state.cursor.set_char_range(Some(after));
+        state.store(ctx, field);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
