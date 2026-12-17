@@ -2,7 +2,7 @@
 
 use std::rc::{Rc, Weak};
 
-use gpui::{App, CursorStyle, Div, Role, Window, div, prelude::*, px, rgb};
+use gpui::{App, CursorStyle, Div, FocusHandle, Role, Window, div, prelude::*, px, rgb};
 
 use super::{WorkspaceDraftApproval, WorkspaceDraftMount};
 
@@ -65,6 +65,15 @@ impl DraftDepartureReview {
         window: &Window,
         chosen: impl Fn(DraftDepartureChoice, &DraftDepartureReview, &mut Window, &mut App) + 'static,
     ) -> Div {
+        self.panel_with_focus(window, None, chosen)
+    }
+
+    pub(crate) fn panel_with_focus(
+        &self,
+        window: &Window,
+        focus: Option<(&FocusHandle, &FocusHandle)>,
+        chosen: impl Fn(DraftDepartureChoice, &DraftDepartureReview, &mut Window, &mut App) + 'static,
+    ) -> Div {
         let colors = crate::Palette::for_window(window);
         let chosen = Rc::new(chosen);
         let pick = |id: &'static str, label: &'static str, choice| {
@@ -77,6 +86,13 @@ impl DraftDepartureReview {
                 .aria_label(label)
                 .focusable()
                 .tab_stop(true)
+                .when_some(
+                    focus.map(|(keep, discard)| match choice {
+                        DraftDepartureChoice::KeepEditing => keep,
+                        DraftDepartureChoice::DiscardLocalEdits => discard,
+                    }),
+                    |button, handle| button.track_focus(handle),
+                )
                 .cursor(CursorStyle::PointingHand)
                 .px_2()
                 .py_1()

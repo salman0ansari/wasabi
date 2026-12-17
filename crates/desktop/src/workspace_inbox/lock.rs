@@ -26,8 +26,7 @@ impl WorkspaceView {
         Some(
             div()
                 .id("lock-saved-workspace")
-                .track_focus(focus)
-                .tab_stop(true)
+                .track_focus(&focus.clone().tab_stop(true))
                 .role(Role::Button)
                 .aria_label("Lock workspace")
                 .cursor_pointer()

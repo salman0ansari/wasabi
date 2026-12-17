@@ -187,6 +187,13 @@ impl WorkspaceDraftMount {
         self.editor.as_ref().unwrap().clone()
     }
 
+    pub(crate) fn owns_marked_input(&self, window: &Window, cx: &App) -> bool {
+        self.editor.as_ref().is_some_and(|editor| {
+            let editor = editor.read(cx);
+            editor.active(window, cx) && editor.buffer.marked_range().is_some()
+        })
+    }
+
     pub(crate) fn restore_focus(&self, window: &mut Window, cx: &mut App) {
         if self.approval.window != window.window_handle().window_id() || !self.approval.current(cx)
         {

@@ -1,4 +1,4 @@
-use gpui::{Focusable, TestAppContext};
+use gpui::{AppContext, Focusable, KeyDownEvent, Keystroke, PlatformInput, TestAppContext};
 use wasabi_application::desktop::DesktopSnapshot;
 
 use super::*;
@@ -87,11 +87,29 @@ fn back_does_not_blur_or_prompt_during_active_draft_composition(cx: &mut TestApp
         })
         .unwrap();
     cx.run_until_parked();
-    root.update(cx, |view, window, cx| {
+    root.update(cx, |_, window, cx| {
         let focus = fixture.editor.read(cx).focus_handle(cx);
         fixture.editor.update(cx, |editor, cx| {
             editor.replace_and_mark_text_in_range(None, "仮", None, window, cx);
         });
+        assert!(focus.is_focused(window));
+    })
+    .unwrap();
+    cx.update_window(root.into(), |_, window, app| {
+        window.draw(app).clear(app);
+        let dispatch = window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse("tab").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            app,
+        );
+        assert!(dispatch.propagate);
+    })
+    .unwrap();
+    root.update(cx, |view, window, cx| {
+        let focus = fixture.editor.read(cx).focus_handle(cx);
         assert!(focus.is_focused(window));
         let original = view
             .saved_draft
@@ -110,6 +128,74 @@ fn back_does_not_blur_or_prompt_during_active_draft_composition(cx: &mut TestApp
                 .as_ref()
                 .unwrap()
                 .matches_departure_review(&original, cx)
+        );
+        assert_eq!(fixture.save_posts.get(), 0);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn keyboard_stays_in_the_departure_review_and_enter_on_keep_does_not_write(
+    cx: &mut TestAppContext,
+) {
+    let root = cx.add_window(|_, _| WorkspaceView::new(DesktopSnapshot::unlinked()));
+    let fixture = root
+        .update(cx, |view, window, cx| {
+            window.activate_window();
+            let fixture = mount_dirty_draft_for_departure(view, window, cx);
+            view.request_saved_back(window, cx);
+            assert!(!fixture.editor.read(cx).focus_handle(cx).is_focused(window));
+            fixture
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let is_focused = |cx: &mut TestAppContext, keep| {
+        root.update(cx, |view, window, _| {
+            let review = view.draft_departure.as_ref().unwrap();
+            let handle = if keep {
+                &review.keep_focus
+            } else {
+                &review.discard_focus
+            };
+            handle.is_focused(window)
+        })
+        .unwrap()
+    };
+    let press = |cx: &mut TestAppContext, key: &'static str, is_held| {
+        use gpui::KeyUpEvent;
+        cx.update_window(root.into(), |_, window, app| {
+            window.draw(app).clear(app);
+            let stroke = Keystroke::parse(key).unwrap();
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: stroke.clone(),
+                    is_held,
+                    prefer_character_input: false,
+                }),
+                app,
+            );
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), app);
+            result.propagate
+        })
+        .unwrap()
+    };
+
+    assert!(is_focused(cx, true));
+    assert!(!press(cx, "tab", true));
+    assert!(is_focused(cx, true));
+    assert!(!press(cx, "tab", false));
+    assert!(is_focused(cx, false));
+    assert!(!press(cx, "shift-tab", false));
+    assert!(is_focused(cx, true));
+    press(cx, "enter", false);
+    root.update(cx, |view, window, cx| {
+        assert!(view.draft_departure.is_none() && view.saved_thread.is_some());
+        let editor = fixture.editor.read(cx);
+        assert!(editor.focus_handle(cx).is_focused(window));
+        assert_eq!(
+            editor.committed_draft(fixture.scope).unwrap().as_str(),
+            "kept dirty"
         );
         assert_eq!(fixture.save_posts.get(), 0);
     })

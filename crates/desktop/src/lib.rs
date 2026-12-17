@@ -7,8 +7,8 @@ pub mod thread;
 pub mod workspace_inbox;
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, IntoElement, Window, WindowAppearance, div, prelude::*, px,
-    rgb,
+    Context, Div, Entity, FocusHandle, IntoElement, KeyDownEvent, Window, WindowAppearance, div,
+    prelude::*, px, rgb,
 };
 use wasabi_application::{
     desktop::{DesktopAccess, DesktopRevision, DesktopSnapshot},
@@ -105,6 +105,7 @@ pub struct WorkspaceView {
     finish_composing_notice: bool,
     saved_inbox: Option<NativeInbox>,
     inbox_return_focus: Option<FocusHandle>,
+    keyboard_anchor: Option<FocusHandle>,
 }
 
 impl WorkspaceView {
@@ -122,6 +123,7 @@ impl WorkspaceView {
             finish_composing_notice: false,
             saved_inbox: None,
             inbox_return_focus: None,
+            keyboard_anchor: None,
         }
     }
 
@@ -245,6 +247,54 @@ fn sidebar(palette: &Palette) -> Div {
         )
 }
 
+impl WorkspaceView {
+    fn traverse_focus(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if event.keystroke.key != "tab"
+            || event.prefer_character_input
+            || window.default_prevented()
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || modifiers.function
+            || self
+                .saved_draft
+                .as_ref()
+                .is_some_and(|draft| draft.owns_marked_input(window, cx))
+        {
+            return;
+        }
+
+        // Only this root's unclaimed, ordinary Tab moves focus. An open
+        // departure review replaces the normal traversal with its two choices.
+        if self.draft_departure.is_some() {
+            if !event.is_held {
+                self.tab_draft_departure(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.shift {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        if window
+            .focused(cx)
+            .is_some_and(|focused| Some(&focused) != self.keyboard_anchor.as_ref())
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
@@ -258,11 +308,34 @@ impl Render for WorkspaceView {
         if self.saved_selection.is_some() && !current_selection(self.saved_selection.as_ref()) {
             self.retire_saved_thread(cx);
         }
+        let keyboard_anchor = self
+            .keyboard_anchor
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        // GPUI dispatches a key with no focused node above the rendered root.
+        // Enter this workspace's key scope without moving a child's focus.
+        if self.draft_departure.is_none()
+            && window
+                .focused(cx)
+                .is_none_or(|focus| !focus.is_rendered(window))
+        {
+            let anchor = keyboard_anchor.clone();
+            cx.defer_in(window, move |view, window, cx| {
+                if view.draft_departure.is_none()
+                    && anchor.is_rendered(window)
+                    && window
+                        .focused(cx)
+                        .is_none_or(|focus| !focus.is_rendered(window))
+                {
+                    anchor.focus(window, cx);
+                }
+            });
+        }
         let navigator = self
             .saved_inbox
             .as_ref()
             .map(|mount| mount.navigator.clone());
-        let composing_message = self.finish_composing_message(cx);
+        let composing_message = self.finish_composing_message(window, cx);
         let draft_pane = if self.draft_departure.is_some() {
             self.draft_departure_panel(window, cx)
         } else if self
@@ -289,11 +362,10 @@ impl Render for WorkspaceView {
             (!wide && navigator.is_some() && self.saved_thread.is_some()).then(|| {
                 let focus = self
                     .inbox_return_focus
-                    .get_or_insert_with(|| cx.focus_handle());
+                    .get_or_insert_with(|| cx.focus_handle().tab_stop(true));
                 div()
                     .id("return-to-saved-inbox")
                     .track_focus(focus)
-                    .tab_stop(true)
                     .px_2()
                     .py_1()
                     .border_1()
@@ -311,6 +383,15 @@ impl Render for WorkspaceView {
             .flex_col()
             .bg(rgb(palette.canvas))
             .text_color(rgb(palette.ink))
+            .on_key_down(cx.listener(Self::traverse_focus))
+            .child(
+                div()
+                    .id("workspace-keyboard-entry")
+                    .aria_label("Wasabi workspace")
+                    .size(px(0.))
+                    .flex_none()
+                    .track_focus(&keyboard_anchor),
+            )
             .child(
                 div()
                     .h(px(58.0))
