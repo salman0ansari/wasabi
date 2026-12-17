@@ -25,6 +25,7 @@ const SCHEMA: &str = include_str!("outbox.sql");
 mod desktop_draft;
 mod inbound;
 mod local_workspace;
+mod reviewed_enqueue;
 mod saved_inbox;
 
 const FORMAT: i64 = 2;
@@ -192,97 +193,11 @@ impl OutboxStore for CipherStore {
     }
 
     fn enqueue(&mut self, intent: Enqueue) -> Result<EnqueueOutcome> {
-        let generation = self.validate(intent.scope)?;
-        let chat = intent.scope.chat.as_bytes();
-        let operation = intent.operation.as_bytes();
-        let draft_revision = intent.draft_revision.map(|revision| db_int(revision.get()));
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(unavailable)?;
-        let previous = tx
-            .query_row(
-                "SELECT b.generation, b.chat, b.body, b.draft_revision, o.state, o.refusal
-                   FROM bubbles b JOIN outbox o ON o.operation = b.operation
-                  WHERE b.operation = ?1",
-                [operation],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(unavailable)?;
-        if let Some((old_generation, old_chat, old_body, old_draft_revision, state, refusal)) =
-            previous
-        {
-            if old_generation != generation
-                || old_chat != chat
-                || old_body != intent.body.as_str()
-                || old_draft_revision != draft_revision
-            {
-                return Err(OutboxError::Conflict);
-            }
-            return Ok(EnqueueOutcome {
-                state: decode_state(state, refusal)?,
-                inserted: false,
-                draft_cleared: false,
-            });
-        }
-
-        tx.execute(
-            "INSERT INTO bubbles(generation, chat, operation, body, draft_revision)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                generation,
-                chat,
-                operation,
-                intent.body.as_str(),
-                draft_revision
-            ],
+        reviewed_enqueue::enqueue(
+            self,
+            intent,
+            reviewed_enqueue::DraftCondition::OptionalClear,
         )
-        .map_err(unavailable)?;
-        let sequence = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO outbox(generation, chat, operation, bubble_seq, state) VALUES (?1, ?2, ?3, ?4, 0)",
-            params![generation, chat, operation, sequence],
-        )
-        .map_err(unavailable)?;
-        tx.execute(
-            "INSERT INTO chat_summary(generation, chat, last_bubble) VALUES (?1, ?2, ?3)
-             ON CONFLICT(generation, chat) DO UPDATE SET last_bubble = ?3",
-            params![generation, chat, sequence],
-        )
-        .map_err(unavailable)?;
-
-        let mut draft_cleared = false;
-        if let Some(revision) = intent.draft_revision
-            && read_draft(&tx, generation, chat)?.is_some_and(|draft| {
-                draft.revision == revision && draft.body.as_ref() == Some(&intent.body)
-            })
-        {
-            // Keep the next, empty revision as a tombstone. Otherwise a stale
-            // revision could match an unrelated draft re-created after clearing.
-            let next = next_revision(Some(revision))?;
-            tx.execute(
-                "UPDATE drafts SET body = NULL, revision = ?1 WHERE generation = ?2 AND chat = ?3",
-                params![db_int(next.get()), generation, chat],
-            )
-            .map_err(unavailable)?;
-            draft_cleared = true;
-        }
-        tx.commit().map_err(unavailable)?;
-        Ok(EnqueueOutcome {
-            state: State::Queued,
-            inserted: true,
-            draft_cleared,
-        })
     }
 
     fn claim_next(&mut self, scope: Scope, content: ContentId) -> Result<Option<DispatchClaim>> {
