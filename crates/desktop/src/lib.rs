@@ -284,6 +284,7 @@ impl Render for WorkspaceView {
         let palette = Palette::for_window(window);
         let labels = copy_for(self.snapshot.access);
         let wide = window.viewport_size().width >= px(720.0);
+        let lock = self.mounted_lock_control(&palette, window, cx);
         let return_button =
             (!wide && navigator.is_some() && self.saved_thread.is_some()).then(|| {
                 let focus = self
@@ -333,6 +334,7 @@ impl Render for WorkspaceView {
                             .items_center()
                             .gap_2()
                             .children(return_button)
+                            .children(lock)
                             .child(
                                 div()
                                     .text_sm()

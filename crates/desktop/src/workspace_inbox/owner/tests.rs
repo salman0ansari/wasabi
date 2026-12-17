@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui::{TestAppContext, px, size};
 use wasabi_application::{
     inbound::{self, Committed, CurrentWindow, EligibleText, InboundStore, ReceivedPage},
     outbox,
@@ -136,4 +137,60 @@ fn terminal_stop_rejects_a_prepared_page_even_before_the_window_mounts() {
     assert!(await_fixture(owner.prepare_inbox(account)).is_none());
     owner.join_after_stop().unwrap();
     assert!(released.load(Ordering::SeqCst));
+}
+
+#[gpui::test]
+fn header_lock_refuses_other_and_stale_mounts_then_stops_only_its_owner(cx: &mut TestAppContext) {
+    let (mut owner, account, released) = fixture();
+    let (mut other, same_account, other_released) = fixture();
+    assert!(account == same_account);
+    let opened = await_fixture(owner.prepare_inbox(account)).unwrap();
+    let other_opened = await_fixture(other.prepare_inbox(account)).unwrap();
+    let snapshot = opened.snapshot().unwrap();
+
+    let displayed = cx.open_window(size(px(400.), px(460.)), |_, _| {
+        WorkspaceView::new(snapshot)
+    });
+    let lock = displayed
+        .update(cx, |view, window, cx| {
+            assert!(view.capture_mounted_lock(window, cx).is_none());
+            assert!(opened.mount(view, window, cx));
+            assert!(!other.lock_mounted(view, cx));
+            view.capture_mounted_lock(window, cx).unwrap()
+        })
+        .unwrap();
+    let competing = cx.open_window(size(px(400.), px(460.)), |_, _| {
+        WorkspaceView::new(snapshot)
+    });
+    competing
+        .update(cx, |view, window, cx| {
+            assert!(other_opened.mount(view, window, cx));
+            assert!(view.capture_mounted_lock(window, cx).is_some());
+            assert!(!view.activate_mounted_lock(&lock, window, cx));
+            assert!(view.snapshot == snapshot);
+        })
+        .unwrap();
+    assert!(!owner.stop.is_requested() && !other.stop.is_requested());
+
+    displayed
+        .update(cx, |view, window, cx| {
+            assert!(view.activate_mounted_lock(&lock, window, cx));
+            assert!(
+                view.snapshot.access
+                    == DesktopAccess::VaultLocked {
+                        account: Some(account),
+                    }
+            );
+            assert!(view.saved_inbox.is_none() && view.saved_thread.is_none());
+            assert!(view.saved_draft.is_none() && view.saved_selection.is_none());
+            assert!(view.capture_mounted_lock(window, cx).is_none());
+            assert!(!view.activate_mounted_lock(&lock, window, cx));
+        })
+        .unwrap();
+    assert!(owner.stop.is_requested());
+    assert!(!other.stop.is_requested() && !other_released.load(Ordering::SeqCst));
+    owner.join_after_stop().unwrap();
+    assert!(released.load(Ordering::SeqCst));
+    other.join_after_stop().unwrap();
+    assert!(other_released.load(Ordering::SeqCst));
 }

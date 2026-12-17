@@ -2,11 +2,12 @@
 
 mod client;
 pub(crate) mod departure;
+mod lock;
 pub mod owner;
 pub(crate) mod prefill;
 use std::{future::Future, pin::Pin, rc::Rc};
 
-use gpui::{Context, Entity, EntityId, Subscription, Task, Window, WindowId};
+use gpui::{Context, Entity, EntityId, FocusHandle, Subscription, Task, Window, WindowId};
 use wasabi_application::{
     desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
     desktop_draft::{SaveDraft, SaveDraftReply, actor::DraftPrefill},
@@ -75,6 +76,7 @@ pub(crate) struct NativeInbox {
     window: WindowId,
     account: DesktopAccount,
     port: SavedInboxPort,
+    lock_focus: Option<FocusHandle>,
     _events: Subscription,
     pending: Option<InboxRequestId>,
     opening_thread: bool,
@@ -159,6 +161,7 @@ impl WorkspaceView {
             navigator,
             window: window.window_handle().window_id(),
             account,
+            lock_focus: port.owner.as_ref().map(|_| cx.focus_handle()),
             port,
             _events: events,
             pending: None,
