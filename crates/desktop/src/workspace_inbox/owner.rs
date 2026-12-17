@@ -1,0 +1,185 @@
+//! Explicit local owner runner. No default account, opener, keys or network.
+
+use gpui::{Context, Window};
+use std::{
+    io,
+    rc::Rc,
+    thread::{self, JoinHandle},
+};
+use wasabi_application::{
+    desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
+    local_workspace::{
+        AcceptedInboxPage, LocalWorkspace, LocalWorkspaceWriter,
+        bridge::{Step, WorkspaceClient, WorkspacePump, WorkspaceStop, bounded_with_stop},
+    },
+};
+
+use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView, saved_account};
+
+/// An intentional composition can start one serial writer only after its
+/// trusted selected-workspace opener has admitted and recovered that writer.
+/// The default native app does not create this owner.
+pub struct LocalWorkspaceOwner {
+    front: WorkspaceClient,
+    stop: WorkspaceStop,
+    thread: Option<JoinHandle<()>>,
+    initial_requested: bool,
+    viewport_owner: Rc<()>,
+}
+
+pub struct PreparedInbox {
+    displayed: DesktopSnapshot,
+    page: AcceptedInboxPage,
+    port: SavedInboxPort,
+    stop: WorkspaceStop,
+}
+
+impl PreparedInbox {
+    /// Inspect the projection, never the accepted page and its owner port
+    /// individually. Both are private to this exact mount.
+    pub fn snapshot(&self) -> Option<DesktopSnapshot> {
+        let account = self.displayed.access.account()?;
+        (!self.stop.is_requested() && self.page.matches_displayed(account))
+            .then_some(self.displayed)
+    }
+
+    /// Consume the original actor-issued page and its same-owner port
+    /// together. An unrelated native root or stopped owner cannot attach it.
+    pub fn mount(
+        self,
+        view: &mut WorkspaceView,
+        window: &Window,
+        cx: &mut Context<WorkspaceView>,
+    ) -> bool {
+        let Some(snapshot) = self.snapshot() else {
+            return false;
+        };
+        if view.snapshot != snapshot {
+            return false;
+        }
+        view.show_saved_inbox(snapshot.revision, self.page, self.port, window, cx)
+    }
+}
+
+impl LocalWorkspaceOwner {
+    pub fn start_read_only<W>(workspace: LocalWorkspace<W>) -> io::Result<Self>
+    where
+        W: LocalWorkspaceWriter + Send + 'static,
+    {
+        let (front, pump, stop) = bounded_with_stop(workspace);
+        Self::start(front, pump, stop)
+    }
+
+    fn start<W>(
+        front: WorkspaceClient,
+        mut pump: WorkspacePump<W>,
+        stop: WorkspaceStop,
+    ) -> io::Result<Self>
+    where
+        W: LocalWorkspaceWriter + Send + 'static,
+    {
+        let thread = thread::Builder::new()
+            .name("wasabi-local-workspace".into())
+            .spawn(move || while pump.wait_step() != Step::Closed {})?;
+        Ok(Self {
+            front,
+            stop,
+            thread: Some(thread),
+            initial_requested: false,
+            viewport_owner: Rc::new(()),
+        })
+    }
+
+    /// Use the exact account and generation already selected by the caller.
+    /// A successful initial page is required even for an empty native Inbox.
+    /// This is a local read only and does not auto-open a conversation.
+    pub async fn prepare_inbox(&mut self, account: DesktopAccount) -> Option<PreparedInbox> {
+        if self.initial_requested || self.stop.is_requested() {
+            return None;
+        }
+        self.initial_requested = true;
+        let page = self.front.list(None).ok()?.await.ok()?.ok()?;
+        if self.stop.is_requested() || !page.matches_displayed(account) {
+            return None;
+        }
+        let access = if page.rows().is_empty() && page.next().is_none() {
+            DesktopAccess::EmptyInbox { account }
+        } else {
+            DesktopAccess::SavedInbox {
+                account,
+                selected: None,
+            }
+        };
+        let mut port = SavedInboxPort::for_workspace(self.front.clone());
+        port.owner = Some(DesktopOwnerLease {
+            identity: self.viewport_owner.clone(),
+            stop: self.stop.clone(),
+        });
+        Some(PreparedInbox {
+            displayed: DesktopSnapshot {
+                revision: DesktopRevision::new(1),
+                access,
+            },
+            page,
+            port,
+            stop: self.stop.clone(),
+        })
+    }
+
+    /// Lock only the native root that carries this exact owner's identity,
+    /// not whichever workspace happens to show the same account. Retire the
+    /// input, receipts, draft, and thread synchronously before signalling
+    /// terminal owner stop. No database operation runs on the foreground.
+    pub fn lock_mounted(&self, view: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -> bool {
+        let Some(account) = saved_account(view.snapshot.access) else {
+            return false;
+        };
+        let owned = view
+            .saved_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.port.owner.as_ref())
+            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.viewport_owner));
+        if !owned {
+            return false;
+        }
+        view.retire_saved_inbox(cx);
+        view.retire_saved_thread(cx);
+        view.snapshot = DesktopSnapshot {
+            revision: view
+                .snapshot
+                .revision
+                .checked_successor()
+                .unwrap_or(view.snapshot.revision),
+            access: DesktopAccess::VaultLocked {
+                account: Some(account),
+            },
+        };
+        cx.notify();
+        self.request_stop();
+        true
+    }
+
+    /// After retiring this owner's window receipts, signal terminal stop
+    /// without blocking the foreground. Already-admitted synchronous work
+    /// may finish; queued requests do not drain and no result is committed
+    /// to another view.
+    pub fn request_stop(&self) {
+        self.stop.request_stop();
+    }
+
+    /// Wait only off the GPUI foreground (for example during a local fixture
+    /// or explicit shutdown). Joining is not required to retire native views.
+    pub fn join_after_stop(mut self) -> thread::Result<()> {
+        self.request_stop();
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
+    }
+}
+
+impl Drop for LocalWorkspaceOwner {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests;

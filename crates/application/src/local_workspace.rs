@@ -543,6 +543,47 @@ mod tests {
     }
 
     #[test]
+    fn terminal_stop_wins_full_queue_retires_live_visit_and_closes_waiters_without_drain() {
+        use super::bridge::{MAX_QUEUED, ReplyClosed, Step, SubmitError};
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let selected = owner(1, 2);
+        let writer = fixture(selected);
+        let counts = writer.counts.clone();
+        let mut workspace = LocalWorkspace::new(selected);
+        workspace.admit_opened(writer).unwrap();
+        let page = workspace.list_inbox(None).unwrap();
+        let choice = page.rows()[0].choice().unwrap().clone();
+        let (_, mounted) = workspace.open_choice(&choice).unwrap().into_parts();
+        assert!(mounted.is_current());
+        let (front, mut worker, stop) = bridge::bounded_with_stop(workspace);
+
+        let mut queued = (0..MAX_QUEUED)
+            .map(|_| front.open(choice.clone()).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(front.open(choice), Err(SubmitError::Busy)));
+        stop.request_stop();
+        assert!(matches!(front.list(None), Err(SubmitError::Closed)));
+        assert_eq!(worker.wait_step(), Step::Closed);
+        assert_eq!(counts.selects.get(), 1);
+        assert_eq!(counts.dropped.get(), 1);
+        assert!(!mounted.is_current());
+        assert!(!page.is_current());
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for request in &mut queued {
+            assert!(matches!(
+                Pin::new(request).poll(&mut cx),
+                Poll::Ready(Err(ReplyClosed))
+            ));
+        }
+    }
+
+    #[test]
     fn bounded_bridge_reports_backpressure_skips_cancelled_commands_and_closes_queued_waiters() {
         use super::bridge::{MAX_QUEUED, ReplyClosed, Step, SubmitError};
         use std::{
