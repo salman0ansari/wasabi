@@ -6,5 +6,6 @@ pub mod desktop_thread;
 pub mod direct_dispatch;
 pub mod inbound;
 pub mod outbox;
+pub mod saved_inbox;
 pub mod session;
 pub mod whatsapp;
