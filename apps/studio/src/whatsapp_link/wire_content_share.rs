@@ -172,20 +172,22 @@ impl ContentShareCommand {
             && self.until_ns != 0
             && (29..=96).contains(&self.route.len())
             && self.body.valid()
+            && match &self.body {
+                ContentShareBody::Forward(forward) => {
+                    forward.peer != self.ticket.account && forward.peer != self.ticket.peer
+                }
+                _ => true,
+            }
             && if self.ticket.group {
-                matches!(&self.body, ContentShareBody::Location(_))
-                    && self
-                        .group_subject
-                        .as_deref()
-                        .is_some_and(valid_group_subject)
+                matches!(
+                    &self.body,
+                    ContentShareBody::Location(_) | ContentShareBody::Forward(_)
+                ) && self
+                    .group_subject
+                    .as_deref()
+                    .is_some_and(valid_group_subject)
             } else {
                 self.group_subject.is_none()
-                    && match &self.body {
-                        ContentShareBody::Forward(forward) => {
-                            forward.peer != self.ticket.account && forward.peer != self.ticket.peer
-                        }
-                        _ => true,
-                    }
             }
     }
 
@@ -218,7 +220,7 @@ impl ContentShareCommand {
                         .map_err(|_| invalid())?;
                 ContentShareBody::Contact(OutgoingContact { name, phone })
             }
-            2 if !ticket.group => ContentShareBody::Forward(Box::new(OwnForward::read(input)?)),
+            2 => ContentShareBody::Forward(Box::new(OwnForward::read(input)?)),
             _ => return Err(invalid()),
         };
         let command = Self {

@@ -83,17 +83,16 @@ pub(crate) fn eligible_group_destination(
         && (1..=256).contains(&target.label.len())
 }
 
-impl Store {
-    pub(crate) fn review_group_destination(
-        &self,
-        account: Scope,
-        chat: ConversationId,
-        target: SendTarget,
-    ) -> Result<ReviewedGroupDestination> {
-        if !eligible_group_destination(account, chat, &target) {
-            return Err(Error::MissingReference);
-        }
-        self.conn
+pub(super) fn read_reviewed_group_destination(
+    conn: &Connection,
+    account: Scope,
+    chat: ConversationId,
+    target: &SendTarget,
+) -> Result<ReviewedGroupDestination> {
+    if !eligible_group_destination(account, chat, target) {
+        return Err(Error::MissingReference);
+    }
+    conn
             .query_row(
                 "SELECT r.route,g.subject FROM whatsapp_text_routes r
                  JOIN conversations c ON c.id=r.conversation_id
@@ -116,6 +115,16 @@ impl Store {
                     )
             })
             .ok_or(Error::MissingReference)
+}
+
+impl Store {
+    pub(crate) fn review_group_destination(
+        &self,
+        account: Scope,
+        chat: ConversationId,
+        target: SendTarget,
+    ) -> Result<ReviewedGroupDestination> {
+        read_reviewed_group_destination(&self.conn, account, chat, &target)
     }
 
     pub(crate) fn whatsapp_group_details_target(

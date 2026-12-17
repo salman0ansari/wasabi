@@ -1,8 +1,9 @@
 //! One manually reviewed direct or ordinary group content send. The
 //! opaque intent fence outlives the handoff; no upload, replay or lookup
-//! before the user has confirmed the exact point or contact fields.
+//! before the user has confirmed the exact text, point or contact fields.
 use std::{sync::Arc, time::Duration};
 
+use tokio::sync::watch;
 use whatsapp_rust::{
     prelude::{Client, wa},
     protobuf::MessageField,
@@ -66,6 +67,7 @@ pub(crate) async fn submit(
     routes: Arc<Routes>,
     store: Arc<WorkerStore>,
     command: ContentShareCommand,
+    removal_gap: watch::Receiver<bool>,
 ) -> SendOutcome {
     use SendOutcome::{HandedToConnection, NotStarted, Unknown};
     let ticket = command.ticket;
@@ -87,19 +89,31 @@ pub(crate) async fn submit(
         ContentShareBody::Forward(forward) => Some((forward.peer, forward.key)),
         _ => None,
     };
-    let forward_live =
-        || forward_target.is_none_or(|target| routes.own_forward.permits(account, target));
+    let group_forward = ticket.group && forward_target.is_some();
+    let forward_live = || {
+        forward_target.is_none_or(|target| routes.own_forward.permits(account, target))
+            && (!group_forward || (!*removal_gap.borrow() && store.verify_cwd().is_ok()))
+    };
     if !forward_live() {
         return NotStarted;
     }
     let (kind, item) = match &command.body {
-        ContentShareBody::Forward(forward) => (
-            MessageFenceKind::OwnTextForward,
-            routes.digest(
-                b"own-ordinary-direct-text-forward/v1",
-                &[&account, &forward.peer, &forward.key, &ticket.peer],
-            ),
-        ),
+        ContentShareBody::Forward(forward) => {
+            // A direct forward and a group forward are different intents.
+            // Neither can release the other's existing persistent hold.
+            let domain: &[u8] = if group_forward {
+                b"own-ordinary-direct-text-forward-to-group/v1"
+            } else {
+                b"own-ordinary-direct-text-forward/v1"
+            };
+            (
+                MessageFenceKind::OwnTextForward,
+                routes.digest(
+                    domain,
+                    &[&account, &forward.peer, &forward.key, &ticket.peer],
+                ),
+            )
+        }
         ContentShareBody::Location(point) if ticket.group => (
             MessageFenceKind::GroupStaticLocation,
             routes.digest(
@@ -157,7 +171,9 @@ pub(crate) async fn submit(
         };
         let mode = metadata.addressing_mode;
         if !current()
+            || !forward_live()
             || !group_can_post(&metadata, &chat, Some(subject), true)
+            || (group_forward && metadata.subject.as_deref() != Some(subject))
             || !(2..=256).contains(&metadata.participants.len())
             || metadata.participants.iter().any(|member| match mode {
                 AddressingMode::Pn => !member.jid.is_pn(),
@@ -232,7 +248,7 @@ pub(crate) async fn submit(
             Unknown
         };
     }
-    // The pinned classifier selects "location" or "vcard". No type override,
+    // The pinned classifier selects the ordinary message type. No override,
     // contact lookup, or changes to normal SDK session/device resolution.
     // For a group the standard same-ID uncovered-device repair is still
     // SDK behavior. The app never repeats an ambiguous send, and there is

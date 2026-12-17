@@ -107,6 +107,10 @@ pub(super) enum Request {
         Box<(forwarding::Source, ConversationId, SendTarget)>,
         Reply<forwarding::Authorized>,
     ),
+    AuthorizeOwnGroupForward(
+        Box<(forwarding::Source, ConversationId, SendTarget)>,
+        Reply<forwarding::Authorized>,
+    ),
     ReviewedGroupDestination(
         Scope,
         ConversationId,
@@ -403,6 +407,10 @@ impl Request {
             Self::AuthorizeOwnForward(request, reply) => {
                 let (source, destination, target) = *request;
                 let _ = reply.send(store.authorize_own_forward(source, destination, target));
+            }
+            Self::AuthorizeOwnGroupForward(request, reply) => {
+                let (source, destination, target) = *request;
+                let _ = reply.send(store.authorize_own_group_forward(source, destination, target));
             }
             Self::ReviewedGroupDestination(scope, chat, target, reply) => {
                 let _ = reply.send(store.review_group_destination(scope, chat, target));
@@ -1312,6 +1320,24 @@ impl LocalApplication {
         }
         self.submit(|reply| {
             Command::WhatsAppText(Request::AuthorizeOwnForward(
+                Box::new((source, destination, target)),
+                reply,
+            ))
+        })
+    }
+
+    pub fn authorize_own_group_forward(
+        &self,
+        source: forwarding::Source,
+        destination: ConversationId,
+        target: SendTarget,
+    ) -> Result<Ticket<forwarding::Authorized>> {
+        source.validate()?;
+        if !forwarding::valid_group_destination(source, destination, &target) {
+            return Err(crate::Error::MissingReference.into());
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::AuthorizeOwnGroupForward(
                 Box::new((source, destination, target)),
                 reply,
             ))

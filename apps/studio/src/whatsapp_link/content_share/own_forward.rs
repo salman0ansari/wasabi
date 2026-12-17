@@ -1,4 +1,4 @@
-//! Deliberate single-recipient forward of one exact local own-direct row.
+//! Deliberate single-destination forward of one exact local own-direct row.
 //! This picker does not change selection, drafts, unread or saved history.
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use wasabi_backend::{
     whatsapp_text::{
         SendTarget,
         compose_drafts::Route,
+        group_details::ReviewedGroupDestination,
         own_forward::{Authorized, Review},
     },
 };
@@ -26,12 +27,34 @@ const PAGE: usize = 8;
 struct Destination {
     route: Route,
     label: String,
+    group_subject: Option<String>,
+}
+
+impl Destination {
+    fn current(&self, durable: &DurableText, model: &Model) -> Option<u64> {
+        let chat = u64::try_from(self.route.conversation).ok()?;
+        (durable.whatsapp_compose_route(chat) == Some(self.route)
+            && model
+                .chats
+                .iter()
+                .any(|row| row.id == chat && row.name == self.label))
+        .then_some(chat)
+    }
+
+    fn target(&self) -> SendTarget {
+        SendTarget {
+            peer: self.route.peer,
+            group: self.route.group,
+            label: self.label.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Picker {
     filter: String,
     page: usize,
+    groups: bool,
 }
 
 impl Picker {
@@ -46,12 +69,13 @@ impl Picker {
                     && route.account == visit.account
                     && route.peer != visit.account
                     && route.peer != visit.peer
-                    && !route.group
+                    && route.group == self.groups
                     && (1..=256).contains(&chat.name.len())
                     && (needle.is_empty() || chat.name.to_lowercase().contains(&needle)))
                 .then(|| Destination {
                     route,
                     label: chat.name.clone(),
+                    group_subject: None,
                 })
             })
             .skip(self.page.saturating_mul(PAGE))
@@ -63,6 +87,7 @@ impl Picker {
 enum Phase {
     Reading(Ticket<Review>),
     Pick(Review, Picker),
+    GroupCheck(Review, Destination, Ticket<ReviewedGroupDestination>),
     Review(Review, Destination, u64),
     Authority(Destination, u64, Ticket<Authorized>),
     Waiting(ContentShareTicket),
@@ -173,6 +198,27 @@ impl View {
             return false;
         }
 
+        // An observed destination change permanently retires this group
+        // review, including any unadmitted local ticket. Returning to the
+        // same label or route never revives it. Waiting needed no new handoff.
+        let stale_group = match &self.phase {
+            Phase::GroupCheck(_, target, _)
+            | Phase::Review(_, target, _)
+            | Phase::Authority(target, _, _)
+                if target.route.group =>
+            {
+                target.current(durable, model).is_none()
+            }
+            _ => false,
+        };
+        if stale_group {
+            self.phase = Phase::Note(
+                "This saved group changed or is unavailable. Open a new review to forward.",
+            );
+            self.armed = false;
+            ctx.request_repaint();
+        }
+
         if let Phase::Reading(ticket) = &self.phase
             && let Some(result) = ticket.poll()
         {
@@ -209,30 +255,46 @@ impl View {
             ui.weak(format!("Saved message #{}", visit.message));
             let mut click = Click::None;
             match &mut self.phase {
-                Phase::Reading(_) | Phase::Authority(..) => {
+                Phase::Reading(_) | Phase::GroupCheck(..) | Phase::Authority(..) => {
                     ui.spinner();
                     ctx.request_repaint_after(Duration::from_millis(45));
                 }
                 Phase::Pick(review, picker) => {
                     show_text(ui, &review.body);
-                    ui.weak("Choose a different saved direct chat.");
+                    ui.weak("Choose one different saved chat on this linked account.");
+                    let switched = ui.horizontal(|ui| {
+                        let direct = ui.selectable_label(!picker.groups, "Direct chats");
+                        let group = ui.selectable_label(picker.groups, "Groups");
+                        if fresh_activation(ctx, &direct) {
+                            std::mem::replace(&mut picker.groups, false)
+                        } else if fresh_activation(ctx, &group) {
+                            !std::mem::replace(&mut picker.groups, true)
+                        } else {
+                            false
+                        }
+                    }).inner;
                     let filter = ui.add(egui::TextEdit::singleline(&mut picker.filter)
                         .id(self.filter_id).hint_text("Find a saved chat").char_limit(64));
-                    if filter.changed() {
+                    if switched || filter.changed() {
                         picker.page = 0;
                     }
                     let rows = picker.rows(visit, durable, model);
                     if rows.is_empty() {
-                        ui.label("No matching saved direct chats on this linked account.");
+                        ui.label(if picker.groups {
+                            "No matching saved groups on this linked account."
+                        } else {
+                            "No matching saved direct chats on this linked account."
+                        });
                     }
                     let has_more = rows.len() > PAGE;
                     egui::ScrollArea::vertical().id_salt("forward-recipients").max_height(224.).show(ui, |ui| {
                         for target in rows.into_iter().take(PAGE) {
                             let button = ui.push_id(target.route.conversation, |ui| {
                                 ui.label(egui::Label::new(target.label.as_str()).truncate());
-                                ui.button(format!("Review chat #{}", target.route.conversation))
+                                let kind = if target.route.group { "group" } else { "chat" };
+                                ui.button(format!("Review {kind} #{}", target.route.conversation))
                             }).inner;
-                            if fresh_activation(ctx, &button) {
+                            if !switched && !filter.changed() && fresh_activation(ctx, &button) {
                                 click = Click::Pick(target);
                                 break;
                             }
@@ -249,9 +311,14 @@ impl View {
                 }
                 Phase::Review(review, target, until) => {
                     ui.label(format!("To: {}", target.label));
-                    ui.weak(format!("Saved direct chat #{}", target.route.conversation));
+                    let kind = if target.route.group { "group" } else { "direct chat" };
+                    ui.weak(format!("Saved {kind} #{}", target.route.conversation));
                     show_text(ui, &review.body);
-                    ui.label("This sends the text to a different chat with WhatsApp’s forward marker. It does not send a quote or original chat details.");
+                    ui.label(if target.route.group {
+                        "This shares the text with this group’s members, with WhatsApp’s forward marker. It does not include a quote or original chat details."
+                    } else {
+                        "This sends the text to a different chat with WhatsApp’s forward marker. It does not send a quote or original chat details."
+                    });
                     let remaining = content_share_remaining(*until);
                     if let Some(remaining) = remaining {
                         ctx.request_repaint_after(remaining);
@@ -262,8 +329,15 @@ impl View {
                         if fresh_activation(ctx, &ui.button("Choose another chat")) {
                             click = Click::Back;
                         }
-                        let confirm = ui.add_enabled(self.armed && remaining.is_some() && pending.is_none(),
-                            egui::Button::new("Confirm forward on WhatsApp"));
+                        let confirm = ui.add_enabled(
+                            self.armed && remaining.is_some() && pending.is_none()
+                                && target.current(durable, model).is_some(),
+                            egui::Button::new(if target.route.group {
+                                "Confirm forward to group"
+                            } else {
+                                "Confirm forward on WhatsApp"
+                            }),
+                        );
                         if fresh_activation(ctx, &confirm) {
                             click = Click::Confirm;
                         }
@@ -284,6 +358,36 @@ impl View {
         }
         let phase = std::mem::replace(&mut self.phase, Phase::Note("No forward was submitted."));
         self.phase = match (modal.inner, phase) {
+            (Click::Pick(target), Phase::Pick(review, _)) if target.route.group => {
+                self.armed = false;
+                match target.current(durable, model).and_then(|chat| {
+                    durable
+                        .review_group_destination(chat, visit.account, target.target())
+                        .ok()
+                }) {
+                    Some(ticket) => Phase::GroupCheck(review, target, ticket),
+                    None => Phase::Note(
+                        "This saved group could not be verified. No forward was submitted.",
+                    ),
+                }
+            }
+            (_, Phase::GroupCheck(review, mut target, ticket)) => match ticket.poll() {
+                None => Phase::GroupCheck(review, target, ticket),
+                Some(Ok(proof))
+                    if proof.subject.is_some() && target.current(durable, model).is_some() =>
+                {
+                    target.group_subject = proof.subject;
+                    match ContentShareBody::review_deadline() {
+                        Some(until) => Phase::Review(review, target, until),
+                        None => {
+                            Phase::Note("Couldn’t start a fresh review. No forward was submitted.")
+                        }
+                    }
+                }
+                _ => {
+                    Phase::Note("This saved group could not be verified. No forward was submitted.")
+                }
+            },
             (Click::Pick(target), Phase::Pick(review, _)) => {
                 self.armed = false;
                 match ContentShareBody::review_deadline() {
@@ -291,18 +395,32 @@ impl View {
                     None => Phase::Note("Couldn’t start a fresh review. No forward was submitted."),
                 }
             }
-            (Click::Back, Phase::Review(review, _, _)) => {
+            (Click::Back, Phase::Review(review, target, _)) => {
                 self.armed = false;
-                Phase::Pick(review, Picker::default())
+                Phase::Pick(
+                    review,
+                    Picker {
+                        groups: target.route.group,
+                        ..Picker::default()
+                    },
+                )
             }
             (Click::Confirm, Phase::Review(review, target, until))
-                if self.armed && pending.is_none() && content_share_remaining(until).is_some() =>
+                if self.armed
+                    && pending.is_none()
+                    && content_share_remaining(until).is_some()
+                    && target.current(durable, model).is_some() =>
             {
-                match durable.authorize_own_forward(
-                    review.source,
-                    target.route,
-                    target.label.clone(),
-                ) {
+                let authorization = if target.route.group {
+                    durable.authorize_own_group_forward(
+                        review.source,
+                        target.route,
+                        target.label.clone(),
+                    )
+                } else {
+                    durable.authorize_own_forward(review.source, target.route, target.label.clone())
+                };
+                match authorization {
                     Ok(ticket) => Phase::Authority(target, until, ticket),
                     Err(_) => Phase::Note(
                         "The source or recipient could not be rechecked. No forward was submitted.",
@@ -321,15 +439,9 @@ impl View {
                             == Some(auth.source.route())
                         && self.source_key == Some(auth.source.key())
                         && auth.destination == target.route.peer
-                        && u64::try_from(target.route.conversation)
-                            .ok()
-                            .is_some_and(|chat| {
-                                durable.whatsapp_compose_route(chat) == Some(target.route)
-                                    && model
-                                        .chats
-                                        .iter()
-                                        .any(|row| row.id == chat && row.name == target.label)
-                            }) =>
+                        && auth.destination_group_subject == target.group_subject
+                        && auth.destination_group_subject.is_some() == target.route.group
+                        && target.current(durable, model).is_some() =>
                 {
                     handoff(worker, target, auth, until, pending)
                 }
@@ -339,7 +451,7 @@ impl View {
             },
             (_, phase) => phase,
         };
-        if matches!(self.phase, Phase::Authority(..)) {
+        if matches!(self.phase, Phase::GroupCheck(..) | Phase::Authority(..)) {
             ctx.request_repaint_after(Duration::from_millis(45));
         }
         if !self.armed
@@ -382,9 +494,13 @@ fn handoff(
         capsule: auth.source_capsule,
         body: auth.body,
     }));
-    if let Some(ticket) =
-        worker.send_content_share(target.route, auth.destination_route, body, until, None)
-    {
+    if let Some(ticket) = worker.send_content_share(
+        target.route,
+        auth.destination_route,
+        body,
+        until,
+        auth.destination_group_subject,
+    ) {
         *pending = Some(ticket);
         Phase::Waiting(ticket)
     } else {
