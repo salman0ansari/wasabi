@@ -25,6 +25,7 @@ const SCHEMA: &str = include_str!("outbox.sql");
 mod desktop_draft;
 mod inbound;
 mod local_workspace;
+mod pending_queue;
 mod reviewed_enqueue;
 mod saved_inbox;
 
