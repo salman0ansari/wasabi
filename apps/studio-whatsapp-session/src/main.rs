@@ -41,6 +41,7 @@ mod own_display_name;
 mod own_forward;
 mod own_send;
 mod phone_lookup;
+mod pin_observations;
 mod poll_vote;
 mod polls;
 #[path = "../../studio/src/whatsapp_link/protocol_store.rs"]
@@ -683,6 +684,15 @@ async fn run(
         routes: routes.clone(),
         ready: verified_call_session,
         updates: calls,
+    }));
+
+    let (pin_ready, verified_pin_session) = watch::channel(None);
+    let (pins, mut pin_updates) = watch::channel(pin_observations::Snapshot::default());
+    let _observe_pins = client.subscribe_handler(Arc::new(pin_observations::Observer {
+        client: Arc::downgrade(&client),
+        routes: routes.clone(),
+        ready: verified_pin_session,
+        latest: pins,
     }));
 
     let (wallpaper_ready, verified_wallpaper_session) = watch::channel(None);
@@ -2366,6 +2376,7 @@ async fn run(
                     linked = true;
                     removal_witness = device_removal::Witness::capture(&client,&routes,store.id,persisted);
                     call_ready.send_replace(call_observations::Ready::current(account));
+                    pin_ready.send_replace(pin_observations::Ready::current(account));
                     wallpaper_ready.send_replace(shared_wallpaper::Ready::current(account));
                     timer_ready.send_replace(direct_timer::Ready::current(account));
                 } else if let Some(frame) = update.frame() {
@@ -2396,6 +2407,16 @@ async fn run(
                     let rows = timer_updates.borrow_and_update().for_account(scope);
                     if (Frame::DirectTimers { scope, rows }).write(&mut output).is_err() {
                         break (false, None);
+                    }
+                }
+            },
+            Ok(())=pin_updates.changed(), if linked => {
+                let Some(scope) = account_scope else { continue; };
+                if gate.0.load(SeqCst)==LINKED && group_details::connected(&client,&routes,scope)
+                    && held.verify_cwd().is_ok() {
+                    let rows = pin_updates.borrow_and_update().for_account(scope,&routes);
+                    if (Frame::OwnPinObservations { scope, rows }).write(&mut output).is_err() {
+                        break(false,None);
                     }
                 }
             },

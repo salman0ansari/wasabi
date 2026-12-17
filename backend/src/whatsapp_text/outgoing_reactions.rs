@@ -85,6 +85,16 @@ pub struct MessageReview {
     pub own_direct_emoji: Option<Emoji>,
 }
 
+impl MessageReview {
+    /// Opaque key of the exact original for session-only observation lookup.
+    pub fn own_pin_key(&self) -> Option<Scope> {
+        match self.choice.proof {
+            MessageProofChoice::OwnDirect(source) => Some(source.key()),
+            MessageProofChoice::Received(_) => None,
+        }
+    }
+}
+
 pub struct AuthorizedMessageAction {
     pub peer: Scope,
     pub route: Vec<u8>,
