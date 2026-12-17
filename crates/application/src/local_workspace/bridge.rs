@@ -3,9 +3,13 @@
 //! this module starts no worker, runtime, account, file or provider connection.
 
 mod drafts;
+mod pending_queue;
 mod reviewed_queue;
 
 pub use drafts::{DraftRequests, bounded_with_drafts};
+pub use pending_queue::{
+    PendingQueueBridge, PendingQueueRequests, bounded_with_stop_drafts_queue_and_pending,
+};
 pub use reviewed_queue::{QueueRequests, ReviewedDraftReply, bounded_with_stop_drafts_and_queue};
 
 use std::{
@@ -33,6 +37,7 @@ use crate::{
 use super::{
     AcceptedInboxPage, LocalWorkspace, LocalWorkspaceWriter, MountedThread, SelectionTicket,
     enqueue::{DraftQueueReview, QueueReceipt},
+    pending_queue::{CancelledLocal, QueueChoice, QueueCursor, QueuedPage},
 };
 
 /// Buffered items only: one additional operation can already be executing on
@@ -230,6 +235,16 @@ enum Command {
         confirmed: DirectText,
         reply: Complete<outbox::Result<QueueReceipt>>,
     },
+    ListNeverStarted {
+        ticket: SelectionTicket,
+        after: Option<QueueCursor>,
+        reply: Complete<outbox::Result<QueuedPage>>,
+    },
+    CancelNeverStarted {
+        ticket: SelectionTicket,
+        choice: QueueChoice,
+        reply: Complete<outbox::Result<CancelledLocal>>,
+    },
 }
 
 /// Cheap clone for native delegates. It cannot read data or unlock an account
@@ -316,6 +331,7 @@ impl WorkspaceClient {
 pub struct WorkspacePump<W: LocalWorkspaceWriter> {
     draft_handlers: Option<drafts::DraftHandlers<W>>,
     queue_handlers: Option<reviewed_queue::QueueHandlers<W>>,
+    pending_queue_handlers: Option<pending_queue::PendingQueueHandlers<W>>,
     workspace: LocalWorkspace<W>,
     queue: Option<Receiver<Command>>,
     stopping: Arc<AtomicBool>,
@@ -347,6 +363,7 @@ pub fn bounded_with_stop<W: LocalWorkspaceWriter>(
     let pump = WorkspacePump {
         draft_handlers: None,
         queue_handlers: None,
+        pending_queue_handlers: None,
         workspace,
         queue: Some(queue),
         stopping,
@@ -525,6 +542,32 @@ impl<W: LocalWorkspaceWriter> WorkspacePump<W> {
                     return Step::Cancelled;
                 };
                 reply.finish(handler.confirm(&mut self.workspace, &ticket, review, confirmed));
+            }
+            Command::ListNeverStarted {
+                ticket,
+                after,
+                reply,
+            } => {
+                if !reply.can_start() {
+                    return Step::Cancelled;
+                }
+                let Some(handler) = self.pending_queue_handlers.as_ref() else {
+                    return Step::Cancelled;
+                };
+                reply.finish((handler.list)(&mut self.workspace, &ticket, after.as_ref()));
+            }
+            Command::CancelNeverStarted {
+                ticket,
+                choice,
+                reply,
+            } => {
+                if !reply.can_start() {
+                    return Step::Cancelled;
+                }
+                let Some(handler) = self.pending_queue_handlers.as_ref() else {
+                    return Step::Cancelled;
+                };
+                reply.finish((handler.cancel)(&mut self.workspace, &ticket, &choice));
             }
         }
         Step::Ran

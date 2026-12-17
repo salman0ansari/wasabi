@@ -2,7 +2,9 @@
 //! Not a combined timeline, unknown-send inventory, provider status, or
 //! dispatch control. No timestamp or delivery/read state is inferred here.
 
-use wasabi_domain::{DirectText, OperationId, Scope, inbound::DirectRoute};
+use std::fmt;
+
+use wasabi_domain::{DirectText, OperationId, inbound::DirectRoute};
 
 use crate::{
     outbox::{OutboxError, Result},
@@ -87,6 +89,10 @@ struct QueueView {
 }
 
 impl QueueView {
+    fn same_origin(&self, other: &Self) -> bool {
+        self.route == other.route && self.ticket.0.same(&other.ticket.0)
+    }
+
     fn allows(&self, ticket: &SelectionTicket) -> bool {
         self.ticket.0.same(&ticket.0)
             && ticket.is_current()
@@ -99,6 +105,12 @@ impl QueueView {
 pub struct QueueChoice {
     view: QueueView,
     operation: OperationId,
+}
+
+impl QueueChoice {
+    fn same_original(&self, other: &Self) -> bool {
+        self.operation == other.operation && self.view.same_origin(&other.view)
+    }
 }
 
 #[derive(Clone)]
@@ -124,11 +136,35 @@ impl QueuedItem {
 
 pub struct QueuedPage {
     view: QueueView,
+    after: Option<QueuePosition>,
     rows: Vec<QueuedItem>,
     next: Option<QueueCursor>,
 }
 
 impl QueuedPage {
+    /// A genuinely empty current page is distinguishable from revoked data.
+    pub fn is_current_for(&self, ticket: &SelectionTicket) -> bool {
+        self.view.allows(ticket)
+    }
+
+    /// Match the actual typed query boundary, not a caller's reply label.
+    /// Cursor, including its original visit, remains opaque to the view.
+    pub fn matches_request(
+        &self,
+        ticket: &SelectionTicket,
+        expected: Option<&QueueCursor>,
+    ) -> bool {
+        self.is_current_for(ticket)
+            && match expected {
+                Some(cursor) => {
+                    cursor.view.allows(ticket)
+                        && self.view.same_origin(&cursor.view)
+                        && self.after == Some(cursor.after)
+                }
+                None => self.after.is_none(),
+            }
+    }
+
     /// Oldest local queue position first. This is not message chronology.
     pub fn rows_for(&self, ticket: &SelectionTicket) -> &[QueuedItem] {
         if self.view.allows(ticket) {
@@ -146,12 +182,28 @@ impl QueuedPage {
     }
 }
 
-/// Body-free proof of one local cancellation, not deletion at a provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CancelledLocal {
-    pub scope: Scope,
-    pub operation: OperationId,
+/// Opaque, body-free proof of one local cancellation, not deletion at a provider.
+pub struct CancelledLocal(QueueChoice);
+
+impl CancelledLocal {
+    pub fn matches(&self, ticket: &SelectionTicket, original: &QueueChoice) -> bool {
+        self.0.same_original(original) && self.0.view.allows(ticket) && original.view.allows(ticket)
+    }
 }
+
+impl fmt::Debug for CancelledLocal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelledLocal").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for CancelledLocal {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_original(&other.0)
+    }
+}
+
+impl Eq for CancelledLocal {}
 
 impl<W: LocalWorkspaceWriter + PendingQueueStore> LocalWorkspace<W> {
     pub fn list_selected_never_started(
@@ -210,7 +262,12 @@ impl<W: LocalWorkspaceWriter + PendingQueueStore> LocalWorkspace<W> {
         } else {
             None
         };
-        Ok(QueuedPage { view, rows, next })
+        Ok(QueuedPage {
+            view,
+            after,
+            rows,
+            next,
+        })
     }
 
     /// Invoke only for a deliberate cancellation of the displayed local row.
@@ -230,10 +287,7 @@ impl<W: LocalWorkspaceWriter + PendingQueueStore> LocalWorkspace<W> {
             .ok_or(OutboxError::StaleScope)?
             .store_mut()
             .cancel_never_started(QueueCancel { route, operation })?;
-        Ok(CancelledLocal {
-            scope: route.scope(),
-            operation,
-        })
+        Ok(CancelledLocal(choice.clone()))
     }
 }
 
@@ -280,7 +334,7 @@ fn current_for<W: LocalWorkspaceWriter>(
 mod tests {
     use std::{cell::Cell, rc::Rc};
 
-    use wasabi_domain::{AccountId, ChatId, LinkGeneration, inbound::AuthorId};
+    use wasabi_domain::{AccountId, ChatId, LinkGeneration, Scope, inbound::AuthorId};
 
     use super::*;
     use crate::{
@@ -455,5 +509,60 @@ mod tests {
             Err(OutboxError::StaleScope)
         );
         assert_eq!(state.cancel_attempts.get(), 1);
+    }
+    #[test]
+    fn empty_page_proves_its_original_cursor_and_live_selection() {
+        let (mut workspace, state) = fixture();
+        let (ticket, _visit) = select(&mut workspace);
+        let first = workspace
+            .list_selected_never_started(&ticket, None)
+            .unwrap();
+        let cursor = QueueCursor {
+            view: first.view.clone(),
+            after: QueuePosition::new(1).unwrap(),
+        };
+        state.visible.set(false);
+        let empty = workspace
+            .list_selected_never_started(&ticket, Some(&cursor))
+            .unwrap();
+        assert!(empty.is_current_for(&ticket));
+        assert!(empty.rows_for(&ticket).is_empty());
+        assert!(empty.matches_request(&ticket, Some(&cursor)));
+        assert!(!empty.matches_request(&ticket, None));
+        assert!(!first.matches_request(&ticket, Some(&cursor)));
+        let wrong_position = QueueCursor {
+            view: first.view.clone(),
+            after: QueuePosition::new(2).unwrap(),
+        };
+        assert!(!empty.matches_request(&ticket, Some(&wrong_position)));
+        let (reselected, _same_chat) = select(&mut workspace);
+        assert!(!empty.is_current_for(&reselected));
+        assert!(!empty.matches_request(&ticket, Some(&cursor)));
+        assert!(matches!(
+            workspace.list_selected_never_started(&reselected, Some(&cursor)),
+            Err(OutboxError::StaleScope)
+        ));
+    }
+
+    #[test]
+    fn cancellation_receipt_is_opaque_and_only_matches_its_current_original() {
+        let (mut workspace, _) = fixture();
+        let (ticket, _visit) = select(&mut workspace);
+        let page = workspace
+            .list_selected_never_started(&ticket, None)
+            .unwrap();
+        let original = page.rows_for(&ticket)[0].choice_for(&ticket).unwrap();
+        let other = QueueChoice {
+            view: original.view.clone(),
+            operation: OperationId::new([9; 16]).unwrap(),
+        };
+        let receipt = workspace
+            .cancel_selected_never_started(&ticket, original)
+            .unwrap();
+        assert!(receipt.matches(&ticket, original));
+        assert!(!receipt.matches(&ticket, &other));
+        assert_eq!(format!("{receipt:?}"), "CancelledLocal { .. }");
+        workspace.lock();
+        assert!(!receipt.matches(&ticket, original));
     }
 }

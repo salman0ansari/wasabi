@@ -57,6 +57,9 @@ impl PendingDeparture {
 
 impl WorkspaceView {
     pub(crate) fn request_saved_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_local_outbox(window, cx) {
+            return;
+        }
         if self.draft_departure.is_some() {
             return;
         }

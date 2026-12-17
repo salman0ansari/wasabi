@@ -273,3 +273,148 @@ fn tab_reaches_the_real_lock_control_without_consuming_other_chords(cx: &mut Tes
     assert!(owner.stop.is_requested());
     owner.join_after_stop().unwrap();
 }
+
+#[gpui::test]
+fn native_pending_outbox_opens_only_explicitly_and_back_or_lock_retires_its_pane(
+    cx: &mut TestAppContext,
+) {
+    use crate::local_outbox::tests::owned_workspace;
+
+    let (workspace, data, account) = owned_workspace(true);
+    use std::cell::RefCell;
+    use wasabi_application::local_workspace::bridge::bounded_with_stop_drafts_queue_and_pending;
+
+    // GPUI TestPlatform only permits deterministic foreground scheduling.
+    // Step the real mailbox here; its sealed prepare/mount and native actions
+    // are unchanged, without waking TestPlatform from a worker thread.
+    let PendingQueueBridge {
+        inbox,
+        drafts,
+        review,
+        pending,
+        mut pump,
+        stop,
+    } = bounded_with_stop_drafts_queue_and_pending(workspace, || {
+        panic!("opening the pending pane never allocates or queues")
+    });
+    let mut owner = LocalWorkspaceOwner {
+        front: inbox,
+        drafts: Some(drafts),
+        reviewed_queue: Some(review),
+        pending_outbox: Some(pending),
+        stop,
+        thread: None,
+        initial_requested: false,
+        viewport_owner: Rc::new(()),
+    };
+    let prepared = {
+        let mut pending_inbox = pin!(owner.prepare_inbox(account));
+        let mut cx = PollContext::from_waker(Waker::noop());
+        assert!(pending_inbox.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pump.try_step(), Step::Ran);
+        match pending_inbox.as_mut().poll(&mut cx) {
+            Poll::Ready(Some(prepared)) => prepared,
+            _ => panic!("owned exact first page did not settle"),
+        }
+    };
+    let pump = RefCell::new(pump);
+    let snapshot = prepared.snapshot().unwrap();
+    let root = cx.open_window(size(px(420.), px(500.)), |_, _| {
+        WorkspaceView::new(snapshot)
+    });
+    root.update(cx, |view, window, cx| {
+        assert!(prepared.mount(view, window, cx));
+        window.activate_window();
+        assert!(
+            view.saved_inbox
+                .as_ref()
+                .unwrap()
+                .navigator
+                .update(cx, |list, cx| list.focus_rows(window, cx))
+        );
+    })
+    .unwrap();
+
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..16 {
+            cx.run_until_parked();
+            if pump.borrow_mut().try_step() != Step::Ran {
+                break;
+            }
+        }
+        cx.update_window(root.into(), |_, window, app| window.draw(app).clear(app))
+            .unwrap();
+    };
+    let key = |cx: &mut TestAppContext, key| {
+        draw(cx);
+        cx.update_window(root.into(), |_, window, app| {
+            let keystroke = Keystroke::parse(key).unwrap();
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                app,
+            );
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), app);
+        })
+        .unwrap();
+    };
+    let wait_for_reads = |cx: &mut TestAppContext, expected| {
+        draw(cx);
+        assert_eq!(data.lock().unwrap().reads, expected);
+    };
+
+    let enter = |cx: &mut TestAppContext| key(cx, "enter");
+    key(cx, "home");
+    enter(cx);
+    draw(cx);
+    let thread = root
+        .update(cx, |view, _, _| {
+            view.saved_thread
+                .as_ref()
+                .expect("owned exact saved thread")
+                .entity_id()
+        })
+        .unwrap();
+    assert_eq!(data.lock().unwrap().reads, 0);
+    let open_outbox = |cx: &mut TestAppContext| {
+        draw(cx);
+        root.update(cx, |view, window, cx| {
+            assert!(view.local_outbox.is_none());
+            view.local_outbox_focus.as_ref().unwrap().focus(window, cx);
+        })
+        .unwrap();
+        enter(cx);
+    };
+
+    open_outbox(cx);
+    wait_for_reads(cx, 1);
+    root.update(cx, |view, window, cx| {
+        assert!(view.current_local_outbox(window, cx).is_some());
+        view.inbox_return_focus.as_ref().unwrap().focus(window, cx);
+    })
+    .unwrap();
+    enter(cx);
+    draw(cx);
+    root.update(cx, |view, window, _| {
+        assert!(view.local_outbox.is_none());
+        assert_eq!(view.saved_thread.as_ref().unwrap().entity_id(), thread);
+        assert!(view.local_outbox_focus.as_ref().unwrap().is_focused(window));
+    })
+    .unwrap();
+
+    open_outbox(cx);
+    wait_for_reads(cx, 2);
+    root.update(cx, |view, window, cx| {
+        assert!(view.current_local_outbox(window, cx).is_some());
+        assert!(owner.lock_mounted(view, cx));
+        assert!(view.local_outbox.is_none() && view.saved_thread.is_none());
+    })
+    .unwrap();
+    assert!(owner.stop.is_requested());
+    assert_eq!(pump.borrow_mut().try_step(), Step::Closed);
+    owner.join_after_stop().unwrap();
+    assert!(data.lock().unwrap().cancelled.is_empty());
+}

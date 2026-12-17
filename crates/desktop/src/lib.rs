@@ -2,6 +2,7 @@
 
 pub mod anchor;
 pub mod composer;
+mod local_outbox;
 pub mod saved_inbox;
 pub mod thread;
 pub mod workspace_inbox;
@@ -19,7 +20,8 @@ use wasabi_application::{
 use composer::workspace_draft::WorkspaceDraftMount;
 use thread::{ReadSavedPage, SavedThreadView};
 use workspace_inbox::{
-    NativeInbox, current_selection, departure::PendingDeparture, prefill::DraftLoad, saved_account,
+    NativeInbox, current_selection, departure::PendingDeparture, outbox_panel::MountedOutbox,
+    prefill::DraftLoad, saved_account,
 };
 
 struct Palette {
@@ -105,6 +107,8 @@ pub struct WorkspaceView {
     finish_composing_notice: bool,
     saved_inbox: Option<NativeInbox>,
     inbox_return_focus: Option<FocusHandle>,
+    local_outbox: Option<MountedOutbox>,
+    local_outbox_focus: Option<FocusHandle>,
     keyboard_anchor: Option<FocusHandle>,
 }
 
@@ -123,6 +127,8 @@ impl WorkspaceView {
             finish_composing_notice: false,
             saved_inbox: None,
             inbox_return_focus: None,
+            local_outbox: None,
+            local_outbox_focus: None,
             keyboard_anchor: None,
         }
     }
@@ -173,6 +179,7 @@ impl WorkspaceView {
     }
 
     fn retire_saved_thread(&mut self, cx: &mut Context<Self>) -> bool {
+        self.retire_local_outbox(cx);
         self.saved_selection = None;
         self.cancel_draft_departure(cx);
         self.saved_draft_task.take();
@@ -335,13 +342,15 @@ impl Render for WorkspaceView {
             .saved_inbox
             .as_ref()
             .map(|mount| mount.navigator.clone());
+        let outbox = self.current_local_outbox(window, cx);
         let composing_message = self.finish_composing_message(window, cx);
         let draft_pane = if self.draft_departure.is_some() {
             self.draft_departure_panel(window, cx)
-        } else if self
-            .saved_inbox
-            .as_ref()
-            .is_some_and(NativeInbox::opening_thread)
+        } else if outbox.is_some()
+            || self
+                .saved_inbox
+                .as_ref()
+                .is_some_and(NativeInbox::opening_thread)
         {
             None
         } else {
@@ -358,6 +367,10 @@ impl Render for WorkspaceView {
         let labels = copy_for(self.snapshot.access);
         let wide = window.viewport_size().width >= px(720.0);
         let lock = self.mounted_lock_control(&palette, window, cx);
+        let outbox_control = outbox
+            .is_none()
+            .then(|| self.local_outbox_control(&palette, window, cx))
+            .flatten();
         let return_button =
             (!wide && navigator.is_some() && self.saved_thread.is_some()).then(|| {
                 let focus = self
@@ -451,13 +464,13 @@ impl Render for WorkspaceView {
                             .min_h(px(0.0))
                             .min_w(px(0.0))
                             .flex_col()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .min_w(px(0.0))
-                                    .child(thread.clone()),
-                            )
+                            .children(outbox_control)
+                            .child(div().flex_1().min_h(px(0.0)).min_w(px(0.0)).child(
+                                outbox.map_or_else(
+                                    || thread.clone().into_any_element(),
+                                    |panel| panel.into_any_element(),
+                                ),
+                            ))
                             .children(composing_message)
                             .children(draft_pane)
                     } else if let Some(list) = navigator.filter(|_| !wide) {

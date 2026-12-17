@@ -54,6 +54,7 @@ impl SavedInboxPort {
                 })
             }),
             draft: None,
+            pending_outbox: None,
             owner: None,
         }
     }

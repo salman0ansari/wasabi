@@ -3,6 +3,7 @@
 mod client;
 pub(crate) mod departure;
 mod lock;
+pub(crate) mod outbox_panel;
 pub mod owner;
 pub(crate) mod prefill;
 mod reviewed_queue;
@@ -15,7 +16,7 @@ use wasabi_application::{
     desktop_thread::{PageReply, PageRequest},
     local_workspace::{
         AcceptedInboxPage, MountedThread, SelectionTicket,
-        bridge::{QueueRequests, WorkspaceStop},
+        bridge::{PendingQueueRequests, QueueRequests, WorkspaceStop},
     },
     saved_inbox::{SavedDirectChoice, SavedInboxCursor},
 };
@@ -41,6 +42,7 @@ pub struct SavedInboxPort {
     pub list: ListSavedInbox,
     pub open: OpenSavedInbox,
     draft: Option<SelectedDraftPort>,
+    pending_outbox: Option<PendingQueueRequests>,
     owner: Option<DesktopOwnerLease>,
 }
 
@@ -199,6 +201,9 @@ impl WorkspaceView {
             || !emitter.read(cx).matches_pending(event.id)
         {
             return;
+        }
+        if matches!(&event.action, InboxAction::Open(_)) {
+            self.retire_local_outbox(cx);
         }
         if self.defer_inbox_open(emitter, event, window, cx) {
             return;

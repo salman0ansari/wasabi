@@ -260,7 +260,7 @@ mod tests {
         let cancelled = workspace
             .cancel_selected_never_started(&ticket, choice)
             .unwrap();
-        assert_eq!(cancelled.operation, op(9));
+        assert!(cancelled.matches(&ticket, choice));
         assert_eq!(
             workspace.cancel_selected_never_started(&ticket, choice),
             Err(OutboxError::NotCancellable)
