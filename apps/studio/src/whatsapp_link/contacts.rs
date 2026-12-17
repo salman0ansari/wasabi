@@ -3,10 +3,13 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use crate::{durable_text::DurableText, shell};
-use eframe::egui::{self, Context, Id, Key, PointerButton};
+use eframe::egui::{self, Context, Event, Id, ImeEvent, Key, Modifiers, ViewportId};
 use wasabi_backend::{
     application::{Error, Ticket},
-    whatsapp_text::{LinkedChat, contacts::LinkedDirectory},
+    whatsapp_text::{
+        LinkedChat,
+        contacts::{ContactChoice, LinkedDirectory},
+    },
 };
 
 use super::{
@@ -40,8 +43,10 @@ struct Form {
     scope: Scope,
     epoch: u64,
     window: u64,
+    viewport: ViewportId,
     selection: u64,
     query: String,
+    keys: ListKeys,
     generation: u64,
     read: Option<Ticket<LinkedDirectory>>,
     directory: Option<LinkedDirectory>,
@@ -55,6 +60,111 @@ struct Form {
 enum Opening {
     Contact { existing: bool },
     OwnChat,
+}
+
+// The list virtualizes these fixed rows; remember an opaque choice, not its rank.
+const CONTACT_ROW: f32 = 27.0;
+const CONTACT_LIST_MAX_HEIGHT: f32 = 282.0;
+
+#[derive(Default)]
+struct ListKeys {
+    choice: Option<ContactChoice>,
+    viewport: Option<RowsViewport>,
+    revision: u64,
+    incomplete: bool,
+    composing: bool,
+}
+
+impl ListKeys {
+    fn reset(&mut self) {
+        self.choice = None;
+        self.viewport = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowsViewport {
+    offset: f32,
+    height: f32,
+}
+
+impl RowsViewport {
+    fn reveal(self, index: usize, pitch: f32) -> Option<f32> {
+        let top = index as f32 * pitch;
+        let bottom = top + CONTACT_ROW;
+        if top < self.offset {
+            Some(top)
+        } else if bottom > self.offset + self.height {
+            Some((bottom - self.height).min(top))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Navigate {
+    Up,
+    Down,
+    Open,
+}
+
+fn search_navigation(ui: &egui::Ui, composing: &mut bool) -> Option<Navigate> {
+    if !ui.memory(|memory| memory.has_focus(query_id())) {
+        *composing = false;
+        return None;
+    }
+    ui.input_mut(|input| {
+        let mut ime_event = false;
+        for event in &input.events {
+            if let Event::Ime(ime) = event {
+                ime_event = true;
+                match ime {
+                    ImeEvent::Preedit(text) => *composing = !text.is_empty(),
+                    ImeEvent::Disabled | ImeEvent::Commit(_) => *composing = false,
+                    ImeEvent::Enabled => {}
+                }
+            }
+        }
+        if !input.focused || ime_event || *composing {
+            return None;
+        }
+        let competing_input = input.pointer.any_pressed()
+            || input.pointer.any_released()
+            || input.key_pressed(Key::Tab)
+            || input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::MouseWheel { .. }));
+        let mut movement = None;
+        let mut open = false;
+        input.events.retain(|event| match event {
+            Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if *modifiers == Modifiers::NONE => {
+                match key {
+                    Key::ArrowUp => movement = Some(Navigate::Up),
+                    Key::ArrowDown => movement = Some(Navigate::Down),
+                    Key::Enter => open |= !*repeat,
+                    _ => return true,
+                }
+                false
+            }
+            _ => true,
+        });
+        // Don't act on a stale keyboard choice while pointer or Tab moves focus.
+        // A navigation key and Enter in the same frame move but never open.
+        if competing_input {
+            None
+        } else {
+            movement.or(open.then_some(Navigate::Open))
+        }
+    })
 }
 
 fn linked(session: Option<&Session>) -> Option<Scope> {
@@ -176,8 +286,10 @@ impl Picker {
             scope,
             epoch: session.epoch,
             window: shell::view_session_id(ctx),
+            viewport: ctx.viewport_id(),
             selection: shell::selection_generation(ctx),
             query: String::new(),
+            keys: ListKeys::default(),
             generation: self.generation,
             read: None,
             directory: None,
@@ -232,6 +344,12 @@ impl Picker {
         session: Option<&Session>,
         store: &DurableText,
     ) -> Option<LinkedChat> {
+        if self.form.as_ref().is_some_and(|form| {
+            form.window != shell::view_session_id(ctx) || form.viewport != ctx.viewport_id()
+        }) {
+            self.close(ctx);
+            return None;
+        }
         if self.group_create.is_open() {
             let opened = self.group_create.show(ctx, store, session);
             if opened.is_some() {
@@ -251,7 +369,6 @@ impl Picker {
         };
         let unavailable = linked(session) != Some(form.scope)
             || session.is_none_or(|s| s.epoch != form.epoch)
-            || form.window != shell::view_session_id(ctx)
             || form.selection != shell::selection_generation(ctx)
             || ctx.input(|input| {
                 input.viewport().close_requested() || input.key_pressed(Key::Escape)
@@ -305,6 +422,7 @@ impl Picker {
                     });
                     form.directory = None;
                     form.read = None;
+                    form.keys.reset();
                 }
             }
         }
@@ -313,6 +431,7 @@ impl Picker {
             form.directory = None;
             form.read = None;
             form.read_failed = false;
+            form.keys.reset();
         }
         if let Some(result) = form.read.as_ref().and_then(Ticket::poll) {
             form.read = None;
@@ -329,10 +448,13 @@ impl Picker {
             }
         }
 
+        let incoming_gap =
+            session.is_some_and(|worker| worker.contacts_incomplete.load(Ordering::Acquire));
         let modal = egui::Modal::new(Id::new("whatsapp-contact-picker")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading("New WhatsApp chat");
             ui.label("Choose a saved contact seen on this link or an existing WhatsApp chat.");
+            let mut navigation = if form.focus { None } else { search_navigation(ui, &mut form.keys.composing) };
             let open_self = self_route.is_some() && fresh_activation(ctx,
                 &ui.add_enabled(form.opening.is_none(), egui::Button::new(SELF_CHAT_TITLE))
                    .on_hover_text("Open your own WhatsApp text chat. Nothing is sent."));
@@ -341,6 +463,10 @@ impl Picker {
             if form.focus {
                 input.request_focus();
                 form.focus = false;
+            }
+            if input.changed() {
+                form.keys.reset();
+                navigation = None;
             }
             if let Some(note) = form.note { ui.weak(note); }
             if form.read_failed {
@@ -353,7 +479,12 @@ impl Picker {
             let mut choice = None;
             let mut block_choice=None;
             if let Some(directory) = &form.directory {
-                let incomplete = self.gap || directory.contacts_incomplete;
+                let incomplete = incoming_gap || self.gap || directory.contacts_incomplete;
+                if incomplete != form.keys.incomplete {
+                    form.keys.reset();
+                    form.keys.incomplete = incomplete;
+                    navigation = None;
+                }
                 if incomplete {
                     ui.weak("The saved contact list is incomplete. Only existing WhatsApp chats are available.");
                 }
@@ -368,43 +499,105 @@ impl Picker {
                         "No contacts or direct chats saved from this link yet."
                     } else { "No matching contacts or chats." });
                 }
-                egui::ScrollArea::vertical().max_height(282.).show_rows(ui,27.,visible.len(),|ui,range| {
+                let available = form.opening.is_none() && self.importing.is_none();
+                let mut selected = form.keys.choice.and_then(|choice| {
+                    visible.iter().position(|row| row.choice == choice)
+                });
+                if selected.is_none() || !available {
+                    form.keys.choice = None;
+                    selected = None;
+                }
+                let pitch = CONTACT_ROW + ui.spacing().item_spacing.y;
+                let initial = form.keys.viewport.is_none();
+                let saved_view = form.keys.viewport.unwrap_or(RowsViewport {
+                    offset: 0.0,
+                    height: ui.available_height().min(CONTACT_LIST_MAX_HEIGHT).max(0.0),
+                });
+                let mut reveal = initial.then_some(0.0);
+                let mut keyboard_open = None;
+                if available && !visible.is_empty() {
+                    match navigation {
+                        Some(Navigate::Up | Navigate::Down) => {
+                            let last = visible.len() - 1;
+                            let next = if matches!(navigation, Some(Navigate::Up)) {
+                                selected.map_or(last, |index| index.saturating_sub(1))
+                            } else {
+                                selected.map_or(0, |index| (index + 1).min(last))
+                            };
+                            form.keys.choice = Some(visible[next].choice);
+                            reveal = saved_view.reveal(next, pitch).or(reveal);
+                        }
+                        Some(Navigate::Open) if !initial => {
+                            if let Some(index) = selected {
+                                if let Some(offset) = saved_view.reveal(index, pitch) {
+                                    // The user scrolled away or the window shrank.
+                                    // Reveal first; require a new Enter while visible.
+                                    reveal = Some(offset);
+                                } else {
+                                    keyboard_open = form.keys.choice;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let list_id = ("whatsapp-contact-list", form.window, form.viewport);
+                if initial {
+                    // Drop momentum and any old row bounds when the query or directory changes.
+                    let state_id = ui.make_persistent_id(Id::new(list_id));
+                    egui::scroll_area::State::default().store(ctx, state_id);
+                }
+                let mut list = egui::ScrollArea::vertical()
+                    .id_salt(list_id)
+                    .max_height(CONTACT_LIST_MAX_HEIGHT);
+                if let Some(offset) = reveal {
+                    list = list.vertical_scroll_offset(offset);
+                }
+                let result = list.show_rows(ui, CONTACT_ROW, visible.len(), |ui, range| {
                     for index in range {
                         let row = visible[index];
-                        let detail = match (&row.phone_ending,row.existing_chat) {
+                        let detail = match (&row.phone_ending, row.existing_chat) {
                             (Some(end),true) => format!("Existing chat · Ends in {end}"),
                             (Some(end),false) => format!("Saved contact · Ends in {end}"),
                             (None,_) => "Existing chat".to_owned(),
                         };
-                        ui.horizontal(|ui| {
-                            let privacy=(!incomplete).then(|| row.block_choice()).flatten();
-                            let reserve=if privacy.is_some(){230.0}else{146.0};
-                            let w = (ui.available_width() - reserve).max(72.0);
-                            let button = ui.add_enabled_ui(form.opening.is_none() && self.importing.is_none(), |ui| {
-                                ui.add_sized([w,24.0],egui::Button::new(&row.caption).truncate())
-                            }).inner;
-                            ui.small(detail);
-                            if let Some(saved)=privacy {
-                                let button=ui.add_enabled(
-                                    form.opening.is_none() && self.importing.is_none() && !self.blocking.pending(),
-                                    egui::Button::new("Privacy…"),
-                                ).on_hover_text("Review Block or Unblock on WhatsApp");
-                                if fresh_activation(ctx,&button){block_choice=Some(saved);}
-                            }
-                            if button.clicked_by(PointerButton::Primary) || (button.has_focus()
-                                && !button.gained_focus() && ui.input(|input|input.events.iter().any(|event|
-                                    matches!(event,egui::Event::Key { key:Key::Enter|Key::Space,
-                                        pressed:true,repeat:false,modifiers:egui::Modifiers::NONE,.. }))))
-                            {
-                                if button.enabled() { choice=Some((row.choice,row.existing_chat)); }
-                            }
+                        // Egui's row-focus IDs must also be new after filtering or
+                        // refreshing; a focused ordinal must not acquire a new peer.
+                        ui.push_id((form.keys.revision, index), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(CONTACT_ROW);
+                                let privacy=(!incomplete).then(|| row.block_choice()).flatten();
+                                let reserve=if privacy.is_some(){230.0}else{146.0};
+                                let w = (ui.available_width() - reserve).max(72.0);
+                                let button = ui.add_enabled_ui(available, |ui| {
+                                    ui.add_sized([w,24.0],egui::Button::new(&row.caption)
+                                        .selected(form.keys.choice == Some(row.choice)).truncate())
+                                }).inner;
+                                let selected_enter = keyboard_open == Some(row.choice)
+                                    && ui.clip_rect().contains_rect(button.rect);
+                                ui.small(detail);
+                                if let Some(saved)=privacy {
+                                    let button=ui.add_enabled(
+                                        available && !self.blocking.pending(),
+                                        egui::Button::new("Privacy…"),
+                                    ).on_hover_text("Review Block or Unblock on WhatsApp");
+                                    if fresh_activation(ctx,&button){block_choice=Some(saved);}
+                                }
+                                if fresh_activation(ctx, &button) || (button.enabled() && selected_enter) {
+                                    choice=Some((row.choice,row.existing_chat));
+                                }
+                            });
                         });
                     }
+                });
+                form.keys.viewport = Some(RowsViewport {
+                    offset: result.state.offset.y,
+                    height: result.inner_rect.height(),
                 });
             } else if form.read.is_some() {
                 ui.weak("Loading local contacts…");
             }
-            ui.weak("Choosing a contact opens a blank composer. It does not send anything.");
+            ui.weak("In search, use ↑ or ↓ to select, then Enter to open. Nothing is sent.");
             let find=ui.add_enabled(!self.phone.pending() && form.opening.is_none(),
                 egui::Button::new("Find by phone number…"));
             let eligible_group=!self.gap && self.importing.is_none()
@@ -432,6 +625,7 @@ impl Picker {
             return None;
         }
         if let Some(choice) = block_choice {
+            form.keys.reset();
             if let Some(worker) = session {
                 ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
                 self.blocking.open(ctx, store, worker, form.scope, choice);
@@ -439,6 +633,7 @@ impl Picker {
             return None;
         }
         if create_group {
+            form.keys.reset();
             if let Some(worker) = session {
                 ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
                 egui::text_edit::TextEditState::default().store(ctx, query_id());
@@ -448,6 +643,7 @@ impl Picker {
             return None;
         }
         if find_phone {
+            form.keys.reset();
             if let Some(worker) = session {
                 ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
                 egui::text_edit::TextEditState::default().store(ctx, query_id());
@@ -456,7 +652,7 @@ impl Picker {
             }
             return None;
         }
-        if let Some((choice, existing)) = choice {
+        if let Some((choice, existing)) = choice.filter(|_| modal.is_top_modal) {
             match store.open_whatsapp_contact(form.scope, choice) {
                 Ok(ticket) => {
                     form.opening = Some((Opening::Contact { existing }, ticket));

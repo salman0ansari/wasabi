@@ -950,6 +950,18 @@ impl DurableText {
         }
     }
 
+    /// Forget only the owned Workspace's startup-selection pointer.
+    pub(crate) fn forget_whatsapp_startup_chat(&mut self) -> Result<Ticket<()>, Error> {
+        if !self.is_workspace() || self.broken {
+            return Err(StoreError::MissingReference.into());
+        }
+        let ticket = self.app.remember_whatsapp_chat(None)?;
+        // Accepted older writes are ordered before this clear. Do not retry
+        // an older unadmitted write after the explicit clear was accepted.
+        self.whatsapp_recent_write = None;
+        Ok(ticket)
+    }
+
     pub(crate) fn has_saved_whatsapp_draft(&self, chat: u64) -> bool {
         let badges = &self.whatsapp_draft_badges;
         !badges.dirty.get()
