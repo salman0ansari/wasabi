@@ -3060,6 +3060,10 @@ impl Link {
         }
     }
 
+    pub(super) fn can_begin_quoted_send(&self, durable: &DurableText, chat: u64) -> bool {
+        !self.send_open() && self.can_send(durable, chat)
+    }
+
     pub(super) fn begin_quoted_send(
         &mut self,
         ctx: &Context,
@@ -3069,7 +3073,7 @@ impl Link {
     ) {
         if model
             .active_id()
-            .is_some_and(|chat| self.can_send(durable, chat))
+            .is_some_and(|chat| self.can_begin_quoted_send(durable, chat))
         {
             self.send
                 .open_reply(ctx, model, durable, self.session.as_ref(), message);
@@ -3080,6 +3084,26 @@ impl Link {
         self.send.is_open() || self.poll_publish.is_open()
     }
 
+    pub(super) fn send_modal_open(&self) -> bool {
+        self.send.modal_open() || self.poll_publish.is_open()
+    }
+
+    pub(super) fn inline_send_open(&self, chat: u64) -> bool {
+        self.send.inline_open(chat)
+    }
+
+    pub(super) fn show_inline_send(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &Model,
+        durable: &DurableText,
+        ordinary: bool,
+    ) {
+        self.send
+            .show_inline(ui, model, durable, self.session.as_ref(), ordinary);
+        self.open_requested_poll(ui.ctx(), model, durable);
+    }
+
     pub(super) fn show_send(&mut self, ctx: &Context, model: &Model, durable: &DurableText) {
         if self.poll_publish.is_open() {
             self.poll_publish
@@ -3087,6 +3111,10 @@ impl Link {
             return;
         }
         self.send.show(ctx, model, durable, self.session.as_ref());
+        self.open_requested_poll(ctx, model, durable);
+    }
+
+    fn open_requested_poll(&mut self, ctx: &Context, model: &Model, durable: &DurableText) {
         if self.send.take_poll_request() && !self.send.busy() {
             self.poll_publish
                 .open(ctx, model, durable, self.session.as_ref());

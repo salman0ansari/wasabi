@@ -1,6 +1,6 @@
-//! One explicit modal for plain WhatsApp sends, separate from local drafts
-//! and the outbox. No background scan, replay, generic target or keyboard
-//! action outside this currently scoped confirmation.
+//! Scoped WhatsApp text writing, separate from the local outbox. An inline
+//! editor can only move to explicit review; no background send, replay or
+//! generic target is accepted.
 use std::{sync::atomic::Ordering, time::Duration};
 
 use eframe::egui::{self, Context, Id, Key, PointerButton};
@@ -66,6 +66,27 @@ impl Visit {
         }
     }
 
+    fn inline_editor(self) -> Id {
+        Id::new((
+            "whatsapp-inline-editor",
+            self.view,
+            self.selection,
+            self.actor,
+            self.epoch,
+            self.chat,
+        ))
+    }
+
+    fn inline_current(self, ctx: &Context, model: &Model, durable: &DurableText) -> bool {
+        !self.group
+            && !self.is_self_chat()
+            && self.current(ctx, model, durable)
+            && crate::inbox::ordinary_linked_route(ctx, durable, self.chat)
+            && durable.context_chat(self.chat).is_none()
+            && model.query.trim().is_empty()
+            && !crate::timeline::find_open(ctx, self.chat)
+    }
+
     fn is_self_chat(self) -> bool {
         !self.group && self.peer == self.account
     }
@@ -120,9 +141,20 @@ impl Draft {
     }
 }
 
+/// Inline writing has no provider action. Only a separate read-only
+/// review can admit the same confirmed draft/attempt pipeline as the modal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Dialog,
+    Inline,
+    InlineReview,
+}
+
 struct Form {
     visit: Visit,
     recipient_label: String,
+    surface: Surface,
+    inline_dirty: bool,
     group_review: bool,
     quote: Option<Quote>,
     quote_target: Option<u64>,
@@ -136,6 +168,19 @@ struct Form {
 }
 
 impl Form {
+    fn inline_review(&self) -> bool {
+        self.surface == Surface::InlineReview
+    }
+
+    fn back_to_inline(&mut self, ctx: &Context) {
+        self.surface = Surface::Inline;
+        self.discard_review = false;
+        self.armed = false;
+        self.focus_text = true;
+        self.format_ime = false;
+        ctx.request_repaint();
+    }
+
     fn review_quote(&mut self, durable: &DurableText) {
         self.quote = self.quote_target.map(|id| {
             durable
@@ -159,6 +204,12 @@ impl Form {
         self.body = saved.body;
         self.format_ime = false;
         self.quote_target = requested.or(saved_quote);
+        self.inline_dirty = false;
+        if self.quote_target.is_some() && self.surface == Surface::Inline {
+            // The existing quote belongs to this saved draft. Never strip
+            // it for the convenience of opening the plain-text editor.
+            self.surface = Surface::Dialog;
+        }
         self.review_quote(durable);
         self.draft = Draft::Ready {
             version: saved.version,
@@ -189,6 +240,7 @@ impl Form {
                     && version.route() == self.visit.route()
                 {
                     self.draft = Draft::Ready { version, stored };
+                    self.inline_dirty = false;
                     if stored {
                         self.note = Some("Draft saved locally. Nothing was sent.");
                     } else {
@@ -197,6 +249,7 @@ impl Form {
                         self.quote_target = None;
                         self.group_review = false;
                         egui::text_edit::TextEditState::default().store(ctx, editor());
+                        forget_inline_editor(ctx, self.visit);
                         self.note = Some("Saved draft discarded. Nothing was sent.");
                     }
                 } else {
@@ -284,6 +337,20 @@ impl Compose {
         durable: &DurableText,
         session: Option<&Session>,
     ) {
+        self.open_form(ctx, model, durable, session, true);
+    }
+
+    fn open_form(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        durable: &DurableText,
+        session: Option<&Session>,
+        allow_inline: bool,
+    ) {
+        if self.form.is_some() {
+            return;
+        }
         let Some(chat) = model.active_id() else {
             return;
         };
@@ -303,6 +370,15 @@ impl Compose {
             self.form = Some(Form {
                 visit,
                 recipient_label: selected.name.clone(),
+                surface: if allow_inline
+                    && visit.inline_current(ctx, model, durable)
+                    && !durable.history_pending(chat)
+                {
+                    Surface::Inline
+                } else {
+                    Surface::Dialog
+                },
+                inline_dirty: false,
                 group_review: false,
                 body: String::new(),
                 quote: None,
@@ -340,13 +416,14 @@ impl Compose {
         } else {
             durable.is_linked_incoming_text(message)
         };
-        if durable.is_whatsapp_self_chat(chat)
+        if self.form.is_some()
+            || durable.is_whatsapp_self_chat(chat)
             || !replyable
             || !self.can_open(session, durable, chat)
         {
             return;
         }
-        self.open(ctx, model, durable, session);
+        self.open_form(ctx, model, durable, session, false);
         if let Some(form) = self
             .form
             .as_mut()
@@ -374,8 +451,22 @@ impl Compose {
         self.form.is_some()
     }
 
+    pub(super) fn inline_open(&self, chat: u64) -> bool {
+        self.form
+            .as_ref()
+            .is_some_and(|form| form.visit.chat == chat && form.surface == Surface::Inline)
+    }
+
+    pub(super) fn modal_open(&self) -> bool {
+        self.form
+            .as_ref()
+            .is_some_and(|form| form.surface != Surface::Inline)
+    }
+
     pub(super) fn hide(&mut self, ctx: &Context) {
-        self.form = None;
+        if let Some(form) = self.form.take() {
+            forget_inline_editor(ctx, form.visit);
+        }
         self.poll_requested = false;
         ctx.memory_mut(|memory| memory.surrender_focus(editor()));
         // Never keep Undo/IME contents of a previous recipient in egui memory.
@@ -406,10 +497,13 @@ impl Compose {
         model: &Model,
     ) {
         if self.form.as_ref().is_some_and(|form| {
-            closing(ctx)
-                || !session
-                    .as_deref()
-                    .is_some_and(|worker| form.visit.session(worker))
+            ctx.input(|input| {
+                input.viewport().close_requested()
+                    || (form.surface == Surface::Dialog || self.pending.is_some())
+                        && input.key_pressed(Key::Escape)
+            }) || !session
+                .as_deref()
+                .is_some_and(|worker| form.visit.session(worker))
                 || !form.visit.current(ctx, model, durable)
                 || !model
                     .active_chat()
@@ -577,6 +671,8 @@ impl Compose {
     fn current(&self, ctx: &Context, model: &Model, durable: &DurableText, visit: Visit) -> bool {
         self.form.as_ref().is_some_and(|form| {
             form.visit == visit
+                && form.surface != Surface::Inline
+                && (!form.inline_review() || visit.inline_current(ctx, model, durable))
                 && matches!(&form.quote, None | Some(Quote::Ready(_)))
                 && (!visit.group || form.group_review)
                 && model
@@ -626,6 +722,197 @@ impl Compose {
         }
     }
 
+    pub(super) fn show_inline(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &Model,
+        durable: &DurableText,
+        session: Option<&Session>,
+        ordinary: bool,
+    ) {
+        let ctx = ui.ctx().clone();
+        let Some(form) = &mut self.form else { return };
+        if form.surface != Surface::Inline {
+            return;
+        }
+        if !session.is_some_and(|worker| form.visit.session(worker))
+            || !form.visit.current(&ctx, model, durable)
+            || !model
+                .active_chat()
+                .is_some_and(|chat| chat.name == form.recipient_label)
+            || ctx.input(|input| input.viewport().close_requested())
+        {
+            self.hide(&ctx);
+            return;
+        }
+        let field = form.visit.inline_editor();
+        if !ordinary || !form.visit.inline_current(&ctx, model, durable) {
+            form.armed = false;
+            form.focus_text = false;
+            form.format_ime = false;
+            ctx.memory_mut(|memory| memory.surrender_focus(field));
+            ui.weak("Return to the latest messages in this chat to continue writing.");
+            return;
+        }
+
+        enum Action {
+            None,
+            Close,
+            Review,
+            Save,
+            Discard,
+            Poll,
+        }
+        if form.focus_text && editor_focus_interrupted(&ctx) {
+            form.focus_text = false;
+        }
+        let idle = neutral(&ctx);
+        let action = egui::ScrollArea::vertical()
+            .id_salt(field.with("dock-controls"))
+            .max_height(ui.available_height())
+            .show(ui, |ui| {
+                ui.strong("Write WhatsApp text");
+                let ready = form.draft.ready().filter(|_| {
+                    self.pending.is_none() && form.quote_target.is_none() && form.quote.is_none()
+                });
+                match &form.draft {
+                    Draft::Loading(_) => {
+                        ui.weak("Checking this chat’s saved draft…");
+                    }
+                    Draft::Writing { .. } => {
+                        ui.weak("Saving this draft locally…");
+                    }
+                    Draft::Unavailable | Draft::Different(_) => {
+                        ui.weak("Couldn’t verify this draft. Close and reopen to check it.");
+                    }
+                    Draft::Ready { .. } => {}
+                }
+                let mut changed = false;
+                if ready.is_some() || !form.body.is_empty() {
+                    let before = form.body.len();
+                    crate::linked_format::composer_shortcut(
+                        ui,
+                        field,
+                        &mut form.body,
+                        form.armed && ready.is_some(),
+                        &mut form.format_ime,
+                        wire::MAX_TEXT,
+                    );
+                    let edit = ui.add_enabled(
+                        ready.is_some(),
+                        egui::TextEdit::multiline(&mut form.body)
+                            .id(field)
+                            .desired_width(ui.available_width())
+                            .desired_rows(2)
+                            .hint_text("Write a message")
+                            .char_limit(wire::MAX_TEXT),
+                    );
+                    if form.focus_text && edit.enabled() && idle {
+                        edit.request_focus();
+                        form.focus_text = false;
+                    }
+                    // The only shortcut mutation inserts/removes marker pairs.
+                    changed = edit.changed() || form.body.len() != before;
+                    if changed {
+                        form.inline_dirty = true;
+                        form.note = None;
+                    }
+                }
+                if let Some(note) = form.note {
+                    ui.weak(note);
+                } else if form.body.len() > wire::MAX_TEXT {
+                    ui.weak("The text is too long to save or send.");
+                } else if form.inline_dirty {
+                    ui.weak(
+                        "Unsaved changes. Save the draft to keep them when you leave this chat.",
+                    );
+                } else if ready.is_some_and(|(_, stored)| stored) {
+                    ui.weak("Saved locally. Nothing was sent.");
+                } else if ready.is_some() {
+                    ui.weak("Enter adds a line. Review your text before sending.");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let armed = form.armed && !changed && !form.format_ime;
+                    let writable = armed && ready.is_some();
+                    let review = ui.add_enabled(
+                        writable && wire::valid_text(&form.body),
+                        egui::Button::new("Review send…"),
+                    );
+                    if super::star_action::fresh_activation(&ctx, &review) {
+                        return Action::Review;
+                    }
+                    let save = ui.add_enabled(
+                        writable
+                            && form.inline_dirty
+                            && !form.body.is_empty()
+                            && form.body.len() <= wire::MAX_TEXT
+                            && !form.body.contains('\0'),
+                        egui::Button::new("Save draft locally"),
+                    );
+                    if super::star_action::fresh_activation(&ctx, &save) {
+                        return Action::Save;
+                    }
+                    if ready.is_some_and(|(_, stored)| stored) {
+                        let discard =
+                            ui.add_enabled(writable, egui::Button::new("Discard saved draft…"));
+                        if super::star_action::fresh_activation(&ctx, &discard) {
+                            return Action::Discard;
+                        }
+                    }
+                    if !durable.history_pending(form.visit.chat) {
+                        let poll = ui.add_enabled(writable, egui::Button::new("Create poll…"));
+                        if super::star_action::fresh_activation(&ctx, &poll) {
+                            return Action::Poll;
+                        }
+                    }
+                    let close = ui.add_enabled(
+                        armed && !matches!(form.draft, Draft::Writing { .. }),
+                        egui::Button::new(if form.inline_dirty && ready.is_some() {
+                            "Close without saving"
+                        } else {
+                            "Close composer"
+                        }),
+                    );
+                    if super::star_action::fresh_activation(&ctx, &close) {
+                        return Action::Close;
+                    }
+                    Action::None
+                })
+                .inner
+            })
+            .inner;
+        match action {
+            Action::None if !form.armed && idle => {
+                form.armed = true;
+                ctx.request_repaint();
+            }
+            Action::None => {}
+            Action::Save => form.write_draft(&ctx, durable, true),
+            Action::Review | Action::Discard => {
+                // Require a neutral pass and a new confirmation in the
+                // modal. No provider call or attempt reservation happens here.
+                form.surface = Surface::InlineReview;
+                form.discard_review = matches!(action, Action::Discard);
+                form.armed = false;
+                form.focus_text = false;
+                form.format_ime = false;
+                ctx.memory_mut(|memory| memory.surrender_focus(field));
+                ctx.request_repaint();
+            }
+            Action::Poll => {
+                // Open the existing separate poll composer. Keep this
+                // exact draft in the dock; the poll path never consumes it.
+                form.armed = false;
+                form.focus_text = false;
+                form.format_ime = false;
+                self.poll_requested = true;
+                ctx.memory_mut(|memory| memory.surrender_focus(field));
+                ctx.request_repaint();
+            }
+            Action::Close => self.hide(&ctx),
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ctx: &Context,
@@ -633,13 +920,23 @@ impl Compose {
         durable: &DurableText,
         session: Option<&Session>,
     ) {
-        if closing(ctx) {
-            self.hide(ctx);
-            return;
-        }
         let Some(form) = &mut self.form else {
             return;
         };
+        if form.surface == Surface::Inline {
+            return;
+        }
+        if closing(ctx) {
+            if form.inline_review()
+                && self.pending.is_none()
+                && !ctx.input(|input| input.viewport().close_requested())
+            {
+                form.back_to_inline(ctx);
+            } else {
+                self.hide(ctx);
+            }
+            return;
+        }
         if !session.is_some_and(|worker| form.visit.session(worker))
             || !form.visit.current(ctx, model, durable)
             || !model
@@ -650,28 +947,15 @@ impl Compose {
             return;
         }
         let busy = self.pending.is_some();
-        if form.focus_text
-            && ctx.input(|input| {
-                input.raw.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            key: Key::Tab | Key::ArrowUp | Key::ArrowDown,
-                            pressed: true,
-                            ..
-                        } | egui::Event::PointerButton { pressed: true, .. }
-                    )
-                })
-            })
-        {
+        if form.inline_review() && !form.visit.inline_current(ctx, model, durable) {
+            self.hide(ctx);
+            return;
+        }
+        let inline_review = form.inline_review();
+        if form.focus_text && editor_focus_interrupted(ctx) {
             form.focus_text = false;
         }
-        let neutral = ctx.input(|input| {
-            input.raw.events.is_empty()
-                && !input.key_down(Key::Enter)
-                && !input.key_down(Key::Space)
-                && !input.pointer.any_down()
-        });
+        let neutral = neutral(ctx);
         enum Action {
             None,
             Close,
@@ -689,6 +973,8 @@ impl Compose {
             ui.set_width(430.0);
             ui.heading(if form.discard_review {
                 "Discard this saved draft?"
+            } else if inline_review {
+                "Review WhatsApp text"
             } else if form.visit.group && form.quote_target.is_some() {
                 if form.group_review { "Confirm group reply" } else { "Reply in WhatsApp group" }
             } else if form.visit.group {
@@ -721,6 +1007,9 @@ impl Compose {
                 Draft::Ready { stored: false, .. } if !form.group_review => { ui.weak("Save draft locally to keep unsent text when closing."); }
                 Draft::Ready { .. } => {}
             }
+            if inline_review && !form.discard_review {
+                ui.weak("This sends the text below to this saved direct chat. Wasabi won’t automatically resend it.");
+            }
             if form.visit.group && form.group_review {
                 if form.quote.is_some() {
                     ui.weak("This sends your reply and the saved quote to this group, not just to the author. Wasabi rechecks group membership and the quoted author.");
@@ -744,8 +1033,10 @@ impl Compose {
                 None => {}
             }
             let quote_confirmable = form.quote_target.is_none() || matches!(&form.quote, Some(Quote::Ready(_)));
-            if form.visit.group && form.group_review && !busy {
-                egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| { ui.label(&form.body); });
+            if inline_review || (form.visit.group && form.group_review && !busy) {
+                if !busy {
+                    egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| { ui.label(&form.body); });
+                }
             } else if ready.is_some() || !form.body.is_empty() {
                 let editable = !busy && ready.is_some();
                 crate::linked_format::composer_shortcut(
@@ -772,7 +1063,12 @@ impl Compose {
             if !busy && form.body.len() > wire::MAX_TEXT { ui.weak("The text is too long to save or send."); }
             if busy { ui.weak("Waiting for the result. Closing this panel won’t resend anything."); }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Close").clicked() { return Action::Close; }
+                if inline_review && !busy {
+                    let edit = ui.add_enabled(button_ready, egui::Button::new("Back to edit"));
+                    if super::star_action::fresh_activation(ctx, &edit) { return Action::Revise; }
+                } else if ui.button("Close").clicked() {
+                    return Action::Close;
+                }
                 if matches!(&form.draft, Draft::Different(_)) {
                     let resume=ui.add_enabled(button_ready,egui::Button::new("Open saved draft"));
                     if super::star_action::fresh_activation(ctx,&resume) { return Action::ResumeSaved; }
@@ -783,9 +1079,10 @@ impl Compose {
                 let send = ui.add_enabled(button_ready && quote_confirmable && wire::valid_text(&form.body),
                     egui::Button::new(if form.visit.group {
                         if form.group_review { "Confirm group send" } else { "Review group send" }
-                    } else if form.visit.is_self_chat() { "Send to yourself" } else { "Send on WhatsApp" }));
+                    } else if inline_review { "Confirm send on WhatsApp" }
+                    else if form.visit.is_self_chat() { "Send to yourself" } else { "Send on WhatsApp" }));
                 if super::star_action::fresh_activation(ctx,&send) { return Action::Send; }
-                if !form.group_review {
+                if !form.group_review && !inline_review {
                     let save=ui.add_enabled(button_ready && quote_confirmable && form.body.len()<=wire::MAX_TEXT
                         && !form.body.contains('\0') && (!form.body.is_empty() || form.quote_target.is_some()),
                         egui::Button::new("Save draft locally"));
@@ -809,7 +1106,11 @@ impl Compose {
             }).inner
         });
         if closing(ctx) || modal.should_close() || matches!(modal.inner, Action::Close) {
-            self.hide(ctx);
+            if inline_review && !busy && !ctx.input(|input| input.viewport().close_requested()) {
+                form.back_to_inline(ctx);
+            } else {
+                self.hide(ctx);
+            }
             return;
         }
         if !session.is_some_and(|worker| form.visit.session(worker)) {
@@ -834,10 +1135,19 @@ impl Compose {
                 ctx.request_repaint();
             }
             Action::SaveDraft => form.write_draft(ctx, durable, true),
-            Action::DiscardDraft => form.write_draft(ctx, durable, false),
+            Action::DiscardDraft => {
+                if inline_review {
+                    form.back_to_inline(ctx);
+                }
+                form.write_draft(ctx, durable, false);
+            }
             Action::ReviewDiscard | Action::KeepDraft => {
-                form.discard_review = matches!(modal.inner, Action::ReviewDiscard);
-                form.armed = false;
+                if inline_review {
+                    form.back_to_inline(ctx);
+                } else {
+                    form.discard_review = matches!(modal.inner, Action::ReviewDiscard);
+                    form.armed = false;
+                }
                 ctx.memory_mut(|memory| memory.surrender_focus(editor()));
                 ctx.request_repaint();
             }
@@ -854,11 +1164,23 @@ impl Compose {
                 ctx.request_repaint();
             }
             Action::Revise => {
-                form.group_review = false;
-                form.armed = false;
-                ctx.request_repaint();
+                if inline_review {
+                    form.back_to_inline(ctx);
+                } else {
+                    form.group_review = false;
+                    form.armed = false;
+                    ctx.request_repaint();
+                }
             }
             Action::Send => {
+                if inline_review
+                    && (!form.visit.inline_current(ctx, model, durable)
+                        || form.quote_target.is_some()
+                        || form.quote.is_some())
+                {
+                    self.hide(ctx);
+                    return;
+                }
                 if form.visit.group && !form.group_review {
                     form.group_review = true;
                     form.armed = false;
@@ -894,8 +1216,10 @@ impl Compose {
                     },
                 ) {
                     Ok(ticket) => {
+                        form.note = None;
                         form.body.clear();
                         egui::text_edit::TextEditState::default().store(ctx, editor());
+                        forget_inline_editor(ctx, form.visit);
                         self.pending = Some(Pending::Prepare(form.visit, attempt, ticket));
                     }
                     Err(Error::QueueFull) => {
@@ -910,6 +1234,36 @@ impl Compose {
             }
         }
     }
+}
+
+fn forget_inline_editor(ctx: &Context, visit: Visit) {
+    let id = visit.inline_editor();
+    ctx.memory_mut(|memory| memory.surrender_focus(id));
+    ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+}
+
+fn editor_focus_interrupted(ctx: &Context) -> bool {
+    ctx.input(|input| {
+        input.raw.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Tab | Key::ArrowUp | Key::ArrowDown,
+                    pressed: true,
+                    ..
+                } | egui::Event::PointerButton { pressed: true, .. }
+            )
+        })
+    })
+}
+
+fn neutral(ctx: &Context) -> bool {
+    ctx.input(|input| {
+        input.raw.events.is_empty()
+            && !input.key_down(Key::Enter)
+            && !input.key_down(Key::Space)
+            && !input.pointer.any_down()
+    })
 }
 
 fn discard(worker: &mut Session, attempt: Attempt) {

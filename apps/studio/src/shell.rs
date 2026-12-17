@@ -861,7 +861,7 @@ impl Studio {
                         });
                     return;
                 }
-                if self.whatsapp_link.send_open()
+                if self.whatsapp_link.send_modal_open()
                     && let Some(durable) = &self.durable
                 {
                     egui::CentralPanel::default()
@@ -1598,7 +1598,11 @@ impl Studio {
                         .as_ref()
                         .is_some_and(|store| store.is_whatsapp_chat(self.model.active))
                     {
-                        linked_composer::HEIGHT
+                        if self.whatsapp_link.inline_send_open(self.model.active) {
+                            linked_composer::INLINE_HEIGHT
+                        } else {
+                            linked_composer::HEIGHT
+                        }
                     } else {
                         height
                     };
@@ -1732,7 +1736,7 @@ impl Studio {
                                 plan,
                                 crate::durable_text::reading_position::ViewPlan::None
                             )
-                            && self.whatsapp_link.can_send(durable, chat);
+                            && self.whatsapp_link.can_begin_quoted_send(durable, chat);
                         #[cfg(not(target_os = "linux"))]
                         let linked_reply = false;
                         #[cfg(target_os = "linux")]
@@ -2179,7 +2183,7 @@ impl Studio {
                                     &mut dock,
                                     &self.model,
                                     durable,
-                                    &self.whatsapp_link,
+                                    &mut self.whatsapp_link,
                                     ordinary,
                                 ) {
                                     linked_composer::Action::None => {}

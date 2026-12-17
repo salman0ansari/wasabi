@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub(super) const HEIGHT: f32 = 96.0;
+pub(super) const INLINE_HEIGHT: f32 = 152.0;
 
 pub(super) enum Action {
     None,
@@ -102,10 +103,15 @@ impl Dock {
         ui: &mut Ui,
         model: &Model,
         durable: &DurableText,
-        link: &Link,
+        link: &mut Link,
         ordinary: bool,
     ) -> Action {
         let chat = model.active;
+        if link.inline_send_open(chat) {
+            self.clear_focus();
+            link.show_inline_send(ui, model, durable, ordinary);
+            return Action::None;
+        }
         if durable.linked_date_open(chat) {
             self.clear_focus();
             ui.weak("Return to latest to write or change this conversation.");
@@ -142,6 +148,10 @@ impl Dock {
                                     "Write WhatsApp group text…"
                                 } else if own {
                                     "Write to yourself…"
+                                } else if crate::inbox::ordinary_linked_route(&ctx, durable, chat)
+                                    && durable.context_chat(chat).is_none()
+                                    && !durable.history_pending(chat) {
+                                    "Write WhatsApp text"
                                 } else {
                                     "Write WhatsApp text…"
                                 },
