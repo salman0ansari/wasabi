@@ -14,7 +14,7 @@ use crate::whatsapp_text::read_receipt as read;
 use crate::whatsapp_text::receipts::{self, GroupReceiptTarget, Receipt};
 use crate::whatsapp_text::relations::{QuoteChoice, QuoteReview, Reaction};
 use crate::whatsapp_text::stars;
-use crate::whatsapp_text::{find, notifications, send_review, unread};
+use crate::whatsapp_text::{find, group_mentions, notifications, send_review, unread};
 use crate::whatsapp_text::{group_create, group_details};
 use crate::whatsapp_text::{
     lifecycle::Event,
@@ -88,6 +88,11 @@ pub(super) enum Request {
     FindContext(Box<(Route, String, i64)>, Reply<crate::MessageContext>),
     GroupSenderPage(Box<(Route, i64, Option<find::Cursor>)>, Reply<find::Page>),
     GroupSenderContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
+    SavedGroupMentions(Route, Reply<Vec<group_mentions::SavedMention>>),
+    SavedGroupMentionContext(
+        Box<(Route, group_mentions::Choice)>,
+        Reply<Vec<group_mentions::ContextRow>>,
+    ),
     DateContext(Route, find::UtcDay, Reply<Option<crate::MessageContext>>),
     QuoteContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
@@ -452,6 +457,13 @@ impl Request {
                 let (route, source, target) = *request;
                 let _ = reply.send(store.whatsapp_group_sender_context(route, source, target));
             }
+            Self::SavedGroupMentions(route, reply) => {
+                let _ = reply.send(store.whatsapp_saved_group_mentions(route));
+            }
+            Self::SavedGroupMentionContext(request, reply) => {
+                let (route, choice) = *request;
+                let _ = reply.send(store.whatsapp_saved_group_mention_context(route, choice));
+            }
             Self::DateContext(route, day, reply) => {
                 let _ = reply.send(store.whatsapp_date_context(route, day));
             }
@@ -587,6 +599,28 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::GroupSenderContext(
                 Box::new((route, source, target)),
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_saved_group_mentions(
+        &self,
+        route: Route,
+    ) -> Result<Ticket<Vec<group_mentions::SavedMention>>> {
+        group_mentions::validate_saved(route)?;
+        self.submit(|reply| Command::WhatsAppText(Request::SavedGroupMentions(route, reply)))
+    }
+
+    pub fn whatsapp_saved_group_mention_context(
+        &self,
+        route: Route,
+        choice: group_mentions::Choice,
+    ) -> Result<Ticket<Vec<group_mentions::ContextRow>>> {
+        group_mentions::validate_context(route, choice)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::SavedGroupMentionContext(
+                Box::new((route, choice)),
                 reply,
             ))
         })

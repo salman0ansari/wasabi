@@ -935,6 +935,30 @@ impl DurableText {
             .filter(|_| !self.archived_locally(chat))
     }
 
+    pub(crate) fn whatsapp_saved_group_mentions(
+        &self,
+        route: ComposeRoute,
+    ) -> Result<Ticket<Vec<wasabi_backend::whatsapp_text::group_mentions::SavedMention>>, Error>
+    {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if !route.group || self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_saved_group_mentions(route)
+    }
+
+    pub(crate) fn whatsapp_saved_group_mention_context(
+        &self,
+        route: ComposeRoute,
+        choice: wasabi_backend::whatsapp_text::group_mentions::Choice,
+    ) -> Result<Ticket<Vec<wasabi_backend::whatsapp_text::group_mentions::ContextRow>>, Error> {
+        let chat = u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?;
+        if !route.group || self.whatsapp_compose_route(chat) != Some(route) {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.whatsapp_saved_group_mention_context(route, choice)
+    }
+
     pub(crate) fn whatsapp_saved_route(&self, chat: u64) -> Option<ComposeRoute> {
         if !self.is_workspace() || self.broken {
             return None;

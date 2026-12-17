@@ -3257,8 +3257,9 @@ impl Link {
     }
 
     pub(super) fn show_group_info(&mut self, ctx: &Context, durable: &DurableText, model: &Model) {
+        let reads_settled = self.importing.is_none() && self.observing_groups.is_none();
         self.group_info
-            .show(ctx, model, durable, self.session.as_ref());
+            .show(ctx, model, durable, self.session.as_ref(), reads_settled);
     }
 
     pub(super) fn can_change_linked_own(&self, durable: &DurableText, chat: u64) -> bool {
@@ -3889,6 +3890,7 @@ impl Link {
                 .any(|row| matches!(&row.fact, wire::GroupFact::Disappearing(_)));
             if batch.scope == scope {
                 self.star_action.group_facts_changed(scope, &batch.rows);
+                self.group_info.mention_group_changed(scope, &batch.rows);
             }
             if batch.scope == scope
                 && let Ok(ticket) = durable.ingest_whatsapp_group_facts(scope, batch.rows)
@@ -4037,6 +4039,8 @@ impl Link {
         self.own_clipboard
             .cancel_changed(received.scope, &received.events);
         let lifecycle = !received.events.is_empty();
+        self.group_info
+            .mention_messages_changed(received.scope, &received.events);
         durable.hide_changing_group_mentions(received.scope, &received.events);
         durable.revoke_changed_group_sender(ctx, received.scope, &received.events);
         let affects_find = durable.linked_find_affected(received.scope, &received.events);
