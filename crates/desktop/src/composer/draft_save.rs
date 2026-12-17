@@ -7,7 +7,7 @@ use wasabi_application::{
 };
 use wasabi_domain::outbox::{DirectText, Scope};
 
-use super::buffer::Buffer;
+use super::{buffer::Buffer, workspace_draft::DraftDepartureKind};
 
 type Submit = dyn Fn(SaveDraft, &mut App) -> Task<Option<SaveDraftReply>>;
 
@@ -124,6 +124,23 @@ impl DraftSave {
             _ => State::Unconfirmed,
         };
         true
+    }
+
+    /// Departure reviews compare exact local and committed bytes. An empty
+    /// local edit of a non-empty saved draft remains an unsaved edit; the
+    /// leave guard never creates an implicit clearing or saving action.
+    pub fn departure_kind(&self, buffer: &Buffer) -> Option<DraftDepartureKind> {
+        if self.pending.is_some() {
+            return Some(DraftDepartureKind::Saving);
+        }
+        if self.state == State::Unconfirmed {
+            return Some(DraftDepartureKind::SaveUnconfirmed);
+        }
+        if buffer.marked_range().is_some() {
+            return Some(DraftDepartureKind::Composing);
+        }
+        let saved = self.known_body().map_or("", DirectText::as_str);
+        (buffer.committed_text() != saved).then_some(DraftDepartureKind::Unsaved)
     }
 
     pub fn status(&self, buffer: &Buffer) -> &'static str {

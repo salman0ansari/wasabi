@@ -20,6 +20,8 @@ use wasabi_application::{
     inbound::{LocalMessageId, PageCursor, ReceivedPage, ReceivedRow},
 };
 
+use wasabi_domain::Scope;
+
 use crate::anchor::{Anchor, Layout, Row as LayoutRow, RowId, VisitId};
 
 const PAGE_ROWS: usize = 64;
@@ -567,6 +569,15 @@ impl SavedThreadView {
 
     fn live(&self) -> bool {
         live_visit(&self.visit)
+    }
+
+    pub(super) fn owns_current_scope(&self, scope: Scope, window: WindowId) -> bool {
+        self.window == window
+            && self
+                .visit
+                .borrow()
+                .as_ref()
+                .is_some_and(|visit| visit.scope() == scope && visit.is_current())
     }
 
     fn load(&mut self, intent: PageIntent, cx: &mut Context<Self>) {

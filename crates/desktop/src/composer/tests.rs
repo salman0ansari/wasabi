@@ -170,6 +170,8 @@ fn graphemes_and_bounds_are_non_destructive() {
     assert_eq!(buffer.draft(), None);
 }
 
+pub(crate) use explicit_save::mount_dirty_draft_for_departure;
+
 mod explicit_save {
     use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
 
@@ -177,15 +179,23 @@ mod explicit_save {
     use wasabi_application::{
         desktop_draft::{DraftSaveKey, DraftVisit, DraftWriteGate, save_desktop_draft},
         outbox::{
-            DispatchClaim, Draft, EnqueueOutcome, Outbox, OutboxError, OutboxStore, Result,
-            Snapshot,
+            DispatchClaim, Draft, DraftReadStore, EnqueueOutcome, Outbox, OutboxError, OutboxStore,
+            Result, Snapshot,
         },
     };
     use wasabi_domain::{
         ContentId, DraftRevision, Enqueue, FixedDispatchKey, Observation, OperationId, State,
     };
 
+    use super::super::workspace_draft::DraftDepartureKind;
     use super::*;
+
+    fn departure(composer: &Composer) -> Option<DraftDepartureKind> {
+        composer
+            .draft_save
+            .as_ref()?
+            .departure_kind(&composer.buffer)
+    }
 
     fn rev(value: u64) -> DraftRevision {
         DraftRevision::new(value).unwrap()
@@ -237,6 +247,15 @@ mod explicit_save {
         }
         fn snapshot(&mut self, _: Scope) -> Result<Snapshot> {
             unreachable!()
+        }
+    }
+
+    impl DraftReadStore for TestStore {
+        fn read_draft_only(&mut self, requested: Scope) -> Result<Option<Draft>> {
+            if requested != scope() {
+                return Err(OutboxError::StaleScope);
+            }
+            Ok(self.0.borrow().draft.clone())
         }
     }
 
@@ -366,9 +385,12 @@ mod explicit_save {
             .update(cx, |host, window, cx| {
                 host.child.update(cx, |composer, cx| {
                     assert_eq!(status(composer), "Draft saved");
+                    assert_eq!(departure(composer), None);
                     composer.replace_text_in_range(None, " old", window, cx);
+                    assert_eq!(departure(composer), Some(DraftDepartureKind::Unsaved));
                     assert!(composer.request_draft_save(None, window, cx));
                     assert_eq!(status(composer), "Saving draft…");
+                    assert_eq!(departure(composer), Some(DraftDepartureKind::Saving));
                     composer.replace_text_in_range(None, " newer", window, cx);
                 });
             })
@@ -465,6 +487,11 @@ mod explicit_save {
                             _ => "Save unconfirmed. Your edits are still here.",
                         };
                         assert_eq!(status(composer), expected);
+                        let expected_departure = match mode {
+                            "missing" | "wrong-reply" => DraftDepartureKind::SaveUnconfirmed,
+                            _ => DraftDepartureKind::Unsaved,
+                        };
+                        assert_eq!(departure(composer), Some(expected_departure));
                         assert!(!composer.request_draft_save(None, window, cx));
                         assert_eq!(
                             composer.committed_draft(scope()).unwrap().as_str(),
@@ -481,5 +508,237 @@ mod explicit_save {
                 assert_eq!(text(&stored.borrow()), "kept");
             }
         }
+    }
+
+    pub(crate) struct DepartureFixture {
+        _session: wasabi_application::session::SessionGate,
+        _writer: wasabi_application::desktop_draft::actor::DraftWriter,
+        pub editor: Entity<Composer>,
+        pub scope: Scope,
+        pub save_posts: Rc<std::cell::Cell<usize>>,
+    }
+
+    /// Use the same owned versioned store fixture as the editor regressions,
+    /// but install its real saved-thread lease into the actual workspace root.
+    pub(crate) fn mount_dirty_draft_for_departure(
+        view: &mut crate::WorkspaceView,
+        window: &mut Window,
+        cx: &mut Context<crate::WorkspaceView>,
+    ) -> DepartureFixture {
+        use super::super::workspace_draft::{WorkspaceDraftMount, WorkspaceDraftSeed};
+        use wasabi_application::{
+            desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
+            desktop_draft::actor::DraftWriter,
+            desktop_thread::SavedThreadVisit,
+            session::{LinkOwner, SessionGate},
+        };
+        use wasabi_domain::inbound::{AuthorId, DirectRoute};
+
+        let scope = scope();
+        let owner = LinkOwner {
+            account: scope.account,
+            generation: scope.generation,
+        };
+        let route = DirectRoute::new(
+            scope,
+            AuthorId::new([3; 16]).unwrap(),
+            AuthorId::new([4; 16]).unwrap(),
+        )
+        .unwrap();
+        let mut session = SessionGate::new(owner);
+        session.unlock();
+        let mut writer = DraftWriter::new();
+        writer.select(&session, route).unwrap();
+        let mut outbox = Outbox::new(TestStore(stored()));
+        let revision = DesktopRevision::new(25);
+        let snapshot = DesktopSnapshot {
+            revision,
+            access: DesktopAccess::SavedInbox {
+                account: DesktopAccount {
+                    account: owner.account,
+                    generation: owner.generation,
+                },
+                selected: Some(scope.chat),
+            },
+        };
+        view.snapshot = snapshot;
+        assert!(view.show_saved_thread(
+            revision,
+            SavedThreadVisit::open(&session, route).unwrap(),
+            Rc::new(|_| Box::pin(std::future::ready(None))),
+            window,
+            cx,
+        ));
+        let thread = view.saved_thread.as_ref().unwrap().clone();
+        let prefill = writer.prefill(&mut outbox, &session, route).unwrap();
+        let seed = WorkspaceDraftSeed::for_requested_view(revision, thread.entity_id(), prefill);
+        let save_posts = Rc::new(std::cell::Cell::new(0));
+        let seen = save_posts.clone();
+        assert!(WorkspaceDraftMount::install(
+            &mut view.saved_draft,
+            snapshot,
+            &thread,
+            seed,
+            move |_, _| {
+                seen.set(seen.get() + 1);
+                Task::ready(None)
+            },
+            window,
+            cx,
+        ));
+        let editor = view.saved_draft.as_ref().unwrap().test_editor();
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.committed_draft(scope).unwrap().as_str(), "kept");
+            editor.focus.focus(window, cx);
+            editor.replace_text_in_range(None, " dirty", window, cx);
+        });
+        DepartureFixture {
+            _session: session,
+            _writer: writer,
+            editor,
+            scope,
+            save_posts,
+        }
+    }
+
+    #[gpui::test]
+    fn workspace_mount_rejects_old_viewport_and_retires_dirty_bytes_and_effects(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::workspace_draft::{WorkspaceDraftMount, WorkspaceDraftSeed};
+        use crate::thread::SavedThreadView;
+        use wasabi_application::{
+            desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
+            desktop_draft::actor::DraftWriter,
+            desktop_thread::SavedThreadVisit,
+            session::{LinkOwner, SessionGate},
+        };
+        use wasabi_domain::inbound::{AuthorId, DirectRoute};
+
+        let stored = stored();
+        let mut outbox = Outbox::new(TestStore(stored));
+        let scope = scope();
+        let route = DirectRoute::new(
+            scope,
+            AuthorId::new([3; 16]).unwrap(),
+            AuthorId::new([4; 16]).unwrap(),
+        )
+        .unwrap();
+        let mut session = SessionGate::new(LinkOwner {
+            account: scope.account,
+            generation: scope.generation,
+        });
+        session.unlock();
+        let mut writer = DraftWriter::new();
+        writer.select(&session, route).unwrap();
+        let revision = DesktopRevision::new(25);
+        let snapshot = DesktopSnapshot {
+            revision,
+            access: DesktopAccess::SavedInbox {
+                account: DesktopAccount {
+                    account: scope.account,
+                    generation: scope.generation,
+                },
+                selected: Some(scope.chat),
+            },
+        };
+        let handle = cx.add_window(|window, cx| host(window, cx, "unrelated owned fixture"));
+        handle
+            .update(cx, |_, window, cx| {
+                let open = |cx: &mut App| {
+                    SavedThreadView::open(
+                        SavedThreadVisit::open(&session, route).unwrap(),
+                        window,
+                        Rc::new(|_| Box::pin(std::future::ready(None))),
+                        cx,
+                    )
+                    .unwrap()
+                };
+                let old = open(cx);
+                let live = open(cx);
+                let seed = |outbox: &mut Outbox<TestStore>, writer: &mut DraftWriter, viewport| {
+                    WorkspaceDraftSeed::for_requested_view(
+                        revision,
+                        viewport,
+                        writer.prefill(outbox, &session, route).unwrap(),
+                    )
+                };
+                let mut mount = None;
+                assert!(!WorkspaceDraftMount::install(
+                    &mut mount,
+                    snapshot,
+                    &live,
+                    seed(&mut outbox, &mut writer, old.entity_id()),
+                    |_, _| unreachable!("stale viewport must not post"),
+                    window,
+                    cx,
+                ));
+                let posts = Rc::new(std::cell::Cell::new(0));
+                let seen = posts.clone();
+                assert!(WorkspaceDraftMount::install(
+                    &mut mount,
+                    snapshot,
+                    &live,
+                    seed(&mut outbox, &mut writer, live.entity_id()),
+                    move |_, _| {
+                        seen.set(seen.get() + 1);
+                        Task::ready(None)
+                    },
+                    window,
+                    cx,
+                ));
+                assert!(!WorkspaceDraftMount::install(
+                    &mut mount,
+                    snapshot,
+                    &live,
+                    seed(&mut outbox, &mut writer, live.entity_id()),
+                    |_, _| unreachable!("duplicate must not post"),
+                    window,
+                    cx,
+                ));
+                let mount = mount.as_mut().unwrap();
+                let editor = mount.test_editor();
+                assert!(mount.departure_review(cx).is_none());
+                assert!(mount.pane(snapshot, live.entity_id(), window, cx).is_some());
+                editor.update(cx, |editor, cx| {
+                    assert_eq!(editor.committed_draft(scope).unwrap().as_str(), "kept");
+                    editor.focus.focus(window, cx);
+                    editor.replace_text_in_range(None, " dirty", window, cx);
+                    assert_eq!(
+                        editor.committed_draft(scope).unwrap().as_str(),
+                        "kept dirty"
+                    );
+                });
+                let switch_review = mount.departure_review(cx).unwrap();
+                assert_eq!(switch_review.kind(), DraftDepartureKind::Unsaved);
+                assert!(mount.matches_departure_review(&switch_review, cx));
+                // Even an edit followed by the exact old bytes is a new
+                // input epoch; the previously shown Switch warning expires.
+                editor.update(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, "x", window, cx);
+                    editor.keyboard(|buffer| buffer.delete(false), true, window, cx);
+                    assert_eq!(
+                        editor.committed_draft(scope).unwrap().as_str(),
+                        "kept dirty"
+                    );
+                    editor.replace_and_mark_text_in_range(None, "仮", None, window, cx);
+                });
+                assert!(!mount.matches_departure_review(&switch_review, cx));
+                let back_review = mount.departure_review(cx).unwrap();
+                assert_eq!(back_review.kind(), DraftDepartureKind::Composing);
+                assert!(mount.matches_departure_review(&back_review, cx));
+                let _prompt = back_review.panel(window, |_, _, _, _| unreachable!());
+                live.update(cx, |thread, cx| thread.retire(cx));
+                assert!(!mount.matches_departure_review(&back_review, cx));
+                assert!(mount.departure_review(cx).is_none());
+                editor.update(cx, |editor, cx| {
+                    assert!(!editor.accepts_text_input(window, cx));
+                    assert!(!editor.request_draft_save(None, window, cx));
+                });
+                assert!(mount.pane(snapshot, live.entity_id(), window, cx).is_none());
+                assert_eq!(editor.read(cx).committed_draft(scope), None);
+                assert_eq!(posts.get(), 0);
+            })
+            .unwrap();
     }
 }

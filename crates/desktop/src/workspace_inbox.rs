@@ -1,12 +1,15 @@
 //! Foreground mount for the serial owner's saved Inbox. No storage or SDK.
 
 mod client;
+pub(crate) mod departure;
 pub mod owner;
+pub(crate) mod prefill;
 use std::{future::Future, pin::Pin, rc::Rc};
 
 use gpui::{Context, Entity, EntityId, Subscription, Task, Window, WindowId};
 use wasabi_application::{
     desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
+    desktop_draft::{SaveDraft, SaveDraftReply, actor::DraftPrefill},
     desktop_thread::{PageReply, PageRequest},
     local_workspace::{AcceptedInboxPage, MountedThread, SelectionTicket, bridge::WorkspaceStop},
     saved_inbox::{SavedDirectChoice, SavedInboxCursor},
@@ -32,7 +35,17 @@ pub type ReadSelectedPage = Rc<dyn Fn(SelectionTicket, PageRequest) -> Reply<Pag
 pub struct SavedInboxPort {
     pub list: ListSavedInbox,
     pub open: OpenSavedInbox,
+    draft: Option<SelectedDraftPort>,
     owner: Option<DesktopOwnerLease>,
+}
+
+type ReadSelectedDraft = Rc<dyn Fn(SelectionTicket) -> Reply<DraftPrefill>>;
+type SaveSelectedDraft = Rc<dyn Fn(SelectionTicket, SaveDraft) -> Reply<SaveDraftReply>>;
+
+#[derive(Clone)]
+struct SelectedDraftPort {
+    prefill: ReadSelectedDraft,
+    save: SaveSelectedDraft,
 }
 
 #[derive(Clone)]
@@ -64,6 +77,7 @@ pub(crate) struct NativeInbox {
     port: SavedInboxPort,
     _events: Subscription,
     pending: Option<InboxRequestId>,
+    opening_thread: bool,
     task: Option<Task<()>>,
 }
 
@@ -73,6 +87,10 @@ enum ResultForRequest {
 }
 
 impl NativeInbox {
+    pub(crate) fn opening_thread(&self) -> bool {
+        self.opening_thread
+    }
+
     pub(crate) fn current(
         &self,
         access: DesktopAccess,
@@ -87,6 +105,7 @@ impl NativeInbox {
 
     pub(crate) fn cancel(&mut self, cx: &mut Context<WorkspaceView>) {
         self.task.take();
+        self.opening_thread = false;
         if let Some(id) = self.pending.take() {
             self.navigator.update(cx, |list, cx| list.cancel(id, cx));
         }
@@ -143,6 +162,7 @@ impl WorkspaceView {
             port,
             _events: events,
             pending: None,
+            opening_thread: false,
             task: None,
         });
         cx.notify();
@@ -156,6 +176,29 @@ impl WorkspaceView {
     }
 
     fn request_saved_inbox(
+        &mut self,
+        emitter: &Entity<SavedInboxNavigator>,
+        event: &InboxRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inbox) = self.saved_inbox.as_ref() else {
+            return;
+        };
+        if inbox.navigator.entity_id() != emitter.entity_id()
+            || inbox.pending.is_some()
+            || !inbox.current(self.snapshot.access, window, cx)
+            || !emitter.read(cx).matches_pending(event.id)
+        {
+            return;
+        }
+        if self.defer_inbox_open(emitter, event, window, cx) {
+            return;
+        }
+        self.admit_saved_inbox(emitter, event, window, cx);
+    }
+
+    pub(crate) fn admit_saved_inbox(
         &mut self,
         emitter: &Entity<SavedInboxNavigator>,
         event: &InboxRequest,
@@ -184,6 +227,7 @@ impl WorkspaceView {
         let action = event.action.clone();
         let port = inbox.port.clone();
         inbox.pending = Some(id);
+        inbox.opening_thread = matches!(&action, InboxAction::Open(_));
         inbox.task = Some(cx.spawn_in(window, async move |weak, cx| {
             let done = match action {
                 InboxAction::FirstPage => ResultForRequest::Page((port.list)(None).await),
@@ -209,6 +253,7 @@ impl WorkspaceView {
             })
             .ok();
         }));
+        cx.notify();
     }
 
     fn complete_saved_inbox(
@@ -230,6 +275,8 @@ impl WorkspaceView {
             return;
         }
         inbox.pending = None;
+        inbox.opening_thread = false;
+        cx.notify();
         let navigator = inbox.navigator.clone();
         if expected != self.snapshot.revision || !inbox.current(self.snapshot.access, window, cx) {
             navigator.update(cx, |list, cx| list.cancel(id, cx));
@@ -309,6 +356,7 @@ impl WorkspaceView {
         self.snapshot = next;
         self.saved_thread = Some(thread);
         self.saved_selection = Some(ticket);
+        self.load_selected_draft(window, cx);
         cx.notify();
         true
     }
