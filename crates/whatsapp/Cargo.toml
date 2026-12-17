@@ -1,0 +1,12 @@
+[package]
+name = "wasabi-whatsapp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+description = "Pinned WhatsApp adapter boundary and conservative handoff projection"
+
+[dependencies]
+wasabi-domain = { path = "../domain" }
+wasabi-application = { path = "../application" }
