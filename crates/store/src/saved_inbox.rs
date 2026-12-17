@@ -113,7 +113,7 @@ fn list_routes(
     Ok(SavedRoutePage { rows, next_after })
 }
 
-fn exact_route(conn: &Connection, generation: i64, route: DirectRoute) -> Result<bool> {
+pub(super) fn exact_route(conn: &Connection, generation: i64, route: DirectRoute) -> Result<bool> {
     let scope = route.scope();
     conn.query_row(
         "SELECT EXISTS(

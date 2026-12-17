@@ -23,6 +23,7 @@ use crate::{
 
 mod draft;
 pub mod enqueue;
+pub mod pending_queue;
 
 /// Implement only for the exact opened writer whose stored account and link
 /// generation were both validated. Report actual stored identity; do not
