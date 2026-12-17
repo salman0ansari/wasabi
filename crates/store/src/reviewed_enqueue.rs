@@ -3,10 +3,10 @@
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wasabi_application::{
-    local_workspace::enqueue::{ExactDraftIntent, ReviewedDraftQueueStore},
+    local_workspace::enqueue::{ExactDraftIntent, ReviewedDraftQueueStore, ReviewedEnqueueOutcome},
     outbox::{EnqueueOutcome, OutboxError, Result},
 };
-use wasabi_domain::{Enqueue, State};
+use wasabi_domain::{DraftRevision, Enqueue, State};
 
 use crate::{CipherStore, db_int, decode_state, next_revision, read_draft, unavailable};
 
@@ -16,10 +16,62 @@ pub(super) enum DraftCondition {
     MustMatch,
 }
 
+/// This is assembled only after the transaction succeeds. A replay never
+/// carries any claim about the current draft row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommittedEnqueue {
+    New {
+        cleared_revision: Option<DraftRevision>,
+    },
+    Previous {
+        state: State,
+    },
+}
+
+impl CommittedEnqueue {
+    fn ordinary(self) -> EnqueueOutcome {
+        match self {
+            Self::New { cleared_revision } => EnqueueOutcome {
+                state: State::Queued,
+                inserted: true,
+                draft_cleared: cleared_revision.is_some(),
+            },
+            Self::Previous { state } => EnqueueOutcome {
+                state,
+                inserted: false,
+                draft_cleared: false,
+            },
+        }
+    }
+
+    fn reviewed(self) -> Result<ReviewedEnqueueOutcome> {
+        match self {
+            Self::New {
+                cleared_revision: Some(cleared_revision),
+            } => Ok(ReviewedEnqueueOutcome::Queued { cleared_revision }),
+            Self::Previous { state } => Ok(ReviewedEnqueueOutcome::PreviouslyQueued { state }),
+            Self::New {
+                cleared_revision: None,
+            } => Err(OutboxError::Unavailable),
+        }
+    }
+}
+
 impl ReviewedDraftQueueStore for CipherStore {
-    fn enqueue_exact_reviewed_draft(&mut self, intent: ExactDraftIntent) -> Result<EnqueueOutcome> {
+    fn enqueue_exact_reviewed_draft(
+        &mut self,
+        intent: ExactDraftIntent,
+    ) -> Result<ReviewedEnqueueOutcome> {
         self.ready()?;
-        enqueue(self, intent.into_enqueue(), DraftCondition::MustMatch)
+        let intent = intent.into_enqueue();
+        let generation = self.validate(intent.scope)?;
+        enqueue_in_store(
+            &mut self.conn,
+            generation,
+            intent,
+            DraftCondition::MustMatch,
+        )?
+        .reviewed()
     }
 }
 
@@ -30,6 +82,7 @@ pub(super) fn enqueue(
 ) -> Result<EnqueueOutcome> {
     let generation = store.validate(intent.scope)?;
     enqueue_in_store(&mut store.conn, generation, intent, requirement)
+        .map(CommittedEnqueue::ordinary)
 }
 
 fn enqueue_in_store(
@@ -37,7 +90,7 @@ fn enqueue_in_store(
     generation: i64,
     intent: Enqueue,
     requirement: DraftCondition,
-) -> Result<EnqueueOutcome> {
+) -> Result<CommittedEnqueue> {
     let chat = intent.scope.chat.as_bytes();
     let operation = intent.operation.as_bytes();
     let draft_revision = intent.draft_revision.map(|revision| db_int(revision.get()));
@@ -72,10 +125,8 @@ fn enqueue_in_store(
         {
             return Err(OutboxError::Conflict);
         }
-        return Ok(EnqueueOutcome {
+        return Ok(CommittedEnqueue::Previous {
             state: decode_state(state, refusal)?,
-            inserted: false,
-            draft_cleared: false,
         });
     }
 
@@ -116,7 +167,7 @@ fn enqueue_in_store(
     )
     .map_err(unavailable)?;
 
-    let mut draft_cleared = false;
+    let mut cleared_revision = None;
     if let Some(revision) = intent.draft_revision
         && read_draft(&tx, generation, chat)?.is_some_and(|draft| {
             draft.revision == revision && draft.body.as_ref() == Some(&intent.body)
@@ -131,28 +182,28 @@ fn enqueue_in_store(
                 params![db_int(next.get()), generation, chat],
             )
             .map_err(unavailable)?;
-        if matches!(requirement, DraftCondition::MustMatch) && changed != 1 {
+        if matches!(requirement, DraftCondition::MustMatch)
+            && (changed != 1
+                || !read_draft(&tx, generation, chat)?
+                    .is_some_and(|draft| draft.revision == next && draft.body.is_none()))
+        {
             return Err(OutboxError::StaleDraft);
         }
-        draft_cleared = true;
+        // Keep the original optional lane semantics; only the strict lane
+        // can promote this exact verified revision into a review receipt.
+        cleared_revision = Some(next);
     }
-    if matches!(requirement, DraftCondition::MustMatch) && !draft_cleared {
+    if matches!(requirement, DraftCondition::MustMatch) && cleared_revision.is_none() {
         return Err(OutboxError::StaleDraft);
     }
     tx.commit().map_err(unavailable)?;
-    Ok(EnqueueOutcome {
-        state: State::Queued,
-        inserted: true,
-        draft_cleared,
-    })
+    Ok(CommittedEnqueue::New { cleared_revision })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasabi_domain::{
-        AccountId, ChatId, DirectText, DraftRevision, LinkGeneration, OperationId, Scope,
-    };
+    use wasabi_domain::{AccountId, ChatId, DirectText, LinkGeneration, OperationId, Scope};
 
     fn scope() -> Scope {
         Scope {
@@ -216,7 +267,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            legacy,
+            legacy.ordinary(),
             EnqueueOutcome {
                 state: State::Queued,
                 inserted: true,
@@ -255,12 +306,10 @@ mod tests {
         let stored =
             enqueue_in_store(&mut db, 2, original.clone(), DraftCondition::MustMatch).unwrap();
         assert_eq!(
-            stored,
-            EnqueueOutcome {
-                state: State::Queued,
-                inserted: true,
-                draft_cleared: true
-            }
+            stored.reviewed(),
+            Ok(ReviewedEnqueueOutcome::Queued {
+                cleared_revision: DraftRevision::new(8).unwrap()
+            })
         );
         assert_eq!(counts(&db), (1, 1, 1));
         let cleared = read_draft(&db, 2, scope().chat.as_bytes())
@@ -276,12 +325,10 @@ mod tests {
         db.execute("UPDATE outbox SET state=6", []).unwrap();
         let replay = enqueue_in_store(&mut db, 2, original, DraftCondition::MustMatch).unwrap();
         assert_eq!(
-            replay,
-            EnqueueOutcome {
-                state: State::Cancelled,
-                inserted: false,
-                draft_cleared: false
-            }
+            replay.reviewed(),
+            Ok(ReviewedEnqueueOutcome::PreviouslyQueued {
+                state: State::Cancelled
+            })
         );
         assert_eq!(
             enqueue_in_store(
@@ -298,5 +345,32 @@ mod tests {
         assert_eq!(preserved.revision.get(), 9);
         assert_eq!(preserved.body.unwrap().as_str(), "newer owned text");
         assert_eq!(counts(&db), (1, 1, 1));
+    }
+
+    #[test]
+    fn altered_tombstone_cannot_issue_a_positive_clear_receipt() {
+        let mut db = fixture();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER alter_clear AFTER UPDATE ON main.drafts
+               WHEN NEW.body IS NULL
+               BEGIN UPDATE drafts SET body='synthetic competing value'
+                 WHERE generation=NEW.generation AND chat=NEW.chat; END;",
+        )
+        .unwrap();
+        assert_eq!(
+            enqueue_in_store(
+                &mut db,
+                2,
+                intent(1, 7, "owned original text"),
+                DraftCondition::MustMatch
+            ),
+            Err(OutboxError::StaleDraft),
+        );
+        assert_eq!(counts(&db), (0, 0, 0));
+        let current = read_draft(&db, 2, scope().chat.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.revision, DraftRevision::new(7).unwrap());
+        assert_eq!(current.body.unwrap().as_str(), "owned original text");
     }
 }

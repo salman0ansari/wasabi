@@ -6,7 +6,7 @@ use wasabi_domain::{
 };
 
 use crate::{
-    outbox::{DraftReadStore, EnqueueOutcome, OutboxError, Result},
+    outbox::{DraftReadStore, OutboxError, Result},
     session::{Status, VaultReadPermit},
 };
 
@@ -36,7 +36,19 @@ impl ExactDraftIntent {
 /// require the exact populated draft, then commit bubble, outbox, projection
 /// and draft clear together. A preflight read is not authority for this port.
 pub trait ReviewedDraftQueueStore {
-    fn enqueue_exact_reviewed_draft(&mut self, intent: ExactDraftIntent) -> Result<EnqueueOutcome>;
+    fn enqueue_exact_reviewed_draft(
+        &mut self,
+        intent: ExactDraftIntent,
+    ) -> Result<ReviewedEnqueueOutcome>;
+}
+
+/// A strict transaction may return a clear revision only when this call
+/// really committed that same new, empty revision. A replay has no witness
+/// about the current draft, even if its outbox entry is still queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewedEnqueueOutcome {
+    Queued { cleared_revision: DraftRevision },
+    PreviouslyQueued { state: State },
 }
 
 /// A move-only preview of the original reviewed scope, revision and body.
@@ -76,7 +88,10 @@ pub struct QueuedDraft {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueReceipt {
-    Queued(QueuedDraft),
+    Queued {
+        request: QueuedDraft,
+        cleared_revision: DraftRevision,
+    },
     /// The same operation already committed. This call did not write or
     /// requeue it, and it need not still be in the original Queued state.
     PreviouslyQueued {
@@ -92,6 +107,18 @@ impl<W: LocalWorkspaceWriter + DraftReadStore> LocalWorkspace<W> {
         expected: DraftRevision,
         operation: OperationId,
     ) -> Result<DraftQueueReview> {
+        self.review_selected_draft_with(ticket, expected, || Some(operation))
+            .map(|(_, review)| review)
+    }
+
+    /// Prepare one immutable preview. Only the serial composing owner may
+    /// supply the operation allocator, after the exact saved draft qualifies.
+    pub(super) fn review_selected_draft_with(
+        &mut self,
+        ticket: &SelectionTicket,
+        expected: DraftRevision,
+        allocate: impl FnOnce() -> Option<OperationId>,
+    ) -> Result<(OperationId, DraftQueueReview)> {
         let route = queue_route(self, ticket)?;
         let vault = self
             .session
@@ -110,16 +137,27 @@ impl<W: LocalWorkspaceWriter + DraftReadStore> LocalWorkspace<W> {
         {
             return Err(OutboxError::StaleScope);
         }
-        Ok(DraftQueueReview {
-            original: ticket.clone(),
-            vault,
-            intent: ExactDraftIntent {
-                route,
-                revision: expected,
-                operation,
-                body: stored,
+        let operation = allocate().ok_or(OutboxError::Unavailable)?;
+        // A native view can retire its lease while a trusted allocator is
+        // running. Reservation alone cannot revive or publish that review.
+        if queue_route(self, ticket)? != route
+            || !self.session.local_read_current(&vault, route.scope())
+        {
+            return Err(OutboxError::StaleScope);
+        }
+        Ok((
+            operation,
+            DraftQueueReview {
+                original: ticket.clone(),
+                vault,
+                intent: ExactDraftIntent {
+                    route,
+                    revision: expected,
+                    operation,
+                    body: stored,
+                },
             },
-        })
+        ))
     }
 }
 
@@ -156,21 +194,22 @@ impl<W: LocalWorkspaceWriter + ReviewedDraftQueueStore> LocalWorkspace<W> {
             .store_mut()
             .enqueue_exact_reviewed_draft(review.intent)?;
         match outcome {
-            EnqueueOutcome {
-                state: State::Queued,
-                inserted: true,
-                draft_cleared: true,
-            } => Ok(QueueReceipt::Queued(request)),
-            EnqueueOutcome {
-                state,
-                inserted: false,
-                draft_cleared: false,
-            } => Ok(QueueReceipt::PreviouslyQueued {
-                request,
-                current_state: state,
-            }),
-            // Never advertise a newly queued draft without the exact durable
-            // projection and clear result promised by the stricter writer.
+            ReviewedEnqueueOutcome::Queued { cleared_revision }
+                if cleared_revision.get() > request.reviewed_revision.get() =>
+            {
+                Ok(QueueReceipt::Queued {
+                    request,
+                    cleared_revision,
+                })
+            }
+            ReviewedEnqueueOutcome::PreviouslyQueued { state } => {
+                Ok(QueueReceipt::PreviouslyQueued {
+                    request,
+                    current_state: state,
+                })
+            }
+            // Never present a new queue operation without a trustworthy
+            // committed revision from the strict transaction.
             _ => Err(OutboxError::Unavailable),
         }
     }
@@ -198,14 +237,30 @@ fn queue_route<W: LocalWorkspaceWriter>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::RefCell,
+        future::Future,
+        pin::Pin,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering::SeqCst},
+        },
+        task::{Context, Poll, Waker},
+    };
 
-    use wasabi_domain::{AccountId, ChatId, LinkGeneration, inbound::AuthorId};
+    use wasabi_domain::{
+        AccountId, ChatId, ContentId, FixedDispatchKey, LinkGeneration, Observation,
+        inbound::AuthorId,
+    };
 
     use crate::{
         desktop_thread::SavedThreadVisit,
         inbound::{self, Committed, CurrentWindow, EligibleText, InboundStore, ReceivedPage},
-        outbox::Draft,
+        local_workspace::bridge::{
+            MAX_QUEUED, Pending, ReplyClosed, Step, SubmitError, bounded_with_stop_drafts_and_queue,
+        },
+        outbox::{DispatchClaim, Draft, EnqueueOutcome, OutboxStore, Snapshot},
         saved_inbox::{
             self, SavedInboxStore, SavedListQuery, SavedRouteCheck, SavedRoutePage,
             StoredDirectRoute,
@@ -269,11 +324,46 @@ mod tests {
         }
     }
 
+    impl OutboxStore for Writer {
+        fn put_draft(
+            &mut self,
+            _: Scope,
+            _: Option<DraftRevision>,
+            _: DirectText,
+        ) -> Result<DraftRevision> {
+            unreachable!("review cannot save a draft")
+        }
+
+        fn enqueue(&mut self, _: Enqueue) -> Result<EnqueueOutcome> {
+            unreachable!("review may only use the exact draft transaction")
+        }
+
+        fn claim_next(&mut self, _: Scope, _: ContentId) -> Result<Option<DispatchClaim>> {
+            unreachable!("local review cannot claim or dispatch")
+        }
+
+        fn observe(&mut self, _: FixedDispatchKey, _: Observation) -> Result<State> {
+            unreachable!("local review has no provider")
+        }
+
+        fn cancel(&mut self, _: Scope, _: OperationId) -> Result<()> {
+            unreachable!("review cancellation cannot change an outbox entry")
+        }
+
+        fn recover_interrupted(&mut self) -> Result<usize> {
+            unreachable!("initial fixture admission was handled by the owned writer")
+        }
+
+        fn snapshot(&mut self, _: Scope) -> Result<Snapshot> {
+            unreachable!("review only reads the exact saved draft")
+        }
+    }
+
     impl ReviewedDraftQueueStore for Writer {
         fn enqueue_exact_reviewed_draft(
             &mut self,
             intent: ExactDraftIntent,
-        ) -> Result<EnqueueOutcome> {
+        ) -> Result<ReviewedEnqueueOutcome> {
             let intent = intent.into_enqueue();
             assert_eq!(intent.scope, self.route.scope());
             let mut rows = self.rows.borrow_mut();
@@ -286,10 +376,8 @@ mod tests {
                 if previous != &intent {
                     return Err(OutboxError::Conflict);
                 }
-                return Ok(EnqueueOutcome {
+                return Ok(ReviewedEnqueueOutcome::PreviouslyQueued {
                     state: State::Queued,
-                    inserted: false,
-                    draft_cleared: false,
                 });
             }
             if Some(rows.draft.revision) != intent.draft_revision
@@ -302,10 +390,8 @@ mod tests {
                 revision: revision(rows.draft.revision.get() + 1),
                 body: None,
             };
-            Ok(EnqueueOutcome {
-                state: State::Queued,
-                inserted: true,
-                draft_cleared: true,
+            Ok(ReviewedEnqueueOutcome::Queued {
+                cleared_revision: rows.draft.revision,
             })
         }
     }
@@ -389,7 +475,13 @@ mod tests {
             .queue_reviewed_draft(&ticket, preview, text())
             .unwrap()
         {
-            QueueReceipt::Queued(value) => value,
+            QueueReceipt::Queued {
+                request,
+                cleared_revision,
+            } => {
+                assert_eq!(cleared_revision, revision(8));
+                request
+            }
             QueueReceipt::PreviouslyQueued { .. } => panic!("first real commit must be new"),
         };
         assert_eq!(operation, op(8));
@@ -448,6 +540,135 @@ mod tests {
             Err(OutboxError::StaleDraft)
         );
         assert_eq!(rows.borrow().attempts, 1);
+        assert!(rows.borrow().intents.is_empty());
+        assert_eq!(rows.borrow().draft.body.as_ref(), Some(&text()));
+    }
+
+    fn settled<T>(mut reply: Pending<T>) -> std::result::Result<T, ReplyClosed> {
+        match Pin::new(&mut reply).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("expected a terminal result after stepping the owner"),
+        }
+    }
+
+    #[test]
+    fn reviewed_bridge_allocates_after_current_revision_and_confirms_only_once() {
+        let (mut workspace, rows) = fixture();
+        let (retired, _old_visit) = select(&mut workspace);
+        let (current, _visit) = select(&mut workspace);
+        let allocated = Arc::new(AtomicU8::new(0));
+        let count = allocated.clone();
+        let (_, _, queue, mut pump, _) = bounded_with_stop_drafts_and_queue(workspace, move || {
+            Some(op(count.fetch_add(1, SeqCst) + 1))
+        });
+
+        let stale = queue.try_review(retired, revision(7)).unwrap();
+        let wrong_revision = queue.try_review(current.clone(), revision(6)).unwrap();
+        drop(queue.try_review(current.clone(), revision(7)).unwrap());
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(matches!(settled(stale), Ok(Err(OutboxError::StaleScope))));
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(matches!(
+            settled(wrong_revision),
+            Ok(Err(OutboxError::StaleDraft))
+        ));
+        assert_eq!(pump.try_step(), Step::Cancelled);
+        assert_eq!(allocated.load(SeqCst), 0);
+
+        let pending = queue.try_review(current.clone(), revision(7)).unwrap();
+        assert_eq!(allocated.load(SeqCst), 0);
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (old_op, review) = settled(pending).unwrap().unwrap();
+        assert_eq!(old_op, op(1));
+        assert_eq!(review.body_for(&current), Some(&text()));
+        let wrong = DirectText::new("not the reviewed bytes".into()).unwrap();
+        let refused = queue.try_confirm(current.clone(), review, wrong).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(matches!(settled(refused), Ok(Err(OutboxError::StaleDraft))));
+        assert_eq!(rows.borrow().attempts, 0);
+
+        let pending = queue.try_review(current.clone(), revision(7)).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (_, cancelled) = settled(pending).unwrap().unwrap();
+        drop(
+            queue
+                .try_confirm(current.clone(), cancelled, text())
+                .unwrap(),
+        );
+        assert_eq!(pump.try_step(), Step::Cancelled);
+        assert_eq!(rows.borrow().attempts, 0);
+
+        let pending = queue.try_review(current.clone(), revision(7)).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (operation, approved) = settled(pending).unwrap().unwrap();
+        let scope = approved.scope_for(&current).unwrap();
+        let receipt = queue
+            .try_confirm(current.clone(), approved, text())
+            .unwrap();
+        assert_eq!(rows.borrow().attempts, 0);
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert_eq!(
+            settled(receipt).unwrap().unwrap(),
+            QueueReceipt::Queued {
+                request: QueuedDraft {
+                    scope,
+                    operation,
+                    reviewed_revision: revision(7),
+                },
+                cleared_revision: revision(8),
+            },
+        );
+        let no_requeue = queue.try_review(current, revision(7)).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(matches!(
+            settled(no_requeue),
+            Ok(Err(OutboxError::StaleDraft))
+        ));
+        assert_eq!(allocated.load(SeqCst), 3);
+        let rows = rows.borrow();
+        assert_eq!(rows.attempts, 1);
+        assert_eq!(rows.intents.len(), 1);
+        assert_eq!(rows.intents[0].operation, operation);
+        assert_eq!(rows.intents[0].body, text());
+        assert!(rows.draft.body.is_none());
+    }
+
+    #[test]
+    fn reviewed_bridge_shares_fifo_capacity_and_priority_stop_drops_confirm() {
+        let (mut workspace, rows) = fixture();
+        let (current, visit) = select(&mut workspace);
+        let (reader, drafts, queue, mut pump, stop) =
+            bounded_with_stop_drafts_and_queue(workspace, || Some(op(1)));
+        let pending = queue.try_review(current.clone(), revision(7)).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (_, approved) = settled(pending).unwrap().unwrap();
+
+        let confirmed = queue
+            .try_confirm(current.clone(), approved, text())
+            .unwrap();
+        let draft = drafts.try_prefill(current.clone()).unwrap();
+        let readers = (2..MAX_QUEUED)
+            .map(|_| reader.list(None).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            queue.try_review(current.clone(), revision(7)),
+            Err(SubmitError::Busy)
+        ));
+        stop.request_stop();
+        assert!(matches!(
+            queue.try_review(current, revision(7)),
+            Err(SubmitError::Closed)
+        ));
+        assert_eq!(pump.try_step(), Step::Closed);
+        assert!(!visit.is_current());
+        assert!(matches!(settled(confirmed), Err(ReplyClosed)));
+        assert!(matches!(settled(draft), Err(ReplyClosed)));
+        assert!(
+            readers
+                .into_iter()
+                .all(|reply| matches!(settled(reply), Err(ReplyClosed)))
+        );
+        assert_eq!(rows.borrow().attempts, 0);
         assert!(rows.borrow().intents.is_empty());
         assert_eq!(rows.borrow().draft.body.as_ref(), Some(&text()));
     }
