@@ -251,7 +251,7 @@ impl Desktop {
         (sidebar, chat)
     }
 
-    fn width_menu(&mut self, ui: &mut Ui, p: Palette, limit: f32) {
+    fn width_menu(&mut self, ui: &mut Ui, p: Palette, limit: Option<f32>) {
         let mut preferred = self.width.round() as u16;
         ui.separator();
         ui.label(
@@ -264,7 +264,7 @@ impl Desktop {
             ("Default", DEFAULT_SIDEBAR),
             ("Wide", MAX_SIDEBAR),
         ] {
-            let option = if points > limit.round() {
+            let option = if let Some(limit) = limit.filter(|limit| points > limit.round()) {
                 format!("{label} · {points:.0} pt ({limit:.0} here)")
             } else {
                 format!("{label} · {points:.0} pt")
@@ -278,11 +278,15 @@ impl Desktop {
                 ui.ctx().request_repaint();
             }
         }
-        let shown = self.width.clamp(MIN_SIDEBAR, limit).round() as u16;
-        let details = if shown < preferred {
-            format!("Showing {shown} of {preferred} pt to fit")
+        let details = if let Some(limit) = limit {
+            let shown = self.width.clamp(MIN_SIDEBAR, limit).round() as u16;
+            if shown < preferred {
+                format!("Showing {shown} of {preferred} pt to fit")
+            } else {
+                format!("{shown} pt · Drag divider to adjust")
+            }
         } else {
-            format!("{shown} pt · Drag divider to adjust")
+            format!("{preferred} pt preferred for the wide layout")
         };
         ui.label(egui::RichText::new(details).size(12.0).color(p.muted));
     }
@@ -348,19 +352,49 @@ impl Desktop {
             false,
             interactive,
         );
+        let selection = self.appearance_menu(
+            ui,
+            p,
+            &theme,
+            interactive,
+            Some(sidebar_limit(ui.available_rect_before_wrap().width())),
+        );
+        let route = if stars.clicked() {
+            Some(RailNav::Starred)
+        } else if chats.clicked() {
+            Some(RailNav::Chats)
+        } else {
+            None
+        };
+        (route, selection)
+    }
+
+    pub(super) fn compact_appearance(&mut self, ui: &mut Ui, p: Palette, interactive: bool) {
+        let button = ui.add_enabled(interactive, history_button("Appearance", p));
+        if let Some(choice) = self.appearance_menu(ui, p, &button, interactive, None) {
+            self.theme = choice;
+        }
+    }
+
+    fn appearance_menu(
+        &mut self,
+        ui: &Ui,
+        p: Palette,
+        anchor: &Response,
+        interactive: bool,
+        sidebar_limit: Option<f32>,
+    ) -> Option<ThemeChoice> {
         let popup = Id::new("desktop-appearance-menu");
-        if theme.clicked() {
+        if anchor.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
         }
         let mut selection = self.theme;
         if interactive {
-            let limit = sidebar_limit(ui.available_rect_before_wrap().width());
-            // Anchor to the bottom of the rail and open upward, never outside
-            // the viewport or over the editing area.
+            // Open above either the rail icon or the compact footer button.
             egui::popup_above_or_below_widget(
                 ui,
                 popup,
-                &theme,
+                anchor,
                 egui::AboveOrBelow::Above,
                 egui::PopupCloseBehavior::CloseOnClick,
                 |ui| {
@@ -373,21 +407,42 @@ impl Desktop {
                             ui.ctx().request_repaint();
                         }
                     }
-                    self.width_menu(ui, p, limit);
+                    self.width_menu(ui, p, sidebar_limit);
                     interface_scale_menu(ui, p);
+                    let mut reduce_motion = motion_baseline(ui.ctx()).is_some();
+                    if ui
+                        .checkbox(&mut reduce_motion, "Reduce motion (this session)")
+                        .on_hover_text("Skip smooth chat-list jumps and short widget animations.")
+                        .changed()
+                    {
+                        set_reduced_motion(ui.ctx(), reduce_motion);
+                    }
+                    ui.separator();
+                    let customized = selection != ThemeChoice::System
+                        || self.width != DEFAULT_SIDEBAR
+                        || ui.ctx().zoom_factor() != 1.0
+                        || reduce_motion;
+                    if ui
+                        .add_enabled(customized, egui::Button::new("Restore appearance defaults"))
+                        .on_hover_text(
+                            "System theme · Default chat list width · 100% scale · Normal motion",
+                        )
+                        .clicked()
+                    {
+                        // The normal desktop sync sees both persisted edits
+                        // together. Other workspace preferences are untouched.
+                        selection = ThemeChoice::System;
+                        self.width = DEFAULT_SIDEBAR;
+                        ui.ctx().set_zoom_factor(1.0);
+                        set_reduced_motion(ui.ctx(), false);
+                        ui.ctx().request_repaint();
+                    }
                     #[cfg(target_os = "linux")]
                     self.startup_chat.appearance_menu(ui);
                 },
             );
         }
-        let route = if stars.clicked() {
-            Some(RailNav::Starred)
-        } else if chats.clicked() {
-            Some(RailNav::Chats)
-        } else {
-            None
-        };
-        (route, (selection != self.theme).then_some(selection))
+        (selection != self.theme).then_some(selection)
     }
 }
 
@@ -435,6 +490,53 @@ fn interface_scale_menu(ui: &mut Ui, p: Palette) {
             .size(12.0)
             .color(p.muted),
     );
+}
+
+// Keep original timings per theme in this window's temporary egui data.
+// Changing theme or switching layout must not silently restore motion.
+#[derive(Clone, Copy)]
+struct MotionTiming {
+    widgets: f32,
+    scroll: egui::style::ScrollAnimation,
+}
+
+const MOTION_THEMES: [egui::Theme; 2] = [egui::Theme::Light, egui::Theme::Dark];
+const MOTION_BASELINE: &str = "desktop-reduced-motion-baseline";
+
+fn motion_baseline(ctx: &Context) -> Option<[MotionTiming; 2]> {
+    ctx.data(|data| data.get_temp(Id::new(MOTION_BASELINE)))
+}
+
+fn set_reduced_motion(ctx: &Context, enabled: bool) {
+    let id = Id::new(MOTION_BASELINE);
+    match (enabled, motion_baseline(ctx)) {
+        (true, None) => {
+            let previous = MOTION_THEMES.map(|theme| {
+                let style = ctx.style_of(theme);
+                MotionTiming {
+                    widgets: style.animation_time,
+                    scroll: style.scroll_animation,
+                }
+            });
+            ctx.data_mut(|data| data.insert_temp(id, previous));
+            ctx.all_styles_mut(|style| {
+                style.animation_time = 0.0;
+                style.scroll_animation = egui::style::ScrollAnimation::none();
+            });
+            ctx.clear_animations();
+        }
+        (false, Some(previous)) => {
+            ctx.data_mut(|data| data.remove::<[MotionTiming; 2]>(id));
+            for (theme, timing) in MOTION_THEMES.into_iter().zip(previous) {
+                ctx.style_mut_of(theme, |style| {
+                    style.animation_time = timing.widgets;
+                    style.scroll_animation = timing.scroll;
+                });
+            }
+        }
+        _ => return,
+    }
+    ctx.request_repaint();
 }
 
 pub(super) fn reading_lane(rect: Rect) -> Rect {
