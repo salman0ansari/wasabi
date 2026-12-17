@@ -2085,6 +2085,15 @@ impl Session {
                 capsule: proof.capsule,
                 body: proof.body,
             }),
+            StarProof::OwnDirect {
+                key,
+                capsule,
+                previous,
+            } => wire::StarTarget::OwnDirect(wire::OwnDirectStar {
+                key,
+                capsule,
+                previous,
+            }),
             StarProof::OwnGroup {
                 key,
                 capsule,

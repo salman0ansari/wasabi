@@ -161,6 +161,16 @@ pub(crate) fn valid_destination(
         && eligible_direct_destination(source.route.account, destination, target)
 }
 
+pub(super) fn star_source(
+    conn: &Connection,
+    profile: [u8; 16],
+    route: Route,
+    message: MessageId,
+) -> Result<(Source, Vec<u8>, String)> {
+    let row = read(conn, route, message)?;
+    Ok((choice(profile, route, message, &row), row.capsule, row.body))
+}
+
 impl Store {
     pub(crate) fn review_own_forward(&self, route: Route, message: MessageId) -> Result<Review> {
         let row = read(&self.conn, route, message)?;

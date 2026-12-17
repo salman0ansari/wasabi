@@ -58,7 +58,7 @@ impl EventHandler for Observer {
             return;
         };
         let group = chat.is_group();
-        if !group && local(&client, &chat) {
+        if !group && (local(&client, &chat) || (update.from_me && chat != update.chat_jid)) {
             return;
         }
         let peer = self.routes.peer(&scope, &chat.to_string());
