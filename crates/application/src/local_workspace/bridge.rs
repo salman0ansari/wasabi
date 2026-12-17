@@ -3,8 +3,10 @@
 //! this module starts no worker, runtime, account, file or provider connection.
 
 mod drafts;
+mod reviewed_queue;
 
 pub use drafts::{DraftRequests, bounded_with_drafts};
+pub use reviewed_queue::{QueueRequests, ReviewedDraftReply, bounded_with_stop_drafts_and_queue};
 
 use std::{
     error::Error,
@@ -19,6 +21,8 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use wasabi_domain::{DirectText, DraftRevision};
+
 use crate::{
     desktop_draft::{SaveDraft, SaveDraftReply, actor::DraftPrefill},
     desktop_thread::{PageReply, PageRequest},
@@ -28,6 +32,7 @@ use crate::{
 
 use super::{
     AcceptedInboxPage, LocalWorkspace, LocalWorkspaceWriter, MountedThread, SelectionTicket,
+    enqueue::{DraftQueueReview, QueueReceipt},
 };
 
 /// Buffered items only: one additional operation can already be executing on
@@ -214,6 +219,17 @@ enum Command {
         request: SaveDraft,
         reply: Complete<Option<SaveDraftReply>>,
     },
+    ReviewQueueDraft {
+        ticket: SelectionTicket,
+        revision: DraftRevision,
+        reply: Complete<ReviewedDraftReply>,
+    },
+    ConfirmQueueDraft {
+        ticket: SelectionTicket,
+        review: DraftQueueReview,
+        confirmed: DirectText,
+        reply: Complete<outbox::Result<QueueReceipt>>,
+    },
 }
 
 /// Cheap clone for native delegates. It cannot read data or unlock an account
@@ -299,6 +315,7 @@ impl WorkspaceClient {
 /// from WorkspaceClient and no additional reader pool.
 pub struct WorkspacePump<W: LocalWorkspaceWriter> {
     draft_handlers: Option<drafts::DraftHandlers<W>>,
+    queue_handlers: Option<reviewed_queue::QueueHandlers<W>>,
     workspace: LocalWorkspace<W>,
     queue: Option<Receiver<Command>>,
     stopping: Arc<AtomicBool>,
@@ -329,6 +346,7 @@ pub fn bounded_with_stop<W: LocalWorkspaceWriter>(
     };
     let pump = WorkspacePump {
         draft_handlers: None,
+        queue_handlers: None,
         workspace,
         queue: Some(queue),
         stopping,
@@ -480,6 +498,33 @@ impl<W: LocalWorkspaceWriter> WorkspacePump<W> {
                     return Step::Cancelled;
                 };
                 reply.finish((handler.save)(&mut self.workspace, &ticket, request));
+            }
+            Command::ReviewQueueDraft {
+                ticket,
+                revision,
+                reply,
+            } => {
+                if !reply.can_start() {
+                    return Step::Cancelled;
+                }
+                let Some(handler) = self.queue_handlers.as_mut() else {
+                    return Step::Cancelled;
+                };
+                reply.finish(handler.prepare(&mut self.workspace, &ticket, revision));
+            }
+            Command::ConfirmQueueDraft {
+                ticket,
+                review,
+                confirmed,
+                reply,
+            } => {
+                if !reply.can_start() {
+                    return Step::Cancelled;
+                }
+                let Some(handler) = self.queue_handlers.as_ref() else {
+                    return Step::Cancelled;
+                };
+                reply.finish(handler.confirm(&mut self.workspace, &ticket, review, confirmed));
             }
         }
         Step::Ran
