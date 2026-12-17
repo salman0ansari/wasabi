@@ -102,6 +102,12 @@ pub trait OutboxStore {
     fn snapshot(&mut self, scope: Scope) -> Result<Snapshot>;
 }
 
+/// Narrow read surface for the current local draft only. Implementations
+/// must not enumerate messages, infer an absent revision, or open a vault.
+pub trait DraftReadStore {
+    fn read_draft_only(&mut self, scope: Scope) -> Result<Option<Draft>>;
+}
+
 /// Local commit/recovery entry point. A real coordinator may use it on a
 /// dedicated writer thread. This type has no transport, background send loop or
 /// default provider; receiving a claim never sends it.
@@ -109,11 +115,19 @@ pub struct Outbox<S> {
     store: S,
 }
 
-impl<S: OutboxStore> Outbox<S> {
+impl<S> Outbox<S> {
     pub fn new(store: S) -> Self {
         Self { store }
     }
 
+    /// An already-authorized local use case borrows its port from the same
+    /// admitted writer; it does not open, copy, or replace the store.
+    pub(crate) fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+}
+
+impl<S: OutboxStore> Outbox<S> {
     pub fn put_draft(
         &mut self,
         scope: Scope,
@@ -149,5 +163,11 @@ impl<S: OutboxStore> Outbox<S> {
 
     pub fn snapshot(&mut self, scope: Scope) -> Result<Snapshot> {
         self.store.snapshot(scope)
+    }
+}
+
+impl<S: DraftReadStore> Outbox<S> {
+    pub(crate) fn read_draft_only(&mut self, scope: Scope) -> Result<Option<Draft>> {
+        self.store.read_draft_only(scope)
     }
 }

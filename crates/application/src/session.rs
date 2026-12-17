@@ -88,6 +88,10 @@ impl VaultAccountPermit {
     pub(super) fn live(&self) -> bool {
         self.opened.load(SeqCst)
     }
+
+    pub(super) fn live_for_owner(&self, owner: LinkOwner) -> bool {
+        self.owner == owner && self.live()
+    }
 }
 
 pub(crate) struct DispatchPermit {

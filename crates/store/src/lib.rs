@@ -22,7 +22,9 @@ use wasabi_domain::{
 };
 
 const SCHEMA: &str = include_str!("outbox.sql");
+mod desktop_draft;
 mod inbound;
+mod local_workspace;
 mod saved_inbox;
 
 const FORMAT: i64 = 2;
