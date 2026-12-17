@@ -8,6 +8,8 @@ use eframe::egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
+use wasabi_backend::whatsapp_text::compose_drafts::Route as SavedRoute;
 
 const INSET: f32 = 20.0;
 const ROW_HEIGHT: f32 = 72.0;
@@ -79,12 +81,173 @@ struct Inbox {
     linked: Option<LinkedKind>,
     other_query: String,
     rendered: Option<RenderedList>,
+    #[cfg(target_os = "linux")]
+    favourite_menu: Option<FavouriteMenu>,
+    #[cfg(target_os = "linux")]
+    last_visit: Option<SavedChatVisit>,
 }
 
 #[derive(Clone, Copy)]
 struct RenderedList {
     route: egui::Id,
     area: egui::Id,
+    #[cfg(target_os = "linux")]
+    clip: Rect,
+}
+
+#[cfg(target_os = "linux")]
+impl RenderedList {
+    fn chat_outside_clip(self, chat: u64, rows: &[Row], chats: &[Chat]) -> bool {
+        if self.clip.height() <= 0.0 || self.clip.width() <= 0.0 {
+            return false;
+        }
+        let mut top = 0.0;
+        for row in rows {
+            let bottom = top + row.height();
+            if let Row::Chat(index) = *row
+                && chats[index].id == chat
+            {
+                return bottom <= self.clip.top() || top >= self.clip.bottom();
+            }
+            top = bottom;
+        }
+        false
+    }
+}
+
+/// Two deliberate visits in one list. Restoring an active chat or opening
+/// one from another surface doesn't seed this session-only history.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct SavedChatVisit {
+    list: egui::Id,
+    selection: u64,
+    current: SavedRoute,
+    previous: Option<SavedRoute>,
+}
+
+#[cfg(target_os = "linux")]
+fn still_listed(route: SavedRoute, store: &DurableText, visible: &BTreeSet<u64>) -> Option<u64> {
+    let chat = u64::try_from(route.conversation).ok()?;
+    (visible.contains(&chat)
+        && store.archive_contains(chat, false)
+        && store.whatsapp_saved_route(chat) == Some(route))
+    .then_some(chat)
+}
+
+#[cfg(target_os = "linux")]
+type FavouriteChoice = (SavedRoute, i64, bool);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct FavouriteMenu {
+    popup: egui::Id,
+    selection: u64,
+    choice: FavouriteChoice,
+}
+
+#[cfg(target_os = "linux")]
+fn close_favourite_menu(ctx: &egui::Context, state: &mut Option<FavouriteMenu>) {
+    if let Some(menu) = state.take() {
+        ctx.memory_mut(|memory| {
+            if memory.is_popup_open(menu.popup) {
+                memory.close_popup();
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn favourite_shortcut(ui: &egui::Ui, row: &egui::Response) -> bool {
+    row.has_focus()
+        && !row.gained_focus()
+        && ui.input_mut(|input| {
+            let mut fresh = false;
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key: Key::F10,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                    && *modifiers == Modifiers::SHIFT
+                {
+                    fresh |= !*repeat;
+                    false
+                } else {
+                    true
+                }
+            });
+            fresh
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn favourite_menu(
+    ui: &egui::Ui,
+    row: &egui::Response,
+    popup: egui::Id,
+    choice: FavouriteChoice,
+    state: &mut Option<FavouriteMenu>,
+) -> Option<FavouriteChoice> {
+    let ctx = ui.ctx();
+    let selection = shell::selection_generation(ctx);
+    if state.is_some_and(|menu| {
+        menu.popup != popup
+            || menu.selection != selection
+            || menu.choice != choice
+            || !ctx.memory(|memory| memory.is_popup_open(menu.popup))
+    }) {
+        close_favourite_menu(ctx, state);
+    }
+    let may_open = !ctx.memory(|memory| memory.any_popup_open());
+    let keyboard = may_open && favourite_shortcut(ui, row);
+    let opening = may_open && (row.secondary_clicked() || keyboard);
+    if opening {
+        *state = Some(FavouriteMenu {
+            popup,
+            selection,
+            choice,
+        });
+        ctx.memory_mut(|memory| memory.open_popup(popup));
+        ctx.request_repaint();
+    }
+    if state.is_none() {
+        return None;
+    }
+    let direction = if row.rect.center().y < ui.clip_rect().center().y {
+        egui::AboveOrBelow::Below
+    } else {
+        egui::AboveOrBelow::Above
+    };
+    let clicked = egui::popup_above_or_below_widget(
+        ui,
+        popup,
+        row,
+        direction,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            let action = ui.button(if choice.2 {
+                "Remove from local Favourites"
+            } else {
+                "Add to local Favourites"
+            });
+            if opening && keyboard {
+                action.request_focus();
+            }
+            ui.weak("Only this Workspace changes.");
+            !opening && crate::whatsapp_link::fresh_link_activation(ctx, &action)
+        },
+    )
+    .unwrap_or_default();
+    if clicked {
+        close_favourite_menu(ctx, state);
+        ctx.request_repaint();
+        Some(choice)
+    } else {
+        None
+    }
 }
 
 /// Only the unsearched list has fixed-height chat rows. Keep a stable chat ID,
@@ -783,6 +946,93 @@ fn render(
     if reveal.is_some() {
         ui.data_mut(|data| data.remove::<ListAnchor>(anchor_id));
     }
+    #[cfg(target_os = "linux")]
+    let mut reveal_row = reveal;
+    #[cfg(not(target_os = "linux"))]
+    let reveal_row = reveal;
+    #[cfg(target_os = "linux")]
+    let visit_list =
+        (!state.archived && !state.favourites && needle.is_empty()).then_some(list_route);
+    #[cfg(target_os = "linux")]
+    let current_visit = state.last_visit.filter(|visit| {
+        Some(visit.list) == visit_list
+            && visit.selection == shell::selection_generation(ui.ctx())
+            && durable
+                .as_deref()
+                .zip(visible_ids.as_ref())
+                .is_some_and(|(store, scope)| {
+                    still_listed(visit.current, store, scope)
+                        .is_some_and(|chat| model.active_id() == Some(chat))
+                })
+    });
+    #[cfg(target_os = "linux")]
+    if let Some(visit) = current_visit
+        && let Some(previous) = visit
+            .previous
+            .filter(|route| route.account == visit.current.account && *route != visit.current)
+        && let Some((store, scope)) = durable.as_deref().zip(visible_ids.as_ref())
+        && let Some(chat) = still_listed(previous, store, scope)
+        && let Some(row) = model.chats.iter().find(|row| row.id == chat)
+    {
+        let previous = ui
+            .indent("previous-saved-inbox-chat", |ui| {
+                ui.add_enabled(
+                    navigate && open.is_none() && state.favourite_menu.is_none(),
+                    egui::Button::new("Previous chat"),
+                )
+                .on_hover_text(format!("Return to {} in this list", row.name))
+            })
+            .inner;
+        if crate::whatsapp_link::fresh_link_activation(ui.ctx(), &previous) {
+            open = Some(Target {
+                chat,
+                message: None,
+            });
+            reveal_row = Some(chat);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let mut active_reveal = None;
+    #[cfg(target_os = "linux")]
+    if let Some(list) = state.rendered.filter(|list| list.route == list_route)
+        && let Some(chat) = model.active_id()
+        && visible_ids
+            .as_ref()
+            .is_some_and(|scope| scope.contains(&chat))
+        && durable.as_deref().is_some_and(|store| {
+            store.archive_contains(chat, state.archived)
+                && store.whatsapp_saved_route(chat).is_some()
+        })
+        && list.chat_outside_clip(chat, &rows, &model.chats)
+    {
+        let show = ui
+            .indent("show-active-saved-chat", |ui| {
+                ui.add_enabled(
+                    navigate && open.is_none() && state.favourite_menu.is_none(),
+                    egui::Button::new("Show active chat in list"),
+                )
+            })
+            .inner;
+        if crate::whatsapp_link::fresh_link_activation(ui.ctx(), &show) {
+            // Scroll this exact row; unlike a new open, this doesn't touch
+            // the selection, history, search, or the existing draft.
+            active_reveal = Some(Target {
+                chat,
+                message: None,
+            });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let favourite_eligible = navigate
+        && open.is_none()
+        && !state.archived
+        && !state.favourites
+        && needle.is_empty()
+        && ui.input(|input| input.focused);
+    #[cfg(target_os = "linux")]
+    let mut favourite_action = None;
+    #[cfg(target_os = "linux")]
+    let mut favourite_row_rendered = false;
     if rows.is_empty() {
         let has_search_status = !needle.is_empty()
             && !linked_drafts
@@ -875,6 +1125,8 @@ fn render(
         }
         let output = area.show_viewport(ui, |ui, viewport| {
             let origin = ui.max_rect().min;
+            #[cfg(target_os = "linux")]
+            let clip = viewport.intersect(ui.clip_rect().translate(-origin.to_vec2()));
             let width = ui.available_width();
             let mut y = 0.0;
             for &row in &rows {
@@ -885,13 +1137,22 @@ fn render(
                 if current && (up || down || next || back) {
                     ui.scroll_to_rect(rect, None);
                 }
-                if reveal.is_some_and(|id| {
+                let reveal = reveal_row.is_some_and(|chat| {
                     target
                         == Some(Target {
-                            chat: id,
+                            chat,
                             message: None,
                         })
-                }) {
+                });
+                #[cfg(target_os = "linux")]
+                let reveal = reveal
+                    || (matches!(row, Row::Chat(_))
+                        && active_reveal.is_some()
+                        && target == active_reveal
+                        && clip.height() > 0.0
+                        && clip.width() > 0.0
+                        && (y + height <= clip.top() || y >= clip.bottom()));
+                if reveal {
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
                 // Only visible rows incur text layout, painting and interaction costs.
@@ -926,6 +1187,24 @@ fn render(
                             if linked_drafts { "" } else { &needle },
                             paint_durable.as_ref(),
                         );
+                        #[cfg(target_os = "linux")]
+                        if favourite_eligible
+                            && matches!(row, Row::Chat(_))
+                            && model.active_id() == Some(target.chat)
+                            && let Some(choice) = paint_durable
+                                .as_ref()
+                                .and_then(|paint| paint.store.sidebar_favourite(target.chat))
+                        {
+                            favourite_row_rendered = true;
+                            let popup = list_route.with(("local-favourite", target.chat));
+                            favourite_action = favourite_menu(
+                                ui,
+                                &response,
+                                popup,
+                                choice,
+                                &mut state.favourite_menu,
+                            );
+                        }
                         if navigate && response.clicked() {
                             open = Some(target);
                         }
@@ -934,10 +1213,16 @@ fn render(
                 y += height;
             }
             ui.set_height(y);
+            #[cfg(target_os = "linux")]
+            {
+                clip
+            }
         });
         state.rendered = Some(RenderedList {
             route: list_route,
             area: output.id,
+            #[cfg(target_os = "linux")]
+            clip: output.inner,
         });
         if needle.is_empty() {
             let anchor = ListAnchor::capture(&rows, &model.chats, output.state.offset.y);
@@ -948,6 +1233,16 @@ fn render(
                     data.remove::<ListAnchor>(anchor_id);
                 }
             });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !favourite_row_rendered || open.is_some() {
+            close_favourite_menu(ui.ctx(), &mut state.favourite_menu);
+        } else if let Some(choice) = favourite_action
+            && let Some(store) = &mut durable
+        {
+            store.apply_sidebar_favourite(choice);
         }
     }
     let ordinary_all = durable.is_some()
@@ -965,7 +1260,41 @@ fn render(
             if model.active != target.chat || target.message.is_none() {
                 store.clear_history_view();
             }
+            #[cfg(target_os = "linux")]
+            let before = shell::selection_generation(ui.ctx());
             shell::open_saved_chat(ui, model, target.chat);
+            #[cfg(target_os = "linux")]
+            {
+                let selection = shell::selection_generation(ui.ctx());
+                state.last_visit =
+                    visit_list
+                        .zip(visible_ids.as_ref())
+                        .and_then(|(list, scope)| {
+                            if selection == before
+                                || target.message.is_some()
+                                || model.active_id() != Some(target.chat)
+                            {
+                                return None;
+                            }
+                            let route = store.whatsapp_saved_route(target.chat)?;
+                            still_listed(route, store, scope)?;
+                            let previous = current_visit
+                                .filter(|visit| visit.current.account == route.account)
+                                .and_then(|visit| {
+                                    if visit.current == route {
+                                        visit.previous
+                                    } else {
+                                        Some(visit.current)
+                                    }
+                                });
+                            Some(SavedChatVisit {
+                                list,
+                                selection,
+                                current: route,
+                                previous,
+                            })
+                        });
+            }
             if let Some(message) = target.message {
                 store.open_search_hit(target.chat, message);
             }

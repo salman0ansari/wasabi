@@ -9,6 +9,8 @@ use wasabi_backend::inbox_state::{Change, ChatSummary, Filter, Page, Preferences
 
 use super::unread::{Badge, Snapshot};
 use crate::model::Model;
+#[cfg(target_os = "linux")]
+use wasabi_backend::whatsapp_text::compose_drafts::Route;
 
 const INBOX_LIMIT: usize = 100;
 const SUMMARY_LIMIT: usize = 4;
@@ -545,6 +547,33 @@ impl ChatControls {
             }
         }
         pending || self.inbox.is_some() || self.refresh_inbox
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl super::DurableText {
+    /// Current local preference only. Showing this choice never requests a read.
+    pub(crate) fn sidebar_favourite(&self, chat: u64) -> Option<(Route, i64, bool)> {
+        let route = self.whatsapp_saved_route(chat)?;
+        let state = self.controls.states.get(&chat)?;
+        (state.verified
+            && !state.observed.archived
+            && !state.refresh
+            && !state.read_failed
+            && state.read.is_none()
+            && state.write.is_none())
+        .then_some((route, state.observed.revision, state.observed.favourite))
+    }
+
+    pub(crate) fn apply_sidebar_favourite(&mut self, choice: (Route, i64, bool)) {
+        let (route, _, was_favourite) = choice;
+        let Ok(chat) = u64::try_from(route.conversation) else {
+            return;
+        };
+        if self.sidebar_favourite(chat) == Some(choice) {
+            self.controls
+                .submit(&self.app, chat, Change::Favourite(!was_favourite));
+        }
     }
 }
 
