@@ -2,6 +2,7 @@
 
 pub mod desktop;
 pub mod desktop_draft;
+pub mod desktop_thread;
 pub mod direct_dispatch;
 pub mod inbound;
 pub mod outbox;

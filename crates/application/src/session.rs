@@ -54,7 +54,20 @@ enum Link {
 pub struct SessionGate {
     owner: LinkOwner,
     unlocked: bool,
+    vault: Option<Arc<AtomicBool>>,
     link: Link,
+}
+
+#[derive(Clone)]
+pub(super) struct VaultReadPermit {
+    scope: Scope,
+    opened: Arc<AtomicBool>,
+}
+
+impl VaultReadPermit {
+    pub(super) fn live_for(&self, scope: Scope) -> bool {
+        self.scope == scope && self.opened.load(SeqCst)
+    }
 }
 
 pub(crate) struct DispatchPermit {
@@ -75,6 +88,7 @@ impl SessionGate {
         Self {
             owner,
             unlocked: false,
+            vault: None,
             link: Link::Paused,
         }
     }
@@ -95,11 +109,17 @@ impl SessionGate {
     /// Only after the application has unlocked this exact account vault.
     /// This does not start a connection or resume effects.
     pub fn unlock(&mut self) {
-        self.unlocked = true;
+        if !self.unlocked {
+            self.vault = Some(Arc::new(AtomicBool::new(true)));
+            self.unlocked = true;
+        }
     }
 
     pub fn lock(&mut self) {
         self.unlocked = false;
+        if let Some(opened) = self.vault.take() {
+            opened.store(false, SeqCst);
+        }
         self.pause();
     }
 
@@ -157,6 +177,26 @@ impl SessionGate {
         ticket.0.online.store(false, SeqCst);
         self.link = Link::Removed;
         true
+    }
+
+    pub(super) fn local_read_permit(&self, scope: Scope) -> Option<VaultReadPermit> {
+        if !self.unlocked || !self.owner.owns(scope) {
+            return None;
+        }
+        Some(VaultReadPermit {
+            scope,
+            opened: self.vault.as_ref()?.clone(),
+        })
+    }
+
+    pub(super) fn local_read_current(&self, permit: &VaultReadPermit, scope: Scope) -> bool {
+        self.unlocked
+            && permit.live_for(scope)
+            && self.owner.owns(scope)
+            && self
+                .vault
+                .as_ref()
+                .is_some_and(|opened| Arc::ptr_eq(opened, &permit.opened))
     }
 
     pub(super) fn online_for(&self, scope: Scope) -> bool {

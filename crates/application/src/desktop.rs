@@ -1,7 +1,7 @@
 //! Local read models for the native desktop's account gate.
 //! This boundary carries committed view state, not commands or credentials.
 
-use wasabi_domain::outbox::{AccountId, LinkGeneration};
+use wasabi_domain::outbox::{AccountId, ChatId, LinkGeneration};
 
 /// A linked account as seen by the desktop, never a label or provider address.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -13,8 +13,16 @@ pub struct DesktopAccount {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum DesktopAccess {
     Unlinked,
-    VaultLocked { account: Option<DesktopAccount> },
-    EmptyInbox { account: DesktopAccount },
+    VaultLocked {
+        account: Option<DesktopAccount>,
+    },
+    EmptyInbox {
+        account: DesktopAccount,
+    },
+    SavedInbox {
+        account: DesktopAccount,
+        selected: Option<ChatId>,
+    },
 }
 
 impl DesktopAccess {
@@ -22,7 +30,7 @@ impl DesktopAccess {
         match self {
             Self::Unlinked => None,
             Self::VaultLocked { account } => account,
-            Self::EmptyInbox { account } => Some(account),
+            Self::EmptyInbox { account } | Self::SavedInbox { account, .. } => Some(account),
         }
     }
 }
