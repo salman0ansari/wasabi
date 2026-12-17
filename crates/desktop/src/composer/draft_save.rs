@@ -1,11 +1,15 @@
-use std::{num::NonZeroU64, rc::Rc};
+use std::{
+    num::NonZeroU64,
+    rc::{Rc, Weak},
+};
 
 use gpui::{App, Task};
 use wasabi_application::{
     desktop_draft::{DraftSaveKey, DraftVisit, SaveDraft, SaveDraftReply},
+    local_workspace::enqueue::QueuedDraft,
     outbox::{Draft, OutboxError},
 };
-use wasabi_domain::outbox::{DirectText, Scope};
+use wasabi_domain::outbox::{DirectText, DraftRevision, Scope};
 
 use super::{buffer::Buffer, workspace_draft::DraftDepartureKind};
 
@@ -42,6 +46,7 @@ pub(super) struct DraftSave {
     known: Option<Draft>,
     next: u64,
     pending: Option<SaveDraft>,
+    queue_pending: Option<(QueuedDraft, Weak<()>)>,
     state: State,
 }
 
@@ -52,6 +57,7 @@ enum State {
     Conflict,
     Inactive,
     Unconfirmed,
+    QueueUnconfirmed,
 }
 
 impl DraftSave {
@@ -61,12 +67,14 @@ impl DraftSave {
             known,
             next: 0,
             pending: None,
+            queue_pending: None,
             state: State::Ready,
         }
     }
 
     pub fn suspend(&mut self) {
         self.pending = None;
+        self.queue_pending = None;
         self.state = State::Inactive;
     }
 
@@ -74,9 +82,78 @@ impl DraftSave {
         self.known.as_ref().and_then(|draft| draft.body.as_ref())
     }
 
+    /// Only the clean, populated and confirmed saved revision is reviewable.
+    /// This never projects local edits or ongoing IME composition to the actor.
+    pub(super) fn queue_source(&self, buffer: &Buffer) -> Option<(DraftRevision, &DirectText)> {
+        if !matches!(self.state, State::Ready | State::Saved)
+            || self.pending.is_some()
+            || self.queue_pending.is_some()
+            || buffer.marked_range().is_some()
+        {
+            return None;
+        }
+        let draft = self.known.as_ref()?;
+        let body = draft.body.as_ref()?;
+        (body.as_str() == buffer.committed_text()).then_some((draft.revision, body))
+    }
+
+    pub(super) fn begin_queue(
+        &mut self,
+        key: QueuedDraft,
+        buffer: &Buffer,
+        pending: &Rc<()>,
+    ) -> bool {
+        if key.scope != self.port.scope
+            || !self
+                .queue_source(buffer)
+                .is_some_and(|(rev, _)| rev == key.reviewed_revision)
+        {
+            return false;
+        }
+        self.queue_pending = Some((key, Rc::downgrade(pending)));
+        true
+    }
+
+    /// Matching, committed witness only. Ack updates the CAS baseline to the
+    /// actual tombstone even when current edits or preedit must be kept.
+    /// A replay or unknown reply provides no current baseline; block Save
+    /// rather than retry the consumed reviewed draft.
+    pub(super) fn finish_queue(
+        &mut self,
+        key: QueuedDraft,
+        cleared: Option<DraftRevision>,
+        exact_input_epoch: bool,
+        buffer: &Buffer,
+    ) -> Option<bool> {
+        if !self
+            .queue_pending
+            .as_ref()
+            .is_some_and(|(current, live)| *current == key && live.upgrade().is_some())
+        {
+            return None;
+        }
+        self.queue_pending = None;
+        let Some(revision) = cleared.filter(|rev| rev.get() > key.reviewed_revision.get()) else {
+            self.state = State::QueueUnconfirmed;
+            return Some(false);
+        };
+        let clear = exact_input_epoch
+            && buffer.marked_range().is_none()
+            && self
+                .known_body()
+                .is_some_and(|body| body.as_str() == buffer.committed_text());
+        self.known = Some(Draft {
+            revision,
+            body: None,
+        });
+        self.state = State::Ready;
+        Some(clear)
+    }
+
     pub fn can_begin(&self, buffer: &Buffer) -> bool {
         matches!(self.state, State::Ready | State::Saved)
             && self.pending.is_none()
+            && self.queue_pending.is_none()
             && buffer.marked_range().is_none()
             && !buffer.committed_text().trim().is_empty()
             && self
@@ -139,6 +216,16 @@ impl DraftSave {
         if buffer.marked_range().is_some() {
             return Some(DraftDepartureKind::Composing);
         }
+        if let Some((_, live)) = self.queue_pending.as_ref() {
+            return Some(if live.upgrade().is_some() {
+                DraftDepartureKind::Queueing
+            } else {
+                DraftDepartureKind::QueueUnconfirmed
+            });
+        }
+        if self.state == State::QueueUnconfirmed {
+            return Some(DraftDepartureKind::QueueUnconfirmed);
+        }
         let saved = self.known_body().map_or("", DirectText::as_str);
         (buffer.committed_text() != saved).then_some(DraftDepartureKind::Unsaved)
     }
@@ -148,10 +235,20 @@ impl DraftSave {
             State::Conflict => return "Draft changed elsewhere. Your edits are still here.",
             State::Inactive => return "Draft save unavailable. Your edits are still here.",
             State::Unconfirmed => return "Save unconfirmed. Your edits are still here.",
+            State::QueueUnconfirmed => {
+                return "Draft needs a fresh read. Your edits are still here.";
+            }
             State::Ready | State::Saved => {}
         }
         if self.pending.is_some() {
             return "Saving draft…";
+        }
+        if let Some((_, live)) = self.queue_pending.as_ref() {
+            return if live.upgrade().is_some() {
+                "Adding reviewed draft to the local outbox…"
+            } else {
+                "Queue result unconfirmed. Your edits are still here."
+            };
         }
         if buffer.marked_range().is_some() {
             return "Finish composing before saving.";

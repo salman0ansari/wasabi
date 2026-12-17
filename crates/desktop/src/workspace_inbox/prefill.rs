@@ -10,7 +10,7 @@ use crate::{
     composer::workspace_draft::{WorkspaceDraftMount, WorkspaceDraftSeed},
 };
 
-use super::SelectedDraftPort;
+use super::{SelectedDraftPort, reviewed_queue};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DraftAttempt {
@@ -119,6 +119,11 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|inbox| inbox.port.owner.as_ref())
             .map(|owner| owner.stop.clone());
+        let local_queue = port
+            .reviewed_queue
+            .zip(stop.clone())
+            .map(|(queue, stop)| (ticket.clone(), reviewed_queue::for_owner(queue, stop)));
+        let save = port.save;
 
         if WorkspaceDraftMount::install(
             &mut self.saved_draft,
@@ -129,7 +134,7 @@ impl WorkspaceView {
                 if !ticket.is_current() || stop.as_ref().is_some_and(|stop| stop.is_requested()) {
                     return Task::ready(None);
                 }
-                let result = (port.save)(ticket.clone(), request);
+                let result = save(ticket.clone(), request);
                 let still = ticket.clone();
                 let stop = stop.clone();
                 cx.spawn(async move |_| {
@@ -145,6 +150,9 @@ impl WorkspaceView {
             cx,
         ) {
             self.draft_load = None;
+            if let (Some(mount), Some((ticket, queue))) = (self.saved_draft.as_mut(), local_queue) {
+                mount.install_local_queue(ticket, queue, window, cx);
+            }
         }
         cx.notify();
     }

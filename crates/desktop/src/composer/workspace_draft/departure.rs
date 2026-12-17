@@ -12,6 +12,8 @@ pub enum DraftDepartureKind {
     Composing,
     Saving,
     SaveUnconfirmed,
+    Queueing,
+    QueueUnconfirmed,
 }
 
 impl DraftDepartureKind {
@@ -24,6 +26,12 @@ impl DraftDepartureKind {
             }
             Self::SaveUnconfirmed => {
                 "The save wasn’t confirmed. Leaving drops edits that exist only in this window."
+            }
+            Self::Queueing => {
+                "The local queue action may still finish. Leaving drops edits that exist only in this window."
+            }
+            Self::QueueUnconfirmed => {
+                "The saved draft needs a fresh read. Leaving drops edits that exist only in this window."
             }
         }
     }

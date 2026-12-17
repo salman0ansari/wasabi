@@ -8,6 +8,12 @@ use crate::{
     outbox::{DraftReadStore, OutboxError, OutboxStore, Result},
 };
 
+impl SelectionTicket {
+    pub(crate) fn owns_draft_thread(&self, life: &crate::desktop_thread::VisitLife) -> bool {
+        self.0.same(life)
+    }
+}
+
 impl<W: LocalWorkspaceWriter + OutboxStore + DraftReadStore> LocalWorkspace<W> {
     fn selected_draft_route(&self, ticket: &SelectionTicket) -> Option<DirectRoute> {
         if !self.accepts_mount(ticket) {

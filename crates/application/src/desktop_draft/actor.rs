@@ -15,6 +15,7 @@ use wasabi_domain::{Scope, inbound::DirectRoute};
 
 use crate::{
     desktop_thread::VisitLife,
+    local_workspace::SelectionTicket,
     outbox::{Draft, DraftReadStore, Outbox, OutboxError, OutboxStore, Result},
     session::{SessionGate, Status, VaultReadPermit},
 };
@@ -55,6 +56,16 @@ impl DraftPrefillAuthority {
 
     pub fn visit(&self) -> DraftVisit {
         self.visit
+    }
+
+    /// Only a selected workspace prefill can qualify a native selected-draft
+    /// action. Another live actor's ticket cannot substitute for this visit.
+    pub fn owns_selected_thread(&self, ticket: &SelectionTicket) -> bool {
+        self.is_current()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|life| ticket.owns_draft_thread(life))
     }
 
     pub fn is_current(&self) -> bool {
