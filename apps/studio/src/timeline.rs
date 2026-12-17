@@ -1,5 +1,6 @@
 //! The active conversation. Identity, search and scroll position belong to
 //! this pane; message mutations go through the local model.
+mod linked_focus;
 mod message_dialog;
 
 use crate::shell::{Palette, avatar, palette};
@@ -70,7 +71,17 @@ fn menu_row(ui: &mut Ui, label: &str, p: &Palette) -> bool {
 }
 
 fn menu_response(ui: &mut Ui, label: &str, p: &Palette) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+    menu_button(ui, label, p, None)
+}
+
+fn menu_button(ui: &mut Ui, label: &str, p: &Palette, stable: Option<Id>) -> egui::Response {
+    let size = vec2(ui.available_width(), 32.);
+    let (rect, response) = if let Some(id) = stable {
+        let (_, rect) = ui.allocate_space(size);
+        (rect, ui.interact(rect, id, Sense::click()))
+    } else {
+        ui.allocate_exact_size(size, Sense::click())
+    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let active = response.hovered() || response.has_focus();
     if active {
@@ -696,6 +707,7 @@ impl<'a> Row<'a> {
         bubble: Rect,
         highlighted: bool,
         menu: ActionMenu<'_>,
+        keyboard: &mut linked_focus::Rows,
     ) -> Option<Action> {
         let m = self.message;
         let paint = ui.painter();
@@ -724,7 +736,7 @@ impl<'a> Row<'a> {
         let mut action = if m.is_linked_poll() || self.linked_location {
             None
         } else {
-            actions(ui, p, bubble, m, menu)
+            actions(ui, p, bubble, m, menu, keyboard)
         };
         let quote = self
             .quote
@@ -1026,6 +1038,35 @@ struct DurableMessageMenu {
     linked_group_receipts: Option<u64>,
 }
 
+impl DurableActionMenu {
+    // Pointer and keyboard share one exact scope; only an explicit open
+    // stores it. No action is authorized by focus or by row position.
+    fn snapshot(&self, row: u64, popup: Id) -> DurableMessageMenu {
+        DurableMessageMenu {
+            chat: self.chat,
+            selection: self.selection,
+            popup,
+            reaction_target: self.reaction_target,
+            workspace_pin_target: self.workspace_pin_target,
+            message_info_target: self.message_info_target,
+            forward_batch_target: self.forward_batch_target,
+            linked_download: self.linked_download.then_some(row),
+            linked_preview: self.linked_preview.then_some(row),
+            linked_reply: self.linked_reply.then_some(row),
+            linked_star: self.linked_star.then_some(row),
+            linked_react: self.linked_react.then_some(row),
+            linked_group_sender: self.linked_group_sender.then_some(row),
+            linked_reaction_details: self.linked_reaction_details.then_some(row),
+            linked_read_receipt: self.linked_read_receipt.then_some(row),
+            linked_delete_for_me: self.linked_delete_for_me.then_some(row),
+            linked_own: (self.linked_own != (false, false)).then_some((row, self.linked_own)),
+            linked_own_forward: self.linked_own_forward.then_some(row),
+            linked_own_copy: self.linked_own_copy.then_some(row),
+            linked_group_receipts: self.linked_group_receipts.then_some(row),
+        }
+    }
+}
+
 fn message_menu_id(ctx: &egui::Context) -> Id {
     Id::new((
         "durable-message-menu",
@@ -1171,6 +1212,7 @@ fn actions(
     bubble: Rect,
     m: &Message,
     menu: ActionMenu<'_>,
+    keyboard: &mut linked_focus::Rows,
 ) -> Option<Action> {
     if matches!(&menu, ActionMenu::Durable(menu) if menu.own_device_history) {
         return None; // An observed copy is history, not permission for actions.
@@ -1191,13 +1233,24 @@ fn actions(
     {
         return None;
     }
+    let managed = match menu {
+        ActionMenu::Durable(menu) => keyboard.register(ui, id, bubble.union(button), m, menu),
+        ActionMenu::Sample => false,
+    };
     let mut response = ui
         .interact(bubble.union(button), id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Message actions")
     });
-    let opened = if response.clicked() || response.secondary_clicked() {
+    // F6 owns keyboard activation on just its focused row. Pointer clicks
+    // and native Tab navigation retain their usual handling.
+    let primary = if managed {
+        response.clicked_by(egui::PointerButton::Primary)
+    } else {
+        response.clicked()
+    };
+    let opened = if primary || response.secondary_clicked() {
         let opened = !ui.memory(|memory| memory.is_popup_open(popup));
         ui.memory_mut(|memory| memory.toggle_popup(popup));
         ui.ctx().request_repaint();
@@ -1205,58 +1258,14 @@ fn actions(
     } else {
         false
     };
-    if opened
-        && let ActionMenu::Durable(&DurableActionMenu {
-            chat,
-            selection,
-            reaction_target,
-            workspace_pin_target,
-            message_info_target,
-            forward_batch_target,
-            linked_download,
-            linked_preview,
-            linked_reply,
-            linked_star,
-            linked_react,
-            linked_group_sender,
-            linked_reaction_details,
-            linked_read_receipt,
-            linked_delete_for_me,
-            linked_own,
-            linked_own_forward,
-            linked_own_copy,
-            linked_group_receipts,
-            ..
-        }) = menu
-    {
+    if opened && let ActionMenu::Durable(menu) = menu {
         let scope = message_menu_id(ui.ctx());
-        ui.data_mut(|data| {
-            data.insert_temp(
-                scope,
-                DurableMessageMenu {
-                    chat,
-                    selection,
-                    popup,
-                    reaction_target,
-                    workspace_pin_target,
-                    message_info_target,
-                    forward_batch_target,
-                    linked_download: linked_download.then_some(m.id),
-                    linked_preview: linked_preview.then_some(m.id),
-                    linked_reply: linked_reply.then_some(m.id),
-                    linked_star: linked_star.then_some(m.id),
-                    linked_react: linked_react.then_some(m.id),
-                    linked_group_sender: linked_group_sender.then_some(m.id),
-                    linked_reaction_details: linked_reaction_details.then_some(m.id),
-                    linked_read_receipt: linked_read_receipt.then_some(m.id),
-                    linked_delete_for_me: linked_delete_for_me.then_some(m.id),
-                    linked_own: (linked_own != (false, false)).then_some((m.id, linked_own)),
-                    linked_own_forward: linked_own_forward.then_some(m.id),
-                    linked_own_copy: linked_own_copy.then_some(m.id),
-                    linked_group_receipts: linked_group_receipts.then_some(m.id),
-                },
-            );
-        });
+        ui.data_mut(|data| data.insert_temp(scope, menu.snapshot(m.id, popup)));
+    }
+    if managed && response.has_focus() {
+        ui.painter()
+            .rect_stroke(bubble, 9, (2., p.accent), StrokeKind::Inside);
+        ui.painter().circle_stroke(center, 13., (1.5, p.accent));
     }
     if response.hovered() || response.has_focus() || ui.memory(|memory| memory.is_popup_open(popup))
     {
@@ -1279,6 +1288,11 @@ fn actions(
         egui::PopupCloseBehavior::CloseOnClick,
         |ui| {
             ui.set_width(195.);
+            // Opening by keyboard can span an invisible sizing pass. Never
+            // let that press reach a menu action, even on the next pass.
+            let opened = opened || keyboard.opening_menu();
+            let mut menu_response =
+                |ui: &mut Ui, label: &str, p: &Palette| keyboard.menu_button(ui, popup, label, p);
             let mut action = None;
             if let ActionMenu::Durable(&DurableActionMenu {
                 reply,
@@ -1707,6 +1721,9 @@ fn actions(
                         action = Some(Action::DurableStar(StarIntent::OpenSaved));
                     }
                 }
+                if action.is_none() {
+                    keyboard.cancel_menu(ui, popup);
+                }
                 return action;
             }
             ui.horizontal(|ui| {
@@ -1801,6 +1818,7 @@ pub fn show(ui: &mut Ui, model: &mut Model, durable: Option<&crate::durable_text
 #[derive(Default)]
 pub(crate) struct TimelineOptions {
     pub(crate) observe: bool,
+    pub(crate) linked_keyboard: bool,
     pub(crate) queued_text_actions: bool,
     pub(crate) reactions_allowed: bool,
     pub(crate) reaction_rows: Option<local_reactions::Visible>,
@@ -1861,6 +1879,7 @@ fn draw_timeline(
 ) -> TimelineOutput {
     let TimelineOptions {
         observe,
+        linked_keyboard,
         queued_text_actions: allow_queued_text_actions,
         reactions_allowed,
         mut reaction_rows,
@@ -1904,6 +1923,7 @@ fn draw_timeline(
         .filter(|store| store.is_whatsapp_chat(model.active))
         .and_then(|_| durable_message_popup(ui.ctx(), model.active, selection));
     let Some(chat) = chat.filter(|chat| !chat.messages.is_empty()) else {
+        linked_focus::Rows::begin(ui, None, None);
         if let Some(owner) = linked_menu_owner {
             retire_linked_popup(ui, owner);
         }
@@ -1984,6 +2004,30 @@ fn draw_timeline(
     let mention_scope = historical.is_none()
         && durable
             .is_some_and(|store| crate::inbox::ordinary_linked_route(ui.ctx(), store, chat.id));
+    let keyboard_scope = durable
+        .filter(|store| {
+            linked_keyboard
+                && mention_scope
+                && (observe
+                    || (linked_menu_owner.is_some()
+                        && target.is_none()
+                        && restore.is_none()
+                        && !jump_latest))
+                && store.is_workspace()
+                && store.archive_contains(chat.id, false)
+                && model.active_id() == Some(chat.id)
+        })
+        .map(|store| {
+            Id::new((
+                ui.ctx().viewport_id(),
+                crate::shell::view_session_id(ui.ctx()),
+                store.reading_scope_nonce(),
+                crate::inbox::linked_focus_route(ui.ctx()),
+                chat.id,
+                selection,
+            ))
+        });
+    let mut keyboard = linked_focus::Rows::begin(ui, keyboard_scope, linked_menu_owner);
     let allow_forward =
         durable.is_some_and(|session| session.may_forward_visible_text(ui.ctx(), model));
     let allow_reply = durable
@@ -2222,7 +2266,14 @@ fn draw_timeline(
                         .as_ref()
                         .map_or(ActionMenu::Sample, ActionMenu::Durable);
                     action = row
-                        .draw(ui, &p, bubble, highlighted == Some(m.id), menu)
+                        .draw(
+                            ui,
+                            &p,
+                            bubble,
+                            highlighted == Some(m.id),
+                            menu,
+                            &mut keyboard,
+                        )
                         .or(action);
                 }
                 if durable.is_none() && m.reaction.is_some() {
@@ -2254,6 +2305,7 @@ fn draw_timeline(
             }
         });
     }
+    let mut jump_button = None;
     if historical.is_none()
         && output.content_size.y - output.state.offset.y - output.inner_rect.height() > 72.
     {
@@ -2261,6 +2313,7 @@ fn draw_timeline(
         ui.painter().circle_filled(center, 17., p.surface);
         ui.painter().circle_stroke(center, 17., (1., p.stroke));
         let down = control(ui, center, "Jump to latest message", &p);
+        jump_button = Some(down.rect.expand(1.));
         ui.painter().add(egui::Shape::line(
             vec![
                 center + vec2(-6., -3.),
@@ -2275,6 +2328,12 @@ fn draw_timeline(
         }
     }
     let delta = output.state.offset.y - original_offset;
+    keyboard.finish(
+        ui,
+        output.inner_rect,
+        action.is_none() && delta.abs() <= 0.01 && output.state.velocity().y.abs() <= 0.01,
+        jump_button,
+    );
     let drag = |id| {
         ui.ctx().read_response(id).is_some_and(|response| {
             response.dragged()

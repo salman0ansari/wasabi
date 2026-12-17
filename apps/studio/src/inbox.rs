@@ -506,6 +506,14 @@ pub(crate) fn linked_only_route(ctx: &egui::Context) -> bool {
     linked_kind(ctx).is_some()
 }
 
+/// Keep conversation keyboard focus bound to the exact current Inbox filter.
+pub(crate) fn linked_focus_route(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new((
+        ordinary_all_route(ctx),
+        linked_kind(ctx).map(|kind| std::mem::discriminant(&kind)),
+    ))
+}
+
 /// Active-chat actions stay on the exact linked route even if that chat
 /// leaves a filtered list after an explicit local read or preference change.
 pub(crate) fn inbox_scope_allows(ctx: &egui::Context, durable: &DurableText, chat: u64) -> bool {

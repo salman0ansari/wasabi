@@ -286,6 +286,16 @@ fn shortcut_guide(ui: &mut egui::Ui, p: Palette, origin: GuideOrigin, nav: &Navi
             #[cfg(target_os = "linux")]
             section(
                 ui,
+                "Visible WhatsApp messages outside editors",
+                &[
+                    ("F6", "Focus the next message with actions"),
+                    ("Shift+F6", "Focus the previous message with actions"),
+                    ("Enter", "Open the focused message’s menu"),
+                ],
+            );
+            #[cfg(target_os = "linux")]
+            section(
+                ui,
                 "Selected WhatsApp draft text",
                 &[
                     ("Ctrl+B", "Bold"),
