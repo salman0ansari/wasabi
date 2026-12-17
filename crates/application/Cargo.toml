@@ -1,0 +1,12 @@
+[package]
+name = "wasabi-application"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+wasabi-domain = { path = "../domain" }
+
+[lints.rust]
+unsafe_code = "forbid"
