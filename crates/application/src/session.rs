@@ -169,6 +169,10 @@ impl SessionGate {
         })
     }
 
+    pub(super) fn capture_allowed(&self, ticket: &ReconnectTicket, scope: Scope) -> bool {
+        self.online_for(scope) && self.current(ticket)
+    }
+
     fn current(&self, ticket: &ReconnectTicket) -> bool {
         matches!(&self.link, Link::Connecting(current) | Link::Online(current)
             if same_epoch(current, ticket))

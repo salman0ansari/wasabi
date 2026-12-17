@@ -5,3 +5,5 @@ pub use outbox::{
     AccountId, ChatId, ContentId, DirectText, DispatchKey, DraftRevision, Enqueue,
     FixedDispatchKey, LinkGeneration, Observation, OperationId, ProvenRefusal, Scope, State,
 };
+
+pub mod inbound;

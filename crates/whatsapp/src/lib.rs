@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod inbound;
+
 use wasabi_application::whatsapp::DispatchResult;
 use wasabi_domain::outbox::{FixedDispatchKey, Observation, Scope};
 
