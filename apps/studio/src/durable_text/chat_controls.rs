@@ -1,7 +1,10 @@
 //! Local conversation preferences in the SQLite preview. Widget state reflects a completed
 //! command or an authoritative snapshot, never an optimistic checkmark.
 
-use std::collections::BTreeMap;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use eframe::egui::{self, Response, Ui};
 use wasabi_backend::application::{Error, LocalApplication, PreferenceResult, Ticket};
@@ -33,6 +36,8 @@ pub(super) struct ChatControls {
     states: BTreeMap<u64, Tracked>,
     inbox: Option<Ticket<Page>>,
     refresh_inbox: bool,
+    inbox_order_dirty: bool,
+    inbox_head: BTreeSet<u64>,
     inbox_notice: Option<&'static str>,
     archive_epoch: u64,
     favourites_epoch: u64,
@@ -82,6 +87,8 @@ impl ChatControls {
             let row = app.conversation_summary(id as i64)?.wait()?;
             self.apply_chat_summary(model, &row);
         }
+        self.inbox_order_dirty = false;
+        self.merge_verified_inbox_order(model);
         Ok(())
     }
 
@@ -185,6 +192,7 @@ impl ChatControls {
         if Self::observe_summary(state, model, row, &mut self.favourites_epoch) {
             self.archive_epoch = self.archive_epoch.wrapping_add(1);
         }
+        self.inbox_order_dirty = true;
         true
     }
 
@@ -259,6 +267,57 @@ impl ChatControls {
         model
             .chats
             .sort_by_key(|chat| rank.get(&chat.id).copied().unwrap_or(usize::MAX));
+        self.inbox_head = rank.into_keys().collect();
+        self.inbox_order_dirty = true;
+    }
+
+    fn merge_verified_inbox_order(&self, model: &mut Model) -> bool {
+        // Keep the actor's authoritative first-page order. Merge the remaining
+        // loaded rows by the same rank using accepted local summaries: pinned
+        // first, newest saved message ID first, then conversation ID.
+        let known: Vec<_> = model
+            .chats
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, chat)| {
+                if self.inbox_head.contains(&chat.id) {
+                    return None;
+                }
+                let state = self.states.get(&chat.id)?;
+                let summary = state.unread?;
+                (state.verified
+                    && !state.observed.archived
+                    && !state.read_failed
+                    && state.write.is_none()
+                    && summary.revision == state.observed.revision)
+                    .then_some((
+                        slot,
+                        (
+                            Reverse(state.observed.pinned),
+                            Reverse(summary.latest.unwrap_or(0)),
+                            chat.id,
+                        ),
+                    ))
+            })
+            .collect();
+        if known.windows(2).all(|pair| pair[0].1 <= pair[1].1) {
+            return false;
+        }
+        let mut ranked: Vec<_> = known.iter().map(|(_, rank)| *rank).collect();
+        ranked.sort_unstable();
+        let mut destination: BTreeMap<_, _> = model
+            .chats
+            .iter()
+            .enumerate()
+            .map(|(slot, chat)| (chat.id, slot))
+            .collect();
+        // Only use the known rows' slots. An archive, stale revision or
+        // missing summary is not evidence of recency or empty history.
+        for ((slot, _), (_, _, chat)) in known.into_iter().zip(ranked) {
+            destination.insert(chat, slot);
+        }
+        model.chats.sort_by_key(|chat| destination[&chat.id]);
+        true
     }
 
     fn submit(&mut self, app: &LocalApplication, id: u64, change: Change) {
@@ -489,6 +548,7 @@ impl ChatControls {
                         if Self::observe_summary(state, model, &row, &mut self.favourites_epoch) {
                             self.archive_epoch = self.archive_epoch.wrapping_add(1);
                         }
+                        self.inbox_order_dirty = true;
                         if state.notice != Some(CONFLICT) {
                             state.notice = None;
                         }
@@ -546,7 +606,9 @@ impl ChatControls {
                 }
             }
         }
-        pending || self.inbox.is_some() || self.refresh_inbox
+        let reordered =
+            std::mem::take(&mut self.inbox_order_dirty) && self.merge_verified_inbox_order(model);
+        pending || self.inbox.is_some() || self.refresh_inbox || reordered
     }
 }
 
