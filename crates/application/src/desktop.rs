@@ -44,6 +44,11 @@ impl DesktopRevision {
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
+
+    /// Never wrap to a revision that could revive an old native response.
+    pub fn checked_successor(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
