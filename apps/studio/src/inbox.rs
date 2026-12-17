@@ -25,6 +25,7 @@ enum LinkedKind {
     All,
     Unread,
     Favourites,
+    Drafts,
     Direct,
     Groups,
 }
@@ -33,7 +34,7 @@ impl LinkedKind {
     fn contains(self, durable: &DurableText, chat: u64) -> bool {
         durable.is_whatsapp_chat(chat)
             && match self {
-                Self::All | Self::Unread | Self::Favourites => true,
+                Self::All | Self::Unread | Self::Favourites | Self::Drafts => true,
                 Self::Direct => !durable.is_whatsapp_group(chat),
                 Self::Groups => durable.is_whatsapp_group(chat),
             }
@@ -44,13 +45,17 @@ impl LinkedKind {
             && match self {
                 Self::Unread => durable.unread_badge(chat).is_some_and(Badge::visible),
                 Self::Favourites => durable.is_linked_favourite(chat),
+                #[cfg(target_os = "linux")]
+                Self::Drafts => durable.has_saved_whatsapp_draft(chat),
+                #[cfg(not(target_os = "linux"))]
+                Self::Drafts => false,
                 _ => true,
             }
     }
 
     fn search_visibility(self) -> wasabi_backend::SearchVisibility {
         match self {
-            Self::All => wasabi_backend::SearchVisibility::WhatsApp,
+            Self::All | Self::Drafts => wasabi_backend::SearchVisibility::WhatsApp,
             Self::Unread => wasabi_backend::SearchVisibility::WhatsAppUnread,
             Self::Favourites => wasabi_backend::SearchVisibility::WhatsAppFavourites,
             Self::Direct => wasabi_backend::SearchVisibility::WhatsAppDirect,
@@ -490,7 +495,7 @@ fn render(
     let edited = !state.favourites
         && ui
             .add_enabled_ui(interactive, |ui| {
-                search_bar(ui, search, model, durable.is_some(), state.linked.is_some())
+                search_bar(ui, search, model, durable.is_some(), state.linked)
             })
             .inner;
     ui.add_space(8.0);
@@ -569,6 +574,7 @@ fn render(
         let note = match *linked {
             LinkedKind::Unread => Some("Unread in this Workspace."),
             LinkedKind::Favourites => Some("Local to this Workspace. Manage in Chat preferences."),
+            LinkedKind::Drafts => Some("Saved drafts in loaded chats. Search matches chat names."),
             _ => None,
         };
         if let Some(note) = note {
@@ -602,6 +608,7 @@ fn render(
     }
 
     let needle = model.query.trim().to_lowercase();
+    let linked_drafts = state.linked == Some(LinkedKind::Drafts);
     let mut visible_ids = None;
     let mut unread_unknown = false;
     if let Some(store) = &mut durable {
@@ -655,13 +662,19 @@ fn render(
                 .map(|chat| chat.id)
                 .collect()
         };
-        let search_ids = if needle.is_empty() {
+        let search_ids = if needle.is_empty() || linked_drafts {
             Vec::new()
         } else {
             scope.iter().copied().collect()
         };
         if let Some(kind) = state.linked {
-            let query = if scope.is_empty() { "" } else { &model.query };
+            // Drafts are a name filter, not a message or draft-content search.
+            // An empty query also retires the previous tray's search results.
+            let query = if scope.is_empty() || linked_drafts {
+                ""
+            } else {
+                &model.query
+            };
             store.update_whatsapp_inbox_search(
                 query,
                 kind.search_visibility(),
@@ -679,7 +692,7 @@ fn render(
             store.update_search(&model.query, false, search_ids, std::time::Instant::now());
         }
         visible_ids = Some(scope);
-        if !needle.is_empty() {
+        if !needle.is_empty() && !linked_drafts {
             search_controls(ui, store);
         }
         if store.search_waiting() {
@@ -696,7 +709,13 @@ fn render(
             clock: store.activity_clock(),
         }
     });
-    let hits = durable.as_ref().map(|store| store.search_rows());
+    let hits = durable.as_ref().map(|store| {
+        if linked_drafts {
+            &[][..]
+        } else {
+            store.search_rows()
+        }
+    });
     let mut rows = if hits.is_some() {
         project_rows(&model.chats, filter, &needle, hits, visible_ids.as_ref())
     } else {
@@ -766,6 +785,7 @@ fn render(
     }
     if rows.is_empty() {
         let has_search_status = !needle.is_empty()
+            && !linked_drafts
             && durable.as_ref().is_some_and(|store| {
                 store.search_waiting()
                     || store.search_error().is_some()
@@ -793,6 +813,13 @@ fn render(
                     "No favourite WhatsApp chats"
                 } else {
                     "No matches in favourite WhatsApp chats"
+                }
+            }
+            _ if linked_drafts => {
+                if needle.is_empty() {
+                    "No saved drafts in loaded WhatsApp chats"
+                } else {
+                    "No matching WhatsApp chats with saved drafts"
                 }
             }
             _ if state.linked.is_some() && !needle.is_empty() => {
@@ -896,7 +923,7 @@ fn render(
                             row,
                             &response,
                             current && focused,
-                            &needle,
+                            if linked_drafts { "" } else { &needle },
                             paint_durable.as_ref(),
                         );
                         if navigate && response.clicked() {
@@ -997,7 +1024,7 @@ fn search_bar(
     id: egui::Id,
     model: &mut Model,
     durable: bool,
-    linked: bool,
+    linked: Option<LinkedKind>,
 ) -> bool {
     let p = shell::palette(model.dark);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -1016,10 +1043,10 @@ fn search_bar(
         WidgetInfo::labeled(
             WidgetType::Button,
             ui.is_enabled(),
-            if linked {
-                "Focus saved WhatsApp search (Ctrl+K)"
-            } else {
-                "Focus search (Ctrl+K)"
+            match linked {
+                Some(LinkedKind::Drafts) => "Find chats with saved drafts (Ctrl+K)",
+                Some(_) => "Focus saved WhatsApp search (Ctrl+K)",
+                None => "Focus search (Ctrl+K)",
             },
         )
     });
@@ -1033,10 +1060,10 @@ fn search_bar(
             .text_color(p.ink)
             .frame(false)
             .hint_text(
-                egui::RichText::new(if linked {
-                    "Search saved WhatsApp"
-                } else {
-                    "Search chats or messages"
+                egui::RichText::new(match linked {
+                    Some(LinkedKind::Drafts) => "Find chats with drafts",
+                    Some(_) => "Search saved WhatsApp",
+                    None => "Search chats or messages",
                 })
                 .color(p.muted),
             )
@@ -1092,6 +1119,8 @@ fn linked_filters(ui: &mut egui::Ui, selected: &mut LinkedKind, interactive: boo
                 (LinkedKind::All, "All"),
                 (LinkedKind::Unread, "Unread"),
                 (LinkedKind::Favourites, "Favourites"),
+                #[cfg(target_os = "linux")]
+                (LinkedKind::Drafts, "Drafts"),
                 (LinkedKind::Direct, "Direct"),
                 (LinkedKind::Groups, "Groups"),
             ] {
