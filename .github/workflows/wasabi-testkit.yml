@@ -44,3 +44,39 @@ jobs:
         run: |
           unset GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK WASABI_FENCED_CLIENT_HOST_SHA256
           bash crates/testkit/checks/foundation.sh
+
+  core-unit:
+    name: Core library tests (offline)
+    if: github.repository == 'salman0ansari/wasabi'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      WASABI_TESTKIT_HOSTED_RUNNER: "1"
+    steps:
+      - name: Check out the exact public revision without credentials
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_COUNT: "0"
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          unset GH_TOKEN GITHUB_TOKEN GIT_ASKPASS SSH_ASKPASS
+          test ! -e .git
+          git -c init.templateDir= init --quiet
+          git -c credential.helper= -c http.extraHeader= fetch --quiet --no-tags --depth=1 \
+            https://github.com/salman0ansari/wasabi.git "$EXPECTED_SHA"
+          git -c core.hooksPath=/dev/null checkout --quiet --detach "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Acquire pinned Rust and locked registry inputs only
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          work="$(mktemp -d "$RUNNER_TEMP/wasabi-core-unit.XXXXXXXX")"
+          printf 'WASABI_CORE_UNIT_DIR=%s\n' "$work" >> "$GITHUB_ENV"
+          bash tools/wasabi-m0/core-unit.sh prepare "$work"
+
+      - name: Run real Core library tests with OS-level network isolation
+        run: bash tools/wasabi-m0/core-unit.sh test "$WASABI_CORE_UNIT_DIR"
