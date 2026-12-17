@@ -18,9 +18,40 @@ pub enum PageIntent {
     Older,
 }
 
+/// One mount-specific lease shared by the native visit and actor. It is not a
+/// second connection/vault or a transfer of route/identity authority.
+#[derive(Clone)]
+pub(super) struct VisitLife(Arc<AtomicBool>);
+
+impl VisitLife {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.0.load(SeqCst)
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn retire(&self) {
+        self.0.store(false, SeqCst);
+    }
+
+    pub(super) fn owns_request(&self, request: &PageRequest, expected: DirectRoute) -> bool {
+        self.same(&request.life)
+            && self.live()
+            && request.route == expected
+            && request.slot.load(SeqCst)
+    }
+}
+
 pub struct SavedThreadVisit {
     route: DirectRoute,
     vault: VaultReadPermit,
+    life: VisitLife,
     pending: Option<Arc<AtomicBool>>,
     older: Option<PageCursor>,
 }
@@ -28,11 +59,13 @@ pub struct SavedThreadVisit {
 pub struct PageRequest {
     route: DirectRoute,
     vault: VaultReadPermit,
+    life: VisitLife,
     slot: Arc<AtomicBool>,
     cursor: Option<PageCursor>,
 }
 
 pub struct PageReply {
+    life: VisitLife,
     slot: Arc<AtomicBool>,
     completed: inbound::Result<ReceivedPage>,
 }
@@ -45,6 +78,7 @@ impl SavedThreadVisit {
         Some(Self {
             route: selected,
             vault: session.local_read_permit(selected.scope())?,
+            life: VisitLife::new(),
             pending: None,
             older: None,
         })
@@ -57,7 +91,15 @@ impl SavedThreadVisit {
     /// A retained view must clear visible bodies on false, not cache them
     /// under a replacement visit or repopulate them on a later vault unlock.
     pub fn is_current(&self) -> bool {
-        self.vault.live_for(self.scope())
+        self.life.live() && self.vault.live_for(self.scope())
+    }
+
+    pub(super) fn selection_life(&self) -> VisitLife {
+        self.life.clone()
+    }
+
+    pub(super) fn selection_route(&self) -> DirectRoute {
+        self.route
     }
 
     pub fn request(&mut self, intent: PageIntent) -> Option<PageRequest> {
@@ -73,6 +115,7 @@ impl SavedThreadVisit {
         Some(PageRequest {
             route: self.route,
             vault: self.vault.clone(),
+            life: self.life.clone(),
             slot,
             cursor,
         })
@@ -87,7 +130,7 @@ impl SavedThreadVisit {
             return None;
         }
         let slot = self.pending.as_ref()?;
-        if !Arc::ptr_eq(slot, &reply.slot) || !slot.load(SeqCst) {
+        if !self.life.same(&reply.life) || !Arc::ptr_eq(slot, &reply.slot) || !slot.load(SeqCst) {
             return None;
         }
         self.cancel_pending();
@@ -106,6 +149,7 @@ impl SavedThreadVisit {
 
 impl Drop for SavedThreadVisit {
     fn drop(&mut self) {
+        self.life.retire();
         self.cancel_pending();
     }
 }
@@ -120,10 +164,12 @@ pub fn load_page(
     let PageRequest {
         route,
         vault,
+        life,
         slot,
         cursor,
     } = request;
-    let allowed = || slot.load(SeqCst) && session.local_read_current(&vault, route.scope());
+    let allowed =
+        || life.live() && slot.load(SeqCst) && session.local_read_current(&vault, route.scope());
     let completed = if allowed() {
         let read = inbound::read_saved_local(reader, route, cursor);
         if allowed() {
@@ -134,7 +180,11 @@ pub fn load_page(
     } else {
         Err(CaptureError::StaleAuthority)
     };
-    PageReply { slot, completed }
+    PageReply {
+        life,
+        slot,
+        completed,
+    }
 }
 
 #[cfg(test)]

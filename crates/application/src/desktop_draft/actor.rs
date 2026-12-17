@@ -3,12 +3,19 @@
 
 use std::{
     num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
+    },
 };
-use wasabi_domain::inbound::DirectRoute;
+use wasabi_domain::{Scope, inbound::DirectRoute};
 
 use crate::{
-    outbox::{Outbox, OutboxStore},
+    desktop_thread::VisitLife,
+    outbox::{Draft, DraftReadStore, Outbox, OutboxError, OutboxStore, Result},
     session::{SessionGate, Status, VaultReadPermit},
 };
 
@@ -31,11 +38,55 @@ fn allocate_visit(counter: &AtomicU64) -> Option<DraftVisit> {
     }
 }
 
-struct Selected {
-    route: DirectRoute,
+/// In-process presentation guard from the actual mounted writer visit. It
+/// becomes false after either the writer visit or vault epoch is retired.
+pub struct DraftPrefillAuthority {
+    scope: Scope,
     visit: DraftVisit,
     vault: VaultReadPermit,
+    current: Arc<AtomicBool>,
+    thread: Option<VisitLife>,
+}
+
+impl DraftPrefillAuthority {
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    pub fn visit(&self) -> DraftVisit {
+        self.visit
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.current.load(SeqCst)
+            && self.vault.live_for(self.scope)
+            && self.thread.as_ref().is_none_or(VisitLife::live)
+    }
+}
+
+/// Exact saved revision, including a revision with a cleared body. None here
+/// is a real empty-row result; a failed read produces no seed at all.
+pub struct DraftPrefill {
+    authority: DraftPrefillAuthority,
+    saved: Option<Draft>,
+}
+
+impl DraftPrefill {
+    pub fn into_parts(self) -> (DraftPrefillAuthority, Option<Draft>) {
+        (self.authority, self.saved)
+    }
+}
+
+struct Selected {
+    route: DirectRoute,
+    authority: DraftPrefillAuthority,
     last_attempt: Option<NonZeroU64>,
+}
+
+impl Drop for Selected {
+    fn drop(&mut self) {
+        self.authority.current.store(false, SeqCst);
+    }
 }
 
 /// A local write guard, not an account discovery or selection service. Keep
@@ -55,16 +106,41 @@ impl DraftWriter {
     /// saved ordinary direct route. Do not call this in response to Save.
     /// Even reselecting the same route retires all prior UI requests.
     pub fn select(&mut self, session: &SessionGate, selected: DirectRoute) -> Option<DraftVisit> {
+        self.select_for(session, selected, None)
+    }
+
+    pub(crate) fn select_thread(
+        &mut self,
+        session: &SessionGate,
+        selected: DirectRoute,
+        life: VisitLife,
+    ) -> Option<DraftVisit> {
+        self.select_for(session, selected, Some(life))
+    }
+
+    fn select_for(
+        &mut self,
+        session: &SessionGate,
+        selected: DirectRoute,
+        thread: Option<VisitLife>,
+    ) -> Option<DraftVisit> {
         self.retire();
-        if session.status() == Status::RelinkRequired {
+        if session.status() == Status::RelinkRequired
+            || thread.as_ref().is_some_and(|life| !life.live())
+        {
             return None;
         }
         let vault = session.local_read_permit(selected.scope())?;
         let visit = allocate_visit(&LAST_VISIT)?;
         self.selected = Some(Selected {
             route: selected,
-            visit,
-            vault,
+            authority: DraftPrefillAuthority {
+                scope: selected.scope(),
+                visit,
+                vault,
+                current: Arc::new(AtomicBool::new(true)),
+                thread,
+            },
             last_attempt: None,
         });
         Some(visit)
@@ -75,6 +151,51 @@ impl DraftWriter {
     /// the actor has not yet discarded this retained selection.
     pub fn retire(&mut self) {
         self.selected = None;
+    }
+
+    fn current_selected(
+        &mut self,
+        session: &SessionGate,
+        actual_selected: Option<DirectRoute>,
+    ) -> Option<&mut Selected> {
+        let current = self.selected.as_ref().is_some_and(|selected| {
+            actual_selected == Some(selected.route)
+                && session.status() != Status::RelinkRequired
+                && selected.authority.is_current()
+                && session.local_read_current(&selected.authority.vault, selected.route.scope())
+        });
+        if !current {
+            self.retire();
+        }
+        self.selected.as_mut()
+    }
+
+    /// On the same writer owner and already deliberately mounted local route.
+    /// Reads only the one versioned draft row; there is no optimistic empty
+    /// fallback, store opening, protocol data, or background work.
+    pub fn prefill<S: OutboxStore + DraftReadStore>(
+        &mut self,
+        outbox: &mut Outbox<S>,
+        session: &SessionGate,
+        actual_selected: DirectRoute,
+    ) -> Result<DraftPrefill> {
+        let selected = self
+            .current_selected(session, Some(actual_selected))
+            .ok_or(OutboxError::StaleScope)?;
+        let scope = selected.route.scope();
+        let authority = DraftPrefillAuthority {
+            scope,
+            visit: selected.authority.visit,
+            vault: selected.authority.vault.clone(),
+            current: selected.authority.current.clone(),
+            thread: selected.authority.thread.clone(),
+        };
+        let saved = outbox.read_draft_only(scope)?;
+        if !authority.is_current() {
+            self.retire();
+            return Err(OutboxError::StaleScope);
+        }
+        Ok(DraftPrefill { authority, saved })
     }
 
     /// Invoke on the serial owner, with its actual current selected route
@@ -106,20 +227,14 @@ struct Admission<'actor> {
 
 impl DraftWriteGate for Admission<'_> {
     fn admit(&mut self, key: DraftSaveKey) -> bool {
-        let Some(selected) = self.writer.selected.as_mut() else {
+        let Some(selected) = self
+            .writer
+            .current_selected(self.session, self.actual_selected)
+        else {
             return false;
         };
-        if self.actual_selected != Some(selected.route)
-            || self.session.status() == Status::RelinkRequired
-            || !self
-                .session
-                .local_read_current(&selected.vault, selected.route.scope())
-        {
-            self.writer.retire();
-            return false;
-        }
         if key.scope != selected.route.scope()
-            || key.visit != selected.visit
+            || key.visit != selected.authority.visit
             || selected
                 .last_attempt
                 .is_some_and(|used| key.attempt <= used)
@@ -186,6 +301,58 @@ mod tests {
         fn snapshot(&mut self, _: Scope) -> Result<Snapshot> {
             unreachable!()
         }
+    }
+
+    impl DraftReadStore for CasRecorder<'_> {
+        fn read_draft_only(&mut self, expected: Scope) -> Result<Option<Draft>> {
+            assert_eq!(expected, fixture().1.scope());
+            Ok(self.current.map(|revision| Draft {
+                revision,
+                body: None,
+            }))
+        }
+    }
+
+    #[test]
+    fn prefill_has_exact_cleared_revision_and_is_revoked_with_actor_selection() {
+        let (mut session, route) = fixture();
+        let mut writer = DraftWriter::new();
+        let mut seen = Vec::new();
+        let saved = DraftRevision::new(37).unwrap();
+        let mut store = Outbox::new(CasRecorder {
+            seen: &mut seen,
+            current: Some(saved),
+        });
+        assert!(matches!(
+            writer.prefill(&mut store, &session, route),
+            Err(OutboxError::StaleScope)
+        ));
+        session.unlock();
+        let visit = writer.select(&session, route).unwrap();
+        let (authority, row) = writer
+            .prefill(&mut store, &session, route)
+            .unwrap()
+            .into_parts();
+        assert_eq!(authority.scope(), route.scope());
+        assert_eq!(authority.visit(), visit);
+        assert!(authority.is_current());
+        assert_eq!(
+            row,
+            Some(Draft {
+                revision: saved,
+                body: None
+            })
+        );
+        writer.select(&session, route).unwrap();
+        assert!(!authority.is_current());
+        let (fresh, _) = writer
+            .prefill(&mut store, &session, route)
+            .unwrap()
+            .into_parts();
+        assert!(fresh.is_current());
+        session.lock();
+        assert!(!fresh.is_current());
+        assert!(seen.is_empty());
     }
 
     fn fixture() -> (SessionGate, DirectRoute) {

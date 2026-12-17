@@ -6,6 +6,7 @@ use std::{error::Error, fmt};
 use wasabi_domain::{ChatId, inbound::DirectRoute};
 
 use crate::{
+    desktop::DesktopAccount,
     desktop_thread::SavedThreadVisit,
     session::{LinkOwner, SessionGate, VaultAccountPermit},
 };
@@ -79,6 +80,23 @@ impl SavedInboxPage {
     /// the same owner does not revive already returned rows or cursors.
     pub fn is_current(&self) -> bool {
         self.vault.live()
+    }
+
+    /// Scope check for the native displayed account (including an empty page).
+    /// The separate actor acceptance additionally checks the exact vault epoch.
+    pub fn matches_displayed(&self, displayed: DesktopAccount) -> bool {
+        self.vault.live_for_owner(LinkOwner {
+            account: displayed.account,
+            generation: displayed.generation,
+        })
+    }
+
+    pub(super) fn shares_live_vault(&self, other: &Self) -> bool {
+        self.vault == other.vault && self.vault.live()
+    }
+
+    pub(super) fn belongs_to(&self, session: &SessionGate) -> bool {
+        session.local_vault_owner(&self.vault).is_some()
     }
 
     /// Stable local keyset order, not a claim about provider order or recency.
