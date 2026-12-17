@@ -1671,6 +1671,14 @@ impl Studio {
                         } else {
                             None
                         };
+                        #[cfg(target_os = "linux")]
+                        let linked_keyboard = linked_menu_eligible
+                            && !durable.history_pending(chat)
+                            && !self.whatsapp_link.send_open()
+                            && !durable.linked_date_open(chat)
+                            && durable.workspace_pin_reading_settled(chat, selection);
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_keyboard = false;
                         let plan = durable.prepare_reading_view(
                             ctx,
                             &self.model,
@@ -1874,6 +1882,7 @@ impl Studio {
                             plan,
                             timeline::TimelineOptions {
                                 observe: capture,
+                                linked_keyboard,
                                 queued_text_actions: may_change_queue,
                                 reactions_allowed: !live_dialog && reactions_allowed,
                                 reaction_rows,
