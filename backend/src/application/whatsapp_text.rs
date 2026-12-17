@@ -86,6 +86,8 @@ pub(super) enum Request {
         Reply<find::Page>,
     ),
     FindContext(Box<(Route, String, i64)>, Reply<crate::MessageContext>),
+    GroupSenderPage(Box<(Route, i64, Option<find::Cursor>)>, Reply<find::Page>),
+    GroupSenderContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
     DateContext(Route, find::UtcDay, Reply<Option<crate::MessageContext>>),
     QuoteContext(Box<(Route, i64, i64)>, Reply<crate::MessageContext>),
     QuoteReview(Scope, ConversationId, i64, bool, Reply<QuoteReview>),
@@ -434,6 +436,14 @@ impl Request {
                 let (route, query, cursor) = *request;
                 let _ = reply.send(store.whatsapp_find_page(route, &query, cursor));
             }
+            Self::GroupSenderPage(request, reply) => {
+                let (route, source, cursor) = *request;
+                let _ = reply.send(store.whatsapp_group_sender_page(route, source, cursor));
+            }
+            Self::GroupSenderContext(request, reply) => {
+                let (route, source, target) = *request;
+                let _ = reply.send(store.whatsapp_group_sender_context(route, source, target));
+            }
             Self::DateContext(route, day, reply) => {
                 let _ = reply.send(store.whatsapp_date_context(route, day));
             }
@@ -536,6 +546,39 @@ impl LocalApplication {
         self.submit(|reply| {
             Command::WhatsAppText(Request::FindPage(
                 Box::new((route, query.into(), cursor)),
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_group_sender_page(
+        &self,
+        route: Route,
+        source: i64,
+        cursor: Option<find::Cursor>,
+    ) -> Result<Ticket<find::Page>> {
+        find::validate_group_sender(route, source, cursor)?;
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::GroupSenderPage(
+                Box::new((route, source, cursor)),
+                reply,
+            ))
+        })
+    }
+
+    pub fn whatsapp_group_sender_context(
+        &self,
+        route: Route,
+        source: i64,
+        target: i64,
+    ) -> Result<Ticket<crate::MessageContext>> {
+        find::validate_group_sender(route, source, None)?;
+        if target <= 0 {
+            return Err(Error::MissingReference);
+        }
+        self.submit(|reply| {
+            Command::WhatsAppText(Request::GroupSenderContext(
+                Box::new((route, source, target)),
                 reply,
             ))
         })

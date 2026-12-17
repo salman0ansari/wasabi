@@ -2556,6 +2556,23 @@ impl Link {
         })
     }
 
+    pub(super) fn group_sender_epoch(&self, durable: &DurableText, chat: u64) -> Option<u64> {
+        let route = durable
+            .whatsapp_compose_route(chat)
+            .filter(|route| route.group)?;
+        let session = self.session.as_ref()?;
+        (!self.open
+            && !self.group_info.leave_pending()
+            && session.live.load(Ordering::Acquire)
+            && !session.private_removals_incomplete.load(Ordering::Acquire)
+            && matches!(session.status(), Status::Linked(scope) if scope == route.account))
+        .then_some(session.epoch)
+    }
+
+    pub(super) fn can_begin_group_sender(&self, durable: &DurableText, chat: u64) -> bool {
+        self.importing.is_none() && self.group_sender_epoch(durable, chat).is_some()
+    }
+
     pub(super) fn can_review_saved_unread(&self, durable: &DurableText, chat: u64) -> bool {
         self.saved_unread.can_open(durable, chat)
     }
@@ -3926,6 +3943,7 @@ impl Link {
             .cancel_changed(received.scope, &received.events);
         let lifecycle = !received.events.is_empty();
         durable.hide_changing_group_mentions(received.scope, &received.events);
+        durable.revoke_changed_group_sender(ctx, received.scope, &received.events);
         let affects_find = durable.linked_find_affected(received.scope, &received.events);
         let affects_send_review =
             durable.outbound_review_affected(received.scope, &received.events);

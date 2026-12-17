@@ -631,7 +631,11 @@ impl Studio {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE.fill(palette(self.model.dark).canvas))
                             .show(ctx, |_| {});
-                        durable.linked_find_cover(ctx, &mut self.model);
+                        let sender_epoch = self
+                            .model
+                            .active_id()
+                            .and_then(|chat| self.whatsapp_link.group_sender_epoch(durable, chat));
+                        durable.linked_find_cover(ctx, &mut self.model, sender_epoch);
                         return;
                     }
                     durable.retire_linked_find();
@@ -1697,6 +1701,18 @@ impl Studio {
                         #[cfg(not(target_os = "linux"))]
                         let linked_preview = false;
                         #[cfg(target_os = "linux")]
+                        let linked_group_sender = eligible
+                            && crate::inbox::ordinary_linked_route(ctx, durable, chat)
+                            && durable.context_chat(chat).is_none()
+                            && !durable.history_pending(chat)
+                            && matches!(
+                                plan,
+                                crate::durable_text::reading_position::ViewPlan::None
+                            )
+                            && self.whatsapp_link.can_begin_group_sender(durable, chat);
+                        #[cfg(not(target_os = "linux"))]
+                        let linked_group_sender = false;
+                        #[cfg(target_os = "linux")]
                         let linked_quote_jump = eligible
                             && crate::inbox::ordinary_linked_route(ctx, durable, chat)
                             && durable.whatsapp_compose_route(chat).is_some()
@@ -1845,6 +1861,7 @@ impl Studio {
                                 linked_location,
                                 linked_preview,
                                 linked_quote_jump,
+                                linked_group_sender,
                                 linked_reply,
                                 linked_star,
                                 linked_react,
@@ -1949,6 +1966,18 @@ impl Studio {
                                     ordinary_visible,
                                     target,
                                 );
+                            }
+                            #[cfg(target_os = "linux")]
+                            Some(timeline::DurableMessageIntent::LinkedGroupSender(id))
+                                if linked_group_sender =>
+                            {
+                                if self.whatsapp_link.can_begin_group_sender(durable, chat)
+                                    && let Some(epoch) =
+                                        self.whatsapp_link.group_sender_epoch(durable, chat)
+                                {
+                                    durable.begin_linked_group_sender(ctx, &self.model, id, epoch);
+                                }
+                                return;
                             }
                             #[cfg(target_os = "linux")]
                             Some(timeline::DurableMessageIntent::LinkedQuoteJump(

@@ -1,4 +1,4 @@
-//! Exact words or UTC-date navigation in one locally saved WhatsApp chat.
+//! Exact words, UTC-date or sender navigation in one locally saved WhatsApp chat.
 //! One local actor read at a time; never request or change linked history.
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,7 @@ impl Visit {
 enum Mode {
     Words,
     Date,
+    GroupSender { source: i64, epoch: u64 },
 }
 
 fn utc_day(value: &str) -> Option<find::UtcDay> {
@@ -80,6 +81,7 @@ struct View {
     query: String,
     due: Option<Instant>,
     rows: Vec<Message>,
+    sender_context: Option<(MessageContext, bool)>,
     selected: usize,
     next: Option<find::Cursor>,
     notice: Option<&'static str>,
@@ -90,11 +92,16 @@ impl View {
     fn edit(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.rows.clear();
+        self.sender_context = None;
         self.selected = 0;
         self.next = None;
         self.notice = None;
         if self.mode == Mode::Date {
             self.due = None; // Dates are explicit, never debounced/autosubmitted.
+            return;
+        }
+        if matches!(self.mode, Mode::GroupSender { .. }) {
+            self.due = Some(Instant::now());
             return;
         }
         let query = self.query.trim();
@@ -108,6 +115,38 @@ impl View {
             self.due = None;
         } else {
             self.due = (!query.is_empty()).then(|| Instant::now() + DEBOUNCE);
+        }
+    }
+
+    fn page(
+        &self,
+        app: &DurableText,
+        cursor: Option<find::Cursor>,
+    ) -> Result<Ticket<find::Page>, wasabi_backend::application::Error> {
+        match self.mode {
+            Mode::GroupSender { source, .. } => {
+                app.app
+                    .whatsapp_group_sender_page(self.visit.route, source, cursor)
+            }
+            _ => app
+                .app
+                .whatsapp_find_page(self.visit.route, self.query.trim(), cursor),
+        }
+    }
+
+    fn original(
+        &self,
+        app: &DurableText,
+        target: i64,
+    ) -> Result<Ticket<MessageContext>, wasabi_backend::application::Error> {
+        match self.mode {
+            Mode::GroupSender { source, .. } => {
+                app.app
+                    .whatsapp_group_sender_context(self.visit.route, source, target)
+            }
+            _ => app
+                .app
+                .whatsapp_find_context(self.visit.route, self.query.trim(), target),
         }
     }
 }
@@ -142,6 +181,7 @@ enum Action {
     Open,
     Mode(Mode),
     JumpDate(find::UtcDay),
+    Back,
 }
 
 #[derive(Default)]
@@ -151,6 +191,60 @@ pub(super) struct FindPanel {
     // At most one page or context command can be outstanding for this owner.
     pending: Option<Read>,
     serial: u64,
+}
+
+fn show_sender_context(
+    ui: &mut egui::Ui,
+    app: &DurableText,
+    model: &Model,
+    context: &MessageContext,
+    modal: Id,
+    jump: bool,
+) -> Action {
+    let ctx = ui.ctx().clone();
+    ui.heading("Original saved group message");
+    ui.add(egui::Label::new(&model.selected().name).truncate());
+    ui.weak("Nearby saved original group texts. Opening this context does not mark messages read.");
+    egui::ScrollArea::vertical()
+        .id_salt((modal, "saved-sender-context", context.anchor))
+        .max_height((ctx.screen_rect().height() - 200.0).clamp(75.0, 420.0))
+        .show(ui, |ui| {
+            for row in &context.rows {
+                let anchor = row.id == context.anchor;
+                if anchor {
+                    let badge = ui.strong("Selected message");
+                    if jump {
+                        badge.scroll_to_me(Some(egui::Align::Center));
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let label = row
+                        .group_author
+                        .as_ref()
+                        .and_then(|author| author.label.as_deref())
+                        .unwrap_or("Group participant");
+                    ui.weak(label);
+                    ui.weak(app.activity_clock().format(row.created_ms).label);
+                });
+                let body = if !anchor && row.body.len() > 1_200 {
+                    format!("{}…", &row.body[..row.body.floor_char_boundary(1_200)])
+                } else {
+                    row.body.clone()
+                };
+                ui.label(body);
+                ui.separator();
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        if fresh_link_activation(&ctx, &ui.button("Back to sender messages")) {
+            Action::Back
+        } else if fresh_link_activation(&ctx, &ui.button("Close")) {
+            Action::Close
+        } else {
+            Action::Stay
+        }
+    })
+    .inner
 }
 
 impl FindPanel {
@@ -178,6 +272,7 @@ impl FindPanel {
         ctx: &Context,
         app: &DurableText,
         model: &Model,
+        sender_epoch: Option<u64>,
     ) -> Option<(u64, Mode, MessageContext)> {
         if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
             self.close(ctx);
@@ -185,7 +280,9 @@ impl FindPanel {
             return None;
         }
         let view = self.view.as_mut()?;
-        if Visit::at(ctx, app, model) != Some(view.visit) {
+        if Visit::at(ctx, app, model) != Some(view.visit)
+            || matches!(view.mode, Mode::GroupSender { epoch, .. } if sender_epoch != Some(epoch))
+        {
             self.close(ctx);
             ctx.request_repaint();
             return None;
@@ -277,20 +374,28 @@ impl FindPanel {
         let modal_id = Id::new(("linked-saved-find", view.visit.window, view.serial));
         let modal = egui::Modal::new(modal_id).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 32.0).clamp(160.0, 530.0));
-            ui.heading("Find in this WhatsApp chat");
+            if let Some((context, jump)) = &mut view.sender_context {
+                return show_sender_context(ui, app, model, context, modal_id, std::mem::take(jump));
+            }
+            let sender = matches!(view.mode, Mode::GroupSender { .. });
+            ui.heading(if sender { "Saved messages by this sender" } else { "Find in this WhatsApp chat" });
             ui.add(egui::Label::new(&model.selected().name).truncate());
-            let mode = ui.horizontal_wrapped(|ui| {
-                let mut selected = None;
-                for (mode, caption) in [(Mode::Words, "Words"), (Mode::Date, "Jump to date")] {
-                    let option = ui.selectable_label(view.mode == mode, caption);
-                    if view.mode != mode && fresh_link_activation(ctx, &option) {
-                        selected = Some(mode);
+            if sender {
+                ui.weak("Original texts already saved from this exact sender in this group. No history is fetched.");
+            } else {
+                let mode = ui.horizontal_wrapped(|ui| {
+                    let mut selected = None;
+                    for (mode, caption) in [(Mode::Words, "Words"), (Mode::Date, "Jump to date")] {
+                        let option = ui.selectable_label(view.mode == mode, caption);
+                        if view.mode != mode && fresh_link_activation(ctx, &option) {
+                            selected = Some(mode);
+                        }
                     }
+                    selected
+                }).inner;
+                if let Some(mode) = mode {
+                    return Action::Mode(mode);
                 }
-                selected
-            }).inner;
-            if let Some(mode) = mode {
-                return Action::Mode(mode);
             }
             if view.mode == Mode::Date {
                 let field = modal_id.with("utc-date");
@@ -326,30 +431,35 @@ impl FindPanel {
                     Action::Stay
                 }).inner;
             }
-            let field = modal_id.with("query");
-            let step = ui.memory(|memory| memory.has_focus(field)).then(|| {
-                ui.input(|input| input.events.iter().find_map(|event| match event {
-                    egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
-                        if *modifiers == Modifiers::NONE => Some(Action::Older),
-                    egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
-                        if *modifiers == Modifiers::SHIFT => Some(Action::Newer),
-                    _ => None,
-                }))
-            }).flatten();
-            let query = ui.add(egui::TextEdit::singleline(&mut view.query).id(field)
-                .char_limit(512).hint_text("Find saved words").desired_width(ui.available_width()));
-            if view.focus && ui.input(|i| !i.pointer.any_down() && !i.key_down(Key::Enter)) {
-                view.focus = false;
-                query.request_focus();
-            }
-            if step.is_some() {
-                query.request_focus();
-            }
-            let changed = query.changed();
-            if changed {
-                view.edit();
-                ctx.request_repaint();
-            }
+            let (step, changed) = if sender {
+                (None, false)
+            } else {
+                let field = modal_id.with("query");
+                let step = ui.memory(|memory| memory.has_focus(field)).then(|| {
+                    ui.input(|input| input.events.iter().find_map(|event| match event {
+                        egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                            if *modifiers == Modifiers::NONE => Some(Action::Older),
+                        egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                            if *modifiers == Modifiers::SHIFT => Some(Action::Newer),
+                        _ => None,
+                    }))
+                }).flatten();
+                let query = ui.add(egui::TextEdit::singleline(&mut view.query).id(field)
+                    .char_limit(512).hint_text("Find saved words").desired_width(ui.available_width()));
+                if view.focus && ui.input(|i| !i.pointer.any_down() && !i.key_down(Key::Enter)) {
+                    view.focus = false;
+                    query.request_focus();
+                }
+                if step.is_some() {
+                    query.request_focus();
+                }
+                let changed = query.changed();
+                if changed {
+                    view.edit();
+                    ctx.request_repaint();
+                }
+                (step, changed)
+            };
             let ready = !changed && !busy;
             let mut action = Action::Stay;
             if !view.rows.is_empty() {
@@ -361,7 +471,7 @@ impl FindPanel {
                     .show(ui, |ui| {
                         let row = &view.rows[view.selected];
                         egui::Frame::group(ui.style()).fill(ui.visuals().selection.bg_fill.gamma_multiply(0.22)).show(ui, |ui| {
-                            ui.strong("Selected match");
+                            ui.strong(if sender { "Selected text" } else { "Selected match" });
                             if let Some(author) = row.group_author.as_ref().and_then(|author| author.label.as_deref()) {
                                 ui.weak(author);
                             }
@@ -373,8 +483,11 @@ impl FindPanel {
                         });
                     });
             } else if changed || busy {
-                ui.label("Searching saved history…");
-            } else if view.query.trim().is_empty() {
+                ui.label(if sender { "Checking saved group texts…" } else { "Searching saved history…" });
+            } else if sender && view.notice.is_none() {
+                ui.label(if view.next.is_some() { "No matches in this window. Choose Older messages to look farther back." }
+                    else { "No saved original texts found here." });
+            } else if !sender && view.query.trim().is_empty() {
                 ui.weak("Only messages already saved on this device are searched.");
             } else if view.notice.is_none() {
                 ui.label(if view.next.is_some() { "No matches in this page. You can look farther back." } else { "No saved matches." });
@@ -384,17 +497,19 @@ impl FindPanel {
                 || (view.next.is_some() && view.rows.len() < MAX_HITS));
             let newer = ready && view.selected > 0;
             if view.rows.len() == MAX_HITS && view.next.is_some() {
-                ui.weak("This search shows the first 96 saved matches. Refine the words to look farther back.");
+                ui.weak(if sender { "This view shows up to 96 saved texts." }
+                    else { "This search shows the first 96 saved matches. Refine the words to look farther back." });
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Close").clicked() {
                     action = Action::Close;
                     return;
                 }
-                let open = ui.add_enabled(ready && !view.rows.is_empty(), egui::Button::new("Open match in chat"));
-                let prev = ui.add_enabled(newer, egui::Button::new("Newer match"));
-                let next = ui.add_enabled(older, egui::Button::new("Older match"));
-                let refresh = ui.add_enabled(ready && !view.query.trim().is_empty(), egui::Button::new("Refresh"));
+                let open = ui.add_enabled(ready && !view.rows.is_empty(), egui::Button::new(
+                    if sender { "View original" } else { "Open match in chat" }));
+                let prev = ui.add_enabled(newer, egui::Button::new(if sender { "Newer messages" } else { "Newer match" }));
+                let next = ui.add_enabled(older, egui::Button::new(if sender { "Older messages" } else { "Older match" }));
+                let refresh = ui.add_enabled(ready && (sender || !view.query.trim().is_empty()), egui::Button::new("Refresh"));
                 action = if fresh_link_activation(ctx, &open) {
                     Action::Open
                 } else if fresh_link_activation(ctx, &prev) || (newer && matches!(step, Some(Action::Newer))) {
@@ -424,6 +539,11 @@ impl FindPanel {
             && read_stamp == stamp
             && Visit::at(ctx, app, model) == Some(view.visit)
         {
+            if matches!(view.mode, Mode::GroupSender { .. }) {
+                view.sender_context = Some((context, true));
+                ctx.request_repaint();
+                return None;
+            }
             let (chat, mode) = (view.visit.chat, view.mode);
             self.close(ctx);
             ctx.request_repaint();
@@ -440,11 +560,7 @@ impl FindPanel {
             }
             Action::Older => {
                 let Some(cursor) = view.next else { return None };
-                self.pending = match app.app.whatsapp_find_page(
-                    view.visit.route,
-                    view.query.trim(),
-                    Some(cursor),
-                ) {
+                self.pending = match view.page(app, Some(cursor)) {
                     Ok(ticket) => Some(Read::Page {
                         stamp,
                         older: true,
@@ -463,11 +579,7 @@ impl FindPanel {
             }
             Action::Open => {
                 if let Some(target) = view.rows.get(view.selected).map(|row| row.id) {
-                    self.pending = match app.app.whatsapp_find_context(
-                        view.visit.route,
-                        view.query.trim(),
-                        target,
-                    ) {
+                    self.pending = match view.original(app, target) {
                         Ok(ticket) => Some(Read::Open {
                             stamp,
                             target,
@@ -492,6 +604,10 @@ impl FindPanel {
                 };
                 ctx.request_repaint();
             }
+            Action::Back => {
+                view.sender_context = None;
+                ctx.request_repaint();
+            }
             Action::Stay | Action::Close | Action::Mode(_) => {}
         }
         if self.pending.is_none()
@@ -502,22 +618,17 @@ impl FindPanel {
                 ctx.request_repaint_after(due.saturating_duration_since(now));
             } else {
                 view.due = None;
-                self.pending =
-                    match app
-                        .app
-                        .whatsapp_find_page(view.visit.route, view.query.trim(), None)
-                    {
-                        Ok(ticket) => Some(Read::Page {
-                            stamp: (view.serial, view.revision),
-                            older: false,
-                            ticket,
-                        }),
-                        Err(_) => {
-                            view.notice =
-                                Some("Couldn’t search saved messages. Refresh to try again.");
-                            None
-                        }
-                    };
+                self.pending = match view.page(app, None) {
+                    Ok(ticket) => Some(Read::Page {
+                        stamp: (view.serial, view.revision),
+                        older: false,
+                        ticket,
+                    }),
+                    Err(_) => {
+                        view.notice = Some("Couldn’t search saved messages. Refresh to try again.");
+                        None
+                    }
+                };
                 ctx.request_repaint();
             }
         }
@@ -531,9 +642,46 @@ impl DurableText {
     }
 
     pub(crate) fn begin_linked_find(&mut self, ctx: &Context, model: &Model) {
+        self.begin_linked_find_mode(ctx, model, Mode::Words);
+    }
+
+    pub(crate) fn begin_linked_group_sender(
+        &mut self,
+        ctx: &Context,
+        model: &Model,
+        source: u64,
+        epoch: u64,
+    ) {
+        let Some(chat) = model.active_id() else {
+            return;
+        };
+        let Ok(id) = i64::try_from(source) else {
+            return;
+        };
+        if self.linked_find_open()
+            || self.linked_find.pending.is_some()
+            || self.context_chat(chat).is_some()
+            || self.history_pending(chat)
+            || !crate::inbox::ordinary_linked_route(ctx, self, chat)
+            || !model
+                .selected()
+                .messages
+                .iter()
+                .any(|row| row.id == source && self.linked_group_sender_candidate(row))
+        {
+            return;
+        }
+        self.begin_linked_find_mode(ctx, model, Mode::GroupSender { source: id, epoch });
+    }
+
+    fn begin_linked_find_mode(&mut self, ctx: &Context, model: &Model, mode: Mode) {
         let Some(visit) = Visit::at(ctx, self, model) else {
             return;
         };
+        let sender = matches!(mode, Mode::GroupSender { .. });
+        if sender && !visit.route.group {
+            return;
+        }
         let Some(serial) = self.linked_find.serial.checked_add(1) else {
             return;
         };
@@ -542,11 +690,12 @@ impl DurableText {
             visit,
             serial,
             revision: 0,
-            mode: Mode::Words,
+            mode,
             date: String::new(),
             query: String::new(),
-            due: None,
+            due: sender.then(Instant::now),
             rows: Vec::new(),
+            sender_context: None,
             selected: 0,
             next: None,
             notice: None,
@@ -594,15 +743,40 @@ impl DurableText {
         }
     }
 
+    pub(crate) fn revoke_changed_group_sender(
+        &mut self,
+        ctx: &Context,
+        account: wire::Scope,
+        events: &[wire::Mutation],
+    ) {
+        if self
+            .linked_find
+            .view
+            .as_ref()
+            .is_some_and(|view| matches!(view.mode, Mode::GroupSender { .. }))
+            && self.linked_find.affected(account, events)
+        {
+            // Do not paint an older ready result while intake is still in
+            // flight, even if admitting that authenticated change fails.
+            self.linked_find.close(ctx);
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn invalidate_linked_find(&mut self) {
         if let Some(view) = &mut self.linked_find.view {
             view.edit();
         }
     }
 
-    pub(crate) fn linked_find_cover(&mut self, ctx: &Context, model: &mut Model) {
+    pub(crate) fn linked_find_cover(
+        &mut self,
+        ctx: &Context,
+        model: &mut Model,
+        sender_epoch: Option<u64>,
+    ) {
         let mut panel = std::mem::take(&mut self.linked_find);
-        let choice = panel.show(ctx, self, model);
+        let choice = panel.show(ctx, self, model, sender_epoch);
         self.linked_find = panel;
         if let Some((chat, mode, context)) = choice
             && model.active_id() == Some(chat)
@@ -613,6 +787,7 @@ impl DurableText {
                     self.install_linked_context_window(model.selected(), anchor, context)
                 }
                 Mode::Date => self.install_linked_date_window(model.selected(), anchor, context),
+                Mode::GroupSender { .. } => false,
             };
             if opened {
                 model.jump_to = Some(anchor);
