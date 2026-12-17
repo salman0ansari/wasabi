@@ -286,6 +286,12 @@ fn shortcut_guide(ui: &mut egui::Ui, p: Palette, origin: GuideOrigin, nav: &Navi
             #[cfg(target_os = "linux")]
             section(
                 ui,
+                "Desktop rail when New is available",
+                &[("Ctrl+N", "Open the New WhatsApp chat picker")],
+            );
+            #[cfg(target_os = "linux")]
+            section(
+                ui,
                 "Visible WhatsApp messages outside editors",
                 &[
                     ("F6", "Focus the next message with actions"),
@@ -293,6 +299,29 @@ fn shortcut_guide(ui: &mut egui::Ui, p: Palette, origin: GuideOrigin, nav: &Navi
                     ("Enter", "Open the focused message’s menu"),
                 ],
             );
+            #[cfg(target_os = "linux")]
+            section(
+                ui,
+                "Message menu opened with F6 and Enter",
+                &[("↑ / ↓", "Move through actions and reveal more when needed")],
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let shortcut = |key| {
+                    ui.ctx()
+                        .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, key))
+                };
+                let save = shortcut(Key::S);
+                let review = shortcut(Key::Enter);
+                section(
+                    ui,
+                    "Focused inline WhatsApp composer",
+                    &[
+                        (&save, "Save an edited draft locally"),
+                        (&review, "Review the message. Confirm separately to send"),
+                    ],
+                );
+            }
             #[cfg(target_os = "linux")]
             section(
                 ui,

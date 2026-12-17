@@ -21,21 +21,22 @@ fn available(ctx: &Context) -> bool {
 }
 
 fn window_ready(ctx: &Context) -> bool {
+    window_owner(ctx)
+        && ctx.input(|i| !i.pointer.any_down() && i.smooth_scroll_delta == egui::Vec2::ZERO)
+}
+
+fn window_owner(ctx: &Context) -> bool {
     let (covered, focused) = ctx.memory(|m| (m.top_modal_layer().is_some(), m.focused()));
     !covered
         && focused.is_none_or(|id| TextEditState::load(ctx, id).is_none())
-        && ctx.input(|i| {
-            i.focused
-                && !i.viewport().close_requested()
-                && !i.pointer.any_down()
-                && i.smooth_scroll_delta == egui::Vec2::ZERO
-        })
+        && ctx.input(|i| i.focused && !i.viewport().close_requested())
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shortcut {
     Step(Modifiers),
     Open,
+    MenuStep(Key),
     Cancel,
 }
 
@@ -68,6 +69,15 @@ fn shortcut(ctx: &Context) -> Option<Shortcut> {
                         {
                             Shortcut::Open
                         }
+                        Key::ArrowUp | Key::ArrowDown
+                            if modifiers.matches_exact(Modifiers::NONE)
+                                && !input.key_down(Key::Enter)
+                                && !input.key_down(Key::Space)
+                                && !input.key_down(Key::Tab)
+                                && !input.key_down(Key::Escape) =>
+                        {
+                            Shortcut::MenuStep(*key)
+                        }
                         Key::Escape
                             if modifiers.matches_exact(Modifiers::NONE)
                                 && !input.key_down(Key::Enter)
@@ -94,16 +104,24 @@ enum Phase {
 }
 
 // Issued only when F6 and a fresh Enter opened a menu. No contents,
-// capabilities or pending commands survive here, only its origin.
+// capabilities or pending commands survive here, only opaque focus IDs.
 #[derive(Clone, Copy)]
 struct Ticket {
     origin: Cursor,
     phase: Phase,
+    reveal: Option<Id>,
+}
+
+struct Button {
+    id: Id,
+    rect: Rect,
+    visible: bool,
 }
 
 struct Menu {
     ticket: Ticket,
-    first: Option<Id>,
+    buttons: Vec<Button>,
+    stepped: bool,
     had_focus: bool,
     has_focus: bool,
     cancelled: bool,
@@ -146,12 +164,29 @@ impl Menu {
             }
         } else if !ctx.memory(|m| m.is_popup_open(origin.widget.with("menu"))) {
             return;
+        } else if !self.stepped
+            && let Some(id) = self.ticket.reveal.take()
+        {
+            if quiet(ctx)
+                && window_ready(ctx)
+                && self
+                    .buttons
+                    .iter()
+                    .any(|button| button.id == id && button.visible)
+            {
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.request_repaint();
+            }
         } else if self.ticket.phase == Phase::AwaitFocus && self.has_focus {
             // A deliberate Tab reached this menu before automatic focus.
             // Respect that selection, without activating on the same pass.
             self.ticket.phase = Phase::Inside;
         } else if self.ticket.phase == Phase::AwaitFocus
-            && let Some(first) = self.first
+            && let Some(first) = self
+                .buttons
+                .iter()
+                .find(|button| button.visible)
+                .map(|button| button.id)
             && quiet(ctx)
             && !ctx.input(|i| i.key_down(Key::Escape))
         {
@@ -189,7 +224,7 @@ impl Rows {
             && scope == Some(ticket.origin.scope)
             && ticket.origin.pass.checked_add(1) == Some(ctx.cumulative_pass_nr())
             && ui.is_enabled()
-            && window_ready(ctx)
+            && window_owner(ctx)
             && if ticket.phase == Phase::Return {
                 popup.is_none() && available(ctx) && quiet(ctx)
             } else {
@@ -202,7 +237,8 @@ impl Rows {
                 shortcut,
                 menu: Some(Menu {
                     ticket,
-                    first: None,
+                    buttons: Vec::new(),
+                    stepped: false,
                     had_focus: false,
                     has_focus: false,
                     cancelled: false,
@@ -240,10 +276,123 @@ impl Rows {
         }
     }
 
-    pub(super) fn opening_menu(&self) -> bool {
-        self.menu
+    pub(super) fn show_popup<R>(
+        &mut self,
+        ui: &Ui,
+        popup: Id,
+        response: &egui::Response,
+        placement: egui::AboveOrBelow,
+        content: impl FnOnce(&mut Self, &mut Ui) -> R,
+    ) -> Option<R> {
+        egui::popup_above_or_below_widget(
+            ui,
+            popup,
+            response,
+            placement,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |popup_ui| {
+                popup_ui.set_width(195.);
+                self.show_menu(popup_ui, popup, content)
+            },
+        )
+    }
+
+    fn show_menu<R>(
+        &mut self,
+        ui: &mut Ui,
+        popup: Id,
+        content: impl FnOnce(&mut Self, &mut Ui) -> R,
+    ) -> R {
+        let Some(menu) = self
+            .menu
             .as_ref()
-            .is_some_and(|m| m.ticket.phase == Phase::AwaitFocus)
+            .filter(|m| m.ticket.origin.widget.with("menu") == popup)
+        else {
+            return content(self, ui);
+        };
+        let limit = (ui.ctx().screen_rect().height() - 24.).clamp(1., 360.);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt((popup, "keyboard-menu-scroll"))
+            .max_height(limit)
+            .min_scrolled_height(0.)
+            .animated(false);
+        if menu.ticket.phase == Phase::AwaitFocus {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll
+            .show_viewport(ui, |inside, viewport| {
+                let rect = viewport.translate(inside.max_rect().min.to_vec2());
+                inside.shrink_clip_rect(rect);
+                let result = content(self, inside);
+                self.step_menu(inside, popup);
+                result
+            })
+            .inner
+    }
+
+    pub(super) fn blocks_menu_activation(&self, ctx: &Context) -> bool {
+        self.menu.as_ref().is_some_and(|m| {
+            m.ticket.phase == Phase::AwaitFocus
+                || m.ticket.reveal.is_some()
+                || ctx.input(|i| {
+                    i.raw.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::Key {
+                                key: Key::ArrowUp | Key::ArrowDown,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    })
+                })
+        })
+    }
+
+    fn step_menu(&mut self, ui: &Ui, popup: Id) {
+        let Some(menu) = self.menu.as_mut().filter(|m| {
+            m.ticket.phase == Phase::Inside
+                && m.ticket.reveal.is_none()
+                && !m.cancelled
+                && m.ticket.origin.widget.with("menu") == popup
+        }) else {
+            return;
+        };
+        let Some(Shortcut::MenuStep(key)) = self.shortcut else {
+            return;
+        };
+        if !window_ready(ui.ctx()) {
+            return;
+        }
+        let current = menu.buttons.iter().position(|button| {
+            button.visible
+                && ui.memory(|m| {
+                    m.is_popup_open(popup)
+                        && m.has_focus(button.id)
+                        && m.had_focus_last_frame(button.id)
+                })
+        });
+        let Some(current) = current else {
+            return;
+        };
+        if !ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+            return;
+        }
+        let index = if key == Key::ArrowUp {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(menu.buttons.len() - 1)
+        };
+        let target = &menu.buttons[index];
+        if !target.visible {
+            // ScrollArea takes this request before the outer conversation
+            // sees it. No focus is assigned to an offscreen widget.
+            ui.scroll_to_rect(target.rect, None);
+        }
+        ui.memory_mut(|m| m.surrender_focus(menu.buttons[current].id));
+        menu.ticket.reveal = Some(target.id);
+        menu.stepped = true;
+        ui.ctx().request_repaint();
     }
 
     pub(super) fn menu_button(
@@ -264,13 +413,17 @@ impl Rows {
         // next menu item in the same positional slot.
         let id = popup.with(("keyboard-action", label));
         let response = super::menu_button(ui, label, p, Some(id));
-        if response.enabled()
-            && ui.is_rect_visible(response.rect)
-            && ui.clip_rect().contains_rect(response.rect)
-        {
-            menu.first.get_or_insert(id);
-            menu.had_focus |= ui.memory(|m| m.had_focus_last_frame(id));
-            menu.has_focus |= response.has_focus();
+        if response.enabled() && ui.is_visible() {
+            let rect = response.rect;
+            let clip = ui.clip_rect();
+            let visible = clip.contains_rect(rect);
+            if rect.left() >= clip.left() && rect.right() <= clip.right() {
+                menu.buttons.push(Button { id, rect, visible });
+            }
+            if visible {
+                menu.had_focus |= ui.memory(|m| m.had_focus_last_frame(id));
+                menu.has_focus |= response.has_focus();
+            }
         }
         response
     }
@@ -350,7 +503,7 @@ impl Rows {
         if let Some(menu) = self.menu {
             let origin = menu.ticket.origin;
             if stationary
-                && window_ready(ctx)
+                && window_owner(ctx)
                 && self.visible.contains(&(origin.widget, origin.rect))
             {
                 menu.finish(ctx);
@@ -402,6 +555,7 @@ impl Rows {
                         Ticket {
                             origin,
                             phase: Phase::AwaitFocus,
+                            reveal: None,
                         },
                     );
                 });
