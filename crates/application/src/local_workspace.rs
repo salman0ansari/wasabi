@@ -2,6 +2,7 @@
 //! an already keyed, validated writer. This actor neither opens paths nor
 //! creates a provider connection, an unlocked pool, or a default account.
 
+pub mod bridge;
 mod handoff;
 
 pub use handoff::AcceptedInboxPage;
@@ -64,6 +65,12 @@ pub struct MountedThread {
 }
 
 impl MountedThread {
+    /// Local UI projection only. A caller still supplies the original choice
+    /// and validates its exact request before mounting the unique visit.
+    pub fn scope(&self) -> Option<wasabi_domain::Scope> {
+        (self.ticket.is_current() && self.visit.is_current()).then(|| self.visit.scope())
+    }
+
     pub fn into_parts(self) -> (SelectionTicket, SavedThreadVisit) {
         (self.ticket, self.visit)
     }
@@ -482,6 +489,97 @@ mod tests {
         assert!(!first.is_current());
         assert!(first.rows().is_empty() && first.next().is_none());
         assert!(first.into_display(displayed).is_none());
+    }
+
+    #[test]
+    fn bounded_bridge_admits_only_typed_single_writer_inbox_open_and_page_work() {
+        use super::bridge::{PageResult, Step};
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let selected = owner(1, 2);
+        let writer = fixture(selected);
+        let counts = writer.counts.clone();
+        let mut workspace = LocalWorkspace::new(selected);
+        workspace.admit_opened(writer).unwrap();
+        let (front, mut worker) = bridge::bounded(workspace);
+        let another_delegate = front.clone();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut first = front.list(None).unwrap();
+        assert!(matches!(Pin::new(&mut first).poll(&mut cx), Poll::Pending));
+        assert_eq!(worker.try_step(), Step::Ran);
+        let Poll::Ready(Ok(Ok(inbox))) = Pin::new(&mut first).poll(&mut cx) else {
+            panic!("an accepted inbox page must be returned")
+        };
+        let choice = inbox.rows()[0].choice().unwrap().clone();
+
+        let mut open = another_delegate.open(choice.clone()).unwrap();
+        assert_eq!(counts.selects.get(), 0);
+        assert_eq!(worker.try_step(), Step::Ran);
+        let Poll::Ready(Ok(Ok(mounted))) = Pin::new(&mut open).poll(&mut cx) else {
+            panic!("the actor must return the original validated mount")
+        };
+        assert_eq!(mounted.scope(), Some(route(selected, 3).scope()));
+        let (ticket, mut visit) = mounted.into_matching_choice(&choice).unwrap();
+        let request = visit.request(PageIntent::Latest).unwrap();
+        let mut read = front.read(ticket, request).unwrap();
+        assert_eq!(counts.reads.get(), 0);
+        assert_eq!(worker.try_step(), Step::Ran);
+        let Poll::Ready(Ok(PageResult::Current(page))) = Pin::new(&mut read).poll(&mut cx) else {
+            panic!("one exact page reply expected")
+        };
+        assert_eq!(visit.accept(page).unwrap().unwrap().rows[0].id.get(), 3);
+        assert_eq!(counts.reads.get(), 1);
+        assert_eq!(worker.try_step(), Step::Idle);
+        drop(front);
+        drop(another_delegate);
+        assert_eq!(worker.try_step(), Step::Closed);
+        assert!(!visit.is_current());
+        assert_eq!(counts.dropped.get(), 1);
+    }
+
+    #[test]
+    fn bounded_bridge_reports_backpressure_skips_cancelled_commands_and_closes_queued_waiters() {
+        use super::bridge::{MAX_QUEUED, ReplyClosed, Step, SubmitError};
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let selected = owner(1, 2);
+        let writer = fixture(selected);
+        let counts = writer.counts.clone();
+        let mut workspace = LocalWorkspace::new(selected);
+        workspace.admit_opened(writer).unwrap();
+        let choice = workspace.list_inbox(None).unwrap().rows()[0]
+            .choice()
+            .unwrap()
+            .clone();
+        let (front, mut worker) = bridge::bounded(workspace);
+        let cancelled = front.open(choice.clone()).unwrap();
+        let mut queued = (1..MAX_QUEUED)
+            .map(|_| front.open(choice.clone()).unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(front.open(choice), Err(SubmitError::Busy)));
+        drop(cancelled);
+        assert_eq!(worker.try_step(), Step::Cancelled);
+        assert_eq!(counts.selects.get(), 0);
+        worker.shutdown();
+        assert_eq!(counts.dropped.get(), 1);
+        assert_eq!(counts.selects.get(), 0);
+        let mut cx = Context::from_waker(Waker::noop());
+        for request in &mut queued {
+            assert!(matches!(
+                Pin::new(request).poll(&mut cx),
+                Poll::Ready(Err(ReplyClosed))
+            ));
+        }
+        assert!(matches!(front.list(None), Err(SubmitError::Closed)));
     }
 
     #[test]

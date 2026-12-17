@@ -2,15 +2,22 @@
 
 pub mod anchor;
 pub mod composer;
+pub mod saved_inbox;
 pub mod thread;
+pub mod workspace_inbox;
 
-use gpui::{Context, Div, Entity, IntoElement, Window, WindowAppearance, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, Entity, FocusHandle, IntoElement, Window, WindowAppearance, div, prelude::*, px,
+    rgb,
+};
 use wasabi_application::{
     desktop::{DesktopAccess, DesktopRevision, DesktopSnapshot},
     desktop_thread::SavedThreadVisit,
+    local_workspace::SelectionTicket,
 };
 
 use thread::{ReadSavedPage, SavedThreadView};
+use workspace_inbox::{NativeInbox, current_selection, saved_account};
 
 struct Palette {
     panel: u32,
@@ -85,6 +92,9 @@ fn copy_for(access: DesktopAccess) -> SurfaceCopy {
 pub struct WorkspaceView {
     snapshot: DesktopSnapshot,
     saved_thread: Option<Entity<SavedThreadView>>,
+    saved_selection: Option<SelectionTicket>,
+    saved_inbox: Option<NativeInbox>,
+    inbox_return_focus: Option<FocusHandle>,
 }
 
 impl WorkspaceView {
@@ -92,6 +102,9 @@ impl WorkspaceView {
         Self {
             snapshot,
             saved_thread: None,
+            saved_selection: None,
+            saved_inbox: None,
+            inbox_return_focus: None,
         }
     }
 
@@ -114,7 +127,8 @@ impl WorkspaceView {
             return false;
         };
         let scope = visit.scope();
-        if expected != self.snapshot.revision
+        if self.saved_inbox.is_some()
+            || expected != self.snapshot.revision
             || scope.account != account.account
             || scope.generation != account.generation
             || scope.chat != chat
@@ -131,12 +145,19 @@ impl WorkspaceView {
     }
 
     pub fn close_saved_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(inbox) = &mut self.saved_inbox {
+            inbox.cancel(cx);
+        }
         if self.retire_saved_thread(cx) {
             cx.notify();
         }
     }
 
     fn retire_saved_thread(&mut self, cx: &mut Context<Self>) -> bool {
+        self.saved_selection = None;
+        if let Some(inbox) = &self.saved_inbox {
+            inbox.navigator.update(cx, |list, cx| list.clear_open(cx));
+        }
         if let Some(thread) = self.saved_thread.take() {
             thread.update(cx, |thread, cx| thread.retire(cx));
             true
@@ -151,6 +172,15 @@ impl WorkspaceView {
         let previous = self.snapshot.access;
         if !self.snapshot.advance(snapshot) {
             return false;
+        }
+        if let Some(inbox) = &mut self.saved_inbox {
+            inbox.cancel(cx);
+        }
+        if saved_account(self.snapshot.access) != saved_account(previous)
+            || (matches!(self.snapshot.access, DesktopAccess::EmptyInbox { .. })
+                && self.snapshot.access != previous)
+        {
+            self.retire_saved_inbox(cx);
         }
         if !matches!(
             self.snapshot.access,
@@ -190,10 +220,50 @@ fn sidebar(palette: &Palette) -> Div {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .saved_inbox
+            .as_ref()
+            .is_some_and(|inbox| !inbox.current(self.snapshot.access, window, cx))
+        {
+            self.retire_saved_inbox(cx);
+            self.retire_saved_thread(cx);
+        }
+        if self.saved_selection.is_some() && !current_selection(self.saved_selection.as_ref()) {
+            self.retire_saved_thread(cx);
+        }
+        let navigator = self
+            .saved_inbox
+            .as_ref()
+            .map(|mount| mount.navigator.clone());
         let palette = Palette::for_window(window);
         let labels = copy_for(self.snapshot.access);
         let wide = window.viewport_size().width >= px(720.0);
+        let return_button =
+            (!wide && navigator.is_some() && self.saved_thread.is_some()).then(|| {
+                let focus = self
+                    .inbox_return_focus
+                    .get_or_insert_with(|| cx.focus_handle());
+                div()
+                    .id("return-to-saved-inbox")
+                    .track_focus(focus)
+                    .tab_stop(true)
+                    .px_2()
+                    .py_1()
+                    .border_1()
+                    .rounded_md()
+                    .border_color(rgb(palette.border))
+                    .focus_visible(|style| style.border_color(rgb(palette.accent)))
+                    .child("Back to chats")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.close_saved_thread(cx);
+                        if let Some(inbox) = &view.saved_inbox {
+                            inbox
+                                .navigator
+                                .update(cx, |list, cx| list.focus_rows(window, cx));
+                        }
+                    }))
+            });
         div()
             .size_full()
             .flex()
@@ -219,9 +289,16 @@ impl Render for WorkspaceView {
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(rgb(palette.accent))
-                            .child(labels.badge),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children(return_button)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette.accent))
+                                    .child(labels.badge),
+                            ),
                     ),
             )
             .child(
@@ -229,7 +306,21 @@ impl Render for WorkspaceView {
                     .flex()
                     .flex_1()
                     .min_h(px(0.0))
-                    .when(wide, |body| body.child(sidebar(&palette)))
+                    .when(wide, |body| {
+                        body.child(if let Some(list) = &navigator {
+                            div()
+                                .w(px(246.0))
+                                .h_full()
+                                .min_h(px(0.0))
+                                .flex_none()
+                                .border_r_1()
+                                .border_color(rgb(palette.border))
+                                .bg(rgb(palette.panel))
+                                .child(list.clone())
+                        } else {
+                            sidebar(&palette)
+                        })
+                    })
                     .child(if let Some(thread) = &self.saved_thread {
                         div()
                             .flex()
@@ -237,6 +328,8 @@ impl Render for WorkspaceView {
                             .min_h(px(0.0))
                             .min_w(px(0.0))
                             .child(thread.clone())
+                    } else if let Some(list) = navigator.filter(|_| !wide) {
+                        div().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(list)
                     } else {
                         div()
                             .flex_1()
