@@ -11,12 +11,14 @@ use wasabi_application::{
     local_workspace::{
         AcceptedInboxPage, LocalWorkspace, LocalWorkspaceWriter,
         bridge::{
-            DraftRequests, Step, WorkspaceClient, WorkspacePump, WorkspaceStop, bounded_with_stop,
-            bounded_with_stop_and_drafts,
+            DraftRequests, QueueRequests, Step, WorkspaceClient, WorkspacePump, WorkspaceStop,
+            bounded_with_stop, bounded_with_stop_and_drafts, bounded_with_stop_drafts_and_queue,
         },
+        enqueue::ReviewedDraftQueueStore,
     },
     outbox::{DraftReadStore, OutboxStore},
 };
+use wasabi_domain::OperationId;
 
 use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView};
 
@@ -26,6 +28,7 @@ use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView};
 pub struct LocalWorkspaceOwner {
     front: WorkspaceClient,
     drafts: Option<DraftRequests>,
+    reviewed_queue: Option<QueueRequests>,
     stop: WorkspaceStop,
     thread: Option<JoinHandle<()>>,
     initial_requested: bool,
@@ -72,7 +75,7 @@ impl LocalWorkspaceOwner {
         W: LocalWorkspaceWriter + Send + 'static,
     {
         let (front, pump, stop) = bounded_with_stop(workspace);
-        Self::start(front, None, pump, stop)
+        Self::start(front, None, None, pump, stop)
     }
 
     /// Explicitly opt into the draft commands on this same owner and queue.
@@ -81,12 +84,33 @@ impl LocalWorkspaceOwner {
         W: LocalWorkspaceWriter + OutboxStore + DraftReadStore + Send + 'static,
     {
         let (front, drafts, pump, stop) = bounded_with_stop_and_drafts(workspace);
-        Self::start(front, Some(drafts), pump, stop)
+        Self::start(front, Some(drafts), None, pump, stop)
+    }
+
+    /// Explicitly enable local review and queueing on this same serial
+    /// writer. The owner must provide unique operation IDs. No provider,
+    /// dispatch, or startup fallback is installed by this constructor.
+    pub fn start_with_reviewed_queue<W>(
+        workspace: LocalWorkspace<W>,
+        allocate: impl FnMut() -> Option<OperationId> + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        W: LocalWorkspaceWriter
+            + OutboxStore
+            + DraftReadStore
+            + ReviewedDraftQueueStore
+            + Send
+            + 'static,
+    {
+        let (front, drafts, reviewed_queue, pump, stop) =
+            bounded_with_stop_drafts_and_queue(workspace, allocate);
+        Self::start(front, Some(drafts), Some(reviewed_queue), pump, stop)
     }
 
     fn start<W>(
         front: WorkspaceClient,
         drafts: Option<DraftRequests>,
+        reviewed_queue: Option<QueueRequests>,
         mut pump: WorkspacePump<W>,
         stop: WorkspaceStop,
     ) -> io::Result<Self>
@@ -99,6 +123,7 @@ impl LocalWorkspaceOwner {
         Ok(Self {
             front,
             drafts,
+            reviewed_queue,
             stop,
             thread: Some(thread),
             initial_requested: false,
@@ -132,7 +157,7 @@ impl LocalWorkspaceOwner {
             stop: self.stop.clone(),
         });
         if let Some(drafts) = self.drafts.clone() {
-            port = port.with_drafts(drafts);
+            port = port.with_drafts(drafts, self.reviewed_queue.clone());
         }
         Some(PreparedInbox {
             displayed: DesktopSnapshot {

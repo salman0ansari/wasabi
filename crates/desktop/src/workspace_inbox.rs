@@ -5,6 +5,7 @@ pub(crate) mod departure;
 mod lock;
 pub mod owner;
 pub(crate) mod prefill;
+mod reviewed_queue;
 use std::{future::Future, pin::Pin, rc::Rc};
 
 use gpui::{Context, Entity, EntityId, FocusHandle, Subscription, Task, Window, WindowId};
@@ -12,7 +13,10 @@ use wasabi_application::{
     desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
     desktop_draft::{SaveDraft, SaveDraftReply, actor::DraftPrefill},
     desktop_thread::{PageReply, PageRequest},
-    local_workspace::{AcceptedInboxPage, MountedThread, SelectionTicket, bridge::WorkspaceStop},
+    local_workspace::{
+        AcceptedInboxPage, MountedThread, SelectionTicket,
+        bridge::{QueueRequests, WorkspaceStop},
+    },
     saved_inbox::{SavedDirectChoice, SavedInboxCursor},
 };
 
@@ -47,6 +51,7 @@ type SaveSelectedDraft = Rc<dyn Fn(SelectionTicket, SaveDraft) -> Reply<SaveDraf
 struct SelectedDraftPort {
     prefill: ReadSelectedDraft,
     save: SaveSelectedDraft,
+    reviewed_queue: Option<QueueRequests>,
 }
 
 #[derive(Clone)]

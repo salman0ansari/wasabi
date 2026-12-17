@@ -1,8 +1,10 @@
 //! Mount the native editor only under the exact live saved-thread viewport.
 
 mod departure;
+mod queue;
 
 pub use departure::{DraftDepartureChoice, DraftDepartureKind, DraftDepartureReview};
+pub use queue::{DraftQueuePort, WorkspaceDraftQueue};
 
 use std::{cell::Cell, rc::Rc};
 
@@ -15,6 +17,7 @@ use wasabi_application::{
         SaveDraft, SaveDraftReply,
         actor::{DraftPrefill, DraftPrefillAuthority},
     },
+    local_workspace::SelectionTicket,
 };
 use wasabi_domain::Scope;
 
@@ -68,6 +71,7 @@ impl WorkspaceDraftApproval {
 pub struct WorkspaceDraftMount {
     approval: Rc<WorkspaceDraftApproval>,
     editor: Option<Entity<Composer>>,
+    local_queue: Option<Entity<WorkspaceDraftQueue>>,
 }
 
 impl WorkspaceDraftMount {
@@ -126,7 +130,29 @@ impl WorkspaceDraftMount {
         *slot = Some(Self {
             approval,
             editor: Some(editor),
+            local_queue: None,
         });
+        true
+    }
+
+    /// Attach only the real composing owner's bound local queue capability.
+    /// The exact workspace Prefill/selection and the child guard are unchanged.
+    pub fn install_local_queue(
+        &mut self,
+        ticket: SelectionTicket,
+        port: DraftQueuePort,
+        window: &Window,
+        cx: &mut App,
+    ) -> bool {
+        // Keep the slot under this approval with only one bounded review.
+        if self.local_queue.is_some() {
+            return false;
+        }
+        let mut slot = None;
+        if !WorkspaceDraftQueue::install(&mut slot, self, ticket, port, window, cx) {
+            return false;
+        }
+        self.local_queue = slot;
         true
     }
 
@@ -151,7 +177,8 @@ impl WorkspaceDraftMount {
             div()
                 .w_full()
                 .flex_none()
-                .child(self.editor.as_ref()?.clone()),
+                .child(self.editor.as_ref()?.clone())
+                .children(self.local_queue.clone()),
         )
     }
 
@@ -173,6 +200,7 @@ impl WorkspaceDraftMount {
 
     pub fn retire(&mut self, cx: &mut App) {
         self.approval.alive.set(false);
+        self.local_queue = None;
         if let Some(editor) = self.editor.take() {
             editor.update(cx, |editor, cx| {
                 editor.clear_retired();
