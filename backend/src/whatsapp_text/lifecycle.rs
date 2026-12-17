@@ -478,7 +478,9 @@ pub(crate) fn on_arrival(
     row: Arrival<'_>,
 ) -> Result<Option<Delta>> {
     if !group
-        && row.media.is_none()
+        && (row.media.is_none()
+            || super::media::direct_photo_target(tx, scope, peer, row.chat, row.message)?
+                == Some(row.target))
         && let Some(delta) = removed_me::on_arrival(tx, scope, peer, &row)?
     {
         return Ok(Some(delta));

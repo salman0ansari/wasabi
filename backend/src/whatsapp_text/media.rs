@@ -197,9 +197,15 @@ pub struct LinkedMediaReference {
     message: MessageId,
     directory: (u64, u64),
     group_voice_author: Option<Scope>,
+    direct_photo_target: Option<Scope>,
 }
 
 impl LinkedMediaReference {
+    /// Only matches an observed account-private removal; not a CDN credential.
+    pub fn direct_photo_target(self) -> Option<Scope> {
+        self.direct_photo_target
+    }
+
     /// Opaque same-row author witness for group voice review only.
     pub fn group_voice_author(self) -> Option<Scope> {
         self.group_voice_author
@@ -282,6 +288,42 @@ pub(super) fn opaque_event(text: &str) -> Option<Scope> {
     (out != [0; 32]).then_some(out)
 }
 
+/// Keyed identity of one already-saved, ordinary received direct photo.
+/// This associates app-state removal only; it is not a download grant.
+pub(super) fn direct_photo_target(
+    conn: &Connection,
+    account: &Scope,
+    peer: &Scope,
+    chat: ConversationId,
+    message: MessageId,
+) -> Result<Option<Scope>> {
+    let stream = format!("/whatsapp-in/v1/{}", lower_hex(peer));
+    Ok(conn.query_row(
+        "SELECT x.own_key
+         FROM messages m
+         JOIN whatsapp_text_routes r ON r.conversation_id=m.conversation_id
+         JOIN inbound_events i ON i.message_id=m.id
+         JOIN whatsapp_message_references x ON x.message_id=m.id AND x.conversation_id=m.conversation_id
+         JOIN whatsapp_received_attachments a ON a.message_id=m.id AND a.conversation_id=m.conversation_id
+         WHERE m.conversation_id=?1 AND m.id=?2
+           AND r.account_scope=?3 AND r.peer=?4 AND r.kind=0 AND r.peer<>r.account_scope
+           AND i.stream_key=?5 AND length(i.event_key)=64
+           AND i.event_key NOT GLOB '*[^0-9a-f]*' AND i.event_key GLOB '*[1-9a-f]*'
+           AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/attachment'
+           AND m.created_ms>0 AND m.reply_message_id IS NULL
+           AND x.own_key<>zeroblob(32) AND x.forwarded=0
+           AND x.quote_kind IS NULL AND x.quote_key IS NULL AND x.reply_capsule IS NULL
+           AND a.content_kind IN (1,2) AND a.duration_seconds IS NULL
+           AND ((a.has_caption=0 AND m.body=?6)
+                OR (a.has_caption=1 AND length(CAST(m.body AS BLOB)) BETWEEN 1 AND 16384))
+           AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_polls p WHERE p.message_id=m.id)
+           AND NOT EXISTS(SELECT 1 FROM whatsapp_received_locations g WHERE g.message_id=m.id)",
+        params![chat, message, account, peer, stream, NO_CAPTION_MARKER],
+        |row| row.get(0),
+    ).optional()?)
+}
+
 impl Store {
     pub(crate) fn linked_media_reference(
         &self,
@@ -294,7 +336,8 @@ impl Store {
             .as_ref()
             .map(AttachmentProfile::identity)
             .ok_or(Error::MissingReference)?;
-        let (media, peer, group, stream, event, group_voice_author) = self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let (media, peer, group, stream, event, group_voice_author) = tx.query_row(
             "SELECT a.content_kind,a.declared_size,a.has_caption,a.duration_seconds,r.peer,r.kind,e.stream_key,e.event_key,
                     CASE WHEN r.kind=1 AND a.content_kind=5 THEN
                       (SELECT ga.actor FROM whatsapp_group_authors ga
@@ -310,6 +353,8 @@ impl Store {
                AND (a.content_kind NOT IN (6,7) OR m.request_key='/inbound/' || e.stream_key || '/' || e.sequence || '/attachment')
                AND NOT EXISTS(SELECT 1 FROM whatsapp_message_lifecycle l
                     WHERE l.message_id=m.id AND l.conversation_id=m.conversation_id AND l.kind=2)
+               AND NOT EXISTS(SELECT 1 FROM whatsapp_removed_for_me h
+                    WHERE h.message_id=m.id AND h.conversation_id=m.conversation_id)
                AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)",
             params![message, chat, account, MAX_LINKED_COPY],
             |r| Ok((decode(r)?, r.get::<_, Scope>(4)?, r.get::<_, i64>(5)?,
@@ -323,6 +368,16 @@ impl Store {
         if peer == [0; 32] || stream != format!("{prefix}/{}", lower_hex(&peer)) {
             return Err(Error::InboundLedger);
         }
+        let direct_photo_target = if group == 0
+            && matches!(
+                media.declared.kind,
+                MediaKind::ImageJpeg | MediaKind::ImagePng
+            ) {
+            direct_photo_target(&tx, &account, &peer, chat, message)?
+        } else {
+            None
+        };
+        tx.commit()?;
         Ok(LinkedMediaReference {
             peer,
             event: opaque_event(&event).ok_or(Error::InboundLedger)?,
@@ -335,6 +390,7 @@ impl Store {
             message,
             directory,
             group_voice_author: group_voice_author.filter(|author| *author != [0; 32]),
+            direct_photo_target,
         })
     }
 }
