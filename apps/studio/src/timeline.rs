@@ -2239,6 +2239,7 @@ fn draw_timeline(
                                 && !m.edited_on_whatsapp
                                 && linked_star
                                 && (session.is_linked_incoming_text(m.id)
+                                    || session.linked_own_copy_candidate(chat.id, m)
                                     || session.linked_intact_own_group_text(chat.id, m))
                                 && ui.is_rect_visible(bubble),
                             linked_download: linked

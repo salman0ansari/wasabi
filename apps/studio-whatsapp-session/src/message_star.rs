@@ -15,8 +15,8 @@ use crate::{
     relations::local,
     text::{Routes, direct, group_can_post},
     wire::{
-        Mutation, MutationAction, OwnGroupStar, Scope, SettingOutcome, StarChange, StarCommand,
-        StarTarget,
+        Mutation, MutationAction, OwnDirectStar, OwnGroupStar, Scope, SettingOutcome, StarChange,
+        StarCommand, StarTarget,
     },
 };
 
@@ -39,11 +39,18 @@ struct Book {
 // actor's exact reviewed observation can authorize a transition or clear a
 // hold; this mailbox can only invalidate a review.
 #[derive(Default)]
-pub(crate) struct Observations(Mutex<Book>);
+pub(crate) struct Observations {
+    groups: Mutex<Book>,
+    direct: Mutex<Book>,
+}
 
 impl Observations {
-    fn update(&self, target: Target, edit: impl FnOnce(&mut Mark)) {
-        if let Ok(mut book) = self.0.lock()
+    fn book(&self, group: bool) -> &Mutex<Book> {
+        if group { &self.groups } else { &self.direct }
+    }
+
+    fn update(&self, group: bool, target: Target, edit: impl FnOnce(&mut Mark)) {
+        if let Ok(mut book) = self.book(group).lock()
             && !book.closed
         {
             if book.seen.len() >= MAX_LOCAL_VETOES && !book.seen.contains_key(&target) {
@@ -56,34 +63,41 @@ impl Observations {
     }
 
     pub(crate) fn observe(&self, account: Scope, change: StarChange) {
-        if change.group_own {
-            self.update((account, change.peer, change.target.key), |mark| {
-                if mark.newest.is_none_or(|(at, value)| {
-                    change.version_ms > at || (change.version_ms == at && value && !change.starred)
-                }) {
-                    mark.newest = Some((change.version_ms, change.starred));
-                }
-            });
+        if change.target.outgoing {
+            self.update(
+                change.group_own,
+                (account, change.peer, change.target.key),
+                |mark| {
+                    if mark.newest.is_none_or(|(at, value)| {
+                        change.version_ms > at
+                            || (change.version_ms == at && value && !change.starred)
+                    }) {
+                        mark.newest = Some((change.version_ms, change.starred));
+                    }
+                },
+            );
         }
     }
 
     pub(crate) fn lifecycle(&self, account: Scope, event: &Mutation) {
         if event.group && event.own && matches!(&event.action, MutationAction::Revoke) {
-            self.update((account, event.peer, event.target), |mark| {
+            self.update(true, (account, event.peer, event.target), |mark| {
                 mark.removed = true
             });
         }
     }
 
     pub(crate) fn pause(&self) {
-        if let Ok(mut book) = self.0.lock() {
-            book.closed = true;
-            book.seen.clear();
+        for shard in [&self.groups, &self.direct] {
+            if let Ok(mut book) = shard.lock() {
+                book.closed = true;
+                book.seen.clear();
+            }
         }
     }
 
-    fn permits(&self, target: Target, previous: Option<(i64, bool)>) -> bool {
-        self.0.lock().is_ok_and(|book| {
+    fn permits(&self, group: bool, target: Target, previous: Option<(i64, bool)>) -> bool {
+        self.book(group).lock().is_ok_and(|book| {
             !book.closed
                 && book.seen.get(&target).is_none_or(|mark| {
                     !mark.removed
@@ -102,6 +116,7 @@ pub(crate) async fn submit(
     command: StarCommand,
     store: Option<Arc<WorkerStore>>,
     gap: watch::Receiver<bool>,
+    removal_gap: watch::Receiver<bool>,
 ) -> SettingOutcome {
     let StarCommand {
         peer,
@@ -128,11 +143,26 @@ pub(crate) async fn submit(
             };
             write(&client, &target, starred).await
         }
+        StarTarget::OwnDirect(proof) => {
+            let Some(store) = store else {
+                return SettingOutcome::NotStarted;
+            };
+            let context = OwnContext {
+                client: &client,
+                routes: &routes,
+                account,
+                store: &store,
+                gap: &gap,
+            };
+            context
+                .submit_direct(peer, route, proof, starred, &removal_gap)
+                .await
+        }
         StarTarget::OwnGroup(proof) => {
             let Some(store) = store else {
                 return SettingOutcome::NotStarted;
             };
-            let context = GroupContext {
+            let context = OwnContext {
                 client: &client,
                 routes: &routes,
                 account,
@@ -144,6 +174,13 @@ pub(crate) async fn submit(
     }
 }
 
+fn direct_item(routes: &Routes, account: Scope, peer: Scope, key: Scope) -> Scope {
+    routes.digest(
+        b"own-direct-message-star-in-flight/v1",
+        &[&account, &peer, &key],
+    )
+}
+
 fn group_item(routes: &Routes, account: Scope, peer: Scope, key: Scope) -> Scope {
     routes.digest(
         b"own-group-message-star-in-flight/v1",
@@ -153,18 +190,24 @@ fn group_item(routes: &Routes, account: Scope, peer: Scope, key: Scope) -> Scope
 
 pub(crate) fn committed(store: &WorkerStore, routes: &Routes, account: Scope, change: StarChange) {
     let seen = Some((change.version_ms, change.starred));
-    if change.group_own
-        && routes
-            .group_stars
-            .permits((account, change.peer, change.target.key), seen)
+    if change.target.outgoing
+        && routes.group_stars.permits(
+            change.group_own,
+            (account, change.peer, change.target.key),
+            seen,
+        )
     {
-        let item = group_item(routes, account, change.peer, change.target.key);
+        let item = if change.group_own {
+            group_item(routes, account, change.peer, change.target.key)
+        } else {
+            direct_item(routes, account, change.peer, change.target.key)
+        };
         // This just clears a matched local hold, never starts an action.
         let _ = store.group_own_star_pending(account, item, seen);
     }
 }
 
-struct GroupContext<'a> {
+struct OwnContext<'a> {
     client: &'a Client,
     routes: &'a Routes,
     account: Scope,
@@ -172,7 +215,88 @@ struct GroupContext<'a> {
     gap: &'a watch::Receiver<bool>,
 }
 
-impl GroupContext<'_> {
+impl OwnContext<'_> {
+    async fn submit_direct(
+        &self,
+        peer: Scope,
+        sealed_route: Vec<u8>,
+        proof: OwnDirectStar,
+        starred: bool,
+        removal_gap: &watch::Receiver<bool>,
+    ) -> SettingOutcome {
+        use SettingOutcome::{AwaitObservation, NotStarted, Unknown};
+        let account = self.account;
+        let OwnDirectStar {
+            key,
+            capsule,
+            previous,
+        } = proof;
+        if !starred && previous.is_none() {
+            return NotStarted;
+        }
+        let active = || {
+            !*self.gap.borrow()
+                && !*removal_gap.borrow()
+                && connected(self.client, self.routes, account)
+                && self.store.verify_cwd().is_ok()
+                && self.routes.own_forward.permits(account, (peer, key))
+        };
+        let current = || {
+            active()
+                && self
+                    .routes
+                    .group_stars
+                    .permits(false, (account, peer, key), previous)
+        };
+        let Some(chat) = self
+            .routes
+            .open_chat_route(&account, &peer, false, sealed_route)
+        else {
+            return NotStarted;
+        };
+        if local(self.client, &chat) || !current() {
+            return NotStarted;
+        }
+        let Some(id) = self
+            .routes
+            .open_own_id(&account, &peer, &key, false, capsule)
+        else {
+            return NotStarted;
+        };
+        let Ok(target) = MessageRef::new(&chat, id, None, true) else {
+            return NotStarted;
+        };
+        // Reuse the on-disk hold format, but never a group target namespace.
+        let item = direct_item(self.routes, account, peer, key);
+        if !matches!(
+            self.store.group_own_star_pending(account, item, previous),
+            Ok(false)
+        ) {
+            return Unknown;
+        }
+        let Some(now) = wall_ms() else {
+            return NotStarted;
+        };
+        if previous.is_some_and(|(version, _)| version >= now) || !current() {
+            return NotStarted;
+        }
+        let Ok(fence) = self
+            .store
+            .reserve_group_own_star(account, item, now, starred)
+        else {
+            return Unknown;
+        };
+        if !current() {
+            let _ = fence.release();
+            return NotStarted;
+        }
+        if matches!(write(self.client, &target, starred).await, AwaitObservation) && active() {
+            AwaitObservation
+        } else {
+            Unknown
+        }
+    }
+
     async fn submit(
         &self,
         peer: Scope,
@@ -194,7 +318,7 @@ impl GroupContext<'_> {
                 && connected(self.client, self.routes, account)
                 && matches!(self.store.group_leave_attempted(peer), Ok(false))
         };
-        let current = || active() && self.routes.group_stars.permits(target_key, previous);
+        let current = || active() && self.routes.group_stars.permits(true, target_key, previous);
         if !current() {
             return NotStarted;
         }
@@ -243,12 +367,7 @@ impl GroupContext<'_> {
         {
             return NotStarted;
         }
-        let Some(now) = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|time| i64::try_from(time.as_millis()).ok())
-            .filter(|now| *now > 0)
-        else {
+        let Some(now) = wall_ms() else {
             return NotStarted;
         };
         if previous.is_some_and(|(version, _)| version >= now) {
@@ -274,6 +393,14 @@ impl GroupContext<'_> {
             Unknown
         }
     }
+}
+
+fn wall_ms() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_millis()).ok())
+        .filter(|now| *now > 0)
 }
 
 async fn write(client: &Client, target: &MessageRef<'_>, starred: bool) -> SettingOutcome {

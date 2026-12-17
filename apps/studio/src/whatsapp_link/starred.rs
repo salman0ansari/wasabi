@@ -240,7 +240,7 @@ impl Panel {
             if !worker.reply(Control::SavedStars {
                 batch: *batch,
                 stored: stored.is_some() && !self.gap,
-                committed_group: if self.gap { 0 } else { stored.unwrap_or(0) },
+                committed_own: if self.gap { 0 } else { stored.unwrap_or(0) },
             }) {
                 ctx.request_repaint_after(REDRAW);
                 return;

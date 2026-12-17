@@ -1,4 +1,4 @@
-//! Deliberate Star/Unstar for protected received direct or own group text.
+//! Deliberate Star/Unstar for eligible received direct and app-authored text.
 //! No mutation of Studio's local stars and no inferred remote success.
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
@@ -21,6 +21,7 @@ const MAX_PENDING: usize = 64;
 #[derive(Clone, Copy)]
 enum Kind {
     ReceivedDirect,
+    OwnDirectStar,
     GroupOwnStar,
     Own { group: bool },
     GroupReaction,
@@ -153,14 +154,20 @@ impl Visit {
                     !durable.history_pending(self.chat) && durable.is_linked_own_text(self.message)
                 }
                 Kind::ReceivedDirect => durable.is_linked_incoming_text(self.message),
-                Kind::GroupOwnStar => {
+                Kind::OwnDirectStar | Kind::GroupOwnStar => {
                     !durable.history_pending(self.chat)
                         && model
                             .active_chat()
                             .and_then(|chat| {
                                 chat.messages.iter().find(|row| row.id == self.message)
                             })
-                            .is_some_and(|row| durable.linked_intact_own_group_text(self.chat, row))
+                            .is_some_and(|row| {
+                                if matches!(self.kind, Kind::OwnDirectStar) {
+                                    durable.linked_own_copy_candidate(self.chat, row)
+                                } else {
+                                    durable.linked_intact_own_group_text(self.chat, row)
+                                }
+                            })
                 }
                 Kind::ReactionDetails { .. } => {
                     !durable.history_pending(self.chat)
@@ -268,6 +275,8 @@ impl Panel {
         };
         let kind = if durable.is_whatsapp_group(chat) {
             Kind::GroupOwnStar
+        } else if durable.is_linked_own_text(message) {
+            Kind::OwnDirectStar
         } else {
             Kind::ReceivedDirect
         };
@@ -410,7 +419,8 @@ impl Panel {
                 Ok(review) if i64::try_from(visit.message).ok() == Some(review.message) => {
                     if self.held.get(&visit.row()).is_some_and(|held| {
                         review.choice.newer_observation(held.before)
-                            && (!visit.group() || review.starred == Some(held.wanted))
+                            && (matches!(visit.kind, Kind::ReceivedDirect)
+                                || review.starred == Some(held.wanted))
                     }) {
                         self.held.remove(&visit.row());
                     }
@@ -447,7 +457,9 @@ impl Panel {
                             if review.starred!=Some(true) && ui.button("Star on WhatsApp…").clicked() {
                                 action = Action::Choose(true);
                             }
-                            if review.starred!=Some(false) && ui.button("Unstar on WhatsApp…").clicked() {
+                            if (review.starred == Some(true)
+                                 || (!matches!(visit.kind, Kind::OwnDirectStar) && review.starred.is_none()))
+                                 && ui.button("Unstar on WhatsApp…").clicked() {
                                 action = Action::Choose(false);
                             }
                         });
@@ -507,9 +519,20 @@ impl Panel {
                             && self.ready_to_send(visit)
                             && plan.peer == visit.peer
                             && matches!(
-                                &plan.proof,
-                                wasabi_backend::whatsapp_text::stars::StarProof::OwnGroup { .. }
-                            ) == visit.group()
+                                (&plan.proof, visit.kind),
+                                (
+                                    wasabi_backend::whatsapp_text::stars::StarProof::OwnGroup { .. },
+                                    Kind::GroupOwnStar
+                                ) | (
+                                    wasabi_backend::whatsapp_text::stars::StarProof::OwnDirect { .. },
+                                    Kind::OwnDirectStar
+                                ) | (
+                                    wasabi_backend::whatsapp_text::stars::StarProof::ReceivedDirect(
+                                        _
+                                    ),
+                                    Kind::ReceivedDirect
+                                )
+                            )
                             && plan.starred == starred =>
                     {
                         if let Some(sequence) = worker.change_message_star(plan) {

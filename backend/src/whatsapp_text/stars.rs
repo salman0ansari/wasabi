@@ -5,7 +5,9 @@ pub mod account;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{
-    Attempt, Scope, lifecycle, message_marker,
+    Attempt, Scope,
+    compose_drafts::Route,
+    lifecycle, message_marker, own_forward,
     relations::{self, AuthorizedQuote, Target, TargetKind},
 };
 use crate::{ConversationId, Error, MessageContext, MessageId, Result, Store};
@@ -52,6 +54,7 @@ pub struct StarChoice {
     message: MessageId,
     target: Target,
     group: Option<GroupRevision>,
+    own_direct: Option<own_forward::Source>,
     last: Option<(i64, bool)>,
 }
 
@@ -89,6 +92,11 @@ pub struct AuthorizedStar {
 
 pub enum StarProof {
     ReceivedDirect(AuthorizedQuote),
+    OwnDirect {
+        key: Scope,
+        capsule: Vec<u8>,
+        previous: Option<(i64, bool)>,
+    },
     OwnGroup {
         key: Scope,
         capsule: Vec<u8>,
@@ -303,6 +311,7 @@ fn review_group_exact(
             message,
             target,
             group: Some(group),
+            own_direct: None,
             last,
         },
         StarProof::OwnGroup {
@@ -313,6 +322,77 @@ fn review_group_exact(
         },
         body,
     ))
+}
+
+fn review_own_direct(
+    conn: &Connection,
+    stamp: Stamp,
+    message: MessageId,
+) -> Result<(StarChoice, StarProof, String)> {
+    let route = Route {
+        conversation: stamp.chat,
+        account: stamp.account,
+        peer: stamp.peer,
+        group: stamp.group,
+    };
+    let (source, capsule, body) = own_forward::star_source(conn, stamp.profile, route, message)?;
+    let target = Target {
+        kind: TargetKind::Outgoing,
+        key: source.key(),
+    };
+    let last = latest(conn, stamp, target)?;
+    Ok((
+        StarChoice {
+            stamp,
+            message,
+            target,
+            group: None,
+            own_direct: Some(source),
+            last,
+        },
+        StarProof::OwnDirect {
+            key: target.key,
+            capsule,
+            previous: last,
+        },
+        body,
+    ))
+}
+
+// Existing observations still cover account-wide stars. Only an intact Wasabi
+// reservation can retire one of Wasabi's own holds.
+fn matches_own_direct(
+    conn: &Connection,
+    profile: [u8; 16],
+    account: Scope,
+    peer: Scope,
+    target: Target,
+) -> Result<bool> {
+    let chat = conn
+        .query_row(
+            "SELECT conversation_id FROM whatsapp_text_routes
+             WHERE account_scope=?1 AND peer=?2 AND kind=0 AND peer<>account_scope",
+            params![account, peer],
+            |row| row.get::<_, ConversationId>(0),
+        )
+        .optional()?;
+    let Some(chat) = chat else {
+        return Ok(false);
+    };
+    let Some(message) = relations::resolve(conn, chat, &account, target)? else {
+        return Ok(false);
+    };
+    let route = Route {
+        conversation: chat,
+        account,
+        peer,
+        group: false,
+    };
+    match own_forward::star_source(conn, profile, route, message) {
+        Ok((source, _, _)) => Ok(source.key() == target.key),
+        Err(Error::MissingReference) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn review_exact(
@@ -330,7 +410,11 @@ fn review_exact(
         return review_group_exact(conn, stamp, message);
     }
     // Preserve the original protected received-direct route independently.
-    let (_, proof) = relations::reviewed(conn, account, chat, message)?;
+    let proof = match relations::reviewed(conn, account, chat, message) {
+        Ok((_, proof)) => proof,
+        Err(Error::MissingReference) => return review_own_direct(conn, stamp, message),
+        Err(error) => return Err(error),
+    };
     let target = Target {
         kind: TargetKind::Incoming,
         key: proof.identity,
@@ -343,6 +427,7 @@ fn review_exact(
             message,
             target,
             group: None,
+            own_direct: None,
             last,
         },
         StarProof::ReceivedDirect(proof),
@@ -383,7 +468,10 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         let (verified, proof, _) = review_exact(&tx, self.profile, account, chat, choice.message)?;
-        if verified != choice || verified.last.is_some_and(|(_, current)| current == starred) {
+        if verified != choice
+            || (verified.own_direct.is_some() && !starred && verified.last.is_none())
+            || verified.last.is_some_and(|(_, current)| current == starred)
+        {
             return Err(Error::Conflict);
         }
         let route: Vec<u8> = tx
@@ -452,7 +540,10 @@ impl Store {
                     item.starred
                 ],
             )?;
-            if item.group_own {
+            if item.group_own
+                || (item.target.kind == TargetKind::Outgoing
+                    && matches_own_direct(&tx, self.profile, scope, item.peer, item.target)?)
+            {
                 candidates.push((index, item));
             }
         }
@@ -464,7 +555,7 @@ impl Store {
             // Never drop an unstar tombstone to make an older mark visible.
             return Err(Error::Invalid("linked star storage limit"));
         }
-        // Return a bit only for an exact own-group observation that is
+        // Return a bit only for an exact own-message observation that is
         // still the latest committed state after the entire ordered batch.
         let mut committed = 0_u64;
         {

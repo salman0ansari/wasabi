@@ -737,6 +737,7 @@ async fn run(
     let mut setting_sequence = 0_u64;
     let mut modifying_setting: Option<(u64, tokio::task::JoinHandle<wire::SettingOutcome>)> = None;
     let mut star_action_sequence = 0_u64;
+    let mut modifying_own_direct_star = false;
     let mut modifying_star: Option<(u64, bool, tokio::task::JoinHandle<wire::SettingOutcome>)> =
         None;
     let mut phone_sequence = 0_u64;
@@ -1063,20 +1064,20 @@ async fn run(
                         }
                     }
                 }
-                Some(Control::SavedStars { batch, stored, committed_group }) => {
+                Some(Control::SavedStars { batch, stored, committed_own }) => {
                     let Some((wait, scope, rows)) = stars_waiting.take() else { break (false, None); };
                     let eligible = rows.iter().enumerate().fold(0_u64, |mask, (i, row)| {
-                        mask | (u64::from(row.group_own) << i)
+                        mask | (u64::from(row.target.outgoing) << i)
                     });
-                    if wait != batch || !linked || account_scope != Some(scope) || committed_group & !eligible != 0 {
+                    if wait != batch || !linked || account_scope != Some(scope) || committed_own & !eligible != 0 {
                         break (false, None);
                     }
                     if stored && !stars_disabled && !*star_gap.borrow()
                         && let Some(store) = leave_store.as_deref()
                     {
                         for (i, row) in rows.into_iter().enumerate() {
-                            if (committed_group >> i) & 1 == 0 { continue; }
-                            if modifying_star.as_ref().is_some_and(|(_, group, _)| *group) {
+                            if (committed_own >> i) & 1 == 0 { continue; }
+                            if modifying_own_direct_star || modifying_star.as_ref().is_some_and(|(_, group, _)| *group) {
                                 // Don't remove a hold while its worker future
                                 // could still hand off the reviewed action.
                                 star_cleanup.retain(|(prior_scope, prior)|
@@ -1434,7 +1435,8 @@ async fn run(
                     own_sequence = command.sequence;
                     let group = command.group.is_some();
                     if sharing_content.as_ref().is_some_and(|op|op.forwarding)
-                        || (!group && removing_for_me.as_ref().is_some_and(|(_,own,_)|*own))
+                        || (!group && (removing_for_me.as_ref().is_some_and(|(_,own,_)|*own)
+                             || modifying_own_direct_star))
                         || (group && (leaving_group.is_some() || changing_member.is_some()
                             || modifying_star.as_ref().is_some_and(|(_, group, _)| *group)))
                     {
@@ -1469,6 +1471,7 @@ async fn run(
                     if let Some(store)=leave_store.clone().filter(|_|gate.0.load(SeqCst)==LINKED
                         && !private_removal_disabled && !*removal_gap.borrow()
                         && mutating_own.is_none() && !sharing_content.as_ref().is_some_and(|op|op.forwarding)
+                        && !modifying_own_direct_star
                         && intake.is_empty() && awaiting_store.is_none() && private_removals.is_empty())
                     {
                         removing_for_me=Some((command.sequence,true,tokio::spawn(delete_for_me::submit_own(
@@ -1524,20 +1527,29 @@ async fn run(
                     }
                     star_action_sequence = command.sequence;
                     let group = command.group();
-                    if group && (stars_disabled || *star_gap.borrow() || leaving_group.is_some()
-                        || changing_member.is_some() || changing_group_property.is_some()
-                        || mutating_own.as_ref().is_some_and(|(_, group, _)| *group))
-                    {
+                    let own_direct = matches!(&command.proof, wire::StarTarget::OwnDirect(_));
+                     let own_direct_blocked = own_direct
+                         && (gate.0.load(SeqCst)!=LINKED || private_removal_disabled || *removal_gap.borrow()
+                             || !private_removals.is_empty() || !intake.is_empty() || awaiting_store.is_some()
+                             || removing_for_me.as_ref().is_some_and(|(_,own,_)|*own)
+                             || mutating_own.as_ref().is_some_and(|(_, group, _)| !*group));
+                     let group_blocked = group && (leaving_group.is_some()
+                         || changing_member.is_some() || changing_group_property.is_some()
+                         || mutating_own.as_ref().is_some_and(|(_, group, _)| *group));
+                     if ((group || own_direct) && (stars_disabled || *star_gap.borrow()))
+                         || group_blocked || own_direct_blocked
+                     {
                         if (Frame::MessageStarResult { sequence: command.sequence,
                             outcome: wire::SettingOutcome::NotStarted }).write(&mut output).is_err() {
                             break (false, None);
                         }
                         continue;
                     }
+                    modifying_own_direct_star = own_direct;
                     modifying_star = Some((
                         command.sequence, group,
                         tokio::spawn(message_star::submit(client.clone(), routes.clone(), account,
-                            command, leave_store.clone(), star_gap.clone())),
+                            command, leave_store.clone(), star_gap.clone(), removal_gap.clone())),
                     ));
                 }
                 Some(Control::SetChat(command)) => {
@@ -1976,6 +1988,7 @@ async fn run(
             done = async { (&mut modifying_star.as_mut().expect("armed star").2).await },
                 if modifying_star.is_some() => {
                 let (sequence, _, _) = modifying_star.take().expect("completed star");
+                modifying_own_direct_star = false;
                 let outcome = done.unwrap_or(wire::SettingOutcome::Unknown);
                 for (scope, row) in star_cleanup.drain(..) {
                     if Some(scope) == account_scope && !stars_disabled && !*star_gap.borrow()
