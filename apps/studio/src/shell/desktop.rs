@@ -11,6 +11,8 @@ use eframe::egui::{
 use super::{Palette, brand};
 
 pub(super) mod preferences;
+#[cfg(target_os = "linux")]
+mod startup_chat;
 
 pub(super) const RAIL: f32 = 56.0;
 pub(super) const DEFAULT_SIDEBAR: f32 = 336.0;
@@ -126,6 +128,8 @@ pub(super) struct Desktop {
     drag_offset: f32,
     pub(super) dragging: bool,
     icons: Option<Icons>,
+    #[cfg(target_os = "linux")]
+    pub(super) startup_chat: startup_chat::StartupChat,
 }
 
 impl Default for Desktop {
@@ -138,6 +142,8 @@ impl Default for Desktop {
             drag_offset: 0.0,
             dragging: false,
             icons: None,
+            #[cfg(target_os = "linux")]
+            startup_chat: startup_chat::StartupChat::default(),
         }
     }
 }
@@ -368,6 +374,9 @@ impl Desktop {
                         }
                     }
                     self.width_menu(ui, p, limit);
+                    interface_scale_menu(ui, p);
+                    #[cfg(target_os = "linux")]
+                    self.startup_chat.appearance_menu(ui);
                 },
             );
         }
@@ -380,6 +389,52 @@ impl Desktop {
         };
         (route, (selection != self.theme).then_some(selection))
     }
+}
+
+// Scale the whole interface, preserving egui's native DPI multiplier and
+// keyboard shortcuts. This app does not persist egui's zoom state.
+fn interface_scale_menu(ui: &mut Ui, p: Palette) {
+    const MENU_MIN: u16 = 80;
+    const MENU_MAX: u16 = 120;
+    const STEP: u16 = 10;
+
+    let current = ui.ctx().zoom_factor();
+    let percent = (current * 100.0).round() as u16;
+    let smaller = percent.saturating_sub(STEP).clamp(MENU_MIN, MENU_MAX);
+    let larger = percent.saturating_add(STEP).clamp(MENU_MIN, MENU_MAX);
+
+    ui.separator();
+    ui.label(
+        egui::RichText::new(format!("Interface scale · {percent}%"))
+            .size(12.5)
+            .color(p.muted),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(smaller < percent, egui::Button::new("Smaller"))
+            .clicked()
+        {
+            ui.ctx().set_zoom_factor(f32::from(smaller) / 100.0);
+        }
+        if ui
+            .add_enabled(larger > percent, egui::Button::new("Larger"))
+            .clicked()
+        {
+            ui.ctx().set_zoom_factor(f32::from(larger) / 100.0);
+        }
+        if ui
+            .add_enabled(current != 1.0, egui::Button::new("Reset"))
+            .on_hover_text("Reset interface scale to 100%")
+            .clicked()
+        {
+            ui.ctx().set_zoom_factor(1.0);
+        }
+    });
+    ui.label(
+        egui::RichText::new("This session only")
+            .size(12.0)
+            .color(p.muted),
+    );
 }
 
 pub(super) fn reading_lane(rect: Rect) -> Rect {

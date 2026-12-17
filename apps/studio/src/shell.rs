@@ -252,6 +252,10 @@ impl Studio {
         model: Model,
     ) -> Result<Self, crate::durable_text::OpenError> {
         let mut desktop = desktop::Desktop::default();
+        #[cfg(target_os = "linux")]
+        if durable.is_workspace() {
+            desktop.startup_chat.enable();
+        }
         let desktop_preferences =
             desktop::preferences::Sync::new(durable.initial_desktop_preferences()?, &mut desktop);
         let conversation = durable.is_workspace() && model.active_id().is_some();
@@ -406,6 +410,8 @@ impl Studio {
                 if let Some(options) = &mut self.desktop_preferences {
                     options.notice(ui, &mut self.desktop);
                 }
+                #[cfg(target_os = "linux")]
+                self.desktop.startup_chat.notice(ui, durable, !closing);
                 if self.close_blocked && pending {
                     ui.label("Saving locally. Close again when the operation finishes.");
                 } else if self.close_blocked {

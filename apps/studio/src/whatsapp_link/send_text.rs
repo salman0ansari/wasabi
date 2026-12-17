@@ -174,12 +174,27 @@ impl Form {
         self.surface == Surface::InlineReview
     }
 
+    // A direct Reply may use the inline editor only with the exact
+    // authenticated saved target. A lost quote never means "send plain".
+    fn inline_quote_ready(&self) -> bool {
+        match (self.quote_target, &self.quote) {
+            (None, None) => true,
+            (Some(target), Some(Quote::Ready(review))) => {
+                !self.visit.group
+                    && !self.visit.is_self_chat()
+                    && review.group_caption.is_none()
+                    && target > 0
+                    && u64::try_from(review.message) == Ok(target)
+            }
+            _ => false,
+        }
+    }
+
     fn inline_send_current(&self, ctx: &Context, model: &Model, durable: &DurableText) -> bool {
         self.inline_review()
             && !self.discard_review
             && self.group_review == self.visit.group
-            && self.quote.is_none()
-            && self.quote_target.is_none()
+            && self.inline_quote_ready()
             && self
                 .draft
                 .ready()
@@ -249,16 +264,20 @@ impl Form {
         let had_draft = !saved.body.is_empty() || saved_quote.is_some();
         if had_draft && requested.is_some() && requested != saved_quote {
             // Do not silently reuse the text against a different target.
+            self.surface = Surface::Dialog;
             self.draft = Draft::Different(saved);
             return;
         }
         self.body = saved.body;
         self.format_ime = false;
         self.quote_target = requested.or(saved_quote);
-        self.inline_dirty = false;
-        if self.quote_target.is_some() && self.surface == Surface::Inline {
-            // The existing quote belongs to this saved draft. Never strip
-            // it for the convenience of opening the plain-text editor.
+        self.inline_dirty = self.surface == Surface::Inline && requested.is_some() && !had_draft;
+        if self.quote_target.is_some()
+            && self.surface == Surface::Inline
+            && (requested.is_none() || self.visit.group)
+        {
+            // Plain Write of a quoted draft and every group reply retain
+            // the original dialog. Only an explicit direct Reply opts in.
             self.surface = Surface::Dialog;
         }
         self.review_quote(durable);
@@ -475,7 +494,13 @@ impl Compose {
         {
             return;
         }
-        self.open_form(ctx, model, durable, session, false);
+        self.open_form(
+            ctx,
+            model,
+            durable,
+            session,
+            !durable.is_whatsapp_group(chat),
+        );
         if let Some(form) = self
             .form
             .as_mut()
@@ -811,6 +836,7 @@ impl Compose {
             None,
             Close,
             Emoji,
+            RemoveReply,
             Review,
             Save,
             Discard,
@@ -824,17 +850,34 @@ impl Compose {
             .id_salt(field.with("dock-controls"))
             .max_height(ui.available_height())
             .show(ui, |ui| {
-                ui.strong(if form.visit.group {
-                    "Write WhatsApp group text"
-                } else {
-                    "Write WhatsApp text"
-                });
                 let ready = form.draft.ready().filter(|(draft, _)| {
-                    draft.route() == form.visit.route()
-                        && self.pending.is_none()
-                        && form.quote_target.is_none()
-                        && form.quote.is_none()
+                    draft.route() == form.visit.route() && self.pending.is_none()
                 });
+                let quote_ready = form.inline_quote_ready();
+                if let Some(target) = form.quote_target {
+                    match &form.quote {
+                        Some(Quote::Ready(quote)) if quote_ready => {
+                            let snippet = quote.body.chars().take(180).collect::<String>();
+                            ui.add(
+                                egui::Label::new(format!("Reply to #{target} · {snippet}"))
+                                    .truncate(),
+                            );
+                        }
+                        Some(Quote::Loading(_)) => {
+                            ui.weak("Checking the saved message…");
+                        }
+                        _ if ready.is_some() => {
+                            ui.weak("Reply unavailable. Remove the reply to write plain text.");
+                        }
+                        _ => {}
+                    }
+                } else {
+                    ui.strong(if form.visit.group {
+                        "Write WhatsApp group text"
+                    } else {
+                        "Write WhatsApp text"
+                    });
+                }
                 match &form.draft {
                     Draft::Loading(_) => {
                         ui.weak("Checking this chat’s saved draft…");
@@ -893,7 +936,7 @@ impl Compose {
                 }
                 ui.horizontal_wrapped(|ui| {
                     let armed = form.armed && !changed && !form.format_ime;
-                    let writable = armed && ready.is_some();
+                    let writable = armed && ready.is_some() && quote_ready;
                     let emoji = ui
                         .add_enabled(writable, egui::Button::new("Emoji…"))
                         .on_hover_text("Insert emoji  ·  Ctrl+.");
@@ -912,6 +955,8 @@ impl Compose {
                         writable && wire::valid_text(&form.body),
                         egui::Button::new(if form.visit.group {
                             "Review group send…"
+                        } else if form.quote_target.is_some() {
+                            "Review reply…"
                         } else {
                             "Review send…"
                         }),
@@ -922,7 +967,7 @@ impl Compose {
                     let save = ui.add_enabled(
                         writable
                             && form.inline_dirty
-                            && !form.body.is_empty()
+                            && (!form.body.is_empty() || form.quote_target.is_some())
                             && form.body.len() <= wire::MAX_TEXT
                             && !form.body.contains('\0'),
                         egui::Button::new("Save draft locally"),
@@ -930,14 +975,26 @@ impl Compose {
                     if super::star_action::fresh_activation(&ctx, &save) {
                         return Action::Save;
                     }
+                    if form.quote_target.is_some() {
+                        let remove = ui.add_enabled(
+                            armed && ready.is_some(),
+                            egui::Button::new("Remove reply"),
+                        );
+                        if super::star_action::fresh_activation(&ctx, &remove) {
+                            return Action::RemoveReply;
+                        }
+                    }
                     if ready.is_some_and(|(_, stored)| stored) {
                         let discard =
-                            ui.add_enabled(writable, egui::Button::new("Discard saved draft…"));
+                            ui.add_enabled(armed, egui::Button::new("Discard saved draft…"));
                         if super::star_action::fresh_activation(&ctx, &discard) {
                             return Action::Discard;
                         }
                     }
-                    if !form.visit.group && !durable.history_pending(form.visit.chat) {
+                    if !form.visit.group
+                        && form.quote_target.is_none()
+                        && !durable.history_pending(form.visit.chat)
+                    {
                         let poll = ui.add_enabled(writable, egui::Button::new("Create poll…"));
                         if super::star_action::fresh_activation(&ctx, &poll) {
                             return Action::Poll;
@@ -965,6 +1022,16 @@ impl Compose {
                 ctx.request_repaint();
             }
             Action::None => {}
+            Action::RemoveReply => {
+                // Only this explicit gesture detaches a reply from the text.
+                // The saved draft is untouched until a separate save/discard.
+                form.quote = None;
+                form.quote_target = None;
+                form.inline_dirty =
+                    !form.body.is_empty() || form.draft.ready().is_some_and(|(_, stored)| stored);
+                form.note = None;
+                form.back_to_inline(&ctx);
+            }
             Action::Emoji => {
                 form.emoji = Some(crate::composer::LinkedEmoji::open(&ctx, field, &form.body));
                 form.armed = false;
@@ -978,8 +1045,8 @@ impl Compose {
                 // modal. No provider call or attempt reservation happens here.
                 form.surface = Surface::InlineReview;
                 form.discard_review = matches!(action, Action::Discard);
-                // This was a fresh Review click on an unquoted group body,
-                // never permission to submit without the next confirmation.
+                // Only the plain-group path needs the group review bit.
+                // Submission still requires a separate confirmation.
                 form.group_review = form.visit.group && !form.discard_review;
                 form.armed = false;
                 form.focus_text = false;
@@ -1035,11 +1102,20 @@ impl Compose {
             return;
         }
         let busy = self.pending.is_some();
+        if !busy
+            && (form.emoji.is_some() || (form.inline_review() && !form.discard_review))
+            && !form.inline_quote_ready()
+            && form.visit.inline_current(ctx, model, durable)
+        {
+            // The original changed while the picker or confirmation was
+            // visible. Keep the unsent text, but invalidate that review.
+            form.back_to_inline(ctx);
+            return;
+        }
         if form.emoji.is_some() {
             if form.surface != Surface::Inline
                 || busy
-                || form.quote_target.is_some()
-                || form.quote.is_some()
+                || !form.inline_quote_ready()
                 || form
                     .draft
                     .ready()
@@ -1087,6 +1163,8 @@ impl Compose {
                 "Discard this saved draft?"
             } else if inline_review && form.visit.group {
                 "Review WhatsApp group text"
+            } else if inline_review && form.quote_target.is_some() {
+                "Review WhatsApp reply"
             } else if inline_review {
                 "Review WhatsApp text"
             } else if form.visit.group && form.quote_target.is_some() {
@@ -1122,7 +1200,11 @@ impl Compose {
                 Draft::Ready { .. } => {}
             }
             if inline_review && !form.visit.group {
-                ui.weak("This sends the text below to this saved direct chat. Wasabi won’t automatically resend it.");
+                ui.weak(if form.quote_target.is_some() {
+                    "This sends your reply with the quoted message to this saved direct chat."
+                } else {
+                    "This sends the text below to this saved direct chat. Wasabi won’t automatically resend it."
+                });
             }
             if form.visit.group && form.group_review {
                 if form.quote.is_some() {
@@ -1135,8 +1217,8 @@ impl Compose {
                 Some(Quote::Ready(quote)) => {
                     ui.label(format!("Reply to saved message #{}", quote.message));
                     if let Some(author)=&quote.group_caption {ui.weak(author);}
-                    if form.visit.group && form.group_review {
-                        egui::ScrollArea::vertical().id_salt("linked-group-quote-review")
+                    if (form.visit.group && form.group_review) || (inline_review && !busy) {
+                        egui::ScrollArea::vertical().id_salt(if form.visit.group { "linked-group-quote-review" } else { "linked-direct-quote-review" })
                             .max_height(105.0).show(ui,|ui|{ui.label(&quote.body);});
                     } else {
                         ui.add(egui::Label::new(quote.body.chars().take(180).collect::<String>()).truncate());
@@ -1149,6 +1231,7 @@ impl Compose {
             let quote_confirmable = form.quote_target.is_none() || matches!(&form.quote, Some(Quote::Ready(_)));
             if inline_review || (form.visit.group && form.group_review && !busy) {
                 if !busy {
+                    if inline_review && form.quote_target.is_some() { ui.strong("Your reply"); }
                     egui::ScrollArea::vertical().max_height(185.0).show(ui, |ui| { ui.label(&form.body); });
                 }
             } else if ready.is_some() || !form.body.is_empty() {
@@ -1193,7 +1276,8 @@ impl Compose {
                 let send = ui.add_enabled(button_ready && quote_confirmable && wire::valid_text(&form.body),
                     egui::Button::new(if form.visit.group {
                         if form.group_review { "Confirm group send" } else { "Review group send" }
-                    } else if inline_review { "Confirm send on WhatsApp" }
+                    } else if inline_review && form.quote_target.is_some() { "Confirm reply on WhatsApp" }
+                    else if inline_review { "Confirm send on WhatsApp" }
                     else if form.visit.is_self_chat() { "Send to yourself" } else { "Send on WhatsApp" }));
                 if super::star_action::fresh_activation(ctx,&send) { return Action::Send; }
                 if !form.group_review && !inline_review {
