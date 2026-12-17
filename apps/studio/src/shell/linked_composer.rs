@@ -145,7 +145,7 @@ impl Dock {
                         let (label, next) = if write {
                             (
                                 if group {
-                                    "Write WhatsApp group text…"
+                                    "Write WhatsApp group text"
                                 } else if own {
                                     "Write to yourself…"
                                 } else if crate::inbox::ordinary_linked_route(&ctx, durable, chat)

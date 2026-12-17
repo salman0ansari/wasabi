@@ -427,7 +427,9 @@ impl Routes {
                 &recipient,
                 group.observed_subject.as_deref(),
                 send.group_quote_author.as_ref(),
-                send.group_quote_author.is_some(),
+                // Plain and quoted text both require an ordinary group.
+                // The exact optional quoted author is a separate check.
+                true,
             )
             .await
             else {
