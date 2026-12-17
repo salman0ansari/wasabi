@@ -5,9 +5,10 @@ mod buffer;
 mod draft_save;
 mod element;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+pub mod workspace_draft;
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     AccessibleAction, App, Bounds, ClipboardItem, Context, CursorStyle, Div, Entity,
@@ -22,6 +23,7 @@ use buffer::{Buffer, query_range_to_bytes, range_to_utf16, to_utf16};
 use draft_save::DraftSave;
 pub use draft_save::DraftSavePort;
 use element::{Layout, TextSurface};
+use workspace_draft::WorkspaceDraftApproval;
 
 actions!(
     wasabi_composer,
@@ -74,6 +76,7 @@ pub struct Composer {
     scroll: Pixels,
     retired: bool,
     draft_save: Option<DraftSave>,
+    workspace_approval: Option<Rc<WorkspaceDraftApproval>>,
     input_epoch: u64,
     _blur: Subscription,
 }
@@ -130,6 +133,7 @@ impl Composer {
             scroll: px(0.),
             retired: false,
             draft_save: None,
+            workspace_approval: None,
             input_epoch: 0,
             _blur: blur,
         }
@@ -148,9 +152,7 @@ impl Composer {
     /// permanently ignores stale native input, focus and write callbacks.
     pub fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.in_window(window) && !self.retired {
-            self.retired = true;
-            self.draft_save = None;
-            self.buffer = Buffer::default();
+            self.clear_retired();
             self.changed(window, cx, true);
         }
     }
@@ -178,6 +180,7 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.retired
+            || !self.workspace_current(cx)
             || !self.in_window(window)
             || self.input_epoch == u64::MAX
             || input_epoch.is_some_and(|epoch| epoch != self.input_epoch)
@@ -198,6 +201,7 @@ impl Composer {
             let _ = entity.update_in(cx, |editor, window, cx| {
                 if editor.in_window(window)
                     && !editor.retired
+                    && editor.workspace_current(cx)
                     && editor
                         .draft_save
                         .as_mut()
@@ -255,12 +259,29 @@ impl Composer {
         )
     }
 
+    fn clear_retired(&mut self) {
+        self.retired = true;
+        self.draft_save = None;
+        self.workspace_approval = None;
+        self.buffer = Buffer::default();
+        self.layout = None;
+    }
+
+    fn workspace_current(&self, cx: &App) -> bool {
+        self.workspace_approval
+            .as_ref()
+            .is_none_or(|approval| approval.current(cx))
+    }
+
     fn in_window(&self, window: &Window) -> bool {
         self.window == window.window_handle().window_id()
     }
 
-    fn active(&self, window: &Window) -> bool {
-        self.in_window(window) && !self.retired && self.focus.is_focused(window)
+    fn active(&self, window: &Window, cx: &App) -> bool {
+        self.in_window(window)
+            && !self.retired
+            && self.workspace_current(cx)
+            && self.focus.is_focused(window)
     }
 
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>, text: bool) {
@@ -280,13 +301,13 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active(window) && operation(&mut self.buffer) {
+        if self.active(window, cx) && operation(&mut self.buffer) {
             self.changed(window, cx, text);
         }
     }
 
     fn vertical(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.active(window)
+        if self.active(window, cx)
             && let Some(byte) = self
                 .layout
                 .as_ref()
@@ -298,7 +319,7 @@ impl Composer {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.retired || !self.in_window(window) {
+        if self.retired || !self.in_window(window) || !self.workspace_current(cx) {
             return;
         }
         self.focus.focus(window, cx);
@@ -322,6 +343,9 @@ impl Focusable for Composer {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.workspace_current(cx) {
+            self.clear_retired();
+        }
         if self.retired || !self.in_window(window) {
             return div();
         }
@@ -333,7 +357,7 @@ impl Render for Composer {
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.active(window)
+                if this.active(window, cx)
                     && this.draft_save.is_some()
                     && !event.prefer_character_input
                     && event.keystroke.key == "s"
@@ -385,7 +409,7 @@ impl Render for Composer {
                 this.keyboard(Buffer::newline, true, win, cx);
             }))
             .on_action(cx.listener(|this, _: &CancelPreedit, win, cx| {
-                if this.active(win) && this.buffer.cancel_mark() {
+                if this.active(win, cx) && this.buffer.cancel_mark() {
                     this.changed(win, cx, true);
                 } else {
                     cx.propagate();
@@ -393,7 +417,7 @@ impl Render for Composer {
             }))
             .bg(rgb(palette.panel))
             .border_1()
-            .border_color(rgb(if self.active(window) {
+            .border_color(rgb(if self.active(window, cx) {
                 palette.accent
             } else {
                 palette.border
@@ -417,10 +441,10 @@ impl EntityInputHandler for Composer {
         range: Range<usize>,
         adjusted: &mut Option<Range<usize>>,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<String> {
         *adjusted = None;
-        if !self.active(window) {
+        if !self.active(window, cx) {
             return None;
         }
         let visible = self.buffer.visible();
@@ -433,9 +457,9 @@ impl EntityInputHandler for Composer {
         &mut self,
         _ignore_disabled: bool,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if !self.active(window) {
+        if !self.active(window, cx) {
             return None;
         }
         let selection = self.buffer.selection();
@@ -448,9 +472,9 @@ impl EntityInputHandler for Composer {
     fn marked_text_range(
         &self,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if !self.active(window) {
+        if !self.active(window, cx) {
             return None;
         }
         let range = self.buffer.marked_range()?;
@@ -458,7 +482,7 @@ impl EntityInputHandler for Composer {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active(window) && self.buffer.cancel_mark() {
+        if self.active(window, cx) && self.buffer.cancel_mark() {
             self.changed(window, cx, true);
         }
     }
@@ -470,7 +494,7 @@ impl EntityInputHandler for Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active(window) && self.buffer.edit(range, text) {
+        if self.active(window, cx) && self.buffer.edit(range, text) {
             self.changed(window, cx, true);
         }
     }
@@ -483,7 +507,7 @@ impl EntityInputHandler for Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active(window) && self.buffer.preedit(range, text, selected) {
+        if self.active(window, cx) && self.buffer.preedit(range, text, selected) {
             self.changed(window, cx, true);
         }
     }
@@ -493,9 +517,9 @@ impl EntityInputHandler for Composer {
         range: Range<usize>,
         _bounds: Bounds<Pixels>,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if !self.active(window) {
+        if !self.active(window, cx) {
             return None;
         }
         let visible = self.buffer.visible();
@@ -508,9 +532,9 @@ impl EntityInputHandler for Composer {
         &mut self,
         point: Point<Pixels>,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if !self.active(window) {
+        if !self.active(window, cx) {
             return None;
         }
         let byte = self.layout.as_ref()?.hit(point)?;
@@ -526,18 +550,18 @@ impl EntityInputHandler for Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active(window) && self.buffer.select_utf16(range) {
+        if self.active(window, cx) && self.buffer.select_utf16(range) {
             self.changed(window, cx, false);
         }
     }
 
-    fn text_length_utf16(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        self.active(window)
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        self.active(window, cx)
             .then(|| self.buffer.visible().encode_utf16().count())
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active(window)
+        if self.active(window, cx)
             && self.buffer.marked_range().is_none()
             && let Some(text) = item.text()
             && self.buffer.edit(None, &text)
@@ -557,7 +581,7 @@ impl EntityInputHandler for Composer {
         }
     }
 
-    fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.active(window)
+    fn accepts_text_input(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.active(window, cx)
     }
 }

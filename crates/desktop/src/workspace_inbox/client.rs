@@ -3,10 +3,10 @@ use std::rc::Rc;
 
 use wasabi_application::{
     desktop::{DesktopAccess, DesktopAccount, DesktopSnapshot},
-    local_workspace::bridge::{PageResult, WorkspaceClient},
+    local_workspace::bridge::{DraftRequests, PageResult, WorkspaceClient},
 };
 
-use super::{OpenedConversation, ReadSelectedPage, SavedInboxPort};
+use super::{OpenedConversation, ReadSelectedPage, SavedInboxPort, SelectedDraftPort};
 
 impl SavedInboxPort {
     /// Only usable by a composition owner with an admitted local workspace
@@ -53,7 +53,26 @@ impl SavedInboxPort {
                     })
                 })
             }),
+            draft: None,
             owner: None,
         }
+    }
+
+    /// Both clients must come from the same combined owner constructor.
+    /// Even a wrongly paired client cannot pass the actor's exact live ticket
+    /// check, and cannot read or save some other selected route.
+    pub(crate) fn with_drafts(mut self, drafts: DraftRequests) -> Self {
+        let reader = drafts.clone();
+        self.draft = Some(SelectedDraftPort {
+            prefill: Rc::new(move |ticket| {
+                let request = reader.try_prefill(ticket);
+                Box::pin(async move { request.ok()?.await.ok()?.ok() })
+            }),
+            save: Rc::new(move |ticket, request| {
+                let request = drafts.try_save(ticket, request);
+                Box::pin(async move { request.ok()?.await.ok()? })
+            }),
+        });
+        self
     }
 }

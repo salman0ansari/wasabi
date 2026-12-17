@@ -2,6 +2,10 @@
 //! the store. The caller schedules the single, already selected writer pump;
 //! this module starts no worker, runtime, account, file or provider connection.
 
+mod drafts;
+
+pub use drafts::{DraftRequests, bounded_with_drafts};
+
 use std::{
     error::Error,
     fmt,
@@ -16,7 +20,9 @@ use std::{
 };
 
 use crate::{
+    desktop_draft::{SaveDraft, SaveDraftReply, actor::DraftPrefill},
     desktop_thread::{PageReply, PageRequest},
+    outbox,
     saved_inbox::{self, SavedDirectChoice, SavedInboxCursor, SavedInboxError},
 };
 
@@ -199,6 +205,15 @@ enum Command {
         request: PageRequest,
         reply: Complete<PageResult>,
     },
+    PrefillDraft {
+        ticket: SelectionTicket,
+        reply: Complete<outbox::Result<DraftPrefill>>,
+    },
+    SaveDraft {
+        ticket: SelectionTicket,
+        request: SaveDraft,
+        reply: Complete<Option<SaveDraftReply>>,
+    },
 }
 
 /// Cheap clone for native delegates. It cannot read data or unlock an account
@@ -283,6 +298,7 @@ impl WorkspaceClient {
 /// Move to the intended serial writer owner. There is no access to the writer
 /// from WorkspaceClient and no additional reader pool.
 pub struct WorkspacePump<W: LocalWorkspaceWriter> {
+    draft_handlers: Option<drafts::DraftHandlers<W>>,
     workspace: LocalWorkspace<W>,
     queue: Option<Receiver<Command>>,
     stopping: Arc<AtomicBool>,
@@ -312,11 +328,30 @@ pub fn bounded_with_stop<W: LocalWorkspaceWriter>(
         stopping: stopping.clone(),
     };
     let pump = WorkspacePump {
+        draft_handlers: None,
         workspace,
         queue: Some(queue),
         stopping,
     };
     (client, pump, stop)
+}
+
+/// Draft and Inbox requests are issued by the exact same bounded owner.
+/// Stop retains its separate wake and wins before dequeued work is admitted.
+pub fn bounded_with_stop_and_drafts<W>(
+    workspace: LocalWorkspace<W>,
+) -> (
+    WorkspaceClient,
+    DraftRequests,
+    WorkspacePump<W>,
+    WorkspaceStop,
+)
+where
+    W: LocalWorkspaceWriter + crate::outbox::OutboxStore + crate::outbox::DraftReadStore,
+{
+    let (client, mut pump, stop) = bounded_with_stop(workspace);
+    let drafts = drafts::attach_drafts(&client, &mut pump);
+    (client, drafts, pump, stop)
 }
 
 impl<W: LocalWorkspaceWriter> WorkspacePump<W> {
@@ -423,6 +458,28 @@ impl<W: LocalWorkspaceWriter> WorkspacePump<W> {
                     None => PageResult::StaleSelection,
                 };
                 reply.finish(result);
+            }
+            Command::PrefillDraft { ticket, reply } => {
+                if !reply.can_start() {
+                    return Step::Cancelled;
+                }
+                let Some(handler) = self.draft_handlers.as_ref() else {
+                    return Step::Cancelled;
+                };
+                reply.finish((handler.prefill)(&mut self.workspace, &ticket));
+            }
+            Command::SaveDraft {
+                ticket,
+                request,
+                reply,
+            } => {
+                if !reply.can_start() {
+                    return Step::Cancelled;
+                }
+                let Some(handler) = self.draft_handlers.as_ref() else {
+                    return Step::Cancelled;
+                };
+                reply.finish((handler.save)(&mut self.workspace, &ticket, request));
             }
         }
         Step::Ran

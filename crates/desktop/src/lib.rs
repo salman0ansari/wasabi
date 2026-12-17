@@ -16,8 +16,11 @@ use wasabi_application::{
     local_workspace::SelectionTicket,
 };
 
+use composer::workspace_draft::WorkspaceDraftMount;
 use thread::{ReadSavedPage, SavedThreadView};
-use workspace_inbox::{NativeInbox, current_selection, saved_account};
+use workspace_inbox::{
+    NativeInbox, current_selection, departure::PendingDeparture, prefill::DraftLoad, saved_account,
+};
 
 struct Palette {
     panel: u32,
@@ -93,6 +96,13 @@ pub struct WorkspaceView {
     snapshot: DesktopSnapshot,
     saved_thread: Option<Entity<SavedThreadView>>,
     saved_selection: Option<SelectionTicket>,
+    saved_draft: Option<WorkspaceDraftMount>,
+    saved_draft_task: Option<gpui::Task<()>>,
+    draft_load: Option<DraftLoad>,
+    draft_load_serial: u64,
+    draft_departure: Option<PendingDeparture>,
+    draft_departure_serial: u64,
+    finish_composing_notice: bool,
     saved_inbox: Option<NativeInbox>,
     inbox_return_focus: Option<FocusHandle>,
 }
@@ -103,6 +113,13 @@ impl WorkspaceView {
             snapshot,
             saved_thread: None,
             saved_selection: None,
+            saved_draft: None,
+            saved_draft_task: None,
+            draft_load: None,
+            draft_load_serial: 0,
+            draft_departure: None,
+            draft_departure_serial: 0,
+            finish_composing_notice: false,
             saved_inbox: None,
             inbox_return_focus: None,
         }
@@ -155,6 +172,13 @@ impl WorkspaceView {
 
     fn retire_saved_thread(&mut self, cx: &mut Context<Self>) -> bool {
         self.saved_selection = None;
+        self.cancel_draft_departure(cx);
+        self.saved_draft_task.take();
+        self.draft_load = None;
+        self.finish_composing_notice = false;
+        if let Some(mut draft) = self.saved_draft.take() {
+            draft.retire(cx);
+        }
         if let Some(inbox) = &self.saved_inbox {
             inbox.navigator.update(cx, |list, cx| list.clear_open(cx));
         }
@@ -173,6 +197,8 @@ impl WorkspaceView {
         if !self.snapshot.advance(snapshot) {
             return false;
         }
+        self.cancel_draft_departure(cx);
+        self.supersede_pending_draft_load();
         if let Some(inbox) = &mut self.saved_inbox {
             inbox.cancel(cx);
         }
@@ -236,6 +262,25 @@ impl Render for WorkspaceView {
             .saved_inbox
             .as_ref()
             .map(|mount| mount.navigator.clone());
+        let composing_message = self.finish_composing_message(cx);
+        let draft_pane = if self.draft_departure.is_some() {
+            self.draft_departure_panel(window, cx)
+        } else if self
+            .saved_inbox
+            .as_ref()
+            .is_some_and(NativeInbox::opening_thread)
+        {
+            None
+        } else {
+            self.saved_thread
+                .as_ref()
+                .and_then(|thread| {
+                    self.saved_draft
+                        .as_mut()?
+                        .pane(self.snapshot, thread.entity_id(), window, cx)
+                })
+                .or_else(|| self.draft_load_status(cx))
+        };
         let palette = Palette::for_window(window);
         let labels = copy_for(self.snapshot.access);
         let wide = window.viewport_size().width >= px(720.0);
@@ -255,14 +300,9 @@ impl Render for WorkspaceView {
                     .border_color(rgb(palette.border))
                     .focus_visible(|style| style.border_color(rgb(palette.accent)))
                     .child("Back to chats")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.close_saved_thread(cx);
-                        if let Some(inbox) = &view.saved_inbox {
-                            inbox
-                                .navigator
-                                .update(cx, |list, cx| list.focus_rows(window, cx));
-                        }
-                    }))
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.request_saved_back(window, cx)),
+                    )
             });
         div()
             .size_full()
@@ -327,7 +367,16 @@ impl Render for WorkspaceView {
                             .flex_1()
                             .min_h(px(0.0))
                             .min_w(px(0.0))
-                            .child(thread.clone())
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .min_w(px(0.0))
+                                    .child(thread.clone()),
+                            )
+                            .children(composing_message)
+                            .children(draft_pane)
                     } else if let Some(list) = navigator.filter(|_| !wide) {
                         div().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(list)
                     } else {

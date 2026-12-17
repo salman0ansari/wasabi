@@ -10,8 +10,12 @@ use wasabi_application::{
     desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
     local_workspace::{
         AcceptedInboxPage, LocalWorkspace, LocalWorkspaceWriter,
-        bridge::{Step, WorkspaceClient, WorkspacePump, WorkspaceStop, bounded_with_stop},
+        bridge::{
+            DraftRequests, Step, WorkspaceClient, WorkspacePump, WorkspaceStop, bounded_with_stop,
+            bounded_with_stop_and_drafts,
+        },
     },
+    outbox::{DraftReadStore, OutboxStore},
 };
 
 use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView, saved_account};
@@ -21,6 +25,7 @@ use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView, saved_account};
 /// The default native app does not create this owner.
 pub struct LocalWorkspaceOwner {
     front: WorkspaceClient,
+    drafts: Option<DraftRequests>,
     stop: WorkspaceStop,
     thread: Option<JoinHandle<()>>,
     initial_requested: bool,
@@ -67,11 +72,21 @@ impl LocalWorkspaceOwner {
         W: LocalWorkspaceWriter + Send + 'static,
     {
         let (front, pump, stop) = bounded_with_stop(workspace);
-        Self::start(front, pump, stop)
+        Self::start(front, None, pump, stop)
+    }
+
+    /// Explicitly opt into the draft commands on this same owner and queue.
+    pub fn start_with_drafts<W>(workspace: LocalWorkspace<W>) -> io::Result<Self>
+    where
+        W: LocalWorkspaceWriter + OutboxStore + DraftReadStore + Send + 'static,
+    {
+        let (front, drafts, pump, stop) = bounded_with_stop_and_drafts(workspace);
+        Self::start(front, Some(drafts), pump, stop)
     }
 
     fn start<W>(
         front: WorkspaceClient,
+        drafts: Option<DraftRequests>,
         mut pump: WorkspacePump<W>,
         stop: WorkspaceStop,
     ) -> io::Result<Self>
@@ -83,6 +98,7 @@ impl LocalWorkspaceOwner {
             .spawn(move || while pump.wait_step() != Step::Closed {})?;
         Ok(Self {
             front,
+            drafts,
             stop,
             thread: Some(thread),
             initial_requested: false,
@@ -115,6 +131,9 @@ impl LocalWorkspaceOwner {
             identity: self.viewport_owner.clone(),
             stop: self.stop.clone(),
         });
+        if let Some(drafts) = self.drafts.clone() {
+            port = port.with_drafts(drafts);
+        }
         Some(PreparedInbox {
             displayed: DesktopSnapshot {
                 revision: DesktopRevision::new(1),

@@ -334,4 +334,136 @@ mod tests {
         assert_eq!(state.borrow().reads, 3);
         assert_eq!(state.borrow().cas, 0);
     }
+
+    fn settled<T>(reply: crate::local_workspace::bridge::Pending<T>) -> ResultReply<T> {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+        let mut reply = pin!(reply);
+        match reply.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => panic!("manual pump did not settle the completed command"),
+        }
+    }
+
+    type ResultReply<T> = std::result::Result<T, crate::local_workspace::bridge::ReplyClosed>;
+
+    #[test]
+    fn draft_bridge_rechecks_same_scope_selection_at_dequeue_before_store() {
+        use crate::local_workspace::bridge::{Step, bounded_with_drafts};
+
+        let writer = writer();
+        let state = writer.state.clone();
+        let mut workspace = LocalWorkspace::new(writer.owner);
+        workspace.admit_opened(writer).unwrap();
+        let (ticket, first) = selected(&mut workspace);
+        let page = workspace.list_inbox(None).unwrap();
+        let choice = page.rows()[0].choice().unwrap().clone();
+        let (client, drafts, mut pump) = bounded_with_drafts(workspace);
+        let prefill = drafts.try_prefill(ticket.clone()).unwrap();
+        assert_eq!(state.borrow().reads, 0);
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (old_authority, old_body) = settled(prefill).unwrap().unwrap().into_parts();
+        let old_save = request(&old_authority, 1, Some(old_body.unwrap().revision));
+
+        let open = client.open(choice.clone()).unwrap();
+        let stale_read = drafts.try_prefill(ticket.clone()).unwrap();
+        let stale_save = drafts.try_save(ticket, old_save.clone()).unwrap();
+        assert!(first.is_current());
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (next_ticket, next) = settled(open)
+            .unwrap()
+            .unwrap()
+            .into_matching_choice(&choice)
+            .unwrap();
+        assert_eq!(first.scope(), next.scope());
+        assert!(!old_authority.is_current());
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(matches!(
+            settled(stale_read),
+            Ok(Err(OutboxError::StaleScope))
+        ));
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(settled(stale_save).unwrap().is_none());
+
+        let old_key = old_save.key();
+        let mix = drafts.try_save(next_ticket.clone(), old_save).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert_eq!(
+            settled(mix).unwrap().unwrap().match_request(old_key),
+            Some(Err(OutboxError::StaleScope)),
+        );
+        assert_eq!(state.borrow().reads, 1);
+        assert_eq!(state.borrow().cas, 0);
+
+        let new_prefill = drafts.try_prefill(next_ticket.clone()).unwrap();
+        assert_eq!(pump.try_step(), Step::Ran);
+        let (authority, body) = settled(new_prefill).unwrap().unwrap().into_parts();
+        let save = request(&authority, 1, Some(body.unwrap().revision));
+        let key = save.key();
+        let success = drafts.try_save(next_ticket, save).unwrap();
+        assert_eq!(state.borrow().cas, 0);
+        assert_eq!(pump.try_step(), Step::Ran);
+        assert!(
+            settled(success)
+                .unwrap()
+                .unwrap()
+                .match_request(key)
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(state.borrow().cas, 1);
+    }
+
+    #[test]
+    fn draft_bridge_shares_capacity_cancels_on_drop_and_never_drains_after_shutdown() {
+        use crate::local_workspace::bridge::{
+            MAX_QUEUED, ReplyClosed, Step, SubmitError, bounded_with_stop_and_drafts,
+        };
+
+        let writer = writer();
+        let state = writer.state.clone();
+        let mut workspace = LocalWorkspace::new(writer.owner);
+        workspace.admit_opened(writer).unwrap();
+        let (ticket, _view) = selected(&mut workspace);
+        let (authority, row) = workspace
+            .prefill_selected_draft(&ticket)
+            .unwrap()
+            .into_parts();
+        let command = request(&authority, 1, Some(row.unwrap().revision));
+        let (client, drafts, mut pump, stop) = bounded_with_stop_and_drafts(workspace);
+
+        let mut inbox_backlog = Vec::new();
+        for _ in 0..MAX_QUEUED {
+            inbox_backlog.push(client.list(None).unwrap());
+        }
+        assert!(matches!(
+            drafts.try_save(ticket.clone(), command.clone()),
+            Err(SubmitError::Busy)
+        ));
+        drop(inbox_backlog);
+        for _ in 0..MAX_QUEUED {
+            assert_eq!(pump.try_step(), Step::Cancelled);
+        }
+
+        drop(drafts.try_prefill(ticket.clone()).unwrap());
+        drop(drafts.try_save(ticket.clone(), command.clone()).unwrap());
+        assert_eq!(pump.try_step(), Step::Cancelled);
+        assert_eq!(pump.try_step(), Step::Cancelled);
+        assert_eq!(state.borrow().reads, 1);
+        assert_eq!(state.borrow().cas, 0);
+
+        let abandoned = drafts.try_save(ticket.clone(), command.clone()).unwrap();
+        stop.request_stop();
+        assert_eq!(pump.try_step(), Step::Closed);
+        assert!(!authority.is_current());
+        assert!(matches!(settled(abandoned), Err(ReplyClosed)));
+        assert!(matches!(
+            drafts.try_save(ticket, command),
+            Err(SubmitError::Closed)
+        ));
+        assert_eq!(state.borrow().cas, 0);
+    }
 }

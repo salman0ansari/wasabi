@@ -152,12 +152,12 @@ impl Element for TextSurface {
         cx: &mut App,
     ) -> Option<Layout> {
         let input = self.input.read(cx);
-        if input.retired || bounds.size.width < px(2.) {
+        if input.retired || !input.workspace_current(cx) || bounds.size.width < px(2.) {
             return None;
         }
         let text = input.buffer.visible();
         let marked = input.buffer.marked_range().unwrap_or(0..0);
-        let selected = if input.active(window) {
+        let selected = if input.active(window, cx) {
             input.buffer.selection().range()
         } else {
             0..0
@@ -262,14 +262,16 @@ impl Element for TextSurface {
         cx: &mut App,
     ) {
         let input = self.input.read(cx);
-        if !input.retired {
-            window.handle_input(
-                &input.focus,
-                ElementInputHandler::new(bounds, self.input.clone()),
-                cx,
-            );
+        if input.retired || !input.workspace_current(cx) {
+            state.take();
+            return;
         }
-        let caret = input.active(window) && input.buffer.selection().range().is_empty();
+        window.handle_input(
+            &input.focus,
+            ElementInputHandler::new(bounds, self.input.clone()),
+            cx,
+        );
+        let caret = input.active(window, cx) && input.buffer.selection().range().is_empty();
         let head = input.buffer.selection().head;
         if let Some(layout) = state.as_ref() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
