@@ -5690,7 +5690,9 @@ name = "wasabi-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "unicode-segmentation",
  "wasabi-application",
+ "wasabi-domain",
 ]
 
 [[package]]

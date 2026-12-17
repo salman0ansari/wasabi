@@ -12,6 +12,8 @@ RULES = {
     "wasabi-application": ("crates/application", {("wasabi-domain", None): set()}),
     "wasabi-desktop": ("crates/desktop", {
         ("wasabi-application", None): set(),
+        ("wasabi-domain", None): set(),
+        ("unicode-segmentation", None): set(),
         ("gpui", None): set(),
         ("gpui", "dev"): {"test-support"},
     }),
@@ -51,6 +53,9 @@ def check(data, root):
             if target in {"gpui", "gpui_platform"}:
                 require(dep["source"] == GPUI_REGISTRY and dep["req"] == "=0.3.0"
                         and not dep["uses_default_features"], f"{name}: unpinned GPUI configuration")
+            elif target == "unicode-segmentation":
+                require(dep["source"] == GPUI_REGISTRY and dep["req"] == "=1.14.0",
+                        f"{name}: unpinned grapheme segmentation")
             else:
                 require(dep["source"] is None and Path(dep["path"]).resolve() == root / RULES[target][0],
                         f"{name}: dependency escapes workspace")
