@@ -1,0 +1,9 @@
+# Temporary qualification workspace; not Wasabi's repository-root workspace.
+[workspace]
+resolver = "3"
+members = ["crates/domain", "crates/application", "crates/desktop", "apps/wasabi"]
+default-members = ["crates/desktop", "apps/wasabi"]
+
+[profile.dev]
+debug = 0
+incremental = false

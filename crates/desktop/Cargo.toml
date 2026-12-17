@@ -1,0 +1,15 @@
+[package]
+name = "wasabi-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false }
+wasabi-application = { path = "../application" }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[lints.rust]
+unsafe_code = "forbid"

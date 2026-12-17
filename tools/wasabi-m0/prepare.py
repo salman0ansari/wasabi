@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Copy only the checked greenfield sources into a fresh isolated workspace."""
 
+import argparse
 from pathlib import Path
 import shutil
-import sys
 
 PACKAGES = {
-    "domain": ("src",),
-    "application": ("src",),
-    "store": ("src", "tests"),
-    "whatsapp": ("src",),
+    False: {
+        "crates/domain": ("src",),
+        "crates/application": ("src",),
+        "crates/store": ("src", "tests"),
+        "crates/whatsapp": ("src",),
+    },
+    True: {
+        "crates/domain": ("src",),
+        "crates/application": ("src",),
+        "crates/desktop": ("src",),
+        "apps/wasabi": ("src",),
+    },
 }
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -33,13 +41,14 @@ def copy(source: Path, target: Path) -> None:
         shutil.copyfileobj(original, output)
 
 
-def materialize(target: Path) -> None:
+def materialize(target: Path, desktop: bool) -> None:
     # Refuse to modify any existing workspace, settings, or target outputs.
     target.mkdir(mode=0o700)
-    copy(HERE / "workspace.toml", target / "Cargo.toml")
-    copy(HERE / "Cargo.lock", target / "Cargo.lock")
-    for name, folders in PACKAGES.items():
-        package = Path("crates") / name
+    manifest_dir = HERE / "gpui" if desktop else HERE
+    copy(manifest_dir / "workspace.toml", target / "Cargo.toml")
+    copy(manifest_dir / "Cargo.lock", target / "Cargo.lock")
+    for root_dir, folders in PACKAGES[desktop].items():
+        package = Path(root_dir)
         copy(ROOT / package / "Cargo.toml", target / package / "Cargo.toml")
         for folder in folders:
             root = ROOT / package / folder
@@ -62,10 +71,12 @@ def materialize(target: Path) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: prepare.py NEW_WORKSPACE_DIRECTORY")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop", action="store_true", help="materialize the offline GPUI foundation instead of Core")
+    parser.add_argument("workspace", type=Path)
+    args = parser.parse_args()
     try:
-        materialize(Path(sys.argv[1]).absolute())
+        materialize(args.workspace.absolute(), args.desktop)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"M0 workspace not prepared: {exc}") from exc
 
