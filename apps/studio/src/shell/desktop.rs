@@ -142,6 +142,12 @@ impl Default for Desktop {
     }
 }
 
+// Limit the rendered width, not the preference. A wide choice on a small
+// window should take effect in full when there is room again.
+fn sidebar_limit(window_width: f32) -> f32 {
+    (window_width - RAIL - 1.0 - MIN_CHAT).clamp(MIN_SIDEBAR, MAX_SIDEBAR)
+}
+
 impl Desktop {
     pub(super) fn sync_theme(&mut self, ctx: &Context) -> bool {
         if !self.fonts_ready {
@@ -164,7 +170,7 @@ impl Desktop {
         interactive: bool,
     ) -> (Rect, Rect) {
         let left = screen.left() + RAIL;
-        let upper = (screen.width() - RAIL - 1.0 - MIN_CHAT).clamp(MIN_SIDEBAR, MAX_SIDEBAR);
+        let upper = sidebar_limit(screen.width());
         let width = self.width.clamp(MIN_SIDEBAR, upper);
         let boundary = left + width;
         let target = Rect::from_min_max(
@@ -177,7 +183,7 @@ impl Desktop {
             let response = ui
                 .interact(target, Id::new(SPLITTER), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::ResizeHorizontal)
-                .on_hover_text("Resize chats sidebar · ←/→ adjusts · Home/End sets limits");
+                .on_hover_text("Resize chats sidebar · Double-click to reset\n←/→ adjusts · Home/End sets limits");
             response.widget_info(|| WidgetInfo::slider(true, width.into(), "Resize chats sidebar"));
             self.dragging = response.dragged();
             if response.drag_started() {
@@ -194,7 +200,10 @@ impl Desktop {
             if response.clicked() {
                 response.request_focus();
             }
-            if response.has_focus() {
+            if response.double_clicked() {
+                self.width = DEFAULT_SIDEBAR;
+                ui.ctx().request_repaint();
+            } else if response.has_focus() {
                 let adjusted = ui.input_mut(|input| {
                     let modifiers = if input.modifiers.shift {
                         Modifiers::SHIFT
@@ -234,6 +243,42 @@ impl Desktop {
             separator,
         );
         (sidebar, chat)
+    }
+
+    fn width_menu(&mut self, ui: &mut Ui, p: Palette, limit: f32) {
+        let mut preferred = self.width.round() as u16;
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Chat list width")
+                .size(12.5)
+                .color(p.muted),
+        );
+        for (label, points) in [
+            ("Compact", MIN_SIDEBAR),
+            ("Default", DEFAULT_SIDEBAR),
+            ("Wide", MAX_SIDEBAR),
+        ] {
+            let option = if points > limit.round() {
+                format!("{label} · {points:.0} pt ({limit:.0} here)")
+            } else {
+                format!("{label} · {points:.0} pt")
+            };
+            if ui
+                .selectable_value(&mut preferred, points as u16, option)
+                .changed()
+            {
+                // The normal preferences worker saves this just like a drag.
+                self.width = points;
+                ui.ctx().request_repaint();
+            }
+        }
+        let shown = self.width.clamp(MIN_SIDEBAR, limit).round() as u16;
+        let details = if shown < preferred {
+            format!("Showing {shown} of {preferred} pt to fit")
+        } else {
+            format!("{shown} pt · Drag divider to adjust")
+        };
+        ui.label(egui::RichText::new(details).size(12.0).color(p.muted));
     }
 
     /// Both destinations are functional SQLite views.
@@ -303,6 +348,7 @@ impl Desktop {
         }
         let mut selection = self.theme;
         if interactive {
+            let limit = sidebar_limit(ui.available_rect_before_wrap().width());
             // Anchor to the bottom of the rail and open upward, never outside
             // the viewport or over the editing area.
             egui::popup_above_or_below_widget(
@@ -312,7 +358,7 @@ impl Desktop {
                 egui::AboveOrBelow::Above,
                 egui::PopupCloseBehavior::CloseOnClick,
                 |ui| {
-                    ui.set_min_width(152.0);
+                    ui.set_min_width(188.0);
                     ui.label(egui::RichText::new("Appearance").size(12.5).color(p.muted));
                     ui.add_space(3.0);
                     for choice in ThemeChoice::ALL {
@@ -321,6 +367,7 @@ impl Desktop {
                             ui.ctx().request_repaint();
                         }
                     }
+                    self.width_menu(ui, p, limit);
                 },
             );
         }
