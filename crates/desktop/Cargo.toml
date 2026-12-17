@@ -6,7 +6,9 @@ publish = false
 
 [dependencies]
 gpui = { version = "=0.3.0", default-features = false }
+unicode-segmentation = "=1.14.0"
 wasabi-application = { path = "../application" }
+wasabi-domain = { path = "../domain" }
 
 [dev-dependencies]
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }

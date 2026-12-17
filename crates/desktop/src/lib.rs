@@ -1,5 +1,7 @@
 //! Native desktop views. Rendering only reads an already applied projection.
 
+pub mod composer;
+
 use gpui::{Context, Div, IntoElement, Window, WindowAppearance, div, prelude::*, px, rgb};
 use wasabi_application::desktop::{DesktopAccess, DesktopSnapshot};
 
