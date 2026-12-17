@@ -61,12 +61,38 @@ struct OptIn {
 #[derive(Clone, Copy)]
 pub(super) struct Admission {
     opt_in: OptIn,
+    taskbar_permit: Option<u64>,
     pub(super) window: Window,
 }
 
 struct Alert {
     arrival: Arrival,
     expires: Instant,
+}
+
+// Only arrivals admitted under the current taskbar setting may request
+// attention. In-app notices do not depend on this independent permission.
+#[derive(Default)]
+struct TaskbarPolicy {
+    serial: u64,
+    permit: Option<u64>,
+}
+
+impl TaskbarPolicy {
+    fn set(&mut self, enabled: bool) {
+        if !enabled {
+            self.permit = None;
+        } else if self.permit.is_none()
+            && let Some(serial) = self.serial.checked_add(1)
+        {
+            self.serial = serial;
+            self.permit = Some(serial);
+        }
+    }
+
+    fn permits(&self, admitted: Option<u64>) -> bool {
+        admitted.is_some() && admitted == self.permit
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +102,7 @@ pub(super) struct Panel {
     enabled: Option<OptIn>,
     alerts: VecDeque<Alert>,
     showing: Option<(Owner, u64)>,
+    taskbar: TaskbarPolicy,
     attention: Option<Instant>,
 }
 
@@ -96,6 +123,7 @@ impl Panel {
             self.clear(ctx);
             self.showing = None;
             self.enabled = None;
+            self.taskbar = TaskbarPolicy::default();
             self.owner = next;
         }
         let now = Instant::now();
@@ -133,6 +161,7 @@ impl Panel {
     pub(super) fn stop(&mut self, ctx: &Context) {
         self.clear(ctx);
         self.enabled = None;
+        self.taskbar = TaskbarPolicy::default();
         self.owner = None;
         self.showing = None;
     }
@@ -168,6 +197,7 @@ impl Panel {
         }
         Some(Admission {
             opt_in,
+            taskbar_permit: self.taskbar.permit,
             window: Window {
                 enabled_ms: opt_in.enabled_ms,
                 observed_ms,
@@ -213,7 +243,8 @@ impl Panel {
             added = true;
         }
         if added {
-            if !ctx.input(|i| i.focused)
+            if self.taskbar.permits(stamp.taskbar_permit)
+                && !ctx.input(|i| i.focused)
                 && self
                     .attention
                     .is_none_or(|last| now.saturating_duration_since(last) >= ATTENTION_INTERVAL)
@@ -250,6 +281,7 @@ impl Panel {
             Close,
             Start,
             Stop,
+            Taskbar(bool),
             Clear,
             Open(u64),
         }
@@ -260,11 +292,18 @@ impl Panel {
             ui.weak("Recent messages saved from this connection. Names and text stay out of desktop attention requests.");
             let mut action = Action::Stay;
             if self.enabled.is_some() {
+                let mut taskbar = self.taskbar.permit.is_some();
+                if ui.add_enabled(!incomplete, egui::Checkbox::new(
+                    &mut taskbar, "Request taskbar attention when unfocused",
+                )).changed() {
+                    action = Action::Taskbar(taskbar);
+                }
+                ui.weak("This connection only. In-app alerts stay on either way.");
                 if ui.button("Turn off for this connection").clicked() {
                     action = Action::Stop;
                 }
             } else {
-                ui.label("Off by default. Alerts end when this connection closes.");
+                ui.label("Off by default. Turning alerts on also enables taskbar attention until you turn it off or disconnect.");
                 if ui.add_enabled(!incomplete, egui::Button::new("Turn on for this connection")).clicked() {
                     action = Action::Start;
                 }
@@ -324,11 +363,25 @@ impl Panel {
                         generation,
                         enabled_ms,
                     });
+                    self.taskbar.set(true);
                 }
             }
             Action::Stop => {
                 self.enabled = None;
+                self.taskbar = TaskbarPolicy::default();
                 self.clear(ctx);
+                ctx.request_repaint();
+            }
+            Action::Taskbar(enabled)
+                if Owner::at(ctx, durable, worker) == Some(owner)
+                    && self.enabled.is_some_and(|opt_in| opt_in.owner == owner)
+                    && !worker.inbox_incomplete.load(Ordering::Acquire) =>
+            {
+                self.taskbar.set(enabled);
+                if !enabled {
+                    self.reset_attention(ctx);
+                }
+                ctx.request_repaint();
             }
             Action::Clear => self.clear(ctx),
             Action::Open(chat) if Owner::at(ctx, durable, worker) == Some(owner) => {

@@ -9,7 +9,7 @@ const MAX_PAIRS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum Mark {
+pub(crate) enum Mark {
     Bold = 0,
     Italic = 1,
     Strike = 2,
@@ -330,6 +330,90 @@ fn reformat(
 }
 
 #[cfg(target_os = "linux")]
+struct ComposerSelection {
+    state: egui::text_edit::TextEditState,
+    cursors: egui::text::CCursorRange,
+    bytes: Range<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl ComposerSelection {
+    fn load(ctx: &egui::Context, id: egui::Id, body: &str) -> Option<Self> {
+        let state = egui::text_edit::TextEditState::load(ctx, id)?;
+        let cursors = state.cursor.char_range()?;
+        let [start, end] = cursors.sorted();
+        if start.index == end.index {
+            return None;
+        }
+        let bytes = byte_at(body, start.index)?..byte_at(body, end.index)?;
+        (!body.get(bytes.clone())?.trim().is_empty()).then_some(Self {
+            state,
+            cursors,
+            bytes,
+        })
+    }
+
+    fn change(&self, body: &str, kind: Mark, limit: usize) -> Option<(String, Range<usize>)> {
+        reformat(body, self.bytes.clone(), kind, limit)
+    }
+
+    fn apply(
+        mut self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        body: &mut String,
+        (next, span): (String, Range<usize>),
+    ) {
+        let first = next[..span.start].chars().count();
+        let last = first + next[span].chars().count();
+        let before = self.cursors;
+        let mut after = before;
+        if before.primary.index < before.secondary.index {
+            after.primary.index = first;
+            after.secondary.index = last;
+        } else {
+            after.primary.index = last;
+            after.secondary.index = first;
+        }
+        // Both input paths are one native edit: keep selection direction and
+        // an undo boundary for this editor, without saving the draft.
+        let mut undo = self.state.undoer();
+        undo.add_undo(&(before, body.clone()));
+        let new_state = (after, next);
+        undo.feed_state(ctx.input(|input| input.time), &new_state);
+        undo.add_undo(&new_state);
+        *body = new_state.1;
+        self.state.set_undoer(undo);
+        self.state.cursor.set_char_range(Some(after));
+        self.state.store(ctx, id);
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn composer_has_selection(ctx: &egui::Context, id: egui::Id, body: &str) -> bool {
+    ComposerSelection::load(ctx, id, body).is_some()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn format_composer_selection(
+    ctx: &egui::Context,
+    id: egui::Id,
+    body: &mut String,
+    kind: Mark,
+    limit: usize,
+) -> bool {
+    let Some(selection) = ComposerSelection::load(ctx, id, body) else {
+        return false;
+    };
+    let Some(change) = selection.change(body, kind, limit) else {
+        return false;
+    };
+    selection.apply(ctx, id, body, change);
+    true
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn composer_shortcut(
     ui: &Ui,
     id: egui::Id,
@@ -338,7 +422,7 @@ pub(crate) fn composer_shortcut(
     ime: &mut bool,
     limit: usize,
 ) {
-    use egui::{Event, ImeEvent, Key, Modifiers, text_edit::TextEditState};
+    use egui::{Event, ImeEvent, Key, Modifiers};
 
     let focused = ui.memory(|memory| memory.has_focus(id));
     if !focused {
@@ -385,45 +469,13 @@ pub(crate) fn composer_shortcut(
         Key::M if modifiers.matches_exact(shifted) => (Mark::Mono, shifted),
         _ => return,
     };
-    let Some(mut state) = TextEditState::load(ui.ctx(), id) else {
+    let Some(selection) = ComposerSelection::load(ui.ctx(), id, body) else {
         return;
     };
-    let Some(before) = state.cursor.char_range() else {
+    let Some(change) = selection.change(body, kind, limit) else {
         return;
     };
-    let [start, end] = before.sorted();
-    if start.index == end.index {
-        return;
+    if ui.input_mut(|input| input.consume_key(exact, key)) {
+        selection.apply(ui.ctx(), id, body, change);
     }
-    let (Some(start), Some(end)) = (byte_at(body, start.index), byte_at(body, end.index)) else {
-        return;
-    };
-    let Some((next, span)) = reformat(body, start..end, kind, limit) else {
-        return;
-    };
-    if !ui.input_mut(|input| input.consume_key(exact, key)) {
-        return;
-    }
-    let first = next[..span.start].chars().count();
-    let last = first + next[span].chars().count();
-    let mut after = before;
-    if before.primary.index < before.secondary.index {
-        after.primary.index = first;
-        after.secondary.index = last;
-    } else {
-        after.primary.index = last;
-        after.secondary.index = first;
-    }
-    // Treat the substitution as one normal edit, preserving the native
-    // selection direction and an undo boundary without storing anything else.
-    let mut undo = state.undoer();
-    undo.add_undo(&(before, body.clone()));
-    let new_state = (after, next);
-    undo.feed_state(ui.input(|input| input.time), &new_state);
-    undo.add_undo(&new_state);
-    *body = new_state.1;
-    state.set_undoer(undo);
-    state.cursor.set_char_range(Some(after));
-    state.store(ui.ctx(), id);
-    ui.ctx().request_repaint();
 }

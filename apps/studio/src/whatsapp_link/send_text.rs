@@ -921,6 +921,38 @@ impl Compose {
                         form.note = None;
                     }
                 }
+                let can_format = form.armed
+                    && ready.is_some()
+                    && quote_ready
+                    && !changed
+                    && !form.format_ime
+                    && ctx.input(|input| {
+                        input.focused
+                            && !input
+                                .raw
+                                .events
+                                .iter()
+                                .any(|event| matches!(event, egui::Event::Ime(_)))
+                    })
+                    && crate::linked_format::composer_has_selection(&ctx, field, &form.body);
+                let requested_format = inline_format_controls(ui, can_format);
+                if let Some(kind) = requested_format {
+                    if crate::linked_format::format_composer_selection(
+                        &ctx,
+                        field,
+                        &mut form.body,
+                        kind,
+                        wire::MAX_TEXT,
+                    ) {
+                        form.inline_dirty = true;
+                        form.note = None;
+                    } else {
+                        form.note = Some("That style can’t be applied to this selection.");
+                    }
+                    // Restore the selection’s editor after an explicit
+                    // toolbar activation, never another chat’s editor.
+                    ctx.memory_mut(|memory| memory.request_focus(field));
+                }
                 if let Some(note) = form.note {
                     ui.weak(note);
                 } else if form.body.len() > wire::MAX_TEXT {
@@ -935,7 +967,8 @@ impl Compose {
                     ui.weak("Enter adds a line. Review your text before sending.");
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let armed = form.armed && !changed && !form.format_ime;
+                    let armed =
+                        form.armed && !changed && requested_format.is_none() && !form.format_ime;
                     let writable = armed && ready.is_some() && quote_ready;
                     let emoji = ui
                         .add_enabled(writable, egui::Button::new("Emoji…"))
@@ -1428,6 +1461,39 @@ impl Compose {
             }
         }
     }
+}
+
+fn inline_format_controls(ui: &mut egui::Ui, enabled: bool) -> Option<crate::linked_format::Mark> {
+    use crate::linked_format::Mark;
+    use egui::RichText;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.weak("Format selection");
+        let mut requested = None;
+        for (kind, label, shortcut) in [
+            (Mark::Bold, RichText::new("Bold").strong(), "Ctrl+B"),
+            (Mark::Italic, RichText::new("Italic").italics(), "Ctrl+I"),
+            (
+                Mark::Strike,
+                RichText::new("Strike").strikethrough(),
+                "Ctrl+Shift+X",
+            ),
+            (
+                Mark::Mono,
+                RichText::new("Monospace").monospace(),
+                "Ctrl+Shift+M",
+            ),
+        ] {
+            let response = ui
+                .add_enabled(enabled, egui::Button::new(label).small())
+                .on_hover_text(shortcut);
+            if requested.is_none() && super::star_action::fresh_activation(ui.ctx(), &response) {
+                requested = Some(kind);
+            }
+        }
+        requested
+    })
+    .inner
 }
 
 fn forget_emoji_search(ctx: &Context, visit: Visit) {
