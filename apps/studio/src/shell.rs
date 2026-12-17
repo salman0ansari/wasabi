@@ -392,6 +392,9 @@ impl Studio {
                         && !durable.scoped_editor_open()
                         && !timeline::dialog_open(ctx)
                     {
+                        if durable.is_workspace() {
+                            self.desktop.compact_appearance(ui, p, !closing);
+                        }
                         if durable.is_workspace() && ui.button("New chat").clicked() {
                             durable.open_new_chat_dialog(ctx);
                         } else if ui.button("Local groups").clicked() {
@@ -939,7 +942,12 @@ impl Studio {
                 self.discard_on_close,
             );
         }
-        if desktop_mode {
+        if desktop_mode
+            || self
+                .durable
+                .as_ref()
+                .is_some_and(|durable| durable.is_workspace())
+        {
             self.model.dark = self.desktop.sync_theme(ctx);
         }
         let rendered_theme = (self.model.dark, desktop_mode);
@@ -1280,8 +1288,13 @@ impl Studio {
                             }
                         }
                     } else {
+                        let (label, preview_toggle) = match self.durable.as_ref() {
+                            Some(durable) if durable.is_workspace() => ("Workspace", false),
+                            Some(_) => ("Text preview", true),
+                            None => ("Local preview", true),
+                        };
                         toggle_theme =
-                            brand_header(&mut header, self.model.dark, p, self.durable.is_some());
+                            brand_header(&mut header, self.model.dark, p, label, preview_toggle);
                     }
                     let mut pane = child(
                         ui,
@@ -2502,7 +2515,7 @@ fn icon_button(ui: &Ui, rect: Rect, label: &'static str, p: Palette) -> bool {
     response.on_hover_text(label).clicked()
 }
 
-fn brand_header(ui: &mut Ui, dark: bool, p: Palette, durable: bool) -> bool {
+fn brand_header(ui: &mut Ui, dark: bool, p: Palette, label: &str, preview_toggle: bool) -> bool {
     let rect = ui.max_rect();
     let center = rect.center();
     let painter = ui.painter();
@@ -2510,14 +2523,13 @@ fn brand_header(ui: &mut Ui, dark: bool, p: Palette, durable: bool) -> bool {
     painter.text(
         pos2(rect.left() + 135.0, center.y + 1.0),
         egui::Align2::LEFT_CENTER,
-        if durable {
-            "Text preview"
-        } else {
-            "Local preview"
-        },
+        label,
         FontId::proportional(13.0),
         p.muted,
     );
+    if !preview_toggle {
+        return false;
+    }
     let origin = pos2(rect.right() - 34.0, center.y);
     let clicked = icon_button(
         ui,
