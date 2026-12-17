@@ -188,6 +188,7 @@ impl GroupJoinRequestsQuery {
 
 // Only opaque same-account directory keys cross the pipe. They are used for
 // one local read, never stored, copied, or shown to the user.
+#[derive(Clone)]
 pub(crate) enum GroupJoinRequestsOutcome {
     Unavailable,
     TooMany,
@@ -208,6 +209,7 @@ pub(crate) fn join_requests_expiry(offer: GroupJoinRequestsOffer) -> Option<u64>
     (limit > now).then_some(limit)
 }
 
+#[derive(Clone)]
 pub(crate) struct GroupJoinRequestsReply {
     pub(crate) sequence: u64,
     pub(crate) scope: Scope,

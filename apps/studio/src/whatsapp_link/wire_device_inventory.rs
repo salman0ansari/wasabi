@@ -67,6 +67,7 @@ impl DeviceSnapshot {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct DeviceInventoryReply {
     pub(crate) query: DeviceInventoryQuery,
     pub(crate) snapshot: Option<DeviceSnapshot>,

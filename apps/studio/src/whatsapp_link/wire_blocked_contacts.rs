@@ -45,6 +45,7 @@ pub(crate) fn blocked_contacts_remaining(until_ns: u64) -> Option<Duration> {
         .then_some(Duration::from_nanos(left))
 }
 
+#[derive(Clone)]
 pub(crate) struct BlockedContactsView {
     pub(crate) peers: Vec<Scope>,
     pub(crate) unnamed: bool,
@@ -106,12 +107,14 @@ impl BlockedContactsView {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum BlockedContactsOutcome {
     Unavailable,
     TooLarge,
     Observed(BlockedContactsView),
 }
 
+#[derive(Clone)]
 pub(crate) struct BlockedContactsReply {
     pub(crate) query: BlockedContactsQuery,
     pub(crate) outcome: BlockedContactsOutcome,

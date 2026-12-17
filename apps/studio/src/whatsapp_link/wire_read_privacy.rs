@@ -119,6 +119,7 @@ impl ReadPrivacyAccess {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ReadPrivacyReply {
     pub(crate) query: ReadPrivacyQuery,
     pub(crate) observed: Option<ReadPrivacyObservation>,
@@ -197,6 +198,7 @@ pub(crate) enum ReadPrivacyChangeOutcome {
     Observed(ReadPrivacyObservation),
 }
 
+#[derive(Clone)]
 pub(crate) struct ReadPrivacyChangeReply {
     pub(crate) command: ReadPrivacyChange,
     pub(crate) outcome: ReadPrivacyChangeOutcome,
