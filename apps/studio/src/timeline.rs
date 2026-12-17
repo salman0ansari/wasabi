@@ -78,7 +78,14 @@ fn menu_button(ui: &mut Ui, label: &str, p: &Palette, stable: Option<Id>) -> egu
     let size = vec2(ui.available_width(), 32.);
     let (rect, response) = if let Some(id) = stable {
         let (_, rect) = ui.allocate_space(size);
-        (rect, ui.interact(rect, id, Sense::click()))
+        let sense = if ui.is_rect_visible(rect) && ui.clip_rect().contains_rect(rect) {
+            Sense::click()
+        } else {
+            // A clipped keyboard row is only a reveal target, not an
+            // actionable or tabbable control until it is fully in view.
+            Sense::hover()
+        };
+        (rect, ui.interact(rect, id, sense))
     } else {
         ui.allocate_exact_size(size, Sense::click())
     };
@@ -1283,17 +1290,11 @@ fn actions(
     } else {
         egui::AboveOrBelow::Below
     };
-    egui::popup_above_or_below_widget(
-        ui,
-        popup,
-        &response,
-        placement,
-        egui::PopupCloseBehavior::CloseOnClick,
-        |ui| {
-            ui.set_width(195.);
-            // Opening by keyboard can span an invisible sizing pass. Never
-            // let that press reach a menu action, even on the next pass.
-            let opened = opened || keyboard.opening_menu();
+    keyboard
+        .show_popup(ui, popup, &response, placement, |keyboard, ui| {
+            // Opening, stepping and revealing a keyboard-owned menu never
+            // pass their input on to an action.
+            let opened = opened || keyboard.blocks_menu_activation(ui.ctx());
             let mut menu_response =
                 |ui: &mut Ui, label: &str, p: &Palette| keyboard.menu_button(ui, popup, label, p);
             let mut action = None;
@@ -1795,11 +1796,10 @@ fn actions(
                 }
             }
             action
-        },
-    )
-    .flatten()
-    .or((opened && matches!(menu, ActionMenu::Durable(_)))
-        .then_some(Action::DurableStar(StarIntent::Probe(m.id))))
+        })
+        .flatten()
+        .or((opened && matches!(menu, ActionMenu::Durable(_)))
+            .then_some(Action::DurableStar(StarIntent::Probe(m.id))))
 }
 
 #[derive(Clone, Copy, Default)]
