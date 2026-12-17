@@ -1,6 +1,7 @@
 //! Deliberately loaded live group details. Snapshot, current role and roster
 //! never move to another selection, actor, session or Workspace.
 mod member_picker;
+mod mentions;
 mod pending_join_requests;
 use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 
@@ -8,6 +9,7 @@ use eframe::egui::{self, Context, Id, Key};
 use wasabi_backend::{
     application::Ticket,
     whatsapp_text::{
+        compose_drafts::Route,
         contacts::LinkedDirectory,
         group_details::{KnownRoster, MemberTarget, SavedMember, Target},
     },
@@ -19,12 +21,13 @@ use super::{
     Session, Status,
     star_action::fresh_activation,
     wire::{
-        GroupEditingReview, GroupInfoData, GroupJoinRequestsOffer, GroupJoinRequestsOutcome,
-        GroupLeaveOutcome, GroupMemberAddMode, GroupMemberAddReview, GroupMemberAddStatus,
-        GroupMemberChange, GroupMemberOutcome, GroupNameEdit, GroupPropertyChange,
-        GroupPropertyKind, GroupPropertyOutcome, INVITE_PREVIEW_NS, INVITE_URL_PREFIX, InviteLink,
-        MAX_GROUP_DESCRIPTION, MAX_NEW_GROUP_NAME, MEMBER_REVIEW_NS, RosterRole, Scope, boot_ns,
-        member_review_live, new_group_name_valid, valid_group_description, valid_invite_code,
+        GroupChange, GroupEditingReview, GroupInfoData, GroupJoinRequestsOffer,
+        GroupJoinRequestsOutcome, GroupLeaveOutcome, GroupMemberAddMode, GroupMemberAddReview,
+        GroupMemberAddStatus, GroupMemberChange, GroupMemberOutcome, GroupNameEdit,
+        GroupPropertyChange, GroupPropertyKind, GroupPropertyOutcome, INVITE_PREVIEW_NS,
+        INVITE_URL_PREFIX, InviteLink, MAX_GROUP_DESCRIPTION, MAX_NEW_GROUP_NAME, MEMBER_REVIEW_NS,
+        Mutation, RosterRole, Scope, boot_ns, member_review_live, new_group_name_valid,
+        valid_group_description, valid_invite_code,
     },
 };
 
@@ -96,6 +99,7 @@ enum Stage {
     Waiting,
     Names(GroupInfoData, Ticket<KnownRoster>),
     Show(Loaded),
+    Mentions(Loaded, mentions::Page),
     ReviewInvite(Loaded),
     AuthorizeInvite(Loaded, Ticket<Target>),
     WaitingInvite(Loaded),
@@ -134,6 +138,7 @@ enum Invitation {
 
 struct Loaded {
     snapshot: GroupInfoData,
+    mentions_until_ns: Option<u64>,
     names: KnownRoster,
     // Only this loaded visit owns the name filter, never the profile or worker.
     roster_query: String,
@@ -149,6 +154,7 @@ struct MemberReview {
 impl Loaded {
     fn new(snapshot: GroupInfoData, names: KnownRoster) -> Self {
         Self {
+            mentions_until_ns: mentions::deadline(&snapshot),
             snapshot,
             names,
             roster_query: String::new(),
@@ -214,6 +220,29 @@ impl Loaded {
         })
     }
 
+    fn mentions_route(
+        &self,
+        ctx: &Context,
+        durable: &DurableText,
+        visit: Visit,
+        worker: &Session,
+    ) -> Option<Route> {
+        let remaining = self.mentions_until_ns?.checked_sub(boot_ns()?)?;
+        if !(1..=MEMBER_REVIEW_NS).contains(&remaining)
+            || worker.unlink_requested()
+            || worker.private_removals_incomplete.load(Ordering::Acquire)
+            || !ctx.input(|i| i.focused && !i.viewport().close_requested())
+            || durable.linked_date_open(visit.chat)
+        {
+            return None;
+        }
+        let route = durable.whatsapp_compose_route(visit.chat).filter(|route| {
+            route.group && route.account == visit.account && route.peer == visit.peer
+        })?;
+        ctx.request_repaint_after(Duration::from_nanos(remaining));
+        Some(route)
+    }
+
     fn member_live(&self, ctx: &Context, worker: &Session) -> bool {
         if worker.contacts_incomplete.load(Ordering::Acquire) {
             return false;
@@ -236,6 +265,8 @@ enum Action {
     #[default]
     None,
     Load,
+    ViewMentions,
+    Mention(mentions::Action),
     ReviewInvite,
     RequestInvite,
     ReviewJoinRequests,
@@ -265,6 +296,7 @@ struct View {
     visit: Visit,
     stage: Stage,
     armed: bool,
+    mention_attestation_changed: bool,
 }
 
 #[derive(Default)]
@@ -326,6 +358,7 @@ impl Panel {
                 visit,
                 stage: Stage::Review,
                 armed: false,
+                mention_attestation_changed: false,
             });
             ctx.request_repaint();
         }
@@ -345,6 +378,31 @@ impl Panel {
 
     pub(super) fn is_open(&self) -> bool {
         self.view.is_some()
+    }
+
+    /// Retire the whole local page before any matching change commits. The
+    /// context deliberately has no per-neighbor identity to retain here.
+    pub(super) fn mention_messages_changed(&mut self, account: Scope, events: &[Mutation]) {
+        if let Some(view) = self.view.as_mut()
+            && view.visit.account == account
+            && events.iter().any(|event| event.peer == view.visit.peer)
+            && let Stage::Mentions(_, page) = &mut view.stage
+        {
+            page.invalidate();
+        }
+    }
+
+    pub(super) fn mention_group_changed(&mut self, account: Scope, changes: &[GroupChange]) {
+        let Some(view) = self.view.as_mut().filter(|view| {
+            view.visit.account == account
+                && changes.iter().any(|change| change.peer == view.visit.peer)
+        }) else {
+            return;
+        };
+        view.mention_attestation_changed = true;
+        if let Stage::Mentions(_, page) = &mut view.stage {
+            page.invalidate();
+        }
     }
 
     pub(super) fn leave_pending(&self) -> bool {
@@ -709,6 +767,7 @@ impl Panel {
         model: &Model,
         durable: &DurableText,
         worker: Option<&Session>,
+        mention_reads_settled: bool,
     ) {
         let (Some(mut view), Some(worker)) = (self.view.take(), worker) else {
             self.clear_editor();
@@ -719,6 +778,28 @@ impl Panel {
             return;
         }
         let visit = view.visit;
+        let mentions_route =
+            if self.idle() && mention_reads_settled && !view.mention_attestation_changed {
+                match &view.stage {
+                    Stage::Show(loaded) | Stage::Mentions(loaded, _) => {
+                        loaded.mentions_route(ctx, durable, visit, worker)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let mentions_ready = if let Stage::Mentions(_, page) = &mut view.stage {
+            if mentions_route.is_some_and(|route| page.current(ctx, route)) {
+                page.poll(ctx);
+                true
+            } else {
+                page.invalidate();
+                false
+            }
+        } else {
+            false
+        };
         if let Stage::InviteResult(_, invite) = &mut view.stage
             && matches!(&*invite, Invitation::Ready { link, .. } if !link.live())
         {
@@ -768,7 +849,9 @@ impl Panel {
             ui.set_width(465.0);
             ui.heading("WhatsApp group info");
             ui.label(&model.selected().name);
-            ui.weak(format!("Saved WhatsApp group #{}",visit.chat));
+            if !matches!(&view.stage, Stage::Mentions(..)) {
+                ui.weak(format!("Saved WhatsApp group #{}",visit.chat));
+            }
             let mut action=Action::None;
             match &mut view.stage {
                 Stage::Review=>{
@@ -784,7 +867,19 @@ impl Panel {
                     ui.spinner();
                     ctx.request_repaint_after(Duration::from_millis(60));
                 }
+                Stage::Mentions(_, page)=>{
+                    if let Some(choice)=page.show(ui,durable,mentions_ready) {
+                        action=Action::Mention(choice);
+                    }
+                }
                 Stage::Show(loaded)=>{
+                    if mentions_route.is_some() {
+                        let button=ui.add_enabled(view.armed,egui::Button::new("Mentions of you…"))
+                            .on_hover_text("Browse verified saved mentions without marking anything read");
+                        if fresh_activation(ctx,&button) {
+                            action=Action::ViewMentions;
+                        }
+                    }
                     let member_live=self.idle() && loaded.member_live(ctx,worker);
                     let (picked, filtered) = roster(ui, loaded, roster_filter, member_live, view.armed);
                     if filtered {
@@ -1186,6 +1281,24 @@ impl Panel {
                 None => Stage::Names(snapshot, ticket),
                 Some(result) => Stage::Show(Loaded::new(snapshot, result.unwrap_or_default())),
             },
+            (Action::ViewMentions, Stage::Show(loaded)) => {
+                if let Some(route) = mentions_route {
+                    view.armed = false;
+                    Stage::Mentions(loaded, mentions::Page::open(ctx, durable, route))
+                } else {
+                    Stage::Show(loaded)
+                }
+            }
+            (Action::Mention(mentions::Action::Details), Stage::Mentions(loaded, _)) => {
+                view.armed = false;
+                Stage::Show(loaded)
+            }
+            (Action::Mention(action), Stage::Mentions(loaded, mut page)) => {
+                if mentions_ready {
+                    page.navigate(ctx, durable, action);
+                }
+                Stage::Mentions(loaded, page)
+            }
             (Action::ReviewInvite, Stage::Show(loaded)) => Stage::ReviewInvite(loaded),
             (Action::RequestInvite, Stage::ReviewInvite(loaded)) => {
                 if self.idle()

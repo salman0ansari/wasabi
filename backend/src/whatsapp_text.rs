@@ -15,7 +15,7 @@ pub mod find;
 pub mod group_create;
 pub mod group_details;
 mod group_device_echo;
-mod group_mentions;
+pub mod group_mentions;
 pub mod groups;
 pub mod inbox_settings;
 pub mod lifecycle;
