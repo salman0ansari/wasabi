@@ -1,0 +1,21 @@
+[package]
+name = "wasabi-local-vault"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+wasabi-application = { path = "../application" }
+wasabi-platform = { path = "../platform" }
+wasabi-store = { path = "../store" }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+wasabi-domain = { path = "../domain" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]
+resolver = "3"
