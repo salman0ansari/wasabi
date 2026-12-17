@@ -20,6 +20,7 @@ use wasabi_domain::{
 
 const SCHEMA: &str = include_str!("outbox.sql");
 mod inbound;
+mod saved_inbox;
 
 const FORMAT: i64 = 2;
 const FIRST_FORMAT: i64 = 1;

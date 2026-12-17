@@ -70,6 +70,26 @@ impl VaultReadPermit {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct VaultAccountPermit {
+    owner: LinkOwner,
+    opened: Arc<AtomicBool>,
+}
+
+impl PartialEq for VaultAccountPermit {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner == other.owner && Arc::ptr_eq(&self.opened, &other.opened)
+    }
+}
+
+impl Eq for VaultAccountPermit {}
+
+impl VaultAccountPermit {
+    pub(super) fn live(&self) -> bool {
+        self.opened.load(SeqCst)
+    }
+}
+
 pub(crate) struct DispatchPermit {
     key: FixedDispatchKey,
     epoch: Arc<Epoch>,
@@ -197,6 +217,24 @@ impl SessionGate {
                 .vault
                 .as_ref()
                 .is_some_and(|opened| Arc::ptr_eq(opened, &permit.opened))
+    }
+
+    pub(super) fn local_vault(&self) -> Option<VaultAccountPermit> {
+        if !self.unlocked {
+            return None;
+        }
+        let opened = self.vault.as_ref()?.clone();
+        if !opened.load(SeqCst) {
+            return None;
+        }
+        Some(VaultAccountPermit {
+            owner: self.owner,
+            opened,
+        })
+    }
+
+    pub(super) fn local_vault_owner(&self, permit: &VaultAccountPermit) -> Option<LinkOwner> {
+        (self.local_vault()? == *permit).then_some(self.owner)
     }
 
     pub(super) fn online_for(&self, scope: Scope) -> bool {
