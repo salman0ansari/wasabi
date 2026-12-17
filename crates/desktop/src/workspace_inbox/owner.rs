@@ -18,7 +18,7 @@ use wasabi_application::{
     outbox::{DraftReadStore, OutboxStore},
 };
 
-use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView, saved_account};
+use super::{DesktopOwnerLease, SavedInboxPort, WorkspaceView};
 
 /// An intentional composition can start one serial writer only after its
 /// trusted selected-workspace opener has admitted and recovered that writer.
@@ -150,32 +150,7 @@ impl LocalWorkspaceOwner {
     /// input, receipts, draft, and thread synchronously before signalling
     /// terminal owner stop. No database operation runs on the foreground.
     pub fn lock_mounted(&self, view: &mut WorkspaceView, cx: &mut Context<WorkspaceView>) -> bool {
-        let Some(account) = saved_account(view.snapshot.access) else {
-            return false;
-        };
-        let owned = view
-            .saved_inbox
-            .as_ref()
-            .and_then(|inbox| inbox.port.owner.as_ref())
-            .is_some_and(|owner| Rc::ptr_eq(&owner.identity, &self.viewport_owner));
-        if !owned {
-            return false;
-        }
-        view.retire_saved_inbox(cx);
-        view.retire_saved_thread(cx);
-        view.snapshot = DesktopSnapshot {
-            revision: view
-                .snapshot
-                .revision
-                .checked_successor()
-                .unwrap_or(view.snapshot.revision),
-            access: DesktopAccess::VaultLocked {
-                account: Some(account),
-            },
-        };
-        cx.notify();
-        self.request_stop();
-        true
+        view.lock_mounted_owner(&self.viewport_owner, cx)
     }
 
     /// After retiring this owner's window receipts, signal terminal stop
