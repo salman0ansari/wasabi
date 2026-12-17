@@ -144,6 +144,7 @@ pub struct ReceivedPage {
 pub struct CurrentWindow {
     route: DirectRoute,
     cursor: Option<PageCursor>,
+    require_saved_route: bool,
 }
 
 impl CurrentWindow {
@@ -153,6 +154,10 @@ impl CurrentWindow {
 
     pub fn cursor(&self) -> Option<PageCursor> {
         self.cursor
+    }
+
+    pub fn requires_saved_route(&self) -> bool {
+        self.require_saved_route
     }
 }
 
@@ -200,5 +205,23 @@ pub fn read_current(
     reader.read_current(CurrentWindow {
         route: held,
         cursor,
+        require_saved_route: false,
+    })
+}
+
+// The desktop-thread use case supplies the exact current vaulted authority.
+// Not a general-purpose public query or a way to discover a route.
+pub(super) fn read_saved_local(
+    reader: &mut impl InboundStore,
+    held: DirectRoute,
+    cursor: Option<PageCursor>,
+) -> Result<ReceivedPage> {
+    if cursor.is_some_and(|cursor| cursor.route != held) {
+        return Err(CaptureError::StaleAuthority);
+    }
+    reader.read_current(CurrentWindow {
+        route: held,
+        cursor,
+        require_saved_route: true,
     })
 }

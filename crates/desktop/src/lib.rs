@@ -1,9 +1,16 @@
 //! Native desktop views. Rendering only reads an already applied projection.
 
+pub mod anchor;
 pub mod composer;
+pub mod thread;
 
-use gpui::{Context, Div, IntoElement, Window, WindowAppearance, div, prelude::*, px, rgb};
-use wasabi_application::desktop::{DesktopAccess, DesktopSnapshot};
+use gpui::{Context, Div, Entity, IntoElement, Window, WindowAppearance, div, prelude::*, px, rgb};
+use wasabi_application::{
+    desktop::{DesktopAccess, DesktopRevision, DesktopSnapshot},
+    desktop_thread::SavedThreadVisit,
+};
+
+use thread::{ReadSavedPage, SavedThreadView};
 
 struct Palette {
     panel: u32,
@@ -64,6 +71,11 @@ fn copy_for(access: DesktopAccess) -> SurfaceCopy {
             title: "No conversations yet",
             detail: "Messages will appear here when they’re available.",
         },
+        DesktopAccess::SavedInbox { .. } => SurfaceCopy {
+            badge: "Saved chats",
+            title: "Open a saved conversation",
+            detail: "Only messages already saved in this workspace are available here.",
+        },
     }
 }
 
@@ -72,18 +84,79 @@ fn copy_for(access: DesktopAccess) -> SurfaceCopy {
 /// foreground; the view never reads a store or performs protocol work itself.
 pub struct WorkspaceView {
     snapshot: DesktopSnapshot,
+    saved_thread: Option<Entity<SavedThreadView>>,
 }
 
 impl WorkspaceView {
     pub fn new(snapshot: DesktopSnapshot) -> Self {
-        Self { snapshot }
+        Self {
+            snapshot,
+            saved_thread: None,
+        }
+    }
+
+    /// The application actor owns the encrypted reader. It has already
+    /// selected the actual saved ordinary route in this opened vault.
+    /// There is no route discovery or network operation behind this mount.
+    pub fn show_saved_thread(
+        &mut self,
+        expected: DesktopRevision,
+        visit: SavedThreadVisit,
+        read_page: ReadSavedPage,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let DesktopAccess::SavedInbox {
+            account,
+            selected: Some(chat),
+        } = self.snapshot.access
+        else {
+            return false;
+        };
+        let scope = visit.scope();
+        if expected != self.snapshot.revision
+            || scope.account != account.account
+            || scope.generation != account.generation
+            || scope.chat != chat
+        {
+            return false;
+        }
+        let Some(next) = SavedThreadView::open(visit, window, read_page, cx) else {
+            return false;
+        };
+        self.retire_saved_thread(cx);
+        self.saved_thread = Some(next);
+        cx.notify();
+        true
+    }
+
+    pub fn close_saved_thread(&mut self, cx: &mut Context<Self>) {
+        if self.retire_saved_thread(cx) {
+            cx.notify();
+        }
+    }
+
+    fn retire_saved_thread(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(thread) = self.saved_thread.take() {
+            thread.update(cx, |thread, cx| thread.retire(cx));
+            true
+        } else {
+            false
+        }
     }
 
     /// Apply a committed snapshot from this view's existing subscription.
     /// Calling this from a late or different account's task cannot advance it.
     pub fn apply_snapshot(&mut self, snapshot: DesktopSnapshot, cx: &mut Context<Self>) -> bool {
+        let previous = self.snapshot.access;
         if !self.snapshot.advance(snapshot) {
             return false;
+        }
+        if !matches!(
+            self.snapshot.access,
+            DesktopAccess::SavedInbox { selected: Some(_), .. } if self.snapshot.access == previous
+        ) {
+            self.retire_saved_thread(cx);
         }
         cx.notify();
         true
@@ -157,7 +230,14 @@ impl Render for WorkspaceView {
                     .flex_1()
                     .min_h(px(0.0))
                     .when(wide, |body| body.child(sidebar(&palette)))
-                    .child(
+                    .child(if let Some(thread) = &self.saved_thread {
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .child(thread.clone())
+                    } else {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
@@ -185,8 +265,8 @@ impl Render for WorkspaceView {
                                             .text_color(rgb(palette.muted))
                                             .child(labels.detail),
                                     ),
-                            ),
-                    ),
+                            )
+                    }),
             )
     }
 }

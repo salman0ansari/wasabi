@@ -136,7 +136,7 @@ impl InboundStore for CipherStore {
             )
             .optional()
             .map_err(unavailable)?;
-        if bound == Some(false) {
+        if bound == Some(false) || (window.requires_saved_route() && bound != Some(true)) {
             return Err(CaptureError::StaleAuthority);
         }
         let ceiling = if let Some(cursor) = window.cursor() {
