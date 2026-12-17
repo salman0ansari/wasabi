@@ -1,0 +1,11 @@
+/target/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.raw
+*.pcm
+*.yuv
+*.h264
+*.ogg

@@ -1,0 +1,25 @@
+[package]
+name = "wasabi-testkit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Offline integration tests and synthetic accounts for Wasabi"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+whatsapp-rust = { version = "=0.8.0", default-features = false, features = ["test-support"] }
+tokio = { version = "1", features = ["macros","rt-multi-thread","time"] }
+async-channel = { version = "2.5" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[workspace]
+resolver = "3"
