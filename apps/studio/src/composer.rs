@@ -1,6 +1,9 @@
 //! The draft is chat-owned. Only caret, undo and transient picker state live in egui.
 mod emoji;
 
+#[cfg(target_os = "linux")]
+pub(crate) use emoji::LinkedEmoji;
+
 use crate::{model::Model, shell::palette};
 use eframe::egui::{
     self, FontId, Id, Key, KeyboardShortcut, Modifiers, Rect, Response, ScrollArea, Sense, Stroke,

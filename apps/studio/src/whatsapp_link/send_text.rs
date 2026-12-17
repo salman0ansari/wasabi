@@ -156,6 +156,7 @@ struct Form {
     recipient_label: String,
     surface: Surface,
     inline_dirty: bool,
+    emoji: Option<crate::composer::LinkedEmoji>,
     group_review: bool,
     quote: Option<Quote>,
     quote_target: Option<u64>,
@@ -187,6 +188,9 @@ impl Form {
     }
 
     fn back_to_inline(&mut self, ctx: &Context) {
+        if self.emoji.take().is_some() {
+            forget_emoji_search(ctx, self.visit);
+        }
         self.surface = Surface::Inline;
         self.group_review = false;
         self.discard_review = false;
@@ -194,6 +198,38 @@ impl Form {
         self.focus_text = true;
         self.format_ime = false;
         ctx.request_repaint();
+    }
+
+    fn show_emoji(&mut self, ctx: &Context, dark: bool) {
+        let Some(picker) = &mut self.emoji else {
+            return;
+        };
+        let field = self.visit.inline_editor();
+        let search = field.with("emoji-query");
+        let modal = egui::Modal::new(field.with("emoji-picker")).show(ctx, |ui| {
+            ui.heading("Insert emoji");
+            let choice = picker.choose(ui, search, dark);
+            let back = ui.button("Back to message").clicked();
+            (choice, back)
+        });
+        if modal.should_close() || modal.inner.1 {
+            self.back_to_inline(ctx);
+        } else if !self.armed {
+            // Opening Enter/Space and pointer releases must not choose a glyph.
+            if neutral(ctx) {
+                self.armed = true;
+                ctx.memory_mut(|memory| memory.request_focus(search));
+            }
+            ctx.request_repaint();
+        } else if let Some(glyph) = modal.inner.0 {
+            if picker.insert(ctx, field, &mut self.body, glyph, wire::MAX_TEXT) {
+                self.inline_dirty = true;
+                self.note = None;
+            } else {
+                self.note = Some("Couldn’t insert the emoji within the message limit.");
+            }
+            self.back_to_inline(ctx);
+        }
     }
 
     fn review_quote(&mut self, durable: &DurableText) {
@@ -394,6 +430,7 @@ impl Compose {
                     Surface::Dialog
                 },
                 inline_dirty: false,
+                emoji: None,
                 group_review: false,
                 body: String::new(),
                 quote: None,
@@ -467,15 +504,15 @@ impl Compose {
     }
 
     pub(super) fn inline_open(&self, chat: u64) -> bool {
-        self.form
-            .as_ref()
-            .is_some_and(|form| form.visit.chat == chat && form.surface == Surface::Inline)
+        self.form.as_ref().is_some_and(|form| {
+            form.visit.chat == chat && form.surface == Surface::Inline && form.emoji.is_none()
+        })
     }
 
     pub(super) fn modal_open(&self) -> bool {
         self.form
             .as_ref()
-            .is_some_and(|form| form.surface != Surface::Inline)
+            .is_some_and(|form| form.surface != Surface::Inline || form.emoji.is_some())
     }
 
     pub(super) fn hide(&mut self, ctx: &Context) {
@@ -747,7 +784,7 @@ impl Compose {
     ) {
         let ctx = ui.ctx().clone();
         let Some(form) = &mut self.form else { return };
-        if form.surface != Surface::Inline {
+        if form.surface != Surface::Inline || form.emoji.is_some() {
             return;
         }
         if !session.is_some_and(|worker| form.visit.session(worker))
@@ -773,6 +810,7 @@ impl Compose {
         enum Action {
             None,
             Close,
+            Emoji,
             Review,
             Save,
             Discard,
@@ -856,6 +894,20 @@ impl Compose {
                 ui.horizontal_wrapped(|ui| {
                     let armed = form.armed && !changed && !form.format_ime;
                     let writable = armed && ready.is_some();
+                    let emoji = ui
+                        .add_enabled(writable, egui::Button::new("Emoji…"))
+                        .on_hover_text("Insert emoji  ·  Ctrl+.");
+                    if super::star_action::fresh_activation(&ctx, &emoji)
+                        || (writable
+                            && ui.memory(|memory| {
+                                memory.has_focus(field) && memory.had_focus_last_frame(field)
+                            })
+                            && ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::CTRL, Key::Period)
+                            }))
+                    {
+                        return Action::Emoji;
+                    }
                     let review = ui.add_enabled(
                         writable && wire::valid_text(&form.body),
                         egui::Button::new(if form.visit.group {
@@ -913,6 +965,13 @@ impl Compose {
                 ctx.request_repaint();
             }
             Action::None => {}
+            Action::Emoji => {
+                form.emoji = Some(crate::composer::LinkedEmoji::open(&ctx, field, &form.body));
+                form.armed = false;
+                form.focus_text = false;
+                ctx.memory_mut(|memory| memory.surrender_focus(field));
+                ctx.request_repaint();
+            }
             Action::Save => form.write_draft(&ctx, durable, true),
             Action::Review | Action::Discard => {
                 // Require a neutral pass and a new confirmation in the
@@ -952,11 +1011,11 @@ impl Compose {
         let Some(form) = &mut self.form else {
             return;
         };
-        if form.surface == Surface::Inline {
+        if form.surface == Surface::Inline && form.emoji.is_none() {
             return;
         }
         if closing(ctx) {
-            if form.inline_review()
+            if (form.inline_review() || form.emoji.is_some())
                 && self.pending.is_none()
                 && !ctx.input(|input| input.viewport().close_requested())
             {
@@ -976,6 +1035,23 @@ impl Compose {
             return;
         }
         let busy = self.pending.is_some();
+        if form.emoji.is_some() {
+            if form.surface != Surface::Inline
+                || busy
+                || form.quote_target.is_some()
+                || form.quote.is_some()
+                || form
+                    .draft
+                    .ready()
+                    .is_none_or(|(version, _)| version.route() != form.visit.route())
+                || !form.visit.inline_current(ctx, model, durable)
+            {
+                self.hide(ctx);
+            } else {
+                form.show_emoji(ctx, model.dark);
+            }
+            return;
+        }
         let inline_review = form.inline_review();
         if inline_review {
             let current = if form.discard_review {
@@ -1270,7 +1346,14 @@ impl Compose {
     }
 }
 
+fn forget_emoji_search(ctx: &Context, visit: Visit) {
+    let search = visit.inline_editor().with("emoji-query");
+    ctx.memory_mut(|memory| memory.surrender_focus(search));
+    ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(search));
+}
+
 fn forget_inline_editor(ctx: &Context, visit: Visit) {
+    forget_emoji_search(ctx, visit);
     let id = visit.inline_editor();
     ctx.memory_mut(|memory| memory.surrender_focus(id));
     ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
