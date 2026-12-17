@@ -455,8 +455,15 @@ impl SavedThread {
                     && view.generation == generation
                     && let Some(row) = view.rows.get(index)
                 {
-                    return message_row::incoming_message(row, window.appearance())
-                        .into_any_element();
+                    // The trailing boundary belongs to this real row.
+                    // A prepend never changes an existing row's successor,
+                    // so cached geometry and its clipped anchor stay valid.
+                    return message_row::incoming_message(
+                        row,
+                        view.rows.get(index + 1),
+                        window.appearance(),
+                    )
+                    .into_any_element();
                 }
                 div().w_full().into_any_element()
             })
@@ -836,3 +843,6 @@ impl Render for SavedThreadView {
 
 #[cfg(test)]
 mod keyboard_scroll;
+
+#[cfg(test)]
+mod day_grouping;
