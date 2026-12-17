@@ -1226,15 +1226,67 @@ impl Studio {
                                 ui.put(target, desktop::history_button("New", p))
                             })
                             .inner
-                            .on_hover_text("New WhatsApp chat");
+                            .on_hover_text("New WhatsApp chat (Ctrl+N)");
                         new.widget_info(|| {
                             egui::WidgetInfo::labeled(
                                 egui::WidgetType::Button,
                                 !input_owned,
-                                "New WhatsApp chat",
+                                "New WhatsApp chat (Ctrl+N)",
                             )
                         });
-                        if new.clicked() {
+                        let clicked = new.clicked();
+                        // Scope the shortcut to this actual linked rail action. A focused
+                        // editor, popup, or in-progress linked draft retains its input.
+                        let shortcut = !clicked
+                            && new.enabled()
+                            && rail.contains_rect(new.rect)
+                            && ui.is_rect_visible(new.rect)
+                            && !self.whatsapp_link.send_open()
+                            && ui.input(|input| input.key_pressed(Key::N))
+                            && !ui.memory(|memory| {
+                                memory.any_popup_open() || memory.top_modal_layer().is_some()
+                            })
+                            && !ui.memory(|memory| memory.focused()).is_some_and(|id| {
+                                egui::text_edit::TextEditState::load(ctx, id).is_some()
+                            })
+                            && ui.input_mut(|input| {
+                                if !input.focused
+                                    || input.viewport().close_requested()
+                                    || input.pointer.any_pressed()
+                                    || input.pointer.any_released()
+                                    || input.key_pressed(Key::Tab)
+                                    || input.events.iter().any(|event| {
+                                        matches!(
+                                            event,
+                                            egui::Event::Ime(_)
+                                                | egui::Event::Text(_)
+                                                | egui::Event::Paste(_)
+                                        )
+                                    })
+                                {
+                                    return false;
+                                }
+                                let mut fresh = false;
+                                input.events.retain(|event| {
+                                    if let egui::Event::Key {
+                                        key: Key::N,
+                                        pressed: true,
+                                        repeat,
+                                        modifiers,
+                                        ..
+                                    } = event
+                                        && modifiers.matches_exact(Modifiers::CTRL)
+                                        && !modifiers.mac_cmd
+                                    {
+                                        fresh |= !*repeat;
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                                fresh
+                            });
+                        if clicked || shortcut {
                             self.whatsapp_link.begin_directory(ctx);
                             return;
                         }
@@ -1295,6 +1347,68 @@ impl Studio {
                         };
                         toggle_theme =
                             brand_header(&mut header, self.model.dark, p, label, preview_toggle);
+                        #[cfg(target_os = "linux")]
+                        if let Some(caption) = self.whatsapp_link.connection_caption() {
+                            let interactive = !input_owned
+                                && !self.whatsapp_link.send_open()
+                                && !ctx.memory(|memory| {
+                                    memory.any_popup_open() || memory.top_modal_layer().is_some()
+                                })
+                                && !ctx.memory(|memory| memory.focused()).is_some_and(|id| {
+                                    egui::text_edit::TextEditState::load(ctx, id).is_some()
+                                })
+                                && ctx.input(|input| {
+                                    input.focused
+                                        && !input.viewport().close_requested()
+                                        && !input.raw.events.iter().any(|event| {
+                                            matches!(
+                                                event,
+                                                egui::Event::Ime(_)
+                                                    | egui::Event::Text(_)
+                                                    | egui::Event::Paste(_)
+                                            )
+                                        })
+                                });
+                            let target = Rect::from_center_size(
+                                top.right_center() - vec2(56.0, 7.0),
+                                vec2(80.0, 28.0),
+                            );
+                            let response = header
+                                .add_enabled_ui(interactive, |ui| {
+                                    ui.put(target, desktop::history_button("WhatsApp", p))
+                                })
+                                .inner
+                                .on_hover_text(caption.description);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    interactive,
+                                    caption.description,
+                                )
+                            });
+                            if interactive && response.has_focus() {
+                                header.painter().rect_stroke(
+                                    response.rect,
+                                    8,
+                                    Stroke::new(1.4_f32, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            header.painter().text(
+                                pos2(target.center().x, target.bottom() + 3.0),
+                                egui::Align2::CENTER_TOP,
+                                caption.short,
+                                FontId::proportional(9.0),
+                                if caption.connected { p.accent } else { p.muted },
+                            );
+                            if interactive
+                                && !ctx.input(|input| input.pointer.any_down())
+                                && crate::whatsapp_link::fresh_link_activation(ctx, &response)
+                            {
+                                self.whatsapp_link.open(ctx);
+                                return;
+                            }
+                        }
                     }
                     let mut pane = child(
                         ui,
@@ -1328,12 +1442,58 @@ impl Studio {
                         } else {
                             #[cfg(target_os = "linux")]
                             {
+                                enum LinkedInboxAction {
+                                    NewChat,
+                                    ObservedSettings,
+                                    Notifications,
+                                }
+                                let compact_directory =
+                                    !desktop_mode && self.whatsapp_link.directory_available();
                                 let linked_inbox = self.whatsapp_link.observed_inbox_available();
                                 let notices = self.whatsapp_link.linked_notifications_available();
-                                if linked_inbox || notices {
+                                if compact_directory || linked_inbox || notices {
                                     let action = pane
                                         .indent("linked-inbox-entry", |ui| {
                                             ui.horizontal_wrapped(|ui| {
+                                                if compact_directory {
+                                                    // The desktop rail is absent here. Use its
+                                                    // same saved-contact picker, not local setup.
+                                                    let available = !input_owned
+                                                        && !self.whatsapp_link.send_open()
+                                                        && !ctx.memory(|memory| {
+                                                            memory.any_popup_open()
+                                                                || memory
+                                                                    .top_modal_layer()
+                                                                    .is_some()
+                                                        })
+                                                        && !ctx.memory(|memory| memory.focused())
+                                                            .is_some_and(|id| {
+                                                                egui::text_edit::TextEditState::load(
+                                                                    ctx, id,
+                                                                ).is_some()
+                                                            })
+                                                        && ctx.input(|input| {
+                                                            input.focused
+                                                                && !input.viewport().close_requested()
+                                                                && !input.raw.events.iter().any(|event| {
+                                                                    matches!(
+                                                                        event,
+                                                                        egui::Event::Ime(_)
+                                                                            | egui::Event::Text(_)
+                                                                            | egui::Event::Paste(_)
+                                                                    )
+                                                                })
+                                                        });
+                                                    let new = ui.add_enabled(
+                                                        available,
+                                                        egui::Button::new("New WhatsApp chat…"),
+                                                    );
+                                                    if ui.is_rect_visible(new.rect)
+                                                        && crate::whatsapp_link::fresh_link_activation(ctx, &new)
+                                                    {
+                                                        return Some(LinkedInboxAction::NewChat);
+                                                    }
+                                                }
                                                 if linked_inbox
                                                     && ui
                                                         .add_enabled(
@@ -1344,7 +1504,9 @@ impl Studio {
                                                         )
                                                         .clicked()
                                                 {
-                                                    return Some(false);
+                                                    return Some(
+                                                        LinkedInboxAction::ObservedSettings,
+                                                    );
                                                 }
                                                 if notices {
                                                     let count = self
@@ -1362,7 +1524,9 @@ impl Studio {
                                                         )
                                                         .clicked()
                                                     {
-                                                        return Some(true);
+                                                        return Some(
+                                                            LinkedInboxAction::Notifications,
+                                                        );
                                                     }
                                                 }
                                                 None
@@ -1370,11 +1534,17 @@ impl Studio {
                                             .inner
                                         })
                                         .inner;
-                                    if let Some(notifications) = action {
-                                        if notifications {
-                                            self.whatsapp_link.begin_linked_notifications(ctx);
-                                        } else {
-                                            self.whatsapp_link.begin_observed_inbox(ctx, durable);
+                                    if let Some(action) = action {
+                                        match action {
+                                            LinkedInboxAction::NewChat => {
+                                                self.whatsapp_link.begin_directory(ctx)
+                                            }
+                                            LinkedInboxAction::ObservedSettings => self
+                                                .whatsapp_link
+                                                .begin_observed_inbox(ctx, durable),
+                                            LinkedInboxAction::Notifications => {
+                                                self.whatsapp_link.begin_linked_notifications(ctx)
+                                            }
                                         }
                                         return;
                                     }

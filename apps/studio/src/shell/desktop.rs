@@ -371,6 +371,15 @@ impl Desktop {
 
     pub(super) fn compact_appearance(&mut self, ui: &mut Ui, p: Palette, interactive: bool) {
         let button = ui.add_enabled(interactive, history_button("Appearance", p));
+        if interactive && button.has_focus() {
+            // The fixed history-button colors hide egui's focus styling.
+            ui.painter().rect_stroke(
+                button.rect,
+                8,
+                Stroke::new(1.4_f32, p.accent),
+                StrokeKind::Inside,
+            );
+        }
         if let Some(choice) = self.appearance_menu(ui, p, &button, interactive, None) {
             self.theme = choice;
         }
