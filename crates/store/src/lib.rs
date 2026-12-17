@@ -19,7 +19,10 @@ use wasabi_domain::{
 };
 
 const SCHEMA: &str = include_str!("outbox.sql");
-const FORMAT: i64 = 1;
+mod inbound;
+
+const FORMAT: i64 = 2;
+const FIRST_FORMAT: i64 = 1;
 const PAGE: usize = 128;
 const MAX_INT: u64 = i64::MAX as u64;
 static CIPHER_LOG_POLICY: OnceLock<Result<()>> = OnceLock::new();
@@ -48,6 +51,7 @@ impl CipherStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(unavailable)?;
         tx.execute_batch(SCHEMA).map_err(unavailable)?;
+        tx.execute_batch(inbound::SCHEMA).map_err(unavailable)?;
         tx.execute(
             "INSERT INTO profile(slot, account, generation) VALUES (1, ?1, ?2)",
             params![account.as_bytes(), db_int(generation.get())],
@@ -66,11 +70,11 @@ impl CipherStore {
     }
 
     pub fn open(path: &Path, key: &[u8; 32], account: AccountId) -> Result<Self> {
-        let (conn, lease) = connect(path, key, false)?;
+        let (mut conn, lease) = connect(path, key, false)?;
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(cannot_open)?;
-        if version != FORMAT {
+        if !(FIRST_FORMAT..=FORMAT).contains(&version) {
             return Err(OutboxError::CannotOpen);
         }
         let (owner, generation): (Vec<u8>, i64) = conn
@@ -88,6 +92,15 @@ impl CipherStore {
             .and_then(LinkGeneration::new)
             .ok_or(OutboxError::CannotOpen)?;
         configure(&conn)?;
+        if version == FIRST_FORMAT {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(cannot_open)?;
+            tx.execute_batch(inbound::SCHEMA).map_err(cannot_open)?;
+            tx.pragma_update(None, "user_version", FORMAT)
+                .map_err(cannot_open)?;
+            tx.commit().map_err(cannot_open)?;
+        }
         Ok(Self {
             conn,
             _lease: lease,

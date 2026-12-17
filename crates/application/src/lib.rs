@@ -2,6 +2,7 @@
 
 pub mod desktop;
 pub mod direct_dispatch;
+pub mod inbound;
 pub mod outbox;
 pub mod session;
 pub mod whatsapp;
