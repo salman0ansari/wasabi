@@ -43,33 +43,39 @@ fn retain(
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, account: &Scope, event: &Event) -> Result<Option<Delta>> {
-    // Plain linked intake only: do not let attachments, polls, groups,
-    // outbound attempts or ambiguous references borrow this evidence.
+    // An exact already-saved original can be plain text or an ordinary
+    // photo. Do not mask group, outgoing, unsupported or unknown rows.
     let stream = format!("/whatsapp-in/v1/{}", lower_hex(&event.peer));
     let mut query=tx.prepare_cached(
         "SELECT m.conversation_id,m.id,m.created_ms,l.kind,
-            CASE WHEN l.kind=2 THEN NULL WHEN l.kind=1 THEN l.body ELSE m.body END
+            CASE WHEN l.kind=2 THEN NULL WHEN l.kind=1 THEN l.body
+                 WHEN a.has_caption=0 THEN NULL ELSE m.body END,
+            a.message_id IS NOT NULL
          FROM whatsapp_text_routes r
          JOIN whatsapp_message_references x ON x.conversation_id=r.conversation_id
          JOIN messages m ON m.conversation_id=x.conversation_id AND m.id=x.message_id
          JOIN inbound_events i ON i.message_id=m.id
+         LEFT JOIN whatsapp_received_attachments a ON a.message_id=m.id AND a.conversation_id=m.conversation_id
          LEFT JOIN whatsapp_message_lifecycle l ON l.conversation_id=m.conversation_id AND l.message_id=m.id
          WHERE r.account_scope=?1 AND r.peer=?2 AND r.kind=0 AND x.own_key=?3
-            AND i.stream_key=?4 AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence
+            AND i.stream_key=?4
+            AND ((a.message_id IS NULL AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence)
+                 OR (a.content_kind IN (1,2)
+                   AND m.request_key='/inbound/' || i.stream_key || '/' || i.sequence || '/attachment'))
             AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.message_id=m.id)
-            AND NOT EXISTS(SELECT 1 FROM whatsapp_received_attachments a WHERE a.message_id=m.id)
             AND NOT EXISTS(SELECT 1 FROM whatsapp_received_polls p WHERE p.message_id=m.id)
          LIMIT 2")?;
     let mut rows = query.query(params![account, event.peer, event.target, stream])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let (chat, id, original_ms, kind, indexed) = (
+    let (chat, id, original_ms, kind, indexed, photo) = (
         row.get::<_, ConversationId>(0)?,
         row.get::<_, MessageId>(1)?,
         row.get::<_, i64>(2)?,
         row.get::<_, Option<i64>>(3)?,
         row.get::<_, Option<String>>(4)?,
+        row.get::<_, bool>(5)?,
     );
     if rows.next()?.is_some()
         || original_ms <= 0
@@ -78,10 +84,23 @@ pub(super) fn apply(tx: &Transaction<'_>, account: &Scope, event: &Event) -> Res
     {
         return Ok(None);
     }
+    if photo
+        && (kind == Some(1)
+            || crate::whatsapp_text::media::direct_photo_target(
+                tx,
+                account,
+                &event.peer,
+                chat,
+                id,
+            )? != Some(event.target))
+    {
+        return Ok(None);
+    }
     if !matches!(
         (kind, &indexed),
         (Some(2), None) | (Some(1) | None, Some(_))
-    ) {
+    ) && !(photo && kind.is_none() && indexed.is_none())
+    {
         return Err(Error::InboundLedger);
     }
     retain(
@@ -168,7 +187,7 @@ pub(super) fn on_arrival(
             row.message,
             &row.target,
             observed,
-            Some(row.body),
+            (row.media != Some(false)).then_some(row.body),
         );
     }
     Ok(None)

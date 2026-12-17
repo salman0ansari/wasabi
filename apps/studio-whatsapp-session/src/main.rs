@@ -944,7 +944,7 @@ async fn run(
                 // Observe the synchronous SDK veto and exact held roster even
                 // if the UI-facing group-facts mailbox coalesces or drops.
                 let live=|scope| gate.0.load(SeqCst)==LINKED && !private_removal_disabled
-                    && !*removal_gap.borrow() && media_cache.voice_live(scope,&client,&routes);
+                    && !*removal_gap.borrow() && media_cache.protected_live(scope,&client,&routes);
                 if let Some((_,Some(scope),fetch))=fetching.as_ref()
                     && scope.group_voice().is_some() && !live(*scope)
                 {
@@ -1703,13 +1703,14 @@ async fn run(
                     {
                         break(false,None);
                     }
-                    let voice_ok=purpose!=wire::MediaPurpose::PlayVoice
-                        || (!private_removal_disabled && !*removal_gap.borrow() && private_removals.is_empty());
-                    let available = voice_ok && fetching.is_none() && client.is_logged_in()
+                    let removal_clear = !private_removal_disabled && !*removal_gap.borrow()
+                        && private_removals.is_empty() && awaiting_store.is_none() && intake.is_empty();
+                    let available = fetching.is_none() && client.is_logged_in()
                         && client.is_socket_connected() && routes.account_scope(&client) == Some(account)
                         && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
                         && media_cache.find(account,media,purpose,group_author).is_some_and(|capability| {
-                            capability.preview_scope(purpose).is_none_or(|scope| scope.current(&client,&routes))
+                            capability.scope_for(purpose).is_none_or(|scope| scope.current(&client,&routes)
+                                && (!scope.tracks_private_removal() || removal_clear))
                         });
                     reviewed_media = available.then_some((request, account, media, purpose, group_author));
                     if (Frame::MediaReady{request,available}).write(&mut output).is_err() {
@@ -1723,14 +1724,17 @@ async fn run(
                     if !linked || request != expected || fetching.is_some() {
                         break (false,None);
                     }
-                    let voice_ok=purpose!=wire::MediaPurpose::PlayVoice
-                        || (!private_removal_disabled && !*removal_gap.borrow() && private_removals.is_empty());
-                    if voice_ok && (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
+                    let removal_clear = !private_removal_disabled && !*removal_gap.borrow()
+                        && private_removals.is_empty() && awaiting_store.is_none() && intake.is_empty();
+                    if (purpose==wire::MediaPurpose::Save || (awaiting_store.is_none() && intake.is_empty()))
+                        && media_cache.find(account,media,purpose,group_author).is_some_and(|candidate| {
+                            candidate.scope_for(purpose).is_none_or(|scope| scope.current(&client,&routes)
+                                && (!scope.tracks_private_removal() || removal_clear))
+                        })
                         && let Some(capability)=media_cache.take(account,media,purpose,group_author)
-                        && capability.preview_scope(purpose).is_none_or(|scope| scope.current(&client,&routes))
                     {
-                        let preview=capability.preview_scope(purpose);
-                        fetching=Some((request,preview,tokio::spawn(capability.fetch(client.clone(),routes.clone(),preview))));
+                        let scope=capability.scope_for(purpose);
+                        fetching=Some((request,scope,tokio::spawn(capability.fetch(client.clone(),routes.clone(),scope))));
                     } else if (Frame::MediaData{request,data:None}).write(&mut output).is_err() {
                         break (false,None);
                     }
@@ -1751,7 +1755,7 @@ async fn run(
                         && private_removals.is_empty() && intake.is_empty() && awaiting_store.is_none()
                         && let Some(grant)=group_voice.as_mut()
                         && grant.request==request && grant.output_until.is_none()
-                        && media_cache.voice_live(grant.scope,&client,&routes)
+                        && media_cache.protected_live(grant.scope,&client,&routes)
                         && let Some(claim)=grant.scope.group_voice()
                         && let Some(until)=wire::boot_ns().and_then(|n| n.checked_add(wire::GROUP_VOICE_OUTPUT_NS))
                     {
@@ -2008,7 +2012,7 @@ async fn run(
             done = async { (&mut fetching.as_mut().expect("armed download").2).await }, if fetching.is_some() => {
                 let (request, preview, _) = fetching.take().expect("completed download");
                 let data = done.ok().flatten().filter(|_| preview.is_none_or(|scope|
-                    !scope.voice() || (media_cache.voice_live(scope,&client,&routes)
+                    !scope.tracks_private_removal() || (media_cache.protected_live(scope,&client,&routes)
                         && !private_removal_disabled && !*removal_gap.borrow()
                         && private_removals.is_empty() && intake.is_empty() && awaiting_store.is_none())));
                 if data.is_some() && let Some(scope)=preview && scope.group_voice().is_some() {
@@ -2162,8 +2166,8 @@ async fn run(
             gap=removal_gap.changed(), if linked && !private_removal_disabled=>{
                 if gap.is_err() || *removal_gap.borrow_and_update() {
                     private_removal_disabled=true;
-                    media_cache.withhold_voice();
-                    if let Some((_,Some(scope),task))=fetching.as_ref() && scope.voice() {
+                    media_cache.withhold_private_media();
+                    if let Some((_,Some(scope),task))=fetching.as_ref() && scope.tracks_private_removal() {
                         task.abort();
                     }
                     if Frame::PrivateRemovalsIncomplete.write(&mut output).is_err(){break(false,None);}
@@ -2182,7 +2186,7 @@ async fn run(
                 }
                 let Some(next)=batch_number.checked_add(1) else {break(false,None);};
                 batch_number=next;
-                media_cache.revoke_previews(account,&changes);
+                media_cache.revoke_media(account,&changes);
                 if let Some((_,Some(scope),task))=fetching.as_ref() && scope.revoked(account,&changes) {
                     task.abort();
                 }
@@ -2275,7 +2279,7 @@ async fn run(
                 batch_number = next;
                 let revoked = |target| poll_vote::invalidated(target, account, &events);
                 vote_cache.revoke(&revoked);
-                media_cache.revoke_previews(account, &events);
+                media_cache.revoke_media(account, &events);
                 // Startup backlog can still save metadata, but must not mint playback.
                 if !linked || gate.0.load(SeqCst)!=LINKED || private_removal_disabled || *removal_gap.borrow() {
                     for candidate in &mut candidates {

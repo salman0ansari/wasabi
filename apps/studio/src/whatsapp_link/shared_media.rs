@@ -275,17 +275,36 @@ impl SharedMedia {
         }
     }
 
-    pub(super) fn links_changing(&mut self, account: Scope, events: &[Mutation]) {
-        if let Some(view) = &mut self.view
-            && matches!(view.page, Page::ReadingLinks(_) | Page::Links(_))
-            && view.visit.route.account == account
+    pub(super) fn lifecycle_changing(&mut self, account: Scope, events: &[Mutation]) {
+        let Some(view) = self
+            .view
+            .as_mut()
+            .filter(|view| view.visit.route.account == account)
+        else {
+            return;
+        };
+        let route = view.visit.route;
+        let matching = |event: &Mutation| event.peer == route.peer && event.group == route.group;
+        let links = matches!(view.page, Page::ReadingLinks(_) | Page::Links(_))
+            && events.iter().any(matching);
+        let removing = !route.group
             && events.iter().any(|event| {
-                event.peer == view.visit.route.peer && event.group == view.visit.route.group
-            })
-        {
-            // Retire the old ticket/snapshot before admitting a same-route
-            // edit or removal, while the SQLite worker is still committing.
+                matching(event)
+                    && !event.own
+                    && matches!(&event.action, super::wire::MutationAction::RemovedForMe)
+            });
+        let photos = removing
+            && (matches!(view.page, Page::ReadingMedia(_))
+                || matches!(&view.page, Page::Media(page) if page.rows.iter().any(|row|
+                matches!(row.declared.kind, MediaKind::ImageJpeg | MediaKind::ImagePng))));
+        // The exact durable row is decided by the actor. Retire a potentially
+        // stale selected-chat snapshot before that removal finishes committing.
+        if photos || links {
             view.page = Page::Changed;
+            view.armed = false;
+        }
+        if removing && view.original.is_some() {
+            view.original = Some(OriginalPage::Unavailable);
             view.armed = false;
         }
     }

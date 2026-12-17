@@ -44,6 +44,64 @@ pub(super) fn accepts(purpose: MediaPurpose, kind: MediaKind, bytes: u64) -> boo
     }
 }
 
+/// The pipe reader can withdraw this exact grant before the UI worker
+/// handles the queued durable removal. No raw address, URL or media key.
+pub(super) struct PhotoWatch {
+    account: Scope,
+    peer: Scope,
+    target: Scope,
+    permit: std::sync::Weak<AtomicBool>,
+}
+
+impl PhotoWatch {
+    pub(super) fn revoke_if_changed(&self, account: Scope, events: &[Mutation]) {
+        if account == self.account
+            && events.iter().any(|event| {
+                !event.own
+                    && !event.group
+                    && event.peer == self.peer
+                    && event.target == self.target
+                    && matches!(
+                        &event.action,
+                        MutationAction::Revoke | MutationAction::RemovedForMe
+                    )
+            })
+            && let Some(permit) = self.permit.upgrade()
+        {
+            permit.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PhotoPermit {
+    allowed: Arc<AtomicBool>,
+    gap: Arc<AtomicBool>,
+}
+
+impl PhotoPermit {
+    fn watch(worker: &Session, route: Route, target: Scope) -> Self {
+        let allowed = Arc::new(AtomicBool::new(true));
+        *worker
+            .photo_watch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(PhotoWatch {
+            account: route.account,
+            peer: route.peer,
+            target,
+            permit: Arc::downgrade(&allowed),
+        });
+        Self {
+            allowed,
+            gap: worker.private_removals_incomplete.clone(),
+        }
+    }
+
+    fn live(&self) -> bool {
+        self.allowed.load(Ordering::Acquire) && !self.gap.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(feature = "voice-playback")]
 pub(super) struct VoiceWatch {
     account: Scope,
@@ -246,6 +304,7 @@ struct Form {
     stage: Stage,
     visible: bool,
     armed: bool,
+    photo_permit: Option<PhotoPermit>,
     #[cfg(feature = "voice-playback")]
     voice_permit: Option<Arc<AtomicBool>>,
     #[cfg(feature = "voice-playback")]
@@ -272,6 +331,9 @@ impl GroupPlayback {
 
 impl Form {
     fn revoke(&self) -> bool {
+        if let Some(permit) = &self.photo_permit {
+            permit.allowed.store(false, Ordering::Release);
+        }
         #[cfg(feature = "voice-playback")]
         if let Some(permit) = &self.voice_permit {
             permit.store(false, Ordering::Release);
@@ -280,6 +342,13 @@ impl Form {
     }
 
     fn permit_live(&self) -> bool {
+        if self
+            .photo_permit
+            .as_ref()
+            .is_some_and(|permit| !permit.live())
+        {
+            return false;
+        }
         #[cfg(feature = "voice-playback")]
         if let Some(permit) = &self.voice_permit {
             return permit.load(Ordering::Acquire)
@@ -478,6 +547,7 @@ impl Download {
             stage,
             visible: true,
             armed: false,
+            photo_permit: None,
             #[cfg(feature = "voice-playback")]
             voice_permit: None,
             #[cfg(feature = "voice-playback")]
@@ -635,9 +705,19 @@ impl Download {
                             expected == (reference.kind, reference.bytes)
                         }) =>
                 {
-                    match worker.review_media(reference, form.purpose) {
-                        Some(request) => Stage::Inspect(Reviewed { request, reference }),
-                        None => Stage::note("The connection is busy. Nothing was downloaded."),
+                    let photo = reference
+                        .direct_photo_target()
+                        .map(|key| PhotoPermit::watch(worker, visit.route, key));
+                    if photo.as_ref().is_some_and(|permit| !permit.live()) {
+                        Stage::note(
+                            "Couldn’t verify photo removal updates. Nothing was downloaded.",
+                        )
+                    } else {
+                        form.photo_permit = photo;
+                        match worker.review_media(reference, form.purpose) {
+                            Some(request) => Stage::Inspect(Reviewed { request, reference }),
+                            None => Stage::note("The connection is busy. Nothing was downloaded."),
+                        }
                     }
                 }
                 Some(Ok(_)) => Stage::note(changed),
@@ -679,13 +759,17 @@ impl Download {
                     let working = Arc::new(AtomicBool::new(true));
                     let permit = working.clone();
                     let linked = worker.live.clone();
+                    let photo = form.photo_permit.clone();
                     let (send, done) = sync_channel(1);
                     let repaint = ctx.clone();
                     let start = thread::Builder::new()
                         .name("wasabi-linked-photo".into())
                         .spawn(move || {
-                            let live =
-                                || permit.load(Ordering::Acquire) && linked.load(Ordering::Acquire);
+                            let live = || {
+                                permit.load(Ordering::Acquire)
+                                    && linked.load(Ordering::Acquire)
+                                    && photo.as_ref().is_none_or(PhotoPermit::live)
+                            };
                             let raster =
                                 live().then(|| reference.view_verified_png(bytes)).flatten();
                             let _ = send.send(raster.filter(|_| live()));
@@ -737,6 +821,7 @@ impl Download {
                             let working = Arc::new(AtomicBool::new(true));
                             let permit = working.clone();
                             let linked = worker.live.clone();
+                            let photo = form.photo_permit.clone();
                             let (send, done) = sync_channel(1);
                             let repaint = ctx.clone();
                             let start = thread::Builder::new()
@@ -745,6 +830,7 @@ impl Download {
                                     let result = reference.save_copy(&root, &bytes, || {
                                         permit.load(Ordering::Acquire)
                                             && linked.load(Ordering::Acquire)
+                                            && photo.as_ref().is_none_or(PhotoPermit::live)
                                     });
                                     let _ = send.send(result);
                                     repaint.request_repaint();

@@ -290,6 +290,7 @@ struct Session {
     results: Receiver<TransmitReply>,
     downloads: Receiver<download::Reply>,
     download_sequence: u64,
+    photo_watch: Arc<Mutex<Option<download::PhotoWatch>>>,
     #[cfg(feature = "voice-playback")]
     voice_watch: Arc<Mutex<Option<download::VoiceWatch>>>,
     receipt_rows: Receiver<ReceiptBatch>,
@@ -472,6 +473,8 @@ impl Session {
         let unlink_pending = Arc::new(Mutex::new(None));
         let observed_offer = unlink_offer.clone();
         let observed_unlink = unlink_pending.clone();
+        let photo_watch: Arc<Mutex<Option<download::PhotoWatch>>> = Arc::new(Mutex::new(None));
+        let observed_photo = photo_watch.clone();
         #[cfg(feature = "voice-playback")]
         let voice_watch: Arc<Mutex<Option<download::VoiceWatch>>> = Arc::new(Mutex::new(None));
         #[cfg(feature = "voice-playback")]
@@ -560,6 +563,14 @@ impl Session {
                             events,
                         } if account.is_some() => {
                             let scope = account.expect("authenticated scope");
+                            if !events.is_empty()
+                                && let Some(photo) = observed_photo
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .as_ref()
+                            {
+                                photo.revoke_if_changed(scope, &events);
+                            }
                             #[cfg(feature = "voice-playback")]
                             if !events.is_empty()
                                 && let Some(voice) = observed_voice
@@ -1222,6 +1233,7 @@ impl Session {
             results,
             downloads,
             download_sequence: 0,
+            photo_watch,
             #[cfg(feature = "voice-playback")]
             voice_watch,
             receipt_rows,
@@ -4006,7 +4018,7 @@ impl Link {
         self.link_preview
             .revoke_pending(received.scope, &received.events);
         self.shared_media
-            .links_changing(received.scope, &received.events);
+            .lifecycle_changing(received.scope, &received.events);
         let affect_vote = self.poll_vote.affected(received.scope, &received.events);
         let notify = self
             .notifications
