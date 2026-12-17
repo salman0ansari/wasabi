@@ -2,6 +2,8 @@
 //! Only pages already accepted by the application's vault-owned view may
 //! enter here. This renderer owns no store, provider, unread or draft action.
 
+mod message_row;
+
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -13,7 +15,7 @@ use std::{
 
 use gpui::{
     App, Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, List, ListAlignment, ListOffset,
-    ListState, Pixels, Size, Task, Window, WindowId, div, list, prelude::*, px, rgb, rgba,
+    ListState, Pixels, Role, Size, Task, Window, WindowId, div, list, prelude::*, px, rgb, rgba,
 };
 use wasabi_application::{
     desktop_thread::{PageIntent, PageReply, PageRequest, SavedThreadVisit},
@@ -446,7 +448,6 @@ impl SavedThread {
         Some(
             list(self.state.clone(), move |index, window, _| {
                 let view = shared.borrow();
-                let mut element = div().w_full();
                 if visit.upgrade().is_some_and(|visit| live_visit(&visit))
                     && window.window_handle().window_id() == window_id
                     && view.scope == Some(current)
@@ -454,11 +455,10 @@ impl SavedThread {
                     && view.generation == generation
                     && let Some(row) = view.rows.get(index)
                 {
-                    // Plain received body: no constructed sender, link actions,
-                    // synthetic delivery marker or displayed internal row ID.
-                    element = element.px_3().py_2().child(row.body.as_str().to_owned());
+                    return message_row::incoming_message(row, window.appearance())
+                        .into_any_element();
                 }
-                element.into_any_element()
+                div().w_full().into_any_element()
             })
             .size_full(),
         )
@@ -812,6 +812,8 @@ impl Render for SavedThreadView {
                     body.child(
                         div()
                             .id("saved-thread-timeline")
+                            .role(Role::List)
+                            .aria_label("Saved received messages")
                             .size_full()
                             .min_h(px(0.))
                             .track_focus(&self.timeline_focus)
