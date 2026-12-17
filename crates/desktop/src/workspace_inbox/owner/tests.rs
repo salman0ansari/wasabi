@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{TestAppContext, px, size};
+use gpui::{
+    AppContext, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput, TestAppContext, px, size,
+};
 use wasabi_application::{
     inbound::{self, Committed, CurrentWindow, EligibleText, InboundStore, ReceivedPage},
     outbox,
@@ -193,4 +195,81 @@ fn header_lock_refuses_other_and_stale_mounts_then_stops_only_its_owner(cx: &mut
     assert!(released.load(Ordering::SeqCst));
     other.join_after_stop().unwrap();
     assert!(other_released.load(Ordering::SeqCst));
+}
+
+#[gpui::test]
+fn tab_reaches_the_real_lock_control_without_consuming_other_chords(cx: &mut TestAppContext) {
+    let (mut owner, account, _) = fixture();
+    let opened = await_fixture(owner.prepare_inbox(account)).unwrap();
+    let snapshot = opened.snapshot().unwrap();
+    let root = cx.open_window(size(px(400.), px(460.)), |_, _| {
+        WorkspaceView::new(snapshot)
+    });
+    root.update(cx, |view, window, cx| {
+        assert!(opened.mount(view, window, cx));
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dispatch = |cx: &mut TestAppContext, key: &'static str, prefer_character_input| {
+        let stroke = Keystroke::parse(key).unwrap();
+        cx.update_window(root.into(), |_, window, app| {
+            window.draw(app).clear(app);
+            let prior_focus = window.focused(app);
+            let result = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: stroke.clone(),
+                    is_held: false,
+                    prefer_character_input,
+                }),
+                app,
+            );
+            let unchanged_focus = window.focused(app) == prior_focus;
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), app);
+            (result.propagate, unchanged_focus)
+        })
+        .unwrap()
+    };
+
+    for (key, editor_input) in [
+        ("ctrl-tab", false),
+        ("alt-tab", false),
+        ("super-tab", false),
+        ("fn-tab", false),
+        ("tab", true),
+    ] {
+        assert_eq!(dispatch(cx, key, editor_input), (true, true));
+    }
+
+    assert_eq!(dispatch(cx, "tab", false), (false, false));
+    root.update(cx, |view, window, _| {
+        assert!(
+            view.saved_inbox
+                .as_ref()
+                .unwrap()
+                .lock_focus
+                .as_ref()
+                .unwrap()
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+    root.update(cx, |view, window, cx| {
+        view.keyboard_anchor.as_ref().unwrap().focus(window, cx);
+    })
+    .unwrap();
+    assert_eq!(dispatch(cx, "shift-tab", false), (false, false));
+    dispatch(cx, "enter", false);
+    root.update(cx, |view, _, _| {
+        assert!(
+            view.snapshot.access
+                == DesktopAccess::VaultLocked {
+                    account: Some(account)
+                }
+        );
+    })
+    .unwrap();
+    assert!(owner.stop.is_requested());
+    owner.join_after_stop().unwrap();
 }

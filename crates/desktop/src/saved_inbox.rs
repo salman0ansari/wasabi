@@ -414,8 +414,7 @@ impl SavedInboxNavigator {
             let enabled = self.pending.is_none();
             let button = div()
                 .id(label)
-                .track_focus(focus)
-                .tab_stop(true)
+                .track_focus(&focus.clone().tab_stop(enabled))
                 .rounded_sm()
                 .px_2()
                 .py_1()
@@ -464,8 +463,7 @@ impl Render for SavedInboxNavigator {
         let next = page.next().is_some();
         let mut list = div()
             .id("saved-inbox-rows")
-            .track_focus(&self.focus)
-            .tab_stop(!rows.is_empty())
+            .track_focus(&self.focus.clone().tab_stop(!rows.is_empty()))
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
             .rounded_md()
