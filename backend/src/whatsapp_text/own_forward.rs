@@ -5,8 +5,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Attempt, Scope, SendTarget, compose_drafts::Route, eligible_direct_destination, message_marker,
-    read_reviewed_direct_destination,
+    Attempt, Scope, SendTarget,
+    compose_drafts::Route,
+    eligible_direct_destination,
+    group_details::{eligible_group_destination, read_reviewed_group_destination},
+    message_marker, read_reviewed_direct_destination,
 };
 use crate::{ConversationId, Error, MessageId, Result, Store, validate_message_text};
 
@@ -49,6 +52,7 @@ pub struct Authorized {
     pub source_capsule: Vec<u8>,
     pub destination: Scope,
     pub destination_route: Vec<u8>,
+    pub destination_group_subject: Option<String>,
     pub body: String,
 }
 
@@ -171,6 +175,17 @@ pub(super) fn star_source(
     Ok((choice(profile, route, message, &row), row.capsule, row.body))
 }
 
+pub(crate) fn valid_group_destination(
+    source: Source,
+    destination: ConversationId,
+    target: &SendTarget,
+) -> bool {
+    destination != source.route.conversation
+        && target.peer != source.route.peer
+        && target.peer != source.route.account
+        && eligible_group_destination(source.route.account, destination, target)
+}
+
 impl Store {
     pub(crate) fn review_own_forward(&self, route: Route, message: MessageId) -> Result<Review> {
         let row = read(&self.conn, route, message)?;
@@ -204,7 +219,31 @@ impl Store {
         destination: ConversationId,
         target: SendTarget,
     ) -> Result<Authorized> {
-        if source.profile != self.profile || !valid_destination(source, destination, &target) {
+        if !valid_destination(source, destination, &target) {
+            return Err(Error::MissingReference);
+        }
+        self.authorize_forward(source, destination, target)
+    }
+
+    pub(crate) fn authorize_own_group_forward(
+        &self,
+        source: Source,
+        destination: ConversationId,
+        target: SendTarget,
+    ) -> Result<Authorized> {
+        if !valid_group_destination(source, destination, &target) {
+            return Err(Error::MissingReference);
+        }
+        self.authorize_forward(source, destination, target)
+    }
+
+    fn authorize_forward(
+        &self,
+        source: Source,
+        destination: ConversationId,
+        target: SendTarget,
+    ) -> Result<Authorized> {
+        if source.profile != self.profile {
             return Err(Error::MissingReference);
         }
         let tx = self.conn.unchecked_transaction()?;
@@ -212,8 +251,20 @@ impl Store {
         if source != choice(self.profile, source.route, source.message, &row) {
             return Err(Error::Conflict);
         }
-        let destination_route =
-            read_reviewed_direct_destination(&tx, source.route.account, destination, &target)?;
+
+        // Authorize source and recipient in the same snapshot. An unnamed or
+        // ambiguously observed group does not get authority to receive text.
+        let account = source.route.account;
+        let (destination_route, destination_group_subject) = if target.group {
+            let group = read_reviewed_group_destination(&tx, account, destination, &target)?;
+            let subject = group.subject.ok_or(Error::MissingReference)?;
+            (group.route, Some(subject))
+        } else {
+            (
+                read_reviewed_direct_destination(&tx, account, destination, &target)?,
+                None,
+            )
+        };
         tx.commit()?;
         Ok(Authorized {
             source,
@@ -221,6 +272,7 @@ impl Store {
             source_capsule: row.capsule,
             destination: target.peer,
             destination_route,
+            destination_group_subject,
             body: row.body,
         })
     }

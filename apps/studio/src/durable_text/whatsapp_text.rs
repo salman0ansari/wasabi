@@ -353,6 +353,38 @@ impl DurableText {
         )
     }
 
+    pub(crate) fn authorize_own_group_forward(
+        &self,
+        source: wasabi_backend::whatsapp_text::own_forward::Source,
+        destination: ComposeRoute,
+        label: String,
+    ) -> Result<Ticket<wasabi_backend::whatsapp_text::own_forward::Authorized>, Error> {
+        let route = source.route();
+        if route.group
+            || !destination.group
+            || route.account != destination.account
+            || route.peer == destination.peer
+            || self.whatsapp_compose_route(
+                u64::try_from(route.conversation).map_err(|_| StoreError::MissingReference)?,
+            ) != Some(route)
+            || self.whatsapp_compose_route(
+                u64::try_from(destination.conversation)
+                    .map_err(|_| StoreError::MissingReference)?,
+            ) != Some(destination)
+        {
+            return Err(StoreError::MissingReference.into());
+        }
+        self.app.authorize_own_group_forward(
+            source,
+            destination.conversation,
+            SendTarget {
+                peer: destination.peer,
+                group: true,
+                label,
+            },
+        )
+    }
+
     pub(crate) fn review_linked_own(
         &self,
         scope: Scope,

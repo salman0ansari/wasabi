@@ -1674,7 +1674,7 @@ async fn run(
                     {
                         sharing_content=Some(ShareSubmission {
                             ticket,forwarding,task:tokio::spawn(content_share::submit(
-                                client.clone(),routes.clone(),store,command)),
+                                client.clone(),routes.clone(),store,command,removal_gap.clone())),
                         });
                     }else if Frame::ContentShareResult(wire::ContentShareReply{
                         ticket,outcome:wire::SendOutcome::NotStarted,
