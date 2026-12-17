@@ -529,7 +529,7 @@ impl Render for SavedInboxNavigator {
     }
 }
 
-fn utc_minute(ms: i64) -> Option<String> {
+pub(crate) fn utc_minute(ms: i64) -> Option<String> {
     // Display only calendar-supported stored milliseconds, never a guessed
     // date or a raw timestamp used as a route identifier.
     if !(1..=253_402_300_799_999).contains(&ms) {
