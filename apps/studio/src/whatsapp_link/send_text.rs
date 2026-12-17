@@ -20,6 +20,11 @@ use super::{
     wire::{self, Attempt, Control, Scope, SendOutcome},
 };
 
+const INLINE_SAVE_DRAFT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::S);
+const INLINE_REVIEW_SEND: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Visit {
     view: u64,
@@ -952,18 +957,19 @@ impl Compose {
                     // toolbar activation, never another chat’s editor.
                     ctx.memory_mut(|memory| memory.request_focus(field));
                 }
+                let over_limit = inline_byte_budget(ui, form.body.len(), true);
                 if let Some(note) = form.note {
                     ui.weak(note);
-                } else if form.body.len() > wire::MAX_TEXT {
-                    ui.weak("The text is too long to save or send.");
-                } else if form.inline_dirty {
-                    ui.weak(
-                        "Unsaved changes. Save the draft to keep them when you leave this chat.",
-                    );
-                } else if ready.is_some_and(|(_, stored)| stored) {
-                    ui.weak("Saved locally. Nothing was sent.");
-                } else if ready.is_some() {
-                    ui.weak("Enter adds a line. Review your text before sending.");
+                } else if !over_limit {
+                    if form.inline_dirty {
+                        ui.weak(
+                            "Unsaved changes. Save the draft to keep them when you leave this chat.",
+                        );
+                    } else if ready.is_some_and(|(_, stored)| stored) {
+                        ui.weak("Saved locally. Nothing was sent.");
+                    } else if ready.is_some() {
+                        ui.weak("Enter adds a line. Review your text before sending.");
+                    }
                 }
                 ui.horizontal_wrapped(|ui| {
                     let armed =
@@ -993,9 +999,15 @@ impl Compose {
                             "Review reply…"
                         } else {
                             "Review send…"
-                        }),
+                        })
+                        .shortcut_text(ctx.format_shortcut(&INLINE_REVIEW_SEND)),
                     );
-                    if super::star_action::fresh_activation(&ctx, &review) {
+                    if super::star_action::fresh_activation(&ctx, &review)
+                        || (review.enabled()
+                            && consume_inline_shortcut(ui, field, &INLINE_REVIEW_SEND))
+                    {
+                        // This is the same review transition as clicking
+                        // the button, never the final confirmation.
                         return Action::Review;
                     }
                     let save = ui.add_enabled(
@@ -1004,9 +1016,13 @@ impl Compose {
                             && (!form.body.is_empty() || form.quote_target.is_some())
                             && form.body.len() <= wire::MAX_TEXT
                             && !form.body.contains('\0'),
-                        egui::Button::new("Save draft locally"),
+                        egui::Button::new("Save draft locally")
+                            .shortcut_text(ctx.format_shortcut(&INLINE_SAVE_DRAFT)),
                     );
-                    if super::star_action::fresh_activation(&ctx, &save) {
+                    if super::star_action::fresh_activation(&ctx, &save)
+                        || (save.enabled()
+                            && consume_inline_shortcut(ui, field, &INLINE_SAVE_DRAFT))
+                    {
                         return Action::Save;
                     }
                     if form.quote_target.is_some() {
@@ -1134,15 +1150,16 @@ impl Compose {
             return;
         }
         let saving = matches!(form.draft, Draft::Writing { .. });
-        let can_save = form.inline_dirty
+        let bytes = form.body.len();
+        let otherwise_saveable = form.inline_dirty
             && form
                 .draft
                 .ready()
                 .is_some_and(|(version, _)| version.route() == form.visit.route())
             && form.inline_quote_ready()
             && (!form.body.is_empty() || form.quote_target.is_some())
-            && form.body.len() <= wire::MAX_TEXT
             && !form.body.contains('\0');
+        let can_save = otherwise_saveable && bytes <= wire::MAX_TEXT;
 
         enum Action {
             None,
@@ -1166,7 +1183,12 @@ impl Compose {
                     ui.weak(note);
                 }
                 if !can_save {
-                    ui.weak("These edits can’t be saved as they are. Keep writing to review them.");
+                    let size_explained = otherwise_saveable && inline_byte_budget(ui, bytes, false);
+                    if !size_explained {
+                        ui.weak(
+                            "These edits can’t be saved as they are. Keep writing to review them.",
+                        );
+                    }
                 }
                 ui.horizontal_wrapped(|ui| {
                     let keep = ui.add_enabled(form.armed, egui::Button::new("Keep writing"));
@@ -1590,6 +1612,26 @@ impl Compose {
     }
 }
 
+// The editor counts characters for its input guard, while the existing
+// draft and wire checks count UTF-8 bytes. This is feedback only.
+fn inline_byte_budget(ui: &mut egui::Ui, bytes: usize, show_near_limit: bool) -> bool {
+    let limit = wire::MAX_TEXT;
+    let response = if bytes > limit {
+        let excess = bytes - limit;
+        let unit = if excess == 1 { "byte" } else { "bytes" };
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            format!("{bytes} / {limit} bytes. Remove {excess} {unit} to save or send."),
+        )
+    } else if show_near_limit && bytes >= limit.saturating_sub(1024) {
+        ui.weak(format!("{bytes} / {limit} bytes"))
+    } else {
+        return false;
+    };
+    response.on_hover_text("Some characters, including many emoji, use more than one byte.");
+    bytes > limit
+}
+
 // QuoteReview's store projection is exactly "display name · EIGHTHEX".
 // Remove that opaque suffix from new inline surfaces. Unknown or ambiguous
 // projections use a neutral label, never the raw caption or a guessed alias.
@@ -1652,6 +1694,25 @@ fn forget_inline_editor(ctx: &Context, visit: Visit) {
     let id = visit.inline_editor();
     ctx.memory_mut(|memory| memory.surrender_focus(id));
     ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+}
+
+fn consume_inline_shortcut(ui: &egui::Ui, field: Id, shortcut: &egui::KeyboardShortcut) -> bool {
+    ui.memory(|memory| memory.has_focus(field) && memory.had_focus_last_frame(field))
+        && ui.input_mut(|input| {
+            input.focused
+                && !input.pointer.any_down()
+                // Use the raw frame to reject competing input even if an
+                // earlier widget consumed it. The final consume proves this
+                // exact fresh key is still available to this editor.
+                && matches!(input.raw.events.as_slice(), [egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                }] if *key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers))
+                && input.consume_shortcut(shortcut)
+        })
 }
 
 fn editor_focus_interrupted(ctx: &Context) -> bool {
