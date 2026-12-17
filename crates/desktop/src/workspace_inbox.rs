@@ -1,13 +1,14 @@
 //! Foreground mount for the serial owner's saved Inbox. No storage or SDK.
 
 mod client;
+pub mod owner;
 use std::{future::Future, pin::Pin, rc::Rc};
 
 use gpui::{Context, Entity, EntityId, Subscription, Task, Window, WindowId};
 use wasabi_application::{
     desktop::{DesktopAccess, DesktopAccount, DesktopRevision, DesktopSnapshot},
     desktop_thread::{PageReply, PageRequest},
-    local_workspace::{AcceptedInboxPage, MountedThread, SelectionTicket},
+    local_workspace::{AcceptedInboxPage, MountedThread, SelectionTicket, bridge::WorkspaceStop},
     saved_inbox::{SavedDirectChoice, SavedInboxCursor},
 };
 
@@ -31,6 +32,21 @@ pub type ReadSelectedPage = Rc<dyn Fn(SelectionTicket, PageRequest) -> Reply<Pag
 pub struct SavedInboxPort {
     pub list: ListSavedInbox,
     pub open: OpenSavedInbox,
+    owner: Option<DesktopOwnerLease>,
+}
+
+#[derive(Clone)]
+struct DesktopOwnerLease {
+    identity: Rc<()>,
+    stop: WorkspaceStop,
+}
+
+impl SavedInboxPort {
+    fn current(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_none_or(|owner| !owner.stop.is_requested())
+    }
 }
 
 /// Actual selection returned after the serial owner validated the original
@@ -64,6 +80,7 @@ impl NativeInbox {
         cx: &Context<WorkspaceView>,
     ) -> bool {
         self.window == window.window_handle().window_id()
+            && self.port.current()
             && saved_account(access) == Some(self.account)
             && self.navigator.read(cx).is_current()
     }
@@ -93,7 +110,7 @@ pub(crate) fn saved_account(access: DesktopAccess) -> Option<DesktopAccount> {
 impl WorkspaceView {
     /// Mount an explicitly obtained page from this vault, including an
     /// authenticated empty page. Unlinked/locked default startup cannot use it.
-    pub fn show_saved_inbox(
+    fn show_saved_inbox(
         &mut self,
         expected: DesktopRevision,
         initial: AcceptedInboxPage,
@@ -105,6 +122,7 @@ impl WorkspaceView {
             return false;
         };
         if expected != self.snapshot.revision
+            || !port.current()
             || (matches!(self.snapshot.access, DesktopAccess::EmptyInbox { .. })
                 && (!initial.rows().is_empty() || initial.next().is_some()))
         {

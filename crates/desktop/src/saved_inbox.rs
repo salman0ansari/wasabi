@@ -595,3 +595,6 @@ mod tests {
         assert_eq!(utc_minute(i64::MAX), None);
     }
 }
+
+#[cfg(test)]
+mod accessibility;

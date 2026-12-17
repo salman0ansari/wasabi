@@ -8,7 +8,8 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering::SeqCst},
         mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     task::{Context, Poll, Waker},
@@ -182,6 +183,9 @@ fn pending<T>() -> (Pending<T>, Complete<T>) {
 }
 
 enum Command {
+    /// This marker performs no operations. The terminal bit is the authority,
+    /// including when a full work queue makes sending this marker unnecessary.
+    StopWake,
     Inbox {
         after: Option<SavedInboxCursor>,
         reply: Complete<saved_inbox::Result<AcceptedInboxPage>>,
@@ -200,7 +204,36 @@ enum Command {
 /// Cheap clone for native delegates. It cannot read data or unlock an account
 /// by itself and only accepts the typed local commands below.
 #[derive(Clone)]
-pub struct WorkspaceClient(SyncSender<Command>);
+pub struct WorkspaceClient {
+    sender: Arc<SyncSender<Command>>,
+    stopping: Arc<AtomicBool>,
+}
+
+/// Opt-in terminal wake for the composition owner. This holds no writer and
+/// its weak queue reference cannot keep an idle worker alive after the last
+/// frontend client goes away.
+#[derive(Clone)]
+pub struct WorkspaceStop {
+    sender: Weak<SyncSender<Command>>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl WorkspaceStop {
+    /// Set the terminal flag before trying to wake the receiver. A full queue
+    /// already wakes it, so the private stop marker need not be enqueued.
+    /// This cannot interrupt a synchronous SQL action already admitted.
+    pub fn request_stop(&self) {
+        if !self.stopping.swap(true, SeqCst)
+            && let Some(sender) = self.sender.upgrade()
+        {
+            let _ = sender.try_send(Command::StopWake);
+        }
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.stopping.load(SeqCst)
+    }
+}
 
 impl WorkspaceClient {
     pub fn list(
@@ -236,7 +269,10 @@ impl WorkspaceClient {
     }
 
     fn enqueue(&self, command: Command) -> Result<(), SubmitError> {
-        match self.0.try_send(command) {
+        if self.stopping.load(SeqCst) {
+            return Err(SubmitError::Closed);
+        }
+        match self.sender.try_send(command) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(SubmitError::Busy),
             Err(TrySendError::Disconnected(_)) => Err(SubmitError::Closed),
@@ -248,46 +284,77 @@ impl WorkspaceClient {
 /// from WorkspaceClient and no additional reader pool.
 pub struct WorkspacePump<W: LocalWorkspaceWriter> {
     workspace: LocalWorkspace<W>,
-    queue: Receiver<Command>,
+    queue: Option<Receiver<Command>>,
+    stopping: Arc<AtomicBool>,
 }
 
 pub fn bounded<W: LocalWorkspaceWriter>(
     workspace: LocalWorkspace<W>,
 ) -> (WorkspaceClient, WorkspacePump<W>) {
-    let (sender, receiver) = sync_channel(MAX_QUEUED);
-    (
-        WorkspaceClient(sender),
-        WorkspacePump {
-            workspace,
-            queue: receiver,
-        },
-    )
+    let (client, pump, _) = bounded_with_stop(workspace);
+    (client, pump)
+}
+
+/// Keeps authority for terminal stop separate from typed frontend commands.
+/// It does not spawn work; an intentional owner still drives the exact pump.
+pub fn bounded_with_stop<W: LocalWorkspaceWriter>(
+    workspace: LocalWorkspace<W>,
+) -> (WorkspaceClient, WorkspacePump<W>, WorkspaceStop) {
+    let (sender, queue) = sync_channel(MAX_QUEUED);
+    let sender = Arc::new(sender);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop = WorkspaceStop {
+        sender: Arc::downgrade(&sender),
+        stopping: stopping.clone(),
+    };
+    let client = WorkspaceClient {
+        sender,
+        stopping: stopping.clone(),
+    };
+    let pump = WorkspacePump {
+        workspace,
+        queue: Some(queue),
+        stopping,
+    };
+    (client, pump, stop)
 }
 
 impl<W: LocalWorkspaceWriter> WorkspacePump<W> {
     /// On the writer owner only: handle one queued item without waiting for a
     /// new item. The dispatched SQL operation is synchronous.
     pub fn try_step(&mut self) -> Step {
-        match self.queue.try_recv() {
-            Ok(command) => self.run(command),
-            Err(TryRecvError::Empty) => Step::Idle,
-            Err(TryRecvError::Disconnected) => {
-                self.workspace.lock();
-                Step::Closed
+        if self.stopping.load(SeqCst) {
+            return self.close();
+        }
+        let Some(queue) = self.queue.as_ref() else {
+            return Step::Closed;
+        };
+        match queue.try_recv() {
+            Ok(command) => self.after_receive(command),
+            Err(TryRecvError::Empty) => {
+                if self.stopping.load(SeqCst) {
+                    self.close()
+                } else {
+                    Step::Idle
+                }
             }
+            Err(TryRecvError::Disconnected) => self.close(),
         }
     }
 
-    /// Worker-only blocking wait. Dropping all client clones wakes the idle
-    /// wait. Integrators that need separate priority/control should schedule
-    /// try_step on the owner instead. Do not call this on the GPUI callback.
+    /// Worker-only blocking wait. A terminal stop or dropping all client
+    /// clones wakes idle wait, and a full queue already makes it runnable.
+    /// Do not call this on a GPUI callback.
     pub fn wait_step(&mut self) -> Step {
-        match self.queue.recv() {
-            Ok(command) => self.run(command),
-            Err(_) => {
-                self.workspace.lock();
-                Step::Closed
-            }
+        if self.stopping.load(SeqCst) {
+            return self.close();
+        }
+        let Some(queue) = self.queue.as_ref() else {
+            return Step::Closed;
+        };
+        match queue.recv() {
+            Ok(command) => self.after_receive(command),
+            Err(_) => self.close(),
         }
     }
 
@@ -295,11 +362,31 @@ impl<W: LocalWorkspaceWriter> WorkspacePump<W> {
     /// Retire the vault/visits and release the writer before queued results
     /// are closed. No reads are drained on shutdown.
     pub fn shutdown(mut self) {
+        let _ = self.close();
+    }
+
+    fn close(&mut self) -> Step {
+        self.stopping.store(true, SeqCst);
         self.workspace.lock();
+        self.queue = None;
+        Step::Closed
+    }
+
+    fn after_receive(&mut self, command: Command) -> Step {
+        // A flagged stop wins even if recv found a work item before the
+        // inert wake. This is the admission boundary for one synchronous
+        // operation; a stop after admission cannot interrupt that operation.
+        if self.stopping.load(SeqCst) {
+            let closed = self.close();
+            drop(command);
+            return closed;
+        }
+        self.run(command)
     }
 
     fn run(&mut self, command: Command) -> Step {
         match command {
+            Command::StopWake => return self.close(),
             Command::Inbox { after, reply } => {
                 if !reply.can_start() {
                     return Step::Cancelled;
@@ -358,6 +445,25 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn idle_terminal_wake_is_exact_inert_and_does_not_keep_a_producer_alive() {
+        let (tx, rx) = sync_channel(1);
+        let tx = Arc::new(tx);
+        let stop = WorkspaceStop {
+            sender: Arc::downgrade(&tx),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!stop.is_requested());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        stop.request_stop();
+        stop.request_stop();
+        assert!(stop.is_requested());
+        assert!(matches!(rx.try_recv(), Ok(Command::StopWake)));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        drop(tx);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     }
 
     #[test]
