@@ -11,6 +11,7 @@ mod fuzzy;
 mod info;
 mod media;
 mod mention;
+mod nav;
 mod plugins;
 mod poll;
 mod prompt;
@@ -52,7 +53,11 @@ gpui_kit_assets::icon_assets!(pub(crate) Icons, [
     Link, File, Music, Heart, Trash, Forward, Plus, Info, MessageSquare
 ]);
 fn icon(name: Icon, size: f32) -> gpui::Svg {
-    gpui::svg().path(name.path()).size(px(size)).flex_none()
+    gpui::svg()
+        .path(name.path())
+        .size(px(size))
+        .flex_none()
+        .text_color(rgb(theme::muted()))
 }
 
 pub struct Wasabi {
@@ -66,7 +71,9 @@ pub struct Wasabi {
     /// the list renderer; cloning the Rc is free.
     inbox: Rc<Vec<ChatSummary>>,
     show_archived: bool,
-    archived_count: usize,
+    page: nav::Page,
+    chat_filter: nav::Filter,
+    more_filters: bool,
     selected: Option<String>,
     thread: Option<Thread>,
     viewer: Option<media::Viewer>,
@@ -340,7 +347,9 @@ impl Wasabi {
             chats: Vec::new(),
             inbox: Rc::default(),
             show_archived: false,
-            archived_count: 0,
+            page: Default::default(),
+            chat_filter: Default::default(),
+            more_filters: false,
             selected: None,
             thread: None,
             viewer: None,
@@ -482,24 +491,18 @@ impl Wasabi {
     }
 
     fn rebuild_inbox(&mut self) {
-        self.archived_count = self.chats.iter().filter(|c| c.archived).count();
-        if self.archived_count == 0 {
-            self.show_archived = false;
-        }
         let archived = self.show_archived;
         self.inbox = Rc::new(
             self.chats
                 .iter()
-                .filter(|c| c.archived == archived)
+                .filter(|c| c.archived == archived && self.chat_filter.matches(c))
                 .cloned()
                 .collect(),
         );
     }
 
     fn toggle_archive(&mut self, cx: &mut Context<Self>) {
-        self.show_archived = !self.show_archived;
-        self.rebuild_inbox();
-        cx.notify();
+        self.navigate(nav::Page::Chats, !self.show_archived, cx);
     }
 
     pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) {
@@ -838,6 +841,8 @@ impl Wasabi {
 
     /// Search only the open chat (or with `None`, every chat again).
     fn scope_search(&mut self, chat: Option<(String, SharedString)>, cx: &mut Context<Self>) {
+        self.plugins.open = false;
+        self.page = nav::Page::Chats;
         self.search.scope = chat;
         self.focus_search = true;
         let query = self.search.query.clone();
@@ -1083,7 +1088,10 @@ impl Render for Wasabi {
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.plugins.open = false;
+                this.page = nav::Page::Chats;
                 this.search.input.focus_handle(cx).focus(window, cx);
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
             .on_action(
@@ -1117,7 +1125,6 @@ impl Render for Wasabi {
             .children(overlay)
             .children(self.poll_form_view(cx))
             .children(self.prompt_view(cx))
-            .children(self.plugins_view(cx))
             .when(floating, |d| d.children(frame::edges()))
     }
 }
@@ -1781,6 +1788,7 @@ impl Wasabi {
         div()
             .size_full()
             .flex()
+            .child(self.rail(cx))
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -1852,62 +1860,45 @@ impl Wasabi {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dot, label) = match self.link {
-            Link::Online => (theme::accent(), "Online"),
-            Link::Offline => (theme::danger(), "Offline: showing saved chats"),
-            _ => (theme::warn(), "Connecting…"),
-        };
         let inbox = self.inbox.clone();
+        let count = inbox.len();
         let selected = self.selected.clone();
-        // The first row leads to the archive, or back out of it.
-        let header = self.show_archived || self.archived_count > 0;
-        let offset = usize::from(header);
-        let count = inbox.len() + offset;
-        let show_archived = self.show_archived;
-        let archived_count = self.archived_count;
-
-        div()
-            .w(px(340.))
+        let panel = div()
+            .w(px(self.placement.inbox))
+            .flex_none()
             .h_full()
+            .bg(rgb(theme::panel()))
             .flex()
             .flex_col()
-            .bg(rgb(theme::panel()))
-            .border_r_1()
-            .border_color(rgb(theme::border()))
+            .border_x_1()
+            .border_color(rgb(theme::border()));
+        if let Some(plugins) = self.plugins_view(cx) {
+            return panel.child(plugins);
+        }
+        if self.page != nav::Page::Chats {
+            return panel.child(self.preferences(cx));
+        }
+        panel
+            .when(self.show_archived, |d| {
+                d.child(
+                    frame::drag()
+                        .px_4()
+                        .pt_3()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Archived"),
+                )
+            })
+            .child(frame::drag().h(px(16.)).flex_none())
             .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("wasabi"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgb(theme::muted()))
-                            .child(div().size_2().rounded_full().bg(rgb(dot)))
-                            .child(label),
-                    ),
-            )
-            .child(
-                div().px_3().pb_3().child(
+                div().px_4().pb_4().child(
                     div()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_lg()
+                        .px_4()
+                        .h(px(40.))
+                        .rounded(px(13.))
                         .bg(rgb(theme::raised()))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_3()
                         .text_sm()
                         .child(icon(Icon::Search, 18.).text_color(rgb(theme::muted())))
                         .children(self.search.scope.as_ref().map(|(_, name)| {
@@ -1926,6 +1917,17 @@ impl Wasabi {
                                 .child(format!("in {name} ✕"))
                         }))
                         .child(div().flex_1().min_w_0().child(self.search.input.clone()))
+                        .when(
+                            self.search.query.is_empty() && self.search.scope.is_none(),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::muted()))
+                                        .child("Ctrl+F"),
+                                )
+                            },
+                        )
                         .when(
                             !self.search.query.is_empty() || self.search.scope.is_some(),
                             |d| {
@@ -1948,76 +1950,34 @@ impl Wasabi {
                 d.child(self.render_search_results(cx))
             })
             .when(self.search.query.trim().is_empty(), |d| {
-                d.child(
-                    uniform_list(
-                        "chats",
-                        count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let menu = this.chat_menu.clone();
-                            let muting = this.muting;
-                            range
-                                .map(|ix| {
-                                    if header && ix == 0 {
-                                        return archive_row(show_archived, archived_count, cx)
-                                            .into_any_element();
-                                    }
-                                    let chat = &inbox[ix - offset];
-                                    let is_selected =
-                                        selected.as_deref() == Some(chat.jid.as_str());
-                                    if menu.as_deref() == Some(chat.jid.as_str()) {
-                                        return chat_actions_row(chat, muting, cx)
-                                            .into_any_element();
-                                    }
-                                    chat_row(chat, is_selected, cx).into_any_element()
-                                })
-                                .collect()
-                        }),
+                d.child(self.filters(cx))
+                    .when(count == 0, |d| d.child(centered(muted("No chats here"))))
+                    .child(
+                        uniform_list(
+                            "chats",
+                            count,
+                            cx.processor(
+                                move |this, range: std::ops::Range<usize>, _window, cx| {
+                                    let menu = this.chat_menu.clone();
+                                    let muting = this.muting;
+                                    range
+                                        .map(|ix| {
+                                            let chat = &inbox[ix];
+                                            let is_selected =
+                                                selected.as_deref() == Some(chat.jid.as_str());
+                                            if menu.as_deref() == Some(chat.jid.as_str()) {
+                                                return chat_actions_row(chat, muting, cx)
+                                                    .into_any_element();
+                                            }
+                                            chat_row(chat, is_selected, cx).into_any_element()
+                                        })
+                                        .collect()
+                                },
+                            ),
+                        )
+                        .flex_1(),
                     )
-                    .flex_1(),
-                )
             })
-            .when(self.has_tray, |d| {
-                d.child(
-                    div()
-                        .id("close-to-tray")
-                        .px_4()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(rgb(theme::border()))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(rgb(theme::muted()))
-                        .hover(|s| s.text_color(rgb(theme::text())))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)))
-                        .child(if self.settings.close_to_tray {
-                            "Closing the window: keep running in the tray"
-                        } else {
-                            "Closing the window: quit wasabi"
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .id("unlink")
-                    .px_4()
-                    .py_3()
-                    .when(!self.has_tray, |d| d.border_t_1())
-                    .border_color(rgb(theme::border()))
-                    .text_xs()
-                    .cursor_pointer()
-                    .text_color(if self.unlink_armed {
-                        rgb(theme::danger())
-                    } else {
-                        rgb(theme::muted())
-                    })
-                    .hover(|s| s.text_color(rgb(theme::danger())))
-                    .on_click(cx.listener(|this, _, _, cx| this.unlink(cx)))
-                    .child(if self.unlink_armed {
-                        "Click again to unlink and delete all local data"
-                    } else {
-                        "Unlink this device"
-                    }),
-            )
     }
 
     fn render_thread(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2025,11 +1985,35 @@ impl Wasabi {
             return div()
                 .flex_1()
                 .h_full()
-                .child(centered(muted(if self.selected.is_some() {
-                    "Loading…"
-                } else {
-                    "Select a chat"
-                })))
+                .bg(rgb(theme::raised()))
+                .relative()
+                .child(
+                    frame::drag()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(64.)),
+                )
+                .child(centered(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(Icon::MessageCircleMore, 48.).text_color(rgb(theme::accent())))
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("wasabi"),
+                        )
+                        .child(muted(if self.selected.is_some() {
+                            "Loading…"
+                        } else {
+                            "Select a chat to start messaging"
+                        })),
+                ))
                 .into_any_element();
         };
         let messages = thread.messages.clone();
@@ -2158,51 +2142,6 @@ impl Wasabi {
     }
 }
 
-/// The row leading into the archive, or back to the inbox. Same height as a
-/// chat row: the list assumes every row is as tall as the first.
-fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("archive-row")
-        .w_full()
-        .h(px(64.))
-        .px_4()
-        .flex()
-        .items_center()
-        .gap_3()
-        .cursor_pointer()
-        .border_b_1()
-        .border_color(rgb(theme::border()))
-        .hover(|s| s.bg(rgb(theme::raised())))
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_archive(cx)))
-        .child(
-            div()
-                .size(px(40.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(theme::accent()))
-                .child(if inside { "←" } else { "🗄" }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .child(if inside {
-                    "Back to chats".to_owned()
-                } else {
-                    "Archived".to_owned()
-                }),
-        )
-        .when(!inside, |d| {
-            d.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::muted()))
-                    .child(count.to_string()),
-            )
-        })
-}
-
 /// Text field colours, from the theme.
 fn input_colors() -> input::Colors {
     input::Colors {
@@ -2322,7 +2261,7 @@ fn chat_actions_row(
     div()
         .id(SharedString::from(format!("actions-{}", chat.jid)))
         .w_full()
-        .h(px(64.))
+        .h(px(86.))
         .px_3()
         .flex()
         .items_center()
@@ -2367,108 +2306,116 @@ fn chat_row(
     div()
         .id(SharedString::from(chat.jid.clone()))
         .w_full()
-        .h(px(64.))
-        .px_4()
-        .flex()
-        .items_center()
-        .gap_3()
-        .cursor_pointer()
-        .when(selected, |d| d.bg(rgb(theme::selected())))
-        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::raised()))))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_chat(jid.clone(), cx);
-            this.composer.focus_handle(cx).focus(window, cx);
-        }))
-        .on_mouse_down(gpui::MouseButton::Right, {
-            let jid = chat.jid.clone();
-            cx.listener(move |this, _, _, cx| {
-                this.chat_menu = Some(jid.clone());
-                this.muting = false;
-                cx.notify();
-            })
-        })
-        .child(avatar(&chat.name))
+        .h(px(86.))
+        .p(px(5.))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .id("chat-row")
+                .size_full()
+                .rounded(px(11.))
+                .px_4()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .gap_4()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(rgb(theme::selected())))
+                .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::raised()))))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_chat(jid.clone(), cx);
+                    this.composer.focus_handle(cx).focus(window, cx);
+                }))
+                .on_mouse_down(gpui::MouseButton::Right, {
+                    let jid = chat.jid.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        this.chat_menu = Some(jid.clone());
+                        this.muting = false;
+                        cx.notify();
+                    })
+                })
+                .child(avatar_size(&chat.name, 56.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .justify_between()
-                        .gap_2()
+                        .flex_col()
+                        .gap_0p5()
                         .child(
                             div()
-                                .truncate()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(chat.name.clone()),
+                                .flex()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_size(px(14.5))
+                                        .child(chat.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(if chat.unread > 0 {
+                                            theme::accent()
+                                        } else {
+                                            theme::muted()
+                                        }))
+                                        .child(short_time(chat.last_ts)),
+                                ),
                         )
                         .child(
                             div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(rgb(if chat.unread > 0 {
-                                    theme::accent()
-                                } else {
-                                    theme::muted()
-                                }))
-                                .child(short_time(chat.last_ts)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
                                 .flex()
-                                .gap_1()
-                                .text_color(rgb(theme::muted()))
-                                .map(|d| match draft {
-                                    // Unsent text matters more than the last message.
-                                    Some(draft) => d
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(rgb(theme::accent()))
-                                                .child("Draft:"),
-                                        )
-                                        .child(div().truncate().child(draft)),
-                                    None => {
-                                        d.children(last_tick).child(div().truncate().child(preview))
-                                    }
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(rgb(theme::muted()))
-                                .when(chat.muted, |d| d.child("🔕"))
-                                .when(chat.pinned, |d| d.child("📌"))
-                                .when(chat.unread > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .px_1p5()
-                                            .rounded_full()
-                                            // Muted chats count quietly, as on the phone.
-                                            .bg(rgb(if chat.muted {
-                                                theme::muted()
-                                            } else {
-                                                theme::accent()
-                                            }))
-                                            .text_color(rgb(theme::bg()))
-                                            .child(chat.unread.to_string()),
-                                    )
-                                }),
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .gap_1()
+                                        .text_color(rgb(theme::muted()))
+                                        .map(|d| match draft {
+                                            // Unsent text matters more than the last message.
+                                            Some(draft) => d
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_color(rgb(theme::accent()))
+                                                        .child("Draft:"),
+                                                )
+                                                .child(div().truncate().child(draft)),
+                                            None => d
+                                                .children(last_tick)
+                                                .child(div().truncate().child(preview)),
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(rgb(theme::muted()))
+                                        .when(chat.muted, |d| d.child(icon(Icon::BellOff, 15.)))
+                                        .when(chat.pinned, |d| d.child(icon(Icon::Pin, 15.)))
+                                        .when(chat.unread > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_full()
+                                                    // Muted chats count quietly, as on the phone.
+                                                    .bg(rgb(if chat.muted {
+                                                        theme::muted()
+                                                    } else {
+                                                        theme::accent()
+                                                    }))
+                                                    .text_color(rgb(theme::bg()))
+                                                    .child(chat.unread.to_string()),
+                                            )
+                                        }),
+                                ),
                         ),
                 ),
         )
@@ -3287,6 +3234,9 @@ fn tick(status: Option<Status>) -> Option<gpui::Div> {
 }
 
 fn avatar(name: &str) -> impl IntoElement {
+    avatar_size(name, 40.)
+}
+fn avatar_size(name: &str, diameter: f32) -> impl IntoElement {
     let initial: String = name
         .chars()
         .find(|c| c.is_alphanumeric())
@@ -3298,7 +3248,9 @@ fn avatar(name: &str) -> impl IntoElement {
         % 360;
     div()
         .flex_none()
-        .size(px(40.))
+        .size(px(diameter))
+        .text_color(rgb(0xffffff))
+        .text_size(px(diameter * 0.38))
         .rounded_full()
         .bg(Hsla {
             h: hue as f32 / 360.,

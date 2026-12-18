@@ -148,51 +148,39 @@ impl Wasabi {
         let empty = rows.is_empty();
         Some(
             div()
-                .id("plugins-overlay")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000099))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| this.close_plugins(cx)))
+                .id("plugins")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(theme::panel()))
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .id("plugins")
-                        .w(px(520.))
-                        .max_h(px(560.))
-                        .overflow_y_scroll()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(theme::panel()))
-                        .border_1()
-                        .border_color(rgb(theme::border()))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("Plugins"),
-                        )
-                        .child(
-                            div()
-                                .pt_1()
-                                .text_xs()
-                                .text_color(rgb(theme::muted()))
-                                .child(format!(
-                                    "Turning a plugin on gives it what it lists. Plugins live in {}.",
-                                    crate::plugins::plugins_dir().display()
-                                )),
-                        )
-                        .children(rows)
-                        .when(empty, |d| {
-                            d.child(
-                                div()
-                                    .pt_4()
-                                    .text_color(rgb(theme::muted()))
-                                    .child("No plugins installed."),
-                            )
-                        }),
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Plugins"),
                 )
+                .child(
+                    div()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(rgb(theme::muted()))
+                        .child(format!(
+                            "Turning a plugin on gives it what it lists. Plugins live in {}.",
+                            crate::plugins::plugins_dir().display()
+                        )),
+                )
+                .children(rows)
+                .when(empty, |d| {
+                    d.child(
+                        div()
+                            .pt_4()
+                            .text_color(rgb(theme::muted()))
+                            .child("No plugins installed."),
+                    )
+                })
                 .into_any_element(),
         )
     }
