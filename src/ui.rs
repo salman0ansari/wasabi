@@ -39,6 +39,7 @@ mod theme {
     pub const BUBBLE_IN: u32 = 0x1d2129;
     pub const WARN: u32 = 0xe3b341;
     pub const DANGER: u32 = 0xe5534b;
+    pub const LINK: u32 = 0x58a6ff;
     /// Read ticks: a distinct colour, so read and delivered never look alike.
     pub const READ: u32 = 0x5cb8f0;
 }
@@ -1639,7 +1640,11 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
         .child(
             div()
                 .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
-                .child(text),
+                .child(if placeholder {
+                    text.into_any_element()
+                } else {
+                    rich_text(m.row, &text)
+                }),
         )
         .child(
             div()
@@ -1767,6 +1772,53 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
                     }
                 }),
         )
+}
+
+/// Message text with WhatsApp formatting applied and links clickable.
+fn rich_text(row: i64, text: &str) -> gpui::AnyElement {
+    let f = crate::format::parse(text);
+    if f.runs.is_empty() {
+        return f.text.into_any_element();
+    }
+    let highlights: Vec<_> = f
+        .runs
+        .iter()
+        .map(|(range, m)| {
+            let mut style = gpui::HighlightStyle::default();
+            if m.bold {
+                style.font_weight = Some(gpui::FontWeight::BOLD);
+            }
+            if m.italic {
+                style.font_style = Some(gpui::FontStyle::Italic);
+            }
+            if m.strike {
+                style.strikethrough = Some(gpui::StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+            }
+            if m.mono {
+                style.background_color = Some(rgba(0xffffff14).into());
+            }
+            if m.link {
+                style.color = Some(rgb(theme::LINK).into());
+                style.underline = Some(gpui::UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                });
+            }
+            (range.clone(), style)
+        })
+        .collect();
+    let styled = gpui::StyledText::new(f.text).with_highlights(highlights);
+    if f.links.is_empty() {
+        return styled.into_any_element();
+    }
+    let (ranges, urls): (Vec<_>, Vec<_>) = f.links.into_iter().unzip();
+    gpui::InteractiveText::new(("text", row as u64), styled)
+        .on_click(ranges, move |ix, _, cx| cx.open_url(&urls[ix]))
+        .into_any_element()
 }
 
 /// The delivery mark for an outgoing message, coloured by state.
