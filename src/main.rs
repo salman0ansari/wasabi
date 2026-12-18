@@ -14,6 +14,7 @@ mod store;
 mod tray;
 mod ui;
 mod wa;
+mod watch;
 
 use futures::StreamExt;
 use gpui::{

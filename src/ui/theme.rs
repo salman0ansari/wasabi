@@ -79,11 +79,6 @@ pub fn load() -> Palette {
     }
 }
 
-/// When the theme file last changed, if there is one.
-pub fn stamp() -> Option<std::time::SystemTime> {
-    std::fs::metadata(path()).and_then(|m| m.modified()).ok()
-}
-
 /// Use these colours from now on.
 pub fn apply(palette: Palette) {
     CURRENT.with(|c| c.set(palette));

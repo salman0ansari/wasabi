@@ -266,7 +266,7 @@ impl Wasabi {
         .detach();
 
         theme::apply(theme::load());
-        Self::watch_theme(cx);
+        Self::watch_config(cx);
         let colors = input_colors();
         let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx).multiline());
         let phone_input = cx.new(|cx| {
@@ -1301,24 +1301,51 @@ impl Wasabi {
         out.into_iter().map(|(_, choice)| choice).collect()
     }
 
-    /// Reapply the theme file whenever it changes.
-    fn watch_theme(cx: &mut Context<Self>) {
-        let mut seen = theme::stamp();
+    /// Reapply the theme when its file changes, and restart plugins when
+    /// one is added, changed or removed.
+    fn watch_config(cx: &mut Context<Self>) {
+        let (mut watcher, mut changes) = match crate::watch::watch(&crate::plugins::config_dir()) {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("config changes won't show until restart: {e}");
+                return;
+            }
+        };
+        let theme_file = theme::path();
+        // A theme kept elsewhere and linked in: watch where it really is.
+        let theme_real = theme_file.canonicalize().ok().filter(|r| *r != theme_file);
+        if let Some(dir) = theme_real.as_deref().and_then(std::path::Path::parent) {
+            use ::notify::Watcher as _;
+            if let Err(e) = watcher.watch(dir, ::notify::RecursiveMode::NonRecursive) {
+                log::warn!("watching the linked theme: {e}");
+            }
+        }
+        let plugins = crate::plugins::plugins_dir();
         cx.spawn(async move |this, cx| {
-            loop {
+            let _watcher = watcher;
+            while let Some(first) = changes.next().await {
+                // Saves and copies come in bursts: let them finish first.
                 cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
+                    .timer(std::time::Duration::from_millis(300))
                     .await;
-                let stamp = theme::stamp();
-                if stamp == seen {
-                    continue;
+                let mut paths = vec![first];
+                while let Ok(path) = changes.try_recv() {
+                    paths.push(path);
                 }
-                seen = stamp;
-                let palette = theme::load();
-                if this
-                    .update(cx, |this, cx| this.set_theme(palette, cx))
-                    .is_err()
-                {
+                let theme_changed = paths
+                    .iter()
+                    .any(|p| *p == theme_file || theme_real.as_ref() == Some(p));
+                let plugins_changed = paths.iter().any(|p| p.starts_with(&plugins));
+                let updated = this.update(cx, |this, cx| {
+                    if theme_changed {
+                        this.set_theme(theme::load(), cx);
+                    }
+                    if plugins_changed {
+                        crate::plugins::request(crate::plugins::Request::Reload);
+                        this.refresh_plugins(cx);
+                    }
+                });
+                if updated.is_err() {
                     break;
                 }
             }

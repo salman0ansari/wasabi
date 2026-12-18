@@ -20,6 +20,15 @@ impl Wasabi {
         cx.notify();
     }
 
+    /// Show what's installed now, if the list is open.
+    pub(super) fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
+        if self.plugins.open {
+            self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
+            self.plugins.grants = Grants::load();
+            cx.notify();
+        }
+    }
+
     pub(super) fn close_plugins(&mut self, cx: &mut Context<Self>) {
         self.plugins.open = false;
         self.focus_composer = true;
