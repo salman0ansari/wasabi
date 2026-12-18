@@ -104,7 +104,51 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_jid, sender_jid, msg_id)
     ) WITHOUT ROWID;
     ",
+    // 9: full-text search over message text, kept in step by triggers.
+    "
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+        body, content = 'messages', content_rowid = 'row',
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
+    END;
+    CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.row, old.body);
+    END;
+    CREATE TRIGGER messages_fts_update AFTER UPDATE OF body ON messages BEGIN
+        INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.row, old.body);
+        INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
+    END;
+    INSERT INTO messages_fts (messages_fts) VALUES ('rebuild');
+    ",
 ];
+
+/// A message that matches a search.
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub row: i64,
+    pub ts: i64,
+    pub chat_jid: String,
+    pub chat_name: String,
+    /// Who wrote it: "You", a name or a number.
+    pub author: String,
+    /// The matching part of the text.
+    pub snippet: String,
+}
+
+/// Turn what the user typed into an FTS5 query: every word must appear,
+/// the last one possibly unfinished. Quoting keeps FTS5 syntax inert.
+fn fts_query(input: &str) -> Option<String> {
+    let words: Vec<String> = input
+        .split_whitespace()
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    Some(format!("{}*", words.join(" ")))
+}
 
 /// What a reply quotes, as it arrives.
 #[derive(Clone, Debug)]
@@ -402,6 +446,59 @@ impl Store {
             out.entry(id).or_default().push(reaction);
         }
         Ok(out)
+    }
+
+    /// Messages matching `query`, newest first, in one chat or all of them.
+    pub fn search(&self, query: &str, chat: Option<&str>, limit: usize) -> Result<Vec<SearchHit>> {
+        let Some(fts) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.row, m.ts, m.chat_jid,
+                    COALESCE(c.name, cc.full_name, cc.push_name),
+                    m.from_me, m.sender_jid, COALESCE(ct.full_name, ct.push_name),
+                    snippet(messages_fts, 0, '', '', '…', 12)
+             FROM messages_fts
+             JOIN messages m ON m.row = messages_fts.rowid
+             LEFT JOIN chats c ON c.jid = m.chat_jid
+             LEFT JOIN contacts cc ON cc.jid = m.chat_jid
+             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+             WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR m.chat_jid = ?2)
+               AND m.kind != 'deleted'
+             ORDER BY m.ts DESC, m.row DESC
+             LIMIT ?3",
+        )?;
+        let hits = stmt
+            .query_map(params![fts, chat, limit as i64], |r| {
+                let chat_jid: String = r.get(2)?;
+                let from_me: bool = r.get(4)?;
+                let sender: String = r.get(5)?;
+                let sender_name: Option<String> = r.get(6)?;
+                Ok(SearchHit {
+                    row: r.get(0)?,
+                    ts: r.get(1)?,
+                    chat_name: r
+                        .get::<_, Option<String>>(3)?
+                        .unwrap_or_else(|| display_jid(&chat_jid)),
+                    chat_jid,
+                    author: if from_me {
+                        "You".to_owned()
+                    } else {
+                        sender_name.unwrap_or_else(|| display_jid(&sender))
+                    },
+                    snippet: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(hits
+            .into_iter()
+            .map(|mut h| {
+                if h.snippet.contains('@') {
+                    h.snippet = self.with_names(&h.snippet);
+                }
+                h
+            })
+            .collect())
     }
 
     /// Every message of a chat from `from` (inclusive) to the newest, oldest
@@ -1529,6 +1626,48 @@ mod tests {
         let m = s.messages(A, None, 10).unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].body.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn search_finds_words_and_prefixes_and_follows_edits() {
+        let mut s = store();
+        s.write(|w| {
+            w.set_contact(A, Some("Asha"), None)?;
+            w.insert_message(&msg(A, A, "1", 1, "Café at noon?"))?;
+            w.insert_message(&msg(A, ME, "2", 2, "see you at the cafe"))?;
+            w.insert_message(&msg(G, B, "3", 3, "lunch plans"))?;
+            w.insert_message(&msg(G, A, "4", 4, "\"quoted\" OR NOT"))?;
+            Ok(())
+        })
+        .unwrap();
+        fn ids(s: &Store, q: &str, chat: Option<&str>) -> Vec<i64> {
+            s.search(q, chat, 10)
+                .unwrap()
+                .iter()
+                .map(|h| h.ts)
+                .collect()
+        }
+        // Accents fold, newest first, unfinished last word matches.
+        assert_eq!(ids(&s, "cafe", None), vec![2, 1]);
+        assert_eq!(ids(&s, "caf", None), vec![2, 1]);
+        assert_eq!(ids(&s, "see caf", None), vec![2]);
+        assert_eq!(ids(&s, "lunch", Some(A)), Vec::<i64>::new());
+        // Query syntax typed by the user is just text.
+        assert_eq!(ids(&s, "\"quoted\" OR", None), vec![4]);
+        assert!(ids(&s, "   ", None).is_empty());
+        let hit = &s.search("noon", None, 10).unwrap()[0];
+        assert_eq!(
+            (hit.author.as_str(), hit.chat_name.as_str()),
+            ("Asha", "Asha")
+        );
+        // Edits and deletes keep the index right.
+        s.write(|w| {
+            w.edit(A, A, false, "1", "tea later")?;
+            w.revoke(A, ME, true, "2")
+        })
+        .unwrap();
+        assert!(ids(&s, "cafe", None).is_empty());
+        assert_eq!(ids(&s, "tea", None), vec![1]);
     }
 
     #[test]
