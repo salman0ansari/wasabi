@@ -310,7 +310,7 @@ async fn session(
                 store.write(|w| match &d {
                     Done::Unreacted(t) => w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()),
                     Done::Edited(t, text) => w.edit(&t.chat_jid, ME, true, &t.msg_id, text),
-                    Done::Revoked(t) => w.revoke(&t.chat_jid, ME, true, &t.msg_id),
+                    Done::Revoked(t) => w.revoke(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id),
                     Done::ChatChanged(chat, action) => match *action {
                         ChatAction::Pin(on) => w.upsert_chat(chat, None, None, Some(on), None),
                         ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
@@ -444,7 +444,9 @@ async fn session(
                         continue;
                     };
                     if for_everyone {
-                        if !t.from_me {
+                        // Others' messages only in groups, as an admin; the
+                        // server checks that we are one.
+                        if !t.from_me && !t.chat_jid.ends_with("@g.us") {
                             continue;
                         }
                         if !online {
@@ -709,7 +711,7 @@ enum Done {
     Edited(MessageTarget, String),
     Revoked(MessageTarget),
     ChatChanged(String, ChatAction),
-    Members(String, Vec<String>),
+    Members(String, Vec<(String, bool)>),
     /// Something to tell the user.
     Failed(String),
 }
@@ -722,7 +724,7 @@ async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<D
         anyhow::Ok(
             meta.participants
                 .iter()
-                .map(|p| self::jid(&p.jid))
+                .map(|p| (self::jid(&p.jid), p.participant_type.is_admin()))
                 .collect(),
         )
     }
@@ -794,8 +796,8 @@ async fn send_edit(
 
 async fn send_revoke(client: Arc<Client>, target: MessageTarget, done: UnboundedSender<Done>) {
     let result = async {
-        let (chat, _, id) = addressing(&target)?;
-        let message = whatsapp_rust::MessageRef::new(&chat, id, None, true)?;
+        let (chat, sender, id) = addressing(&target)?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)?;
         client.revoke_message(&message).await?;
         anyhow::Ok(())
     }

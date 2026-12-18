@@ -160,6 +160,8 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_jid, jid)
     ) WITHOUT ROWID;
     ",
+    // 15: which members are admins.
+    "ALTER TABLE members ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Someone who can be mentioned in a group.
@@ -428,6 +430,23 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         members.sort_by_key(|m| m.name.to_lowercase());
         Ok(members)
+    }
+
+    /// Whether we're an admin of a group, as last fetched.
+    pub fn am_admin(&self, chat: &str) -> Result<bool> {
+        let user = |jid: &str| jid.split(['@', ':']).next().unwrap_or_default().to_owned();
+        let own: Vec<String> = self
+            .conn
+            .prepare_cached("SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid')")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|j| j.map(|j| user(&j)))
+            .collect::<rusqlite::Result<_>>()?;
+        let admins: Vec<String> = self
+            .conn
+            .prepare_cached("SELECT jid FROM members WHERE chat_jid = ?1 AND admin = 1")?
+            .query_map([chat], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(admins.iter().any(|a| own.contains(&user(a))))
     }
 
     fn mention_name(&self, user: &str) -> Result<Option<String>> {
@@ -1429,15 +1448,16 @@ impl Writer<'_> {
             .collect())
     }
 
-    /// Replace a group's member list.
-    pub fn set_members(&self, chat: &str, members: &[String]) -> Result<()> {
+    /// Replace a group's member list: each member and whether they're an
+    /// admin.
+    pub fn set_members(&self, chat: &str, members: &[(String, bool)]) -> Result<()> {
         self.tx
             .execute("DELETE FROM members WHERE chat_jid = ?1", [chat])?;
-        let mut st = self
-            .tx
-            .prepare_cached("INSERT OR IGNORE INTO members (chat_jid, jid) VALUES (?1, ?2)")?;
-        for jid in members {
-            st.execute([chat, jid])?;
+        let mut st = self.tx.prepare_cached(
+            "INSERT OR IGNORE INTO members (chat_jid, jid, admin) VALUES (?1, ?2, ?3)",
+        )?;
+        for (jid, admin) in members {
+            st.execute(rusqlite::params![chat, jid, admin])?;
         }
         Ok(())
     }
@@ -2044,7 +2064,13 @@ mod tests {
         let mut s = store();
         let g = "1203630001@g.us";
         s.write(|w| {
-            w.set_members(g, &["11111111@lid".into(), "22222222@lid".into()])?;
+            w.set_members(
+                g,
+                &[
+                    ("11111111@lid".into(), false),
+                    ("22222222@lid".into(), true),
+                ],
+            )?;
             w.set_contact("11111111@lid", Some("Asha"), None)?;
             w.queue_text(
                 g,
@@ -2063,6 +2089,10 @@ mod tests {
             mentioned_users("@12345 x@67890 (@11111"),
             ["12345", "11111"]
         );
+        assert!(!s.am_admin(g).unwrap());
+        s.write(|w| w.set_meta("own_lid", "22222222:3@lid"))
+            .unwrap();
+        assert!(s.am_admin(g).unwrap());
     }
 
     #[test]
