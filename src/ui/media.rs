@@ -439,8 +439,10 @@ pub(super) fn tile(
     // rows start a download. Dropping the state drops the waiting task.
     frame.child("Loading…").child(
         canvas(
-            move |_, _, cx| {
-                state.update(cx, |picture, cx| picture.load(key, &commands, cx));
+            move |bounds, window, cx| {
+                if bounds.intersects(&window.content_mask().bounds) {
+                    state.update(cx, |picture, cx| picture.load(key, &commands, cx));
+                }
             },
             |_, _, _, _| {},
         )

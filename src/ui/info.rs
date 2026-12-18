@@ -8,7 +8,9 @@ use crate::wa::GroupAct;
 pub(super) struct InfoPanel {
     pub(super) open: bool,
     pub(super) items: Rc<Vec<Message>>,
-    gallery_limit: usize,
+    gallery: bool,
+    /// Page boundaries let us go back without retaining decoded photos.
+    cursors: Vec<(i64, i64)>,
     more: bool,
     loading: Option<gpui::Task<()>>,
     /// The group shown, and what is known about it.
@@ -27,7 +29,8 @@ impl Wasabi {
     /// Show or hide the panel for the open group.
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.info.open = !self.info.open;
-        self.info.gallery_limit = 0;
+        self.info.gallery = false;
+        self.info.cursors.clear();
         self.info.loading = None;
         self.info.items = Rc::default();
         self.info.receipts = None;
@@ -217,9 +220,7 @@ impl Wasabi {
                     })
                     .into_any_element()
             }
-            (None, _) if self.info.gallery_limit > 0 => {
-                self.gallery(width, window, cx).into_any_element()
-            }
+            (None, _) if self.info.gallery => self.gallery(width, window, cx).into_any_element(),
             (None, None) => self
                 .summary(chat, None, width, window, cx)
                 .into_any_element(),
@@ -442,26 +443,24 @@ impl Wasabi {
                         .border_b_1()
                         .border_color(rgb(theme::border()))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .when(
-                            self.info.gallery_limit > 0 && self.info.receipts.is_none(),
-                            |d| {
-                                d.child(
-                                    div()
-                                        .id("back-info")
-                                        .pr_2()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.info.gallery_limit = 0;
-                                            this.load_gallery(cx);
-                                            cx.notify();
-                                        }))
-                                        .child(icon(Icon::ArrowLeft, 18.)),
-                                )
-                            },
-                        )
+                        .when(self.info.gallery && self.info.receipts.is_none(), |d| {
+                            d.child(
+                                div()
+                                    .id("back-info")
+                                    .pr_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.info.gallery = false;
+                                        this.info.cursors.clear();
+                                        this.load_gallery(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::ArrowLeft, 18.)),
+                            )
+                        })
                         .child(if self.info.receipts.is_some() {
                             "Message info"
-                        } else if self.info.gallery_limit > 0 {
+                        } else if self.info.gallery {
                             "Shared items"
                         } else {
                             "Chat info"
@@ -479,11 +478,14 @@ impl Wasabi {
                 )
                 .child(
                     div()
-                        .id(if self.info.gallery_limit > 0 {
-                            "gallery-body"
-                        } else {
-                            "info-body"
-                        })
+                        .id((
+                            "info-body",
+                            if self.info.gallery {
+                                self.info.cursors.len() + 1
+                            } else {
+                                0
+                            },
+                        ))
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
@@ -500,11 +502,12 @@ impl Wasabi {
             return;
         };
         let paths = self.paths.clone();
-        let limit = self.info.gallery_limit.max(6);
+        let limit = if self.info.gallery { 18 } else { 6 };
+        let before = self.info.cursors.last().copied();
         self.info.loading = Some(cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
-                .spawn(async move { read(&paths, |s| s.shared(&chat, limit + 1)) })
+                .spawn(async move { read(&paths, |s| s.shared(&chat, before, limit + 1)) })
                 .await;
             this.update(cx, |this, cx| {
                 match page {
@@ -533,7 +536,7 @@ impl Wasabi {
     }
 
     fn gallery(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let all = self.info.gallery_limit > 0;
+        let all = self.info.gallery;
         let side = ((width - 44.) / 3.).floor();
         let view = cx.weak_entity();
         let mut grid = div().id("gallery-grid").flex().flex_wrap().gap(px(4.));
@@ -626,7 +629,7 @@ impl Wasabi {
                                     icon(Icon::ChevronRight, 16.).text_color(rgb(theme::accent())),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.info.gallery_limit = 18;
+                                    this.info.gallery = true;
                                     this.load_gallery(cx);
                                     cx.notify();
                                 })),
@@ -646,23 +649,46 @@ impl Wasabi {
                 )
             })
             .child(grid)
-            .when(all && self.info.more, |d| {
-                d.child(
-                    div()
-                        .id("more-shared")
-                        .py_3()
-                        .text_color(rgb(theme::accent()))
-                        .cursor_pointer()
-                        .child(if loading { "Loading…" } else { "Load more" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.info.loading.is_none() {
-                                this.info.gallery_limit += 18;
-                                this.load_gallery(cx);
-                                cx.notify();
-                            }
-                        })),
-                )
-            })
+            .when(
+                all && (self.info.more || !self.info.cursors.is_empty()),
+                |d| {
+                    let button = |label: &'static str| {
+                        div()
+                            .id(label)
+                            .py_3()
+                            .text_color(rgb(theme::accent()))
+                            .cursor_pointer()
+                            .child(label)
+                    };
+                    d.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .when(!self.info.cursors.is_empty(), |d| {
+                                d.child(button("Newer").on_click(cx.listener(|this, _, _, cx| {
+                                    if this.info.loading.is_none() {
+                                        this.info.cursors.pop();
+                                        this.info.items = Rc::default();
+                                        this.load_gallery(cx);
+                                        cx.notify();
+                                    }
+                                })))
+                            })
+                            .when(self.info.more && !empty, |d| {
+                                d.child(button("Older").on_click(cx.listener(|this, _, _, cx| {
+                                    if this.info.loading.is_none()
+                                        && let Some(last) = this.info.items.last()
+                                    {
+                                        this.info.cursors.push((last.ts, last.row));
+                                        this.info.items = Rc::default();
+                                        this.load_gallery(cx);
+                                        cx.notify();
+                                    }
+                                })))
+                            }),
+                    )
+                },
+            )
     }
 
     fn summary(

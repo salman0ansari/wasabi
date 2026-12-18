@@ -757,9 +757,13 @@ impl Store {
     }
 
     /// Newest visible shared items, independent of the thread's scroll position.
-    pub fn shared(&self, chat: &str, limit: usize) -> Result<Vec<Message>> {
+    pub fn shared(
+        &self,
+        chat: &str,
+        mut before: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
         let mut items = Vec::new();
-        let mut before = None;
         while items.len() < limit {
             let count = (limit - items.len()).max(6);
             let page = self.read_page(chat, before, count, true)?;
@@ -2821,7 +2825,7 @@ mod tests {
         })
         .unwrap();
         let ids = |n| {
-            s.shared(A, n)
+            s.shared(A, None, n)
                 .unwrap()
                 .into_iter()
                 .map(|m| m.msg_id)
@@ -2829,6 +2833,10 @@ mod tests {
         };
         assert_eq!(ids(2), ["link", "doc"]);
         assert_eq!(ids(20), ["link", "doc", "photo"]);
+        let page = s.shared(A, None, 2).unwrap();
+        let next = s.shared(A, Some((page[1].ts, page[1].row)), 2).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].msg_id, "photo");
     }
 
     #[test]
