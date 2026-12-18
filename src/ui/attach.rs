@@ -356,7 +356,13 @@ impl Wasabi {
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(|d| d.bg(rgb(theme::raised())))
+                .hover(move |d| {
+                    d.bg(rgb(if id == "send" {
+                        0x047443
+                    } else {
+                        theme::raised()
+                    }))
+                })
         };
         div()
             .flex()
@@ -409,7 +415,6 @@ impl Wasabi {
                 d.child(
                     control("send")
                         .bg(rgb(theme::accent()))
-                        .hover(|d| d.bg(rgb(0x047443)))
                         .child(icon(Icon::SendHorizontal, 18.).text_color(rgb(0xffffff)))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.composer
