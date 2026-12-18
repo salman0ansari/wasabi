@@ -48,6 +48,11 @@ pub struct Wasabi {
     commands: UnboundedSender<Command>,
     link: Link,
     chats: Vec<ChatSummary>,
+    /// The chats the sidebar lists: the inbox or the archive. Shared with
+    /// the list renderer; cloning the Rc is free.
+    inbox: Rc<Vec<ChatSummary>>,
+    show_archived: bool,
+    archived_count: usize,
     selected: Option<String>,
     thread: Option<Thread>,
     /// First click on Unlink arms it; the second click unlinks.
@@ -129,6 +134,9 @@ impl Wasabi {
             commands,
             link: Link::Starting,
             chats: Vec::new(),
+            inbox: Rc::default(),
+            show_archived: false,
+            archived_count: 0,
             selected: None,
             thread: None,
             unlink_armed: false,
@@ -163,6 +171,7 @@ impl Wasabi {
                 }
                 Update::Wiped => {
                     self.chats.clear();
+                    self.rebuild_inbox();
                     self.selected = None;
                     self.thread = None;
                     self.unlink_armed = false;
@@ -185,11 +194,33 @@ impl Wasabi {
                 .await;
             this.update(cx, |this, cx| {
                 this.chats = chats.unwrap_or_default();
+                this.rebuild_inbox();
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn rebuild_inbox(&mut self) {
+        self.archived_count = self.chats.iter().filter(|c| c.archived).count();
+        if self.archived_count == 0 {
+            self.show_archived = false;
+        }
+        let archived = self.show_archived;
+        self.inbox = Rc::new(
+            self.chats
+                .iter()
+                .filter(|c| c.archived == archived)
+                .cloned()
+                .collect(),
+        );
+    }
+
+    fn toggle_archive(&mut self, cx: &mut Context<Self>) {
+        self.show_archived = !self.show_archived;
+        self.rebuild_inbox();
+        cx.notify();
     }
 
     pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) {
@@ -589,10 +620,14 @@ impl Wasabi {
             Link::Offline => (theme::DANGER, "Offline: showing saved chats"),
             _ => (theme::WARN, "Connecting…"),
         };
-        let visible: Vec<ChatSummary> =
-            self.chats.iter().filter(|c| !c.archived).cloned().collect();
+        let inbox = self.inbox.clone();
         let selected = self.selected.clone();
-        let count = visible.len();
+        // The first row leads to the archive, or back out of it.
+        let header = self.show_archived || self.archived_count > 0;
+        let offset = usize::from(header);
+        let count = inbox.len() + offset;
+        let show_archived = self.show_archived;
+        let archived_count = self.archived_count;
 
         div()
             .w(px(340.))
@@ -633,7 +668,11 @@ impl Wasabi {
                     cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
                         range
                             .map(|ix| {
-                                let chat = &visible[ix];
+                                if header && ix == 0 {
+                                    return archive_row(show_archived, archived_count, cx)
+                                        .into_any_element();
+                                }
+                                let chat = &inbox[ix - offset];
                                 let is_selected = selected.as_deref() == Some(chat.jid.as_str());
                                 chat_row(chat, is_selected, cx).into_any_element()
                             })
@@ -745,6 +784,51 @@ impl Wasabi {
     }
 }
 
+/// The row leading into the archive, or back to the inbox. Same height as a
+/// chat row: the list assumes every row is as tall as the first.
+fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("archive-row")
+        .w_full()
+        .h(px(64.))
+        .px_4()
+        .flex()
+        .items_center()
+        .gap_3()
+        .cursor_pointer()
+        .border_b_1()
+        .border_color(rgb(theme::BORDER))
+        .hover(|s| s.bg(rgb(theme::RAISED)))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_archive(cx)))
+        .child(
+            div()
+                .size(px(40.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(theme::ACCENT))
+                .child(if inside { "←" } else { "🗄" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(if inside {
+                    "Back to chats".to_owned()
+                } else {
+                    "Archived".to_owned()
+                }),
+        )
+        .when(!inside, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(count.to_string()),
+            )
+        })
+}
+
 fn chat_row(
     chat: &ChatSummary,
     selected: bool,
@@ -813,18 +897,32 @@ fn chat_row(
                                 .children(last_tick)
                                 .child(div().truncate().child(preview)),
                         )
-                        .when(chat.unread > 0, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .px_1p5()
-                                    .rounded_full()
-                                    .bg(rgb(theme::ACCENT))
-                                    .text_color(rgb(theme::BG))
-                                    .text_xs()
-                                    .child(chat.unread.to_string()),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .when(chat.muted, |d| d.child("🔕"))
+                                .when(chat.pinned, |d| d.child("📌"))
+                                .when(chat.unread > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded_full()
+                                            // Muted chats count quietly, as on the phone.
+                                            .bg(rgb(if chat.muted {
+                                                theme::MUTED
+                                            } else {
+                                                theme::ACCENT
+                                            }))
+                                            .text_color(rgb(theme::BG))
+                                            .child(chat.unread.to_string()),
+                                    )
+                                }),
+                        ),
                 ),
         )
 }
