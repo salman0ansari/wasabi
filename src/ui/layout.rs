@@ -158,6 +158,7 @@ impl Wasabi {
             div()
                 .id(id)
                 .size(px(34.))
+                .flex_none()
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -216,6 +217,7 @@ impl Wasabi {
                 d.children([Icon::Video, Icon::Phone].map(|name| {
                     div()
                         .size(px(36.))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()

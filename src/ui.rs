@@ -2116,6 +2116,7 @@ impl Wasabi {
         let active = self.active.as_ref().map(|a| a.key.row);
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
@@ -2809,6 +2810,7 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
     let row_id = m.row;
     div()
         .flex()
+        .flex_wrap()
         .gap_0p5()
         .p_0p5()
         .rounded_lg()
@@ -3002,6 +3004,8 @@ fn message_row(
     };
     let name_color = rgb(colors[hue as usize % colors.len()]);
     let bubble = div()
+        .max_w_full()
+        .min_w_0()
         .when(row.highlighted, |d| {
             d.border_2().border_color(rgb(theme::accent()))
         })
@@ -3157,7 +3161,7 @@ fn message_row(
         });
     // Beside the bubble: the reaction picker when open, otherwise the
     // react and reply buttons, shown on hover.
-    let actions = Some(()).map(|()| {
+    let mut actions = Some(()).map(|()| {
         if row.menu_open {
             return message_menu(m, &row).into_any_element();
         }
@@ -3179,6 +3183,8 @@ fn message_row(
         div()
             .flex()
             .gap_1()
+            .when(row.width < 530. || grouped, |d| d.flex_col())
+            .flex_none()
             .opacity(0.)
             .group_hover("message", |s| s.opacity(1.))
             .when(!deleted, |d| {
@@ -3213,6 +3219,11 @@ fn message_row(
             )
             .into_any_element()
     });
+    let below = if row.menu_open || row.picking {
+        actions.take()
+    } else {
+        None
+    };
     let bubble = if retryable {
         let row = m.row;
         let commands = commands.clone();
@@ -3239,6 +3250,7 @@ fn message_row(
                 })
                 .ok();
         })
+        .min_w_0()
         .max_w(gpui::relative(if grouped { 0.91 } else { 0.76 }))
         .flex()
         .flex_col()
@@ -3302,6 +3314,7 @@ fn message_row(
                     }
                 }),
         )
+        .children(below)
         .into_any_element()
 }
 

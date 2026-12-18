@@ -167,6 +167,7 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
     );
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .text_xs()
