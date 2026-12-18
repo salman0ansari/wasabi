@@ -14,6 +14,8 @@ pub struct ChatSummary {
     pub archived: bool,
     /// Muted now (a mute that has ended doesn't count).
     pub muted: bool,
+    /// Unsent text left in the message box.
+    pub draft: Option<String>,
     pub is_group: bool,
 }
 

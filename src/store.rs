@@ -122,6 +122,8 @@ const MIGRATIONS: &[&str] = &[
     END;
     INSERT INTO messages_fts (messages_fts) VALUES ('rebuild');
     ",
+    // 10: unsent text per chat.
+    "ALTER TABLE chats ADD COLUMN draft TEXT;",
 ];
 
 /// A message that matches a search.
@@ -288,7 +290,7 @@ impl Store {
             "SELECT c.jid,
                     COALESCE(c.name, ct.full_name, ct.push_name),
                     c.last_ts, c.unread, c.pinned, c.archived,
-                    m.kind, m.body, m.from_me, m.status, c.muted_until
+                    m.kind, m.body, m.from_me, m.status, c.muted_until, c.draft
              FROM chats c
              LEFT JOIN contacts ct ON ct.jid = c.jid
              LEFT JOIN messages m ON m.row = (
@@ -319,6 +321,7 @@ impl Store {
                 last_preview: preview,
                 last_from_me: r.get::<_, Option<bool>>(8)?.unwrap_or(false),
                 last_status: r.get::<_, Option<i64>>(9)?.map(Status::from_i64),
+                draft: r.get(11)?,
             })
         })?;
         let mut chats: Vec<ChatSummary> = rows.collect::<rusqlite::Result<_>>()?;
@@ -900,6 +903,17 @@ impl Writer<'_> {
                 },
             )
             .optional()?)
+    }
+
+    /// Keep (or with empty text, drop) a chat's unsent text.
+    pub fn set_draft(&self, chat: &str, text: &str) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let text = Some(text).filter(|t| !t.trim().is_empty());
+        self.tx.execute(
+            "UPDATE chats SET draft = ?2 WHERE jid = ?1",
+            params![chat, text],
+        )?;
+        Ok(())
     }
 
     /// A chat's newest message, to tell WhatsApp how far an action reaches.
@@ -1685,6 +1699,22 @@ mod tests {
         .unwrap();
         assert!(ids(&s, "cafe", None).is_empty());
         assert_eq!(ids(&s, "tea", None), vec![1]);
+    }
+
+    #[test]
+    fn drafts_are_kept_and_cleared() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "hi"))?;
+            w.set_draft(A, "half a thought")
+        })
+        .unwrap();
+        assert_eq!(
+            s.chats().unwrap()[0].draft.as_deref(),
+            Some("half a thought")
+        );
+        s.write(|w| w.set_draft(A, "  ")).unwrap();
+        assert_eq!(s.chats().unwrap()[0].draft, None);
     }
 
     #[test]
