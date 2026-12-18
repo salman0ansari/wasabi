@@ -124,6 +124,8 @@ const MIGRATIONS: &[&str] = &[
     ",
     // 10: unsent text per chat.
     "ALTER TABLE chats ADD COLUMN draft TEXT;",
+    // 11: forwarded messages, ours and others'.
+    "ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// A message that matches a search.
@@ -179,6 +181,17 @@ pub struct Outgoing {
     pub msg_id: String,
     pub body: String,
     pub quote: Option<OutQuote>,
+    /// A forward: the original as WhatsApp sent it, if stored.
+    pub forward: Option<ForwardBody>,
+}
+
+/// What a forward sends.
+#[derive(Clone, Debug)]
+pub enum ForwardBody {
+    /// The original message, encoded.
+    Raw(Vec<u8>),
+    /// Only its text survives here: send that, marked forwarded.
+    Text,
 }
 
 /// A stored message being reacted to, edited or deleted.
@@ -220,6 +233,7 @@ pub struct NewMessage {
     /// The original encoded message. Never set for view-once content.
     pub raw: Option<Vec<u8>>,
     pub quote: Option<NewQuote>,
+    pub forwarded: bool,
 }
 
 pub struct Store {
@@ -364,7 +378,7 @@ impl Store {
                     COALESCE(ct.full_name, ct.push_name),
                     m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
                     m.reply_id, m.reply_sender, m.reply_preview,
-                    COALESCE(rc.full_name, rc.push_name)
+                    COALESCE(rc.full_name, rc.push_name), m.forwarded
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
@@ -388,6 +402,7 @@ impl Store {
                     status: Status::from_i64(r.get(10)?),
                     quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
                     reactions: Vec::new(),
+                    forwarded: r.get(15)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -769,8 +784,8 @@ impl Writer<'_> {
         };
         let inserted = self.tx.execute(
             "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw,
-                                   reply_id, reply_sender, reply_preview)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                   reply_id, reply_sender, reply_preview, forwarded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
             params![
                 chat,
@@ -785,6 +800,7 @@ impl Writer<'_> {
                 m.quote.as_ref().map(|q| &q.msg_id),
                 quote_sender,
                 m.quote.as_ref().map(|q| &q.preview),
+                m.forwarded,
             ],
         )? == 1;
         if !inserted && !revoked {
@@ -905,6 +921,57 @@ impl Writer<'_> {
             .optional()?)
     }
 
+    /// Save a forward of a stored message, with its outbox entry. False if
+    /// it can't be forwarded: deleted, view-once, or media whose original
+    /// wasn't kept.
+    pub fn queue_forward(&self, chat: &str, msg_id: &str, source: i64, ts: i64) -> Result<bool> {
+        let found = self
+            .tx
+            .query_row(
+                "SELECT kind, body, raw FROM messages WHERE row = ?1",
+                [source],
+                |r| {
+                    Ok((
+                        Kind::parse(&r.get::<_, String>(0)?),
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((kind, body, raw)) = found else {
+            return Ok(false);
+        };
+        let sendable = match kind {
+            Kind::Deleted | Kind::ViewOnce => false,
+            Kind::Text => raw.is_some() || body.is_some(),
+            _ => raw.is_some(),
+        };
+        if !sendable {
+            return Ok(false);
+        }
+        self.insert_message(&NewMessage {
+            chat_jid: chat.to_owned(),
+            sender_jid: ME.to_owned(),
+            msg_id: msg_id.to_owned(),
+            from_me: true,
+            ts,
+            kind,
+            body,
+            status: Status::Queued,
+            count_unread: false,
+            raw,
+            quote: None,
+            forwarded: true,
+        })?;
+        self.tx.execute(
+            "INSERT INTO outbox (row) SELECT row FROM messages
+             WHERE sender_jid = 'me' AND msg_id = ?1",
+            [msg_id],
+        )?;
+        Ok(true)
+    }
+
     /// Keep (or with empty text, drop) a chat's unsent text.
     pub fn set_draft(&self, chat: &str, text: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
@@ -1023,6 +1090,7 @@ impl Writer<'_> {
             count_unread: false,
             raw: None,
             quote,
+            forwarded: false,
         })?;
         self.tx.execute(
             "INSERT INTO outbox (row) SELECT row FROM messages
@@ -1036,7 +1104,7 @@ impl Writer<'_> {
     pub fn outbox_pending(&self) -> Result<Vec<Outgoing>> {
         let mut st = self.tx.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, ''),
-                    m.reply_id, m.reply_sender, m.reply_preview, q.raw
+                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw
              FROM outbox o
              JOIN messages m ON m.row = o.row
              LEFT JOIN messages q ON q.chat_jid = m.chat_jid
@@ -1055,12 +1123,18 @@ impl Writer<'_> {
                 }),
                 _ => None,
             };
+            let forward = match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
+                (false, _) => None,
+                (true, Some(raw)) => Some(ForwardBody::Raw(raw)),
+                (true, None) => Some(ForwardBody::Text),
+            };
             Ok(Outgoing {
                 row: r.get(0)?,
                 chat_jid: r.get(1)?,
                 msg_id: r.get(2)?,
                 body: r.get(3)?,
                 quote,
+                forward,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1336,6 +1410,7 @@ mod tests {
             count_unread: true,
             raw: Some(b"raw".to_vec()),
             quote: None,
+            forwarded: false,
         }
     }
 
@@ -1715,6 +1790,41 @@ mod tests {
         );
         s.write(|w| w.set_draft(A, "  ")).unwrap();
         assert_eq!(s.chats().unwrap()[0].draft, None);
+    }
+
+    #[test]
+    fn forwards_carry_the_original_or_fall_back_to_text() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "pass it on"))?;
+            let mut no_raw = msg(A, A, "2", 2, "old text");
+            no_raw.raw = None;
+            w.insert_message(&no_raw)?;
+            let mut photo = msg(A, A, "3", 3, "");
+            (photo.kind, photo.body, photo.raw) = (Kind::Image, None, None);
+            w.insert_message(&photo)
+        })
+        .unwrap();
+        let rows: Vec<i64> = s
+            .messages(A, None, 10)
+            .unwrap()
+            .iter()
+            .map(|m| m.row)
+            .collect();
+        s.write(|w| {
+            assert!(w.queue_forward(G, "F1", rows[0], 10)?);
+            assert!(w.queue_forward(G, "F2", rows[1], 11)?);
+            // A photo whose original wasn't kept can't be sent on.
+            assert!(!w.queue_forward(G, "F3", rows[2], 12)?);
+            Ok(())
+        })
+        .unwrap();
+        let out = s.write(|w| w.outbox_pending()).unwrap();
+        assert!(matches!(out[0].forward, Some(ForwardBody::Raw(_))));
+        assert!(matches!(out[1].forward, Some(ForwardBody::Text)));
+        assert_eq!(out.len(), 2);
+        let shown = s.messages(G, None, 10).unwrap();
+        assert!(shown.iter().all(|m| m.forwarded && m.from_me));
     }
 
     #[test]

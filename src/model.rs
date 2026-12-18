@@ -38,6 +38,7 @@ pub struct Message {
     pub quote: Option<Quote>,
     /// Reactions, one entry per emoji, in the order they were first used.
     pub reactions: Vec<Reaction>,
+    pub forwarded: bool,
 }
 
 /// One emoji's reactions to a message.

@@ -16,7 +16,9 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, Store, Writer};
+use crate::store::{
+    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, Store, Writer,
+};
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -37,6 +39,8 @@ pub enum Command {
     Delete { row: i64, for_everyone: bool },
     /// Pin, mute, archive or mark a chat unread, on every device.
     ChatAction { chat: String, action: ChatAction },
+    /// Send a stored message on to another chat.
+    Forward { row: i64, chat: String },
     /// Keep a chat's unsent text (empty text drops it).
     SaveDraft { chat: String, text: String },
     /// Send a failed or unknown message again.
@@ -335,6 +339,20 @@ async fn session(
                     let last = store.write(|w| w.last_message_target(&chat))?;
                     tokio::spawn(chat_action(client.clone(), chat, action, last, done_tx.clone()));
                 }
+                Some(Command::Forward { row, chat }) => {
+                    let id = new_message_id();
+                    let now = chrono::Utc::now().timestamp();
+                    if store.write(|w| w.queue_forward(&chat, &id, row, now))? {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
+                    } else {
+                        let _ = ui.unbounded_send(Update::Problem(
+                            "This message can't be forwarded from wasabi.".into(),
+                        ));
+                    }
+                }
                 Some(Command::SaveDraft { chat, text }) => {
                     store.write(|w| w.set_draft(&chat, &text))?;
                     let _ = ui.unbounded_send(Update::DataChanged);
@@ -383,13 +401,26 @@ fn start_sender(
 async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
     let to: Jid = m.chat_jid.parse().context("bad chat address")?;
     let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
-    let message = match &m.quote {
-        None => {
+    let message = match (&m.forward, &m.quote) {
+        (Some(ForwardBody::Raw(raw)), _) => {
+            use whatsapp_rust::wacore::proto_helpers::MessageExt;
+            <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
+                .context("stored message is unreadable")?
+                .prepare_for_forward()
+        }
+        (Some(ForwardBody::Text), _) => {
+            use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+            let mut context = wa::ContextInfo::default();
+            context.is_forwarded = Some(true);
+            context.forwarding_score = Some(1);
+            wa::Message::text_with_context(m.body.clone(), context)
+        }
+        (None, None) => {
             let mut message = wa::Message::default();
             message.conversation = Some(m.body.clone());
             message
         }
-        Some(q) => {
+        (None, Some(q)) => {
             use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
             let mut context = wa::ContextInfo::default();
             context.stanza_id = Some(q.msg_id.clone());
@@ -976,6 +1007,10 @@ fn apply_content(
                 status,
                 count_unread: live,
                 quote: quote_of(message),
+                forwarded: {
+                    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+                    message.is_forwarded()
+                },
                 raw: (kind != Kind::ViewOnce)
                     .then(|| waproto::protobuf::Message::encode_to_vec(message)),
             })?;
