@@ -36,8 +36,8 @@ fn button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div> {
         .py_1()
         .rounded_md()
         .text_sm()
-        .text_color(rgb(theme::ACCENT))
-        .hover(|d| d.bg(rgb(theme::SELECTED)))
+        .text_color(rgb(theme::accent()))
+        .hover(|d| d.bg(rgb(theme::selected())))
         .child(text)
 }
 
@@ -216,7 +216,7 @@ impl Wasabi {
                 Draft::Picking { .. } => row.child("Preparing attachment…"),
                 Draft::Recording { started, .. } => {
                     let elapsed = started.elapsed().as_secs();
-                    row.child(div().text_color(rgb(theme::DANGER)).child(format!(
+                    row.child(div().text_color(rgb(theme::danger())).child(format!(
                         "● Recording  {}:{:02} / 5:00",
                         elapsed / 60,
                         elapsed % 60
@@ -273,8 +273,8 @@ impl Wasabi {
                             .px_3()
                             .py_1()
                             .rounded_md()
-                            .bg(rgb(theme::ACCENT))
-                            .text_color(rgb(theme::BG))
+                            .bg(rgb(theme::accent()))
+                            .text_color(rgb(theme::bg()))
                             .child(send)
                             .on_click(cx.listener(|this, _, _, cx| this.send_attachment(None, cx))),
                     )
@@ -307,7 +307,7 @@ impl Wasabi {
                         .px_4()
                         .py_2()
                         .rounded_lg()
-                        .bg(rgb(theme::RAISED))
+                        .bg(rgb(theme::raised()))
                         .child(self.composer.clone()),
                 )
                 .when(buttons, |d| {

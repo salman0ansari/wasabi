@@ -33,23 +33,7 @@ use crate::wa::{ChatAction, Command, Update};
 /// Messages loaded per page when opening a chat or scrolling up.
 const PAGE: usize = 60;
 
-mod theme {
-    pub const BG: u32 = 0x0e1013;
-    pub const PANEL: u32 = 0x14171c;
-    pub const RAISED: u32 = 0x1b1f26;
-    pub const SELECTED: u32 = 0x222832;
-    pub const BORDER: u32 = 0x262b35;
-    pub const TEXT: u32 = 0xe7e9ee;
-    pub const MUTED: u32 = 0x8b91a1;
-    pub const ACCENT: u32 = 0x9bd35a;
-    pub const BUBBLE_OUT: u32 = 0x24361f;
-    pub const BUBBLE_IN: u32 = 0x1d2129;
-    pub const WARN: u32 = 0xe3b341;
-    pub const DANGER: u32 = 0xe5534b;
-    pub const LINK: u32 = 0x58a6ff;
-    /// Read ticks: a distinct colour, so read and delivered never look alike.
-    pub const READ: u32 = 0x5cb8f0;
-}
+mod theme;
 
 pub struct Wasabi {
     paths: Arc<Paths>,
@@ -246,12 +230,9 @@ impl Wasabi {
         })
         .detach();
 
-        let colors = input::Colors {
-            text: rgb(theme::TEXT),
-            placeholder: rgb(theme::MUTED),
-            cursor: rgb(theme::ACCENT),
-            selection: rgba(0x9bd35a44),
-        };
+        theme::apply(theme::load());
+        Self::watch_theme(cx);
+        let colors = input_colors();
         let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx).multiline());
         let phone_input = cx.new(|cx| {
             TextInput::new("Phone number with country code", colors, cx).keep_text_on_submit()
@@ -1006,8 +987,8 @@ impl Render for Wasabi {
                 this.act_on_open_chat(|c| ChatAction::Pin(!c.pinned), cx)
             }))
             .font_family(self.font.clone())
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::bg()))
+            .text_color(rgb(theme::text()))
             .text_sm()
             .child(body)
             .children(self.viewer.as_ref().map(|viewer| {
@@ -1182,6 +1163,47 @@ impl Wasabi {
         out
     }
 
+    /// Reapply the theme file whenever it changes.
+    fn watch_theme(cx: &mut Context<Self>) {
+        let mut seen = theme::stamp();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let stamp = theme::stamp();
+                if stamp == seen {
+                    continue;
+                }
+                seen = stamp;
+                let palette = theme::load();
+                if this
+                    .update(cx, |this, cx| this.set_theme(palette, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn set_theme(&mut self, palette: theme::Palette, cx: &mut Context<Self>) {
+        if palette == theme::current() {
+            return;
+        }
+        theme::apply(palette);
+        for input in [
+            &self.composer,
+            &self.phone.input,
+            &self.search.input,
+            &self.picker.filter,
+        ] {
+            input.update(cx, |input, cx| input.set_colors(input_colors(), cx));
+        }
+        cx.notify();
+    }
+
     /// Open the chat `by` places down (or up) the list from the open one.
     fn step_chat(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let here = self
@@ -1279,8 +1301,8 @@ impl Wasabi {
                     .gap_3()
                     .cursor_pointer()
                     // The first choice is what Enter picks.
-                    .when(ix == 0, |d| d.bg(rgb(theme::RAISED)))
-                    .hover(|s| s.bg(rgb(theme::RAISED)));
+                    .when(ix == 0, |d| d.bg(rgb(theme::raised())))
+                    .hover(|s| s.bg(rgb(theme::raised())));
                 let row = match &choice {
                     Choice::Chat { name, .. } => row
                         .child(avatar(name))
@@ -1291,7 +1313,7 @@ impl Wasabi {
                                 .w(px(40.))
                                 .flex()
                                 .justify_center()
-                                .text_color(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::accent()))
                                 .child("›"),
                         )
                         .child(div().truncate().child(label.clone())),
@@ -1319,9 +1341,9 @@ impl Wasabi {
                     .w(px(460.))
                     .h(px(520.))
                     .rounded_lg()
-                    .bg(rgb(theme::PANEL))
+                    .bg(rgb(theme::panel()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .flex()
                     .flex_col()
                     // Clicks inside the panel don't close it.
@@ -1338,8 +1360,8 @@ impl Wasabi {
                                 div()
                                     .id("close-picker")
                                     .cursor_pointer()
-                                    .text_color(rgb(theme::MUTED))
-                                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                    .text_color(rgb(theme::muted()))
+                                    .hover(|s| s.text_color(rgb(theme::text())))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_picker(window, cx)
                                     }))
@@ -1352,7 +1374,7 @@ impl Wasabi {
                                 .px_3()
                                 .py_1p5()
                                 .rounded_lg()
-                                .bg(rgb(theme::RAISED))
+                                .bg(rgb(theme::raised()))
                                 .child(self.picker.filter.clone()),
                         ),
                     )
@@ -1395,8 +1417,8 @@ impl Wasabi {
                         .p_3()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(theme::WARN))
-                        .text_color(rgb(theme::WARN))
+                        .border_color(rgb(theme::warn()))
+                        .text_color(rgb(theme::warn()))
                         .child(
                             "wasabi is an unofficial WhatsApp client. It isn't made or approved by \
                              WhatsApp or Meta, and using it could get your account restricted.",
@@ -1409,7 +1431,7 @@ impl Wasabi {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .child("1. Open WhatsApp on your phone")
                                 .child("2. Settings → Linked devices → Link a device")
                                 .child("3. Point your phone at this code"),
@@ -1419,7 +1441,7 @@ impl Wasabi {
                 .child(
                     div()
                         .id("link-mode")
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::accent()))
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1450,7 +1472,7 @@ impl Wasabi {
                     div()
                         .text_3xl()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::accent()))
                         .child(format_pair_code(code)),
                 )
                 .child(
@@ -1458,7 +1480,7 @@ impl Wasabi {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child("1. WhatsApp on your phone should show a notification: tap it")
                         .child("   (or Settings → Linked devices → Link a device →")
                         .child("   Link with phone number instead)")
@@ -1466,7 +1488,7 @@ impl Wasabi {
                 )
                 .into_any_element(),
             (Some(Err(e)), _) => div()
-                .text_color(rgb(theme::DANGER))
+                .text_color(rgb(theme::danger()))
                 .child(e.clone())
                 .into_any_element(),
             (None, false) => muted("Press Enter to get a code").into_any_element(),
@@ -1483,7 +1505,7 @@ impl Wasabi {
                     .px_4()
                     .py_2()
                     .rounded_lg()
-                    .bg(rgb(theme::RAISED))
+                    .bg(rgb(theme::raised()))
                     .child(self.phone.input.clone()),
             )
             .child(status)
@@ -1515,7 +1537,7 @@ impl Wasabi {
                 .pb_1()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::ACCENT))
+                .text_color(rgb(theme::accent()))
                 .child(title)
         };
         div()
@@ -1545,7 +1567,7 @@ impl Wasabi {
                         .px_4()
                         .py_6()
                         .text_sm()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child("Nothing found"),
                 )
             })
@@ -1553,9 +1575,9 @@ impl Wasabi {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot, label) = match self.link {
-            Link::Online => (theme::ACCENT, "Online"),
-            Link::Offline => (theme::DANGER, "Offline: showing saved chats"),
-            _ => (theme::WARN, "Connecting…"),
+            Link::Online => (theme::accent(), "Online"),
+            Link::Offline => (theme::danger(), "Offline: showing saved chats"),
+            _ => (theme::warn(), "Connecting…"),
         };
         let inbox = self.inbox.clone();
         let selected = self.selected.clone();
@@ -1571,9 +1593,9 @@ impl Wasabi {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::PANEL))
+            .bg(rgb(theme::panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .px_4()
@@ -1593,7 +1615,7 @@ impl Wasabi {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED))
+                            .text_color(rgb(theme::muted()))
                             .child(div().size_2().rounded_full().bg(rgb(dot)))
                             .child(label),
                     ),
@@ -1604,12 +1626,12 @@ impl Wasabi {
                         .px_3()
                         .py_1p5()
                         .rounded_lg()
-                        .bg(rgb(theme::RAISED))
+                        .bg(rgb(theme::raised()))
                         .flex()
                         .items_center()
                         .gap_2()
                         .text_sm()
-                        .child(div().text_color(rgb(theme::MUTED)).child("🔍"))
+                        .child(div().text_color(rgb(theme::muted())).child("🔍"))
                         .children(self.search.scope.as_ref().map(|(_, name)| {
                             div()
                                 .id("search-scope")
@@ -1617,9 +1639,9 @@ impl Wasabi {
                                 .max_w(px(120.))
                                 .px_2()
                                 .rounded_md()
-                                .bg(rgb(theme::BG))
+                                .bg(rgb(theme::bg()))
                                 .text_xs()
-                                .text_color(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::accent()))
                                 .cursor_pointer()
                                 .truncate()
                                 .on_click(cx.listener(|this, _, _, cx| this.scope_search(None, cx)))
@@ -1633,8 +1655,8 @@ impl Wasabi {
                                     div()
                                         .id("clear-search")
                                         .cursor_pointer()
-                                        .text_color(rgb(theme::MUTED))
-                                        .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                        .text_color(rgb(theme::muted()))
+                                        .hover(|s| s.text_color(rgb(theme::text())))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clear_search(window, cx)
                                         }))
@@ -1683,11 +1705,11 @@ impl Wasabi {
                         .px_4()
                         .pt_3()
                         .border_t_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .text_xs()
                         .cursor_pointer()
-                        .text_color(rgb(theme::MUTED))
-                        .hover(|s| s.text_color(rgb(theme::TEXT)))
+                        .text_color(rgb(theme::muted()))
+                        .hover(|s| s.text_color(rgb(theme::text())))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)))
                         .child(if self.settings.close_to_tray {
                             "Closing the window: keep running in the tray"
@@ -1702,15 +1724,15 @@ impl Wasabi {
                     .px_4()
                     .py_3()
                     .when(!self.has_tray, |d| d.border_t_1())
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_xs()
                     .cursor_pointer()
                     .text_color(if self.unlink_armed {
-                        rgb(theme::DANGER)
+                        rgb(theme::danger())
                     } else {
-                        rgb(theme::MUTED)
+                        rgb(theme::muted())
                     })
-                    .hover(|s| s.text_color(rgb(theme::DANGER)))
+                    .hover(|s| s.text_color(rgb(theme::danger())))
                     .on_click(cx.listener(|this, _, _, cx| this.unlink(cx)))
                     .child(if self.unlink_armed {
                         "Click again to unlink and delete all local data"
@@ -1751,8 +1773,8 @@ impl Wasabi {
                     .px_5()
                     .py_3()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::PANEL))
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::panel()))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .flex()
                     .justify_between()
@@ -1767,8 +1789,8 @@ impl Wasabi {
                                     .id("search-in-chat")
                                     .cursor_pointer()
                                     .text_sm()
-                                    .text_color(rgb(theme::MUTED))
-                                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                    .text_color(rgb(theme::muted()))
+                                    .hover(|s| s.text_color(rgb(theme::text())))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.search_open_chat(cx)),
                                     )
@@ -1780,7 +1802,8 @@ impl Wasabi {
                             && !thread.messages.is_empty()
                             && self.link == Link::Online,
                         |d| {
-                            let action = div().id("older").text_xs().text_color(rgb(theme::ACCENT));
+                            let action =
+                                div().id("older").text_xs().text_color(rgb(theme::accent()));
                             if thread.phone.is_some() {
                                 d.child(action.child("Waiting for phone…"))
                             } else {
@@ -1823,8 +1846,8 @@ impl Wasabi {
                     .px_5()
                     .py_3()
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::PANEL))
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::panel()))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1851,8 +1874,8 @@ fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::St
         .gap_3()
         .cursor_pointer()
         .border_b_1()
-        .border_color(rgb(theme::BORDER))
-        .hover(|s| s.bg(rgb(theme::RAISED)))
+        .border_color(rgb(theme::border()))
+        .hover(|s| s.bg(rgb(theme::raised())))
         .on_click(cx.listener(|this, _, _, cx| this.toggle_archive(cx)))
         .child(
             div()
@@ -1860,7 +1883,7 @@ fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::St
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(theme::ACCENT))
+                .text_color(rgb(theme::accent()))
                 .child(if inside { "←" } else { "🗄" }),
         )
         .child(
@@ -1877,10 +1900,20 @@ fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::St
             d.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child(count.to_string()),
             )
         })
+}
+
+/// Text field colours, from the theme.
+fn input_colors() -> input::Colors {
+    input::Colors {
+        text: rgb(theme::text()),
+        placeholder: rgb(theme::muted()),
+        cursor: rgb(theme::accent()),
+        selection: rgba((theme::accent() << 8) | 0x44),
+    }
 }
 
 /// How well `text` matches a lowercase query: 0 at its start, 1 at the
@@ -1915,8 +1948,8 @@ fn hit_row(hit: &SearchHit, selected: bool, cx: &mut Context<Wasabi>) -> gpui::S
         .flex_col()
         .gap_0p5()
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgb(theme::SELECTED)))
-        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::RAISED))))
+        .when(selected, |d| d.bg(rgb(theme::selected())))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::raised()))))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_chat_at(jid.clone(), Some((row, ts)), cx);
         }))
@@ -1935,14 +1968,14 @@ fn hit_row(hit: &SearchHit, selected: bool, cx: &mut Context<Wasabi>) -> gpui::S
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child(short_time(hit.ts)),
                 ),
         )
         .child(
             div()
                 .text_sm()
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .truncate()
                 .child(format!("{}: {}", hit.author, hit.snippet)),
         )
@@ -2006,7 +2039,7 @@ fn chat_actions_row(
             .rounded_md()
             .cursor_pointer()
             .text_xs()
-            .hover(|s| s.bg(rgb(theme::BORDER)))
+            .hover(|s| s.bg(rgb(theme::border())))
             .child(label)
     };
     div()
@@ -2017,7 +2050,7 @@ fn chat_actions_row(
         .flex()
         .items_center()
         .gap_1()
-        .bg(rgb(theme::RAISED))
+        .bg(rgb(theme::raised()))
         .children(actions.into_iter().map(|(label, action)| {
             let chat = chat.jid.clone();
             button(label).on_click(cx.listener(move |this, _, _, cx| {
@@ -2037,7 +2070,7 @@ fn chat_actions_row(
         .child(div().flex_1())
         .child(
             button("✕")
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.chat_menu = None;
                     cx.notify();
@@ -2063,8 +2096,8 @@ fn chat_row(
         .items_center()
         .gap_3()
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgb(theme::SELECTED)))
-        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::RAISED))))
+        .when(selected, |d| d.bg(rgb(theme::selected())))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::raised()))))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_chat(jid.clone(), cx);
             this.composer.focus_handle(cx).focus(window, cx);
@@ -2101,9 +2134,9 @@ fn chat_row(
                                 .flex_none()
                                 .text_xs()
                                 .text_color(rgb(if chat.unread > 0 {
-                                    theme::ACCENT
+                                    theme::accent()
                                 } else {
-                                    theme::MUTED
+                                    theme::muted()
                                 }))
                                 .child(short_time(chat.last_ts)),
                         ),
@@ -2118,14 +2151,14 @@ fn chat_row(
                                 .min_w_0()
                                 .flex()
                                 .gap_1()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .map(|d| match draft {
                                     // Unsent text matters more than the last message.
                                     Some(draft) => d
                                         .child(
                                             div()
                                                 .flex_none()
-                                                .text_color(rgb(theme::ACCENT))
+                                                .text_color(rgb(theme::accent()))
                                                 .child("Draft:"),
                                         )
                                         .child(div().truncate().child(draft)),
@@ -2141,7 +2174,7 @@ fn chat_row(
                                 .items_center()
                                 .gap_1()
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .when(chat.muted, |d| d.child("🔕"))
                                 .when(chat.pinned, |d| d.child("📌"))
                                 .when(chat.unread > 0, |d| {
@@ -2151,11 +2184,11 @@ fn chat_row(
                                             .rounded_full()
                                             // Muted chats count quietly, as on the phone.
                                             .bg(rgb(if chat.muted {
-                                                theme::MUTED
+                                                theme::muted()
                                             } else {
-                                                theme::ACCENT
+                                                theme::accent()
                                             }))
-                                            .text_color(rgb(theme::BG))
+                                            .text_color(rgb(theme::bg()))
                                             .child(chat.unread.to_string()),
                                     )
                                 }),
@@ -2173,20 +2206,20 @@ fn quote_block(q: &crate::model::Quote) -> impl IntoElement {
         .py_1()
         .rounded_md()
         .border_l_2()
-        .border_color(rgb(theme::ACCENT))
-        .bg(rgb(theme::BG))
+        .border_color(rgb(theme::accent()))
+        .bg(rgb(theme::bg()))
         .text_xs()
         .flex()
         .flex_col()
         .children(q.author.clone().map(|a| {
             div()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::ACCENT))
+                .text_color(rgb(theme::accent()))
                 .child(a)
         }))
         .child(
             div()
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .truncate()
                 .child(q.preview.clone()),
         )
@@ -2199,15 +2232,15 @@ fn problem_bar(problem: SharedString, cx: &mut Context<Wasabi>) -> impl IntoElem
         .items_center()
         .gap_3()
         .text_sm()
-        .text_color(rgb(theme::DANGER))
+        .text_color(rgb(theme::danger()))
         .child(div().flex_1().child(problem))
         .child(
             div()
                 .id("dismiss-problem")
                 .px_2()
                 .cursor_pointer()
-                .text_color(rgb(theme::MUTED))
-                .hover(|s| s.text_color(rgb(theme::TEXT)))
+                .text_color(rgb(theme::muted()))
+                .hover(|s| s.text_color(rgb(theme::text())))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.problem = None;
                     cx.notify();
@@ -2249,8 +2282,8 @@ fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl Int
                 .id("cancel-compose")
                 .px_2()
                 .cursor_pointer()
-                .text_color(rgb(theme::MUTED))
-                .hover(|s| s.text_color(rgb(theme::TEXT)))
+                .text_color(rgb(theme::muted()))
+                .hover(|s| s.text_color(rgb(theme::text())))
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_compose(cx)))
                 .child("✕"),
         )
@@ -2310,8 +2343,12 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
                     .px_1p5()
                     .rounded_full()
                     .border_1()
-                    .border_color(rgb(if r.mine { theme::ACCENT } else { theme::BORDER }))
-                    .bg(rgb(theme::RAISED))
+                    .border_color(rgb(if r.mine {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    }))
+                    .bg(rgb(theme::raised()))
                     .text_xs()
                     .cursor_pointer()
                     .on_click(move |_, _, _| toggle_reaction(&message, &emoji, &commands))
@@ -2319,7 +2356,7 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
                     .when(r.count > 1, |d| {
                         d.child(
                             div()
-                                .text_color(rgb(theme::MUTED))
+                                .text_color(rgb(theme::muted()))
                                 .child(r.count.to_string()),
                         )
                     })
@@ -2347,8 +2384,12 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
             .rounded_md()
             .cursor_pointer()
             .text_xs()
-            .text_color(rgb(if danger { theme::DANGER } else { theme::TEXT }))
-            .hover(|s| s.bg(rgb(theme::BORDER)))
+            .text_color(rgb(if danger {
+                theme::danger()
+            } else {
+                theme::text()
+            }))
+            .hover(|s| s.bg(rgb(theme::border())))
             .child(label)
     };
     let close = |view: &WeakEntity<Wasabi>, cx: &mut gpui::App| {
@@ -2364,9 +2405,9 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
         .gap_0p5()
         .p_0p5()
         .rounded_lg()
-        .bg(rgb(theme::RAISED))
+        .bg(rgb(theme::raised()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .children(text.map(|text| {
             let view = row.view.clone();
             item("copy", "Copy", false).on_click(move |_, _, cx| {
@@ -2422,7 +2463,7 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
         .child({
             let view = row.view.clone();
             item("menu-close", "✕", false)
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .on_click(move |_, _, cx| close(&view, cx))
         })
 }
@@ -2435,9 +2476,9 @@ fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
         .px_1()
         .py_0p5()
         .rounded_full()
-        .bg(rgb(theme::RAISED))
+        .bg(rgb(theme::raised()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .children(QUICK_REACTIONS.iter().map(|emoji| {
             let commands = row.commands.clone();
             let view = row.view.clone();
@@ -2448,8 +2489,8 @@ fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
                 .px_1()
                 .rounded_full()
                 .cursor_pointer()
-                .when(mine, |d| d.bg(rgb(theme::BORDER)))
-                .hover(|s| s.bg(rgb(theme::BORDER)))
+                .when(mine, |d| d.bg(rgb(theme::border())))
+                .hover(|s| s.bg(rgb(theme::border())))
                 .on_click(move |_, _, cx| {
                     toggle_reaction(&message, emoji, &commands);
                     view.update(cx, |this, cx| {
@@ -2496,15 +2537,15 @@ fn message_row(
 
     let bubble = div()
         .when(row.highlighted, |d| {
-            d.border_2().border_color(rgb(theme::ACCENT))
+            d.border_2().border_color(rgb(theme::accent()))
         })
         .px_3()
         .py_1p5()
         .rounded_lg()
         .bg(rgb(if m.from_me {
-            theme::BUBBLE_OUT
+            theme::bubble_out()
         } else {
-            theme::BUBBLE_IN
+            theme::bubble_in()
         }))
         .flex()
         .flex_col()
@@ -2514,7 +2555,7 @@ fn message_row(
                 div()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(rgb(theme::accent()))
                     .child(
                         m.sender_name
                             .clone()
@@ -2527,7 +2568,7 @@ fn message_row(
                 div()
                     .text_xs()
                     .italic()
-                    .text_color(rgb(theme::MUTED))
+                    .text_color(rgb(theme::muted()))
                     .child("↪ Forwarded"),
             )
         })
@@ -2544,7 +2585,7 @@ fn message_row(
                 d.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::accent()))
                         .child("▦  Album"),
                 )
             },
@@ -2563,7 +2604,7 @@ fn message_row(
             |d| {
                 d.child(
                     div()
-                        .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
+                        .when(placeholder, |d| d.italic().text_color(rgb(theme::muted())))
                         .child(if placeholder {
                             text.into_any_element()
                         } else {
@@ -2592,7 +2633,7 @@ fn message_row(
                 .justify_end()
                 .gap_1()
                 .text_xs()
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(theme::muted()))
                 .child(meta)
                 .when(
                     m.from_me
@@ -2606,7 +2647,7 @@ fn message_row(
                             div()
                                 .id(("retry-media", row as u64))
                                 .cursor_pointer()
-                                .text_color(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::accent()))
                                 .child("Send again")
                                 .on_click(move |_, _, _| {
                                     let _ = commands.send(Command::Retry { row });
@@ -2616,7 +2657,11 @@ fn message_row(
                 )
                 .when(m.from_me, |d| d.children(tick(Some(m.status))))
                 .when(retryable, |d| {
-                    d.child(div().text_color(rgb(theme::ACCENT)).child("· Tap to retry"))
+                    d.child(
+                        div()
+                            .text_color(rgb(theme::accent()))
+                            .child("· Tap to retry"),
+                    )
                 }),
         );
     // Beside the bubble: the reaction picker when open, otherwise the
@@ -2634,8 +2679,8 @@ fn message_row(
                 .id((id, m.row as u64))
                 .px_1()
                 .cursor_pointer()
-                .text_color(rgb(theme::MUTED))
-                .hover(|s| s.text_color(rgb(theme::ACCENT)))
+                .text_color(rgb(theme::muted()))
+                .hover(|s| s.text_color(rgb(theme::accent())))
                 .child(label)
         };
         let (reply_view, react_view, menu_view) = (view.clone(), view.clone(), view.clone());
@@ -2708,9 +2753,9 @@ fn message_row(
                         .px_3()
                         .py_0p5()
                         .rounded_md()
-                        .bg(rgb(theme::RAISED))
+                        .bg(rgb(theme::raised()))
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child(day_label(m.ts)),
                 ),
             )
@@ -2761,7 +2806,7 @@ fn rich_text(row: i64, text: &str) -> gpui::AnyElement {
                 style.background_color = Some(rgba(0xffffff14).into());
             }
             if m.link {
-                style.color = Some(rgb(theme::LINK).into());
+                style.color = Some(rgb(theme::link()).into());
                 style.underline = Some(gpui::UnderlineStyle {
                     thickness: px(1.),
                     color: None,
@@ -2784,12 +2829,12 @@ fn rich_text(row: i64, text: &str) -> gpui::AnyElement {
 /// The delivery mark for an outgoing message, coloured by state.
 fn tick(status: Option<Status>) -> Option<gpui::Div> {
     let (mark, color) = match status? {
-        Status::Queued => ("🕓", theme::MUTED),
-        Status::Sent => ("✓", theme::MUTED),
-        Status::Delivered => ("✓✓", theme::MUTED),
-        Status::Read | Status::Played => ("✓✓", theme::READ),
-        Status::Failed => ("⚠ Not sent", theme::DANGER),
-        Status::Unknown => ("? Status unknown", theme::WARN),
+        Status::Queued => ("🕓", theme::muted()),
+        Status::Sent => ("✓", theme::muted()),
+        Status::Delivered => ("✓✓", theme::muted()),
+        Status::Read | Status::Played => ("✓✓", theme::read()),
+        Status::Failed => ("⚠ Not sent", theme::danger()),
+        Status::Unknown => ("? Status unknown", theme::warn()),
     };
     Some(div().flex_none().text_color(rgb(color)).child(mark))
 }
@@ -2856,7 +2901,7 @@ fn centered(child: impl IntoElement) -> impl IntoElement {
 }
 
 fn muted(text: &'static str) -> impl IntoElement {
-    div().text_color(rgb(theme::MUTED)).child(text)
+    div().text_color(rgb(theme::muted())).child(text)
 }
 
 fn local(ts: i64) -> chrono::DateTime<chrono::Local> {

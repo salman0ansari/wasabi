@@ -142,7 +142,7 @@ pub(super) fn waveform(samples: &[u8]) -> impl IntoElement {
                 .w(px(2.))
                 .h(px(2. + 24. * f32::from(*sample) / peak))
                 .rounded_full()
-                .bg(rgb(theme::ACCENT))
+                .bg(rgb(theme::accent()))
         }))
 }
 
@@ -153,8 +153,8 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
         div()
             .id((id, m.row as u64))
             .cursor_pointer()
-            .text_color(rgb(theme::ACCENT))
-            .hover(|d| d.text_color(rgb(theme::TEXT)))
+            .text_color(rgb(theme::accent()))
+            .hover(|d| d.text_color(rgb(theme::text())))
             .child(label)
             .on_click(move |_, _, cx| {
                 view.update(cx, |this, cx| this.get_file(&message, save, cx))
@@ -170,7 +170,7 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
         .items_center()
         .gap_2()
         .text_xs()
-        .text_color(rgb(theme::MUTED))
+        .text_color(rgb(theme::muted()))
         .when(play, |d| {
             d.child(button(
                 "play",

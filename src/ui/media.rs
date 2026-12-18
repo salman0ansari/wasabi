@@ -194,8 +194,8 @@ pub(super) fn inline(
         .rounded_md()
         .overflow_hidden()
         .text_xs()
-        .text_color(rgb(theme::MUTED))
-        .when(!sticker, |d| d.bg(rgb(theme::BG)))
+        .text_color(rgb(theme::muted()))
+        .when(!sticker, |d| d.bg(rgb(theme::bg())))
         .children(picture.image.clone().map(|image| img(image).size_full()));
 
     if picture.error == Some(LoadError::Unavailable) {
@@ -216,7 +216,7 @@ pub(super) fn inline(
                     .bottom_1()
                     .rounded_md()
                     .bg(rgba(0x101216df))
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .px_2()
                     .py_1()
                     .child(label),
@@ -338,7 +338,7 @@ pub(super) fn link_card(
                     div()
                         .truncate()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED))
+                        .text_color(rgb(theme::muted()))
                         .child(link.description.clone()),
                 )
             })
@@ -346,7 +346,7 @@ pub(super) fn link_card(
                 div()
                     .truncate()
                     .text_xs()
-                    .text_color(rgb(theme::LINK))
+                    .text_color(rgb(theme::link()))
                     .child(link.host.clone()),
             ),
     )

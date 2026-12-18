@@ -154,8 +154,8 @@ impl Wasabi {
                     .gap_3()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(ix == 0, |d| d.bg(rgb(theme::RAISED)))
-                    .hover(|s| s.bg(rgb(theme::RAISED)))
+                    .when(ix == 0, |d| d.bg(rgb(theme::raised())))
+                    .hover(|s| s.bg(rgb(theme::raised())))
                     .child(div().truncate().child(member.name.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let text = this.composer.read(cx).text();
@@ -171,8 +171,8 @@ impl Wasabi {
                 .p_1()
                 .rounded_lg()
                 .border_1()
-                .border_color(rgb(theme::BORDER))
-                .bg(rgb(theme::BG))
+                .border_color(rgb(theme::border()))
+                .bg(rgb(theme::bg()))
                 .children(rows)
                 .into_any_element(),
         )
