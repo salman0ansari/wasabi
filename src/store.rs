@@ -630,12 +630,37 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    pub fn once_key(&self, chat: &str, sender: &str, id: &str) -> Result<Option<MediaKey>> {
+        let chat = self.resolve(chat)?;
+        let sender = self.resolve(sender)?;
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT row FROM messages WHERE chat_jid=?1 AND sender_jid=?2 AND msg_id=?3
+             AND from_me=0 AND kind='view_once' AND raw IS NULL",
+                params![chat, sender, id],
+                |r| {
+                    Ok(MediaKey {
+                        row: r.get(0)?,
+                        chat: chat.clone(),
+                        sender: sender.clone(),
+                        id: id.to_owned(),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn is_unopened(&self, key: &MediaKey) -> Result<bool> {
+        Ok(self.once_key(&key.chat, &key.sender, &key.id)?.as_ref() == Some(key))
+    }
+
     /// An exact match matters both before and after the network wait.
     fn has_media(&self, key: &MediaKey) -> Result<bool> {
         Ok(self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM messages
              WHERE row = ?1 AND chat_jid = ?2 AND sender_jid = ?3 AND msg_id = ?4
-               AND kind IN ('image', 'sticker') AND raw IS NOT NULL)",
+               AND kind IN ('image','sticker','video','document','voice','audio') AND raw IS NOT NULL)",
             params![key.row, key.chat, key.sender, key.id],
             |r| r.get(0),
         )?)

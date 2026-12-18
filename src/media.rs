@@ -7,6 +7,14 @@ use image::{
 };
 
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct FileData {
+    pub kind: crate::model::Kind,
+    pub bytes: Vec<u8>,
+}
+
 const MAX_PIXELS: u64 = 20_000_000;
 
 pub struct Preview {

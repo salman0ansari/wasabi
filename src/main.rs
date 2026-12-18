@@ -6,6 +6,7 @@ mod media;
 mod model;
 mod notify;
 mod paths;
+mod playback;
 mod settings;
 mod store;
 mod tray;
@@ -98,6 +99,7 @@ fn open_window(cx: &mut App) {
         move |window, cx| {
             let closing_view = view.clone();
             window.on_window_should_close(cx, move |_, cx| {
+                closing_view.update(cx, |view, _| view.close_media());
                 if !closing_view.read(cx).keeps_running_when_closed() {
                     cx.quit();
                 }

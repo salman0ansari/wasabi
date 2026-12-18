@@ -1,0 +1,238 @@
+//! User-initiated downloads. A view-once original exists only for a new
+//! incoming live message, never a history replay or a duplicate.
+use super::*;
+use crate::media::{FILE_LIMIT, FileData};
+use crate::store::MediaSource;
+use std::collections::HashMap;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use wacore::download::Downloadable;
+
+pub(super) type Reply = oneshot::Sender<Result<FileData, LoadError>>;
+
+#[derive(Default)]
+pub(super) struct Files {
+    once: HashMap<MediaKey, Box<wa::Message>>,
+    jobs: JoinSet<Completed>,
+}
+
+pub(super) struct Completed {
+    key: MediaKey,
+    reply: Reply,
+    data: FileData,
+    once: bool,
+}
+
+fn file(m: &wa::Message) -> Option<(Kind, &dyn Downloadable)> {
+    let b = m.get_base_message();
+    if let Some(p) = b.image_message.as_option() {
+        return Some((Kind::Image, p));
+    }
+    if let Some(v) = b
+        .video_message
+        .as_option()
+        .or_else(|| b.ptv_message.as_option())
+    {
+        return Some((Kind::Video, v));
+    }
+    if let Some(a) = b.audio_message.as_option() {
+        return Some((
+            if a.ptt == Some(true) {
+                Kind::Voice
+            } else {
+                Kind::Audio
+            },
+            a,
+        ));
+    }
+    if let Some(d) = b.document_message.as_option() {
+        return Some((Kind::Document, d));
+    }
+    b.sticker_message
+        .as_option()
+        .map(|s| (Kind::Sticker, s as &dyn Downloadable))
+}
+
+impl Files {
+    pub fn remember(&mut self, key: MediaKey, message: Box<wa::Message>) {
+        self.once.insert(key, message);
+    }
+
+    pub fn forget(&mut self, chat: &str, id: &str) {
+        self.once.retain(|k, _| k.chat != chat || k.id != id);
+    }
+
+    pub fn request(
+        &mut self,
+        store: &mut Store,
+        client: Option<Arc<Client>>,
+        key: MediaKey,
+        kind: Kind,
+        reply: Reply,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        if self.jobs.len() >= 2 {
+            let _ = reply.send(Err(LoadError::Retry));
+            return;
+        }
+        let once = kind == Kind::ViewOnce;
+        let message = if once {
+            if client.is_none() || !store.write(|w| w.is_unopened(&key)).unwrap_or(false) {
+                let _ = reply.send(Err(LoadError::Unavailable));
+                return;
+            }
+            self.once.get(&key).cloned()
+        } else {
+            match store.write(|w| w.media_source(&key)) {
+                Ok(Some(MediaSource::Cached(bytes))) => {
+                    let _ = reply.send(Ok(FileData { kind, bytes }));
+                    return;
+                }
+                Ok(Some(MediaSource::Original(raw))) => {
+                    <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
+                        .ok()
+                        .map(Box::new)
+                }
+                _ => None,
+            }
+        };
+        let Some(message) = message.filter(|m| m.is_view_once() == once) else {
+            let _ = reply.send(Err(LoadError::Unavailable));
+            return;
+        };
+        let Some(client) = client else {
+            let _ = reply.send(Err(LoadError::Retry));
+            return;
+        };
+        self.jobs.spawn(async move {
+            let mut reply = reply;
+            let (kind, bytes) = if let Some((actual, item)) = file(&message)
+                && (if once {
+                    matches!(
+                        actual,
+                        Kind::Image | Kind::Video | Kind::Voice | Kind::Audio
+                    )
+                } else {
+                    actual == kind
+                }) {
+                let bytes = tokio::select! {
+                    _ = reply.closed() => None,
+                    bytes = media::download(&client,item,FILE_LIMIT) => bytes,
+                };
+                (actual, bytes)
+            } else {
+                (kind, None)
+            };
+            Completed {
+                key,
+                reply,
+                data: FileData {
+                    kind,
+                    bytes: bytes.unwrap_or_default(),
+                },
+                once,
+            }
+        });
+    }
+
+    pub async fn next(&mut self) -> Option<Completed> {
+        match self.jobs.join_next().await {
+            None => std::future::pending().await,
+            Some(r) => r.ok(),
+        }
+    }
+
+    pub fn available(&self) -> std::collections::HashSet<MediaKey> {
+        self.once.keys().cloned().collect()
+    }
+
+    pub fn prune(&mut self, store: &mut Store) {
+        if self.once.is_empty() {
+            return;
+        }
+        let _ = store.write(|w| {
+            self.once
+                .retain(|key, _| w.is_unopened(key).unwrap_or(false));
+            Ok(())
+        });
+    }
+
+    pub fn finish(&mut self, result: Completed, store: &mut Store, cap: i64) {
+        let Completed {
+            key,
+            reply,
+            data,
+            once,
+        } = result;
+        if reply.is_closed() {
+            return;
+        }
+        if data.bytes.is_empty() {
+            let _ = reply.send(Err(LoadError::Retry));
+            return;
+        }
+        let valid = store.write(|w| {
+            if once {
+                w.is_unopened(&key)
+            } else {
+                w.cache_media(&key, &data.bytes, cap)
+            }
+        });
+        let allowed = matches!(valid, Ok(true)) && (!once || self.once.remove(&key).is_some());
+        let _ = reply.send(if allowed {
+            Ok(data)
+        } else {
+            Err(LoadError::Unavailable)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waproto::protobuf::MessageField;
+
+    #[test]
+    fn only_one_live_copy_can_be_opened_even_with_two_completions() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut photo = wa::message::ImageMessage::default();
+        photo.view_once = Some(true);
+        photo.caption = Some("secret".into());
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(photo);
+        let mut files = Files::default();
+        let mut insert = |live| {
+            store
+                .write(|w| {
+                    apply_content(w, "a", "a", false, "once", 1, &m, Status::Delivered, live)
+                })
+                .unwrap()
+        };
+        let (key, message) = insert(true).unwrap().once.unwrap();
+        assert!(insert(false).is_none());
+        assert!(insert(true).is_none());
+        files.remember(key.clone(), message);
+        for first in [true, false] {
+            let (reply, mut result) = oneshot::channel();
+            files.finish(
+                Completed {
+                    key: key.clone(),
+                    reply,
+                    data: FileData {
+                        kind: Kind::Image,
+                        bytes: vec![1],
+                    },
+                    once: true,
+                },
+                &mut store,
+                1000,
+            );
+            assert_eq!(result.try_recv().unwrap().is_ok(), first);
+        }
+        let row = store.messages("a", None, 1).unwrap().pop().unwrap();
+        assert!(!row.has_original && row.body.is_none());
+        assert!(store.write(|w| w.media_source(&key)).unwrap().is_none());
+    }
+}

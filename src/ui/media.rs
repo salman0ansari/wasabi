@@ -62,10 +62,24 @@ pub(super) struct Viewer {
 }
 
 impl Viewer {
+    pub fn once(key: MediaKey, preview: crate::media::Preview, cx: &mut Context<Wasabi>) -> Self {
+        let picture = cx.new(|cx| {
+            cx.on_release(Picture::release_image).detach();
+            Picture {
+                image: Some(Arc::new(RenderImage::new(preview.frames))),
+                ..Default::default()
+            }
+        });
+        Self {
+            album: None,
+            key,
+            picture,
+        }
+    }
     pub fn still_present(&self, messages: &[Message]) -> bool {
         messages.iter().any(|m| {
             m.row == self.key.row
-                && matches!(m.kind, Kind::Image | Kind::Sticker)
+                && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::ViewOnce)
                 && m.media_key() == self.key
         })
     }

@@ -4,6 +4,7 @@
 //! This is the only module that sees whatsapp-rust types.
 
 mod details;
+mod files;
 mod media;
 pub use details::details;
 
@@ -28,6 +29,12 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    GetFile {
+        key: MediaKey,
+        kind: Kind,
+        reply: files::Reply,
+    },
+    Played(MediaKey),
     Older {
         chat: String,
         id: String,
@@ -49,23 +56,47 @@ pub enum Command {
         reply_to: Option<i64>,
     },
     /// React to a stored message. An empty emoji takes our reaction back.
-    React { row: i64, emoji: String },
+    React {
+        row: i64,
+        emoji: String,
+    },
     /// Change the text of one of our messages.
-    Edit { row: i64, text: String },
+    Edit {
+        row: i64,
+        text: String,
+    },
     /// Delete a message, for everyone (ours only) or just for me.
-    Delete { row: i64, for_everyone: bool },
+    Delete {
+        row: i64,
+        for_everyone: bool,
+    },
     /// Pin, mute, archive or mark a chat unread, on every device.
-    ChatAction { chat: String, action: ChatAction },
+    ChatAction {
+        chat: String,
+        action: ChatAction,
+    },
     /// Send a stored message on to another chat.
-    Forward { row: i64, chat: String },
+    Forward {
+        row: i64,
+        chat: String,
+    },
     /// Keep a chat's unsent text (empty text drops it).
-    SaveDraft { chat: String, text: String },
+    SaveDraft {
+        chat: String,
+        text: String,
+    },
     /// Send a failed or unknown message again.
-    Retry { row: i64 },
+    Retry {
+        row: i64,
+    },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
-    MarkRead { chat: String },
+    MarkRead {
+        chat: String,
+    },
     /// Ask for a code to link by entering it on the phone, instead of the QR.
-    PairPhone { number: String },
+    PairPhone {
+        number: String,
+    },
 }
 
 /// Something to do to a whole chat.
@@ -80,6 +111,7 @@ pub enum ChatAction {
 /// Notifications for the UI.
 #[derive(Debug)]
 pub enum Update {
+    OnceAvailable(std::collections::HashSet<MediaKey>),
     HistoryStored,
     Link(Link),
     /// Stored data changed: reload what's visible.
@@ -96,6 +128,7 @@ pub enum Update {
 
 /// A message stored for the first time that arrived live from someone else.
 struct Fresh {
+    once: Option<(MediaKey, Box<wa::Message>)>,
     chat: String,
     sender: String,
     kind: Kind,
@@ -182,6 +215,9 @@ async fn session(
     let mut store = Store::open(&paths.app_db)?;
     store.write(|w| w.trim_media(cache_cap))?;
     let mut media = media::Loader::new(cache_cap);
+    let mut files = files::Files::default();
+    let mut available = files.available();
+    let _ = ui.unbounded_send(Update::OnceAvailable(available.clone()));
     let wa_url = paths.wa_db.to_str().context("non-UTF-8 data path")?;
     let backend = SqliteStore::open(wa_url)
         .await
@@ -208,8 +244,16 @@ async fn session(
     let mut resync_running = false;
 
     loop {
+        let now_available = files.available();
+        if now_available != available {
+            available = now_available;
+            let _ = ui.unbounded_send(Update::OnceAvailable(available.clone()));
+        }
         media.start(&mut store, &client, online);
         tokio::select! {
+            result = files.next() => {
+                if let Some(completed) = result {files.finish(completed,&mut store, cache_cap);}
+            }
             loaded = media.next() => {
                 if let Some(loaded) = loaded {
                     media.finish(&mut store, loaded);
@@ -222,13 +266,16 @@ async fn session(
                     Event::Disconnected(_) => online = false,
                     _ => {}
                 }
-                match on_event(&event, &mut store, ui) {
+                match on_event(&event, &mut store, ui, &mut files) {
                     Ok(Some(End::LoggedOut)) => {
                         stop(running).await;
                         return Ok(End::LoggedOut);
                     }
                     Ok(_) => {}
                     Err(e) => log::error!("could not store a WhatsApp event: {e:#}"),
+                }
+                if matches!(&*event, Event::Messages(_) | Event::HistorySync(_) | Event::DeleteMessageForMeUpdate(_)) {
+                    files.prune(&mut store);
                 }
                 if online && matches!(&*event, Event::Connected(_)) {
                     remember_own_ids(&client, &mut store)?;
@@ -274,6 +321,16 @@ async fn session(
                 }
             }
             command = commands.recv() => match command {
+                Some(Command::GetFile{key,kind,reply}) => files.request(&mut store,online.then(||client.clone()),key,kind,reply),
+                Some(Command::Played(key)) => {
+                    if online && key.sender != ME && let Ok(chat) = key.chat.parse::<Jid>() {
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let sender = if chat.server == Server::Group {key.sender.parse().ok()} else {None};
+                            let _ = client.mark_as_played(&chat,sender.as_ref(),&[key.id.as_str()]).await;
+                        });
+                    }
+                }
                 Some(Command::Older { chat, id, from_me, ts, mut reply }) => {
                     if !online || reply.is_closed() {
                         continue;
@@ -378,6 +435,7 @@ async fn session(
                     } else {
                         store.write(|w| w.hide(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id))?;
                         let _ = ui.unbounded_send(Update::DataChanged);
+                        files.forget(&t.chat_jid,&t.msg_id);
                         // Tell our other devices; if this fails they keep it.
                         if online {
                             tokio::spawn(sync_delete_for_me(client.clone(), t));
@@ -771,7 +829,12 @@ fn wipe(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<Option<End>> {
+fn on_event(
+    event: &Event,
+    store: &mut Store,
+    ui: &UiSender<Update>,
+    files: &mut files::Files,
+) -> Result<Option<End>> {
     let link = |l: Link| {
         let _ = ui.unbounded_send(Update::Link(l));
     };
@@ -797,6 +860,9 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
             changed();
             let mut notices = Vec::new();
             for f in fresh {
+                if let Some((key, message)) = f.once {
+                    files.remember(key, message);
+                }
                 notices.extend(store.notice(&f.chat, &f.sender, f.kind, f.body.as_deref())?);
             }
             if !notices.is_empty() {
@@ -829,6 +895,11 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
                 _ => return Ok(None),
             };
             // Group ticks need every member's receipt: that comes with groups (M4).
+            if r.source.is_from_me && status == Status::Played {
+                for id in &r.message_ids {
+                    files.forget(&jid(&r.source.chat), id.as_ref());
+                }
+            }
             if r.source.is_from_me || r.source.is_group || r.source.chat.server == Server::Group {
                 return Ok(None);
             }
@@ -1073,7 +1144,14 @@ fn apply_content(
                 raw: stored_bytes(message),
             })?;
             if new && live && !from_me {
+                let once = if kind == Kind::ViewOnce {
+                    w.once_key(chat, sender, msg_id)?
+                        .map(|key| (key, Box::new(message.clone())))
+                } else {
+                    None
+                };
                 return Ok(Some(Fresh {
+                    once,
                     chat: w.resolve(chat)?,
                     sender: w.resolve(sender)?,
                     kind,

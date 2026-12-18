@@ -3,6 +3,7 @@
 //! Rendering never touches the database. Reads run on GPUI's background
 //! executor, and results are applied on the UI thread.
 
+mod files;
 mod media;
 
 use std::rc::Rc;
@@ -59,6 +60,9 @@ pub struct Wasabi {
     selected: Option<String>,
     thread: Option<Thread>,
     viewer: Option<media::Viewer>,
+    active: Option<files::Active>,
+    once: Rc<std::collections::HashSet<crate::model::MediaKey>>,
+    video: Option<tempfile::NamedTempFile>,
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     font: SharedString,
@@ -242,6 +246,9 @@ impl Wasabi {
             selected: None,
             thread: None,
             viewer: None,
+            active: None,
+            once: Default::default(),
+            video: None,
             unlink_armed: false,
             font: ui_font(cx),
             composer,
@@ -292,6 +299,7 @@ impl Wasabi {
         for update in batch {
             match update {
                 Update::Link(link) => self.link = link,
+                Update::OnceAvailable(keys) => self.once = Rc::new(keys),
                 Update::HistoryStored => {
                     if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
                         t.reached_start = false;
@@ -310,7 +318,7 @@ impl Wasabi {
                     self.rebuild_inbox();
                     self.selected = None;
                     self.thread = None;
-                    self.viewer = None;
+                    self.close_media();
                     self.unlink_armed = false;
                 }
             }
@@ -381,7 +389,7 @@ impl Wasabi {
         self.editing = None;
         self.restore_draft(&jid, cx);
         self.thread = None;
-        self.viewer = None;
+        self.close_media();
         self.replying_to = None;
         self.reacting = None;
         self.menu = None;
@@ -587,6 +595,13 @@ impl Wasabi {
                 {
                     this.viewer = None;
                     this.focus_composer = true;
+                }
+                if this.active.as_ref().is_some_and(|a| {
+                    !fresh.iter().any(|m| {
+                        m.row == a.key.row && m.kind != Kind::Deleted && m.media_key() == a.key
+                    })
+                }) {
+                    this.active = None;
                 }
                 let old_len = thread.messages.len();
                 thread.messages = Rc::new(fresh);
@@ -1527,6 +1542,8 @@ impl Wasabi {
         let reacting = self.reacting;
         let menu = self.menu;
         let highlight = self.highlight;
+        let once = self.once.clone();
+        let active = self.active.as_ref().map(|a| a.key.row);
         div()
             .flex_1()
             .h_full()
@@ -1571,6 +1588,9 @@ impl Wasabi {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
                     let row = Row {
                         is_group,
+                        once: messages[ix].kind == Kind::ViewOnce
+                            && once.contains(&messages[ix].media_key()),
+                        busy: active == Some(messages[ix].row),
                         picking: reacting == Some(messages[ix].row),
                         menu_open: menu == Some(messages[ix].row),
                         highlighted: highlight == Some(messages[ix].row),
@@ -1998,6 +2018,8 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "�
 
 /// What a message row needs besides the message.
 struct Row<'a> {
+    busy: bool,
+    once: bool,
     is_group: bool,
     /// The reaction picker is open on this message.
     picking: bool,
@@ -2287,17 +2309,34 @@ fn message_row(
         .when(inline, |d| {
             d.child(media::inline(m, commands, view, window, cx))
         })
-        .when(!inline || m.body.is_some(), |d| {
-            d.child(
-                div()
-                    .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
-                    .child(if placeholder {
-                        text.into_any_element()
-                    } else {
-                        rich_text(m.row, &text)
-                    }),
-            )
-        })
+        .when(
+            (!inline || m.body.is_some()) && !(row.once || (row.busy && m.kind == Kind::ViewOnce)),
+            |d| {
+                d.child(
+                    div()
+                        .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
+                        .child(if placeholder {
+                            text.into_any_element()
+                        } else {
+                            rich_text(m.row, &text)
+                        }),
+                )
+            },
+        )
+        .when(
+            (m.has_original
+                && matches!(
+                    m.kind,
+                    Kind::Document
+                        | Kind::Image
+                        | Kind::Sticker
+                        | Kind::Voice
+                        | Kind::Video
+                        | Kind::Audio
+                ))
+                || (row.once || (row.busy && m.kind == Kind::ViewOnce)),
+            |d| d.child(files::actions(m, view, row.busy)),
+        )
         .child(
             div()
                 .flex()

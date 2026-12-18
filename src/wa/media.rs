@@ -137,20 +137,27 @@ trait Downloader {
 
 impl Downloader for Option<&Client> {
     async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>> {
-        let client = self?;
-        // Ordinary chat attachments use encrypted media on WhatsApp's CDN.
-        if !item.is_encrypted()
-            || item.static_url().is_some()
-            || item.file_length().is_some_and(|n| n > MAX_BYTES)
-        {
-            return None;
-        }
-        let limits = DownloadLimits::new(MAX_BYTES + 32, MAX_BYTES);
-        tokio::time::timeout(Duration::from_secs(30), client.download(item, limits))
-            .await
-            .ok()?
-            .ok()
+        download(self?, item, MAX_BYTES).await
     }
+}
+
+pub(super) async fn download(
+    client: &Client,
+    item: &dyn Downloadable,
+    limit: u64,
+) -> Option<Vec<u8>> {
+    // Ordinary chat attachments use encrypted media on WhatsApp's CDN.
+    if !item.is_encrypted()
+        || item.static_url().is_some()
+        || item.file_length().is_some_and(|n| n > limit)
+    {
+        return None;
+    }
+    let limits = DownloadLimits::new(limit + 32, limit);
+    tokio::time::timeout(Duration::from_secs(30), client.download(item, limits))
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn load(
