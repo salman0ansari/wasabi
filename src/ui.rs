@@ -16,7 +16,7 @@ use gpui::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::input::{self, Submitted, TextInput};
-use crate::model::{ChatSummary, Kind, Link, Message, Status};
+use crate::model::{ChatSummary, Kind, Link, Message, Status, format_pair_code, phone_digits};
 use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::store::Store;
@@ -56,6 +56,18 @@ pub struct Wasabi {
     _composer_sub: Subscription,
     settings: Settings,
     has_tray: bool,
+    phone: PhoneLink,
+}
+
+/// Linking by phone number instead of the QR code.
+struct PhoneLink {
+    /// Showing the phone-number form instead of the QR code.
+    active: bool,
+    input: Entity<TextInput>,
+    _sub: Subscription,
+    waiting: bool,
+    /// Invalid number, the code to enter, or why there is none.
+    result: Option<Result<String, String>>,
 }
 
 struct Thread {
@@ -99,6 +111,12 @@ impl Wasabi {
             selection: rgba(0x9bd35a44),
         };
         let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx));
+        let phone_input = cx.new(|cx| {
+            TextInput::new("Phone number with country code", colors, cx).keep_text_on_submit()
+        });
+        let phone_sub = cx.subscribe(&phone_input, |this: &mut Self, _, Submitted(text), cx| {
+            this.request_pair_code(text, cx);
+        });
         let composer_sub = cx.subscribe(&composer, |this: &mut Self, _, Submitted(text), _| {
             this.send(text.clone());
         });
@@ -116,6 +134,13 @@ impl Wasabi {
             _composer_sub: composer_sub,
             settings,
             has_tray,
+            phone: PhoneLink {
+                active: false,
+                input: phone_input,
+                _sub: phone_sub,
+                waiting: false,
+                result: None,
+            },
         };
         this.reload_chats(cx);
         this
@@ -127,6 +152,10 @@ impl Wasabi {
             match update {
                 Update::Link(link) => self.link = link,
                 Update::DataChanged => data_changed = true,
+                Update::PairCode(result) => {
+                    self.phone.waiting = false;
+                    self.phone.result = Some(result);
+                }
                 Update::Wiped => {
                     self.chats.clear();
                     self.selected = None;
@@ -304,6 +333,24 @@ impl Wasabi {
         }
     }
 
+    fn request_pair_code(&mut self, text: &str, cx: &mut Context<Self>) {
+        match phone_digits(text) {
+            Some(number) => {
+                self.phone.waiting = true;
+                self.phone.result = None;
+                let _ = self.commands.send(Command::PairPhone { number });
+            }
+            None => {
+                self.phone.result = Some(Err(
+                    "That doesn't look like a phone number. Include the country code, \
+                     like +91 98765 43210."
+                        .to_owned(),
+                ))
+            }
+        }
+        cx.notify();
+    }
+
     /// Whether closing the window leaves wasabi running in the tray.
     pub fn keeps_running_when_closed(&self) -> bool {
         self.has_tray && self.settings.close_to_tray
@@ -367,7 +414,7 @@ fn read<T: Default>(
 impl Render for Wasabi {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match &self.link {
-            Link::Pairing { qr, .. } => self.render_link(qr.clone()).into_any_element(),
+            Link::Pairing { qr } => self.render_link(qr.clone(), cx).into_any_element(),
             Link::Starting if self.chats.is_empty() => {
                 centered(muted("Connecting to WhatsApp…")).into_any_element()
             }
@@ -384,7 +431,7 @@ impl Render for Wasabi {
 }
 
 impl Wasabi {
-    fn render_link(&self, qr: Option<String>) -> impl IntoElement {
+    fn render_link(&self, qr: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let code: gpui::AnyElement = match qr {
             Some(qr) => qr_code(&qr).into_any_element(),
             None => div()
@@ -420,18 +467,91 @@ impl Wasabi {
                              WhatsApp or Meta, and using it could get your account restricted.",
                         ),
                 )
-                .child(div().p_3().rounded_lg().bg(gpui::white()).child(code))
+                .when(!self.phone.active, |d| {
+                    d.child(div().p_3().rounded_lg().bg(gpui::white()).child(code))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .text_color(rgb(theme::MUTED))
+                                .child("1. Open WhatsApp on your phone")
+                                .child("2. Settings → Linked devices → Link a device")
+                                .child("3. Point your phone at this code"),
+                        )
+                })
+                .when(self.phone.active, |d| d.child(self.render_phone_link()))
+                .child(
+                    div()
+                        .id("link-mode")
+                        .text_color(rgb(theme::ACCENT))
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.phone.active = !this.phone.active;
+                            if this.phone.active {
+                                this.phone.input.focus_handle(cx).focus(window, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(if self.phone.active {
+                            "Use a QR code instead"
+                        } else {
+                            "Link with phone number instead"
+                        }),
+                ),
+        )
+    }
+
+    fn render_phone_link(&self) -> impl IntoElement {
+        let status: gpui::AnyElement = match (&self.phone.result, self.phone.waiting) {
+            (_, true) => muted("Asking WhatsApp for a code…").into_any_element(),
+            (Some(Ok(code)), _) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_3xl()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(theme::ACCENT))
+                        .child(format_pair_code(code)),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
                         .text_color(rgb(theme::MUTED))
-                        .child("1. Open WhatsApp on your phone")
-                        .child("2. Settings → Linked devices → Link a device")
-                        .child("3. Point your phone at this code"),
-                ),
-        )
+                        .child("1. WhatsApp on your phone should show a notification: tap it")
+                        .child("   (or Settings → Linked devices → Link a device →")
+                        .child("   Link with phone number instead)")
+                        .child("2. Enter this code"),
+                )
+                .into_any_element(),
+            (Some(Err(e)), _) => div()
+                .text_color(rgb(theme::DANGER))
+                .child(e.clone())
+                .into_any_element(),
+            (None, false) => muted("Press Enter to get a code").into_any_element(),
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgb(theme::RAISED))
+                    .child(self.phone.input.clone()),
+            )
+            .child(status)
     }
 
     fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {

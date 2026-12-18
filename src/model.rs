@@ -162,16 +162,37 @@ impl Status {
     }
 }
 
+/// A phone number as typed ("+91 98765-43210", "(555) 123 4567") reduced to
+/// the digits WhatsApp wants, with the country code. None if it can't be one.
+pub fn phone_digits(input: &str) -> Option<String> {
+    let mut digits = String::new();
+    for (i, c) in input.trim().chars().enumerate() {
+        match c {
+            '0'..='9' => digits.push(c),
+            '+' if i == 0 => {}
+            ' ' | '-' | '(' | ')' | '.' => {}
+            _ => return None,
+        }
+    }
+    (7..=15).contains(&digits.len()).then_some(digits)
+}
+
+/// An 8-character linking code split for reading: "ABCD-EFGH".
+pub fn format_pair_code(code: &str) -> String {
+    if code.len() == 8 && code.is_ascii() {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
+
 /// Connection state shown in the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
     /// Starting up, nothing known yet.
     Starting,
     /// Not linked: show the QR code (and the phone-code option).
-    Pairing {
-        qr: Option<String>,
-        code: Option<String>,
-    },
+    Pairing { qr: Option<String> },
     /// Linked and talking to WhatsApp.
     Online,
     /// Linked, but the connection is down. Cached chats stay usable.
@@ -210,5 +231,27 @@ mod tests {
         ] {
             assert_eq!(Kind::parse(k.as_str()), k);
         }
+    }
+
+    #[test]
+    fn phone_numbers_are_cleaned_up() {
+        assert_eq!(
+            phone_digits("+91 98765-43210").as_deref(),
+            Some("919876543210")
+        );
+        assert_eq!(
+            phone_digits(" (555) 123.4567 ").as_deref(),
+            Some("5551234567")
+        );
+        assert_eq!(phone_digits("12345"), None);
+        assert_eq!(phone_digits("+1 555 abc 4567"), None);
+        assert_eq!(phone_digits("91+9876543210"), None);
+        assert_eq!(phone_digits("1234567890123456"), None);
+    }
+
+    #[test]
+    fn pair_codes_are_split_in_two() {
+        assert_eq!(format_pair_code("ABCD1234"), "ABCD-1234");
+        assert_eq!(format_pair_code("ABC"), "ABC");
     }
 }

@@ -29,6 +29,8 @@ pub enum Command {
     Retry { row: i64 },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
     MarkRead { chat: String },
+    /// Ask for a code to link by entering it on the phone, instead of the QR.
+    PairPhone { number: String },
 }
 
 /// Notifications for the UI.
@@ -39,6 +41,8 @@ pub enum Update {
     DataChanged,
     /// Local data was wiped (after unlink).
     Wiped,
+    /// The phone-linking code, or why there is none.
+    PairCode(Result<String, String>),
 }
 
 /// Start the WhatsApp thread. It runs until the command sender is dropped.
@@ -184,6 +188,29 @@ async fn session(
                         }
                     }
                 }
+                Some(Command::PairPhone { number }) => {
+                    let client = client.clone();
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let options = whatsapp_rust::pair_code::PairCodeOptions {
+                            phone_number: number,
+                            show_push_notification: true,
+                            ..Default::default()
+                        };
+                        let result = client.pair_with_code(options).await.map_err(|e| {
+                            log::warn!("phone linking failed: {e}");
+                            let e = e.to_string();
+                            if e.contains("bad-request") || e.contains("rate") {
+                                "WhatsApp turned the request down. This often means too many \
+                                 tries: wait a few minutes, check the number and try again."
+                                    .to_owned()
+                            } else {
+                                format!("Couldn't get a code: {e}")
+                            }
+                        });
+                        let _ = ui.unbounded_send(Update::PairCode(result));
+                    });
+                }
                 Some(Command::Retry { row }) => {
                     if store.write(|w| w.requeue(row))? {
                         let _ = ui.unbounded_send(Update::DataChanged);
@@ -318,7 +345,6 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
     match event {
         Event::PairingQrCode(qr) => link(Link::Pairing {
             qr: Some(qr.code.clone()),
-            code: None,
         }),
         Event::PairSuccess(_) => link(Link::Starting),
         Event::Connected(_) => link(Link::Online),
