@@ -35,12 +35,23 @@ pub enum Command {
     Edit { row: i64, text: String },
     /// Delete a message, for everyone (ours only) or just for me.
     Delete { row: i64, for_everyone: bool },
+    /// Pin, mute, archive or mark a chat unread, on every device.
+    ChatAction { chat: String, action: ChatAction },
     /// Send a failed or unknown message again.
     Retry { row: i64 },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
     MarkRead { chat: String },
     /// Ask for a code to link by entering it on the phone, instead of the QR.
     PairPhone { number: String },
+}
+
+/// Something to do to a whole chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatAction {
+    Pin(bool),
+    Mute(bool),
+    Archive(bool),
+    MarkUnread,
 }
 
 /// Notifications for the UI.
@@ -197,6 +208,12 @@ async fn session(
                     Done::Unreacted(t) => w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()),
                     Done::Edited(t, text) => w.edit(&t.chat_jid, ME, true, &t.msg_id, text),
                     Done::Revoked(t) => w.revoke(&t.chat_jid, ME, true, &t.msg_id),
+                    Done::ChatChanged(chat, action) => match *action {
+                        ChatAction::Pin(on) => w.upsert_chat(chat, None, None, Some(on), None),
+                        ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
+                        ChatAction::Mute(on) => w.set_muted(chat, if on { -1 } else { 0 }),
+                        ChatAction::MarkUnread => w.set_read(chat, false),
+                    },
                     Done::Failed(_) => Ok(()),
                 })?;
                 if let Done::Failed(problem) = d {
@@ -307,6 +324,14 @@ async fn session(
                             tokio::spawn(sync_delete_for_me(client.clone(), t));
                         }
                     }
+                }
+                Some(Command::ChatAction { chat, action }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    let last = store.write(|w| w.last_message_target(&chat))?;
+                    tokio::spawn(chat_action(client.clone(), chat, action, last, done_tx.clone()));
                 }
                 Some(Command::Retry { row }) => {
                     if store.write(|w| w.requeue(row))? {
@@ -486,6 +511,7 @@ enum Done {
     Unreacted(MessageTarget),
     Edited(MessageTarget, String),
     Revoked(MessageTarget),
+    ChatChanged(String, ChatAction),
     /// Something to tell the user.
     Failed(String),
 }
@@ -560,6 +586,46 @@ async fn send_revoke(client: Arc<Client>, target: MessageTarget, done: Unbounded
         Err(e) => {
             log::warn!("could not delete a message for everyone: {e:#}");
             Done::Failed(format!("Couldn't delete the message for everyone: {e}"))
+        }
+    });
+}
+
+async fn chat_action(
+    client: Arc<Client>,
+    chat: String,
+    action: ChatAction,
+    last: Option<MessageTarget>,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let jid: Jid = chat.parse()?;
+        // How far the action reaches: up to the newest message we have.
+        let range = match &last {
+            Some(t) => {
+                let (c, sender, id) = addressing(t)?;
+                let message = whatsapp_rust::MessageRef::new(&c, id, sender.as_ref(), t.from_me)?;
+                Some(whatsapp_rust::message_range(t.ts, None, [(message, t.ts)]))
+            }
+            None => None,
+        };
+        let actions = client.chat_actions();
+        match action {
+            ChatAction::Pin(true) => actions.pin_chat(&jid).await?,
+            ChatAction::Pin(false) => actions.unpin_chat(&jid).await?,
+            ChatAction::Mute(true) => actions.mute_chat(&jid).await?,
+            ChatAction::Mute(false) => actions.unmute_chat(&jid).await?,
+            ChatAction::Archive(true) => actions.archive_chat(&jid, range).await?,
+            ChatAction::Archive(false) => actions.unarchive_chat(&jid, range).await?,
+            ChatAction::MarkUnread => actions.mark_chat_as_read(&jid, false, range).await?,
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = done.send(match result {
+        Ok(()) => Done::ChatChanged(chat, action),
+        Err(e) => {
+            log::warn!("chat action {action:?} failed: {e:#}");
+            Done::Failed(format!("Couldn't change the chat: {e}"))
         }
     });
 }
