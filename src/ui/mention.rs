@@ -14,6 +14,7 @@ pub(super) struct Mentions {
     picked: Vec<(String, String)>,
     /// We're an admin of this group, so can delete others' messages.
     admin: bool,
+    includes_me: bool,
 }
 
 /// The most names offered at once.
@@ -48,16 +49,19 @@ impl Wasabi {
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             let wanted = chat.clone();
-            let members =
-                cx.background_executor()
-                    .spawn(async move {
-                        read(&paths, |s| Ok((s.members(&wanted)?, s.am_admin(&wanted)?)))
+            let members = cx
+                .background_executor()
+                .spawn(async move {
+                    read(&paths, |s| {
+                        Ok((s.members(&wanted)?, s.own_group_role(&wanted)?))
                     })
-                    .await;
+                })
+                .await;
             this.update(cx, |this, cx| match members {
                 Ok((members, admin)) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
                     this.mentions.members = Rc::new(members);
-                    this.mentions.admin = admin;
+                    this.mentions.includes_me = admin.is_some();
+                    this.mentions.admin = admin.unwrap_or(false);
                     cx.notify();
                 }
                 Ok(_) => {}
@@ -73,7 +77,8 @@ impl Wasabi {
             .members
             .iter()
             .take(6)
-            .map(|m| m.name.as_str())
+            .map(|m| m.name.split_whitespace().next().unwrap_or(&m.name))
+            .chain(self.mentions.includes_me.then_some("You"))
             .collect::<Vec<_>>()
             .join(", ")
     }

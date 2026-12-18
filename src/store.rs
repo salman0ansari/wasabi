@@ -711,8 +711,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Whether we're an admin of a group, as last fetched.
-    pub fn am_admin(&self, chat: &str) -> Result<bool> {
+    /// Membership and admin status, as last fetched. None means we
+    /// are not in the stored member list.
+    pub fn own_group_role(&self, chat: &str) -> Result<Option<bool>> {
         let user = |jid: &str| jid.split(['@', ':']).next().unwrap_or_default().to_owned();
         let own: Vec<String> = self
             .conn
@@ -720,12 +721,16 @@ impl Store {
             .query_map([], |r| r.get::<_, String>(0))?
             .map(|j| j.map(|j| user(&j)))
             .collect::<rusqlite::Result<_>>()?;
-        let admins: Vec<String> = self
+        let mut stmt = self
             .conn
-            .prepare_cached("SELECT jid FROM members WHERE chat_jid = ?1 AND admin = 1")?
-            .query_map([chat], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(admins.iter().any(|a| own.contains(&user(a))))
+            .prepare_cached("SELECT jid,admin FROM members WHERE chat_jid = ?1")?;
+        let mut rows = stmt.query([chat])?;
+        while let Some(row) = rows.next()? {
+            if own.contains(&user(&row.get::<_, String>(0)?)) {
+                return Ok(Some(row.get(1)?));
+            }
+        }
+        Ok(None)
     }
 
     fn mention_name(&self, user: &str) -> Result<Option<String>> {
@@ -2951,10 +2956,10 @@ mod tests {
             mentioned_users("@12345 x@67890 (@11111"),
             ["12345", "11111"]
         );
-        assert!(!s.am_admin(g).unwrap());
+        assert_ne!(s.own_group_role(g).unwrap(), Some(true));
         s.write(|w| w.set_meta("own_lid", "22222222:3@lid"))
             .unwrap();
-        assert!(s.am_admin(g).unwrap());
+        assert_eq!(s.own_group_role(g).unwrap(), Some(true));
     }
 
     #[test]

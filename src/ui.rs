@@ -926,6 +926,7 @@ impl Wasabi {
 
     /// Save the draft once typing pauses, so it survives closing wasabi.
     fn composer_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.notify(); // Refresh the microphone/send button as the input changes.
         self.mentions_typed(&text, cx);
         let Some(chat) = self.selected.clone() else {
             return;

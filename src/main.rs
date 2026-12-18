@@ -59,12 +59,12 @@ fn main() {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             log::info!("app started, opening window");
-            if let Err(e) =
-                cx.text_system()
-                    .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                        "../assets/InterVariable.ttf"
-                    ))])
-            {
+            // Linux selects the closest face by weight. Bundle a 600 instance
+            // of Inter Variable too, for renderers that only use the default axis.
+            if let Err(e) = cx.text_system().add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/InterVariable.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/Inter-SemiBold.ttf")),
+            ]) {
                 log::warn!("Could not load Inter: {e}");
             }
             input::bind_keys(cx);
