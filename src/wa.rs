@@ -540,7 +540,45 @@ fn classify(message: &wa::Message) -> Content {
     if base.reaction_message.is_set() || is_only_noise(base) {
         return Content::Skip;
     }
+    log::info!(
+        "unsupported message type (proto fields {:?})",
+        top_level_fields(&waproto::protobuf::Message::encode_to_vec(base))
+    );
     Content::Show(Kind::Unsupported, None)
+}
+
+/// The top-level protobuf field numbers present in an encoded message. Used
+/// to log which message types wasabi doesn't handle yet, without logging any
+/// content.
+fn top_level_fields(mut bytes: &[u8]) -> Vec<u64> {
+    fn varint(b: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = b.split_first()?;
+            *b = rest;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut fields = Vec::new();
+    while let Some(tag) = varint(&mut bytes) {
+        fields.push(tag >> 3);
+        let skip = match tag & 7 {
+            0 => varint(&mut bytes).map(|_| 0),
+            1 => Some(8),
+            2 => varint(&mut bytes).map(|n| n as usize),
+            5 => Some(4),
+            _ => None,
+        };
+        match skip {
+            Some(n) if n <= bytes.len() => bytes = &bytes[n..],
+            _ => break,
+        }
+    }
+    fields
 }
 
 fn text_of(m: &wa::Message) -> Option<String> {
@@ -565,6 +603,13 @@ mod tests {
     fn plain_text_is_shown() {
         let m = wa::Message::text("hello");
         assert!(matches!(classify(&m), Content::Show(Kind::Text, Some(t)) if t == "hello"));
+    }
+
+    #[test]
+    fn reads_top_level_field_numbers() {
+        // field 1 (string "hi"), field 35 (varint 1)
+        let bytes = [0x0a, 2, b'h', b'i', 0x98, 0x02, 1];
+        assert_eq!(top_level_fields(&bytes), vec![1, 35]);
     }
 
     #[test]
