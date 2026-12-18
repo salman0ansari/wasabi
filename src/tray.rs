@@ -3,14 +3,10 @@
 use futures::channel::mpsc::UnboundedSender;
 use ksni::TrayMethods;
 
-#[derive(Debug, Clone, Copy)]
-pub enum TrayEvent {
-    Open,
-    Quit,
-}
+use crate::AppEvent;
 
 struct Tray {
-    events: UnboundedSender<TrayEvent>,
+    events: UnboundedSender<AppEvent>,
 }
 
 impl ksni::Tray for Tray {
@@ -27,7 +23,7 @@ impl ksni::Tray for Tray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.events.unbounded_send(TrayEvent::Open);
+        let _ = self.events.unbounded_send(AppEvent::Open);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -36,7 +32,7 @@ impl ksni::Tray for Tray {
             StandardItem {
                 label: "Open wasabi".into(),
                 activate: Box::new(|t: &mut Self| {
-                    let _ = t.events.unbounded_send(TrayEvent::Open);
+                    let _ = t.events.unbounded_send(AppEvent::Open);
                 }),
                 ..Default::default()
             }
@@ -45,7 +41,7 @@ impl ksni::Tray for Tray {
             StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|t: &mut Self| {
-                    let _ = t.events.unbounded_send(TrayEvent::Quit);
+                    let _ = t.events.unbounded_send(AppEvent::Quit);
                 }),
                 ..Default::default()
             }
@@ -56,7 +52,7 @@ impl ksni::Tray for Tray {
 
 /// Show the tray icon. Returns false if the desktop has no tray to show it
 /// in; closing the window must then quit, or wasabi would be unreachable.
-pub fn start(events: UnboundedSender<TrayEvent>) -> bool {
+pub fn start(events: UnboundedSender<AppEvent>) -> bool {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("wasabi-tray".into())

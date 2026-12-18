@@ -17,6 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::input::{self, Submitted, TextInput};
 use crate::model::{ChatSummary, Kind, Link, Message, Status, format_pair_code, phone_digits};
+use crate::notify;
 use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::store::Store;
@@ -57,6 +58,7 @@ pub struct Wasabi {
     settings: Settings,
     has_tray: bool,
     phone: PhoneLink,
+    opener: notify::Opener,
 }
 
 /// Linking by phone number instead of the QR code.
@@ -87,6 +89,7 @@ impl Wasabi {
         mut updates: UnboundedReceiver<Update>,
         settings: Settings,
         has_tray: bool,
+        opener: notify::Opener,
         cx: &mut Context<Self>,
     ) -> Self {
         // Apply updates from the WhatsApp thread on the UI thread, in order.
@@ -141,6 +144,7 @@ impl Wasabi {
                 waiting: false,
                 result: None,
             },
+            opener,
         };
         this.reload_chats(cx);
         this
@@ -152,6 +156,7 @@ impl Wasabi {
             match update {
                 Update::Link(link) => self.link = link,
                 Update::DataChanged => data_changed = true,
+                Update::Notify(notices) => self.notify(notices, cx),
                 Update::PairCode(result) => {
                     self.phone.waiting = false;
                     self.phone.result = Some(result);
@@ -187,7 +192,7 @@ impl Wasabi {
         .detach();
     }
 
-    fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) {
+    pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(jid.as_str()) {
             return;
         }
@@ -330,6 +335,22 @@ impl Wasabi {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             let _ = self.commands.send(Command::SendText { chat, text });
+        }
+    }
+
+    /// Show notifications for new messages, except in the chat being read.
+    fn notify(&mut self, mut notices: Vec<crate::store::Notice>, cx: &mut Context<Self>) {
+        if cx.active_window().is_some() {
+            notices.retain(|n| self.selected.as_deref() != Some(n.chat_jid.as_str()));
+        }
+        let shown = notify::compose(&notices, self.settings.notification_preview);
+        log::debug!(
+            "{} new message(s) to notify about, {} notification(s)",
+            notices.len(),
+            shown.len()
+        );
+        for shown in shown {
+            notify::show(shown, self.opener.clone());
         }
     }
 

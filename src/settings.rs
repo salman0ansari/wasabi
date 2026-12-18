@@ -11,12 +11,27 @@ pub struct Settings {
     /// Closing the window keeps wasabi running in the tray, connected and
     /// receiving messages. When false, closing the window quits.
     pub close_to_tray: bool,
+    /// How much of a new message its notification shows.
+    pub notification_preview: Preview,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preview {
+    /// Chat, sender and text.
+    #[default]
+    Full,
+    /// Chat name only.
+    SenderOnly,
+    /// Just "New message".
+    Hidden,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             close_to_tray: true,
+            notification_preview: Preview::Full,
         }
     }
 }
@@ -66,5 +81,8 @@ mod tests {
         assert!(s.close_to_tray);
         let s: Settings = toml::from_str("close_to_tray = false").unwrap();
         assert!(!s.close_to_tray);
+        assert_eq!(s.notification_preview, Preview::Full);
+        let s: Settings = toml::from_str("notification_preview = \"sender_only\"").unwrap();
+        assert_eq!(s.notification_preview, Preview::SenderOnly);
     }
 }

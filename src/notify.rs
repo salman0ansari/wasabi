@@ -1,0 +1,161 @@
+//! Desktop notifications for new messages (freedesktop Notifications).
+
+use futures::channel::mpsc::UnboundedSender;
+
+use crate::settings::Preview;
+use crate::store::Notice;
+
+/// What clicking a notification asks the app to do.
+pub type Opener = UnboundedSender<crate::AppEvent>;
+
+/// More than this many at once (e.g. catching up after being offline)
+/// become a single summary notification.
+const BURST: usize = 3;
+
+/// One notification as shown: title, body, and the chat a click opens.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub title: String,
+    pub body: String,
+    pub open_chat: Option<String>,
+}
+
+/// Turn new messages into the notifications to show, following the
+/// preview setting.
+pub fn compose(notices: &[Notice], preview: Preview) -> Vec<Shown> {
+    if notices.len() > BURST {
+        let mut chats: Vec<&str> = notices.iter().map(|n| n.chat_jid.as_str()).collect();
+        chats.sort_unstable();
+        chats.dedup();
+        let body = if chats.len() == 1 && preview != Preview::Hidden {
+            format!("{} new messages in {}", notices.len(), notices[0].chat_name)
+        } else {
+            format!("{} new messages in {} chats", notices.len(), chats.len())
+        };
+        let open_chat = (chats.len() == 1).then(|| chats[0].to_owned());
+        return vec![Shown {
+            title: "wasabi".into(),
+            body,
+            open_chat,
+        }];
+    }
+    notices
+        .iter()
+        .map(|n| {
+            let (title, body) = match preview {
+                Preview::Full => (
+                    n.chat_name.clone(),
+                    match &n.sender_name {
+                        Some(sender) => format!("{sender}: {}", n.text),
+                        None => n.text.clone(),
+                    },
+                ),
+                Preview::SenderOnly => (n.chat_name.clone(), "New message".into()),
+                Preview::Hidden => ("wasabi".into(), "New message".into()),
+            };
+            Shown {
+                title,
+                body,
+                open_chat: Some(n.chat_jid.clone()),
+            }
+        })
+        .collect()
+}
+
+/// Show a notification. A click opens its chat (or just the window).
+pub fn show(n: Shown, opener: Opener) {
+    // Waiting for a click blocks, so each notification gets a short-lived
+    // thread that ends when the notification is closed or times out.
+    let spawned = std::thread::Builder::new()
+        .name("wasabi-notify".into())
+        .spawn(move || {
+            let handle = match notify_rust::Notification::new()
+                .appname("wasabi")
+                .summary(&n.title)
+                .body(&escape(&n.body))
+                .hint(notify_rust::Hint::Category("im.received".into()))
+                .hint(notify_rust::Hint::DesktopEntry("wasabi".into()))
+                .action("default", "Open")
+                .show()
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    log::warn!("could not show a notification: {e}");
+                    return;
+                }
+            };
+            handle.wait_for_action(|action| {
+                if action == "default" {
+                    let event = match n.open_chat {
+                        Some(chat) => crate::AppEvent::OpenChat(chat),
+                        None => crate::AppEvent::Open,
+                    };
+                    let _ = opener.unbounded_send(event);
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        log::warn!("could not start a notification thread: {e}");
+    }
+}
+
+/// Notification bodies may be read as markup: show message text literally.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(chat: &str, sender: Option<&str>, text: &str) -> Notice {
+        Notice {
+            chat_jid: chat.into(),
+            chat_name: format!("Chat {chat}"),
+            sender_name: sender.map(Into::into),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn previews_follow_the_setting() {
+        let n = [notice("g", Some("Asha"), "hi")];
+        assert_eq!(compose(&n, Preview::Full)[0].body, "Asha: hi");
+        assert_eq!(compose(&n, Preview::Full)[0].title, "Chat g");
+        assert_eq!(compose(&n, Preview::SenderOnly)[0].body, "New message");
+        let hidden = &compose(&n, Preview::Hidden)[0];
+        assert_eq!(
+            (hidden.title.as_str(), hidden.body.as_str()),
+            ("wasabi", "New message")
+        );
+        assert_eq!(hidden.open_chat.as_deref(), Some("g"));
+    }
+
+    #[test]
+    fn bursts_become_one_summary() {
+        let many: Vec<Notice> = (0..5)
+            .map(|i| notice(if i < 3 { "a" } else { "b" }, None, "x"))
+            .collect();
+        let shown = compose(&many, Preview::Full);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].body, "5 new messages in 2 chats");
+        assert_eq!(shown[0].open_chat, None);
+
+        let one_chat: Vec<Notice> = (0..4).map(|_| notice("a", None, "x")).collect();
+        assert_eq!(
+            compose(&one_chat, Preview::Full)[0].body,
+            "4 new messages in Chat a"
+        );
+        assert_eq!(
+            compose(&one_chat, Preview::Hidden)[0].body,
+            "4 new messages in 1 chats"
+        );
+    }
+
+    #[test]
+    fn markup_is_shown_literally() {
+        assert_eq!(escape("<b>1 & 2</b>"), "&lt;b&gt;1 &amp; 2&lt;/b&gt;");
+    }
+}

@@ -6311,6 +6311,7 @@ dependencies = [
  "gpui_platform",
  "ksni",
  "log",
+ "notify-rust",
  "qrcode",
  "rusqlite",
  "serde",

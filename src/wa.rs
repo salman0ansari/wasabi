@@ -16,7 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, NewMessage, Outgoing, Store, Writer};
+use crate::store::{ME, NewMessage, Notice, Outgoing, Store, Writer};
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -43,6 +43,16 @@ pub enum Update {
     Wiped,
     /// The phone-linking code, or why there is none.
     PairCode(Result<String, String>),
+    /// New incoming messages in chats that aren't muted.
+    Notify(Vec<Notice>),
+}
+
+/// A message stored for the first time that arrived live from someone else.
+struct Fresh {
+    chat: String,
+    sender: String,
+    kind: Kind,
+    body: Option<String>,
 }
 
 /// Start the WhatsApp thread. It runs until the command sender is dropped.
@@ -351,13 +361,29 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
         Event::Disconnected(_) => link(Link::Offline),
         Event::LoggedOut(_) => return Ok(Some(End::LoggedOut)),
         Event::Messages(batch) => {
-            store.write(|w| {
+            let fresh = store.write(|w| {
+                let mut fresh = Vec::new();
                 for m in batch.messages.iter() {
-                    ingest_live(w, &m.message, &m.info)?;
+                    fresh.extend(ingest_live(w, &m.message, &m.info)?);
                 }
-                Ok(())
+                Ok(fresh)
             })?;
             changed();
+            let mut notices = Vec::new();
+            for f in fresh {
+                notices.extend(store.notice(&f.chat, &f.sender, f.kind, f.body.as_deref())?);
+            }
+            if !notices.is_empty() {
+                let _ = ui.unbounded_send(Update::Notify(notices));
+            }
+        }
+        Event::MuteUpdate(m) => {
+            let until = match (m.action.muted, m.action.mute_end_timestamp) {
+                (Some(true), Some(t)) if t != 0 => t,
+                (Some(true), _) => -1,
+                _ => 0,
+            };
+            store.write(|w| w.set_muted(&jid(&m.jid), until))?;
         }
         Event::Receipt(r) => {
             let status = match r.r#type {
@@ -434,11 +460,11 @@ fn hidden_chat(chat: &str) -> bool {
     chat.ends_with("@broadcast") || chat.ends_with("@newsletter")
 }
 
-fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Result<()> {
+fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Result<Option<Fresh>> {
     let src = &info.source;
     let chat = jid(&src.chat);
     if hidden_chat(&chat) {
-        return Ok(());
+        return Ok(None);
     }
     // The SDK tells us when a linked id and a phone number are the same person.
     for (a, b) in [
@@ -564,22 +590,30 @@ fn apply_content(
     message: &wa::Message,
     status: Status,
     live: bool,
-) -> Result<()> {
+) -> Result<Option<Fresh>> {
     match classify(message) {
         Content::Show(kind, body) => {
-            w.insert_message(&NewMessage {
+            let new = w.insert_message(&NewMessage {
                 chat_jid: chat.to_owned(),
                 sender_jid: sender.to_owned(),
                 msg_id: msg_id.to_owned(),
                 from_me,
                 ts,
                 kind,
-                body,
+                body: body.clone(),
                 status,
                 count_unread: live,
                 raw: (kind != Kind::ViewOnce)
                     .then(|| waproto::protobuf::Message::encode_to_vec(message)),
             })?;
+            if new && live && !from_me {
+                return Ok(Some(Fresh {
+                    chat: w.resolve(chat)?,
+                    sender: w.resolve(sender)?,
+                    kind,
+                    body,
+                }));
+            }
         }
         Content::Revoke(target) => {
             // Admins can delete someone else's message: the key names the author.
@@ -592,7 +626,7 @@ fn apply_content(
         }
         Content::Skip => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 /// What a protocol message points at.

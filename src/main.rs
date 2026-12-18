@@ -2,6 +2,7 @@
 
 mod input;
 mod model;
+mod notify;
 mod paths;
 mod settings;
 mod store;
@@ -14,7 +15,13 @@ use gpui::{
     App, Bounds, Entity, Global, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 
-use crate::tray::TrayEvent;
+/// Requests from outside the window: the tray icon and notification clicks.
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    Open,
+    OpenChat(String),
+    Quit,
+}
 
 /// The main view lives as long as the app, not the window: closing the
 /// window to the tray keeps chats, scroll positions and drafts.
@@ -35,8 +42,8 @@ fn main() {
     let settings = settings::Settings::load();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
     let commands = wa::start(paths.clone(), ui_tx);
-    let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
-    let has_tray = tray::start(tray_tx);
+    let (app_tx, mut app_rx) = futures::channel::mpsc::unbounded();
+    let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
     gpui_platform::application()
@@ -45,15 +52,21 @@ fn main() {
         .run(move |cx: &mut App| {
             log::info!("app started, opening window");
             input::bind_keys(cx);
-            let view = cx.new(|cx| ui::Wasabi::new(paths, commands, ui_rx, settings, has_tray, cx));
+            let view = cx
+                .new(|cx| ui::Wasabi::new(paths, commands, ui_rx, settings, has_tray, app_tx, cx));
             cx.set_global(Main { view });
             open_window(cx);
 
             cx.spawn(async move |cx| {
-                while let Some(event) = tray_rx.next().await {
+                while let Some(event) = app_rx.next().await {
                     cx.update(|cx| match event {
-                        TrayEvent::Open => open_window(cx),
-                        TrayEvent::Quit => cx.quit(),
+                        AppEvent::Open => open_window(cx),
+                        AppEvent::OpenChat(chat) => {
+                            open_window(cx);
+                            let view = cx.global::<Main>().view.clone();
+                            view.update(cx, |view, cx| view.open_chat(chat, cx));
+                        }
+                        AppEvent::Quit => cx.quit(),
                     });
                 }
             })
