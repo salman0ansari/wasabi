@@ -515,6 +515,20 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Put `text` where the cursor is, in place of any selection.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = self.selected_range.clone();
+        let mut content = self.content.to_string();
+        content.replace_range(range.clone(), text);
+        let cursor = range.start + text.len();
+        self.content = content.into();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.emit(Changed(self.content.clone()));
+        cx.notify();
+    }
+
     /// Replace the text, with the cursor at the end.
     pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         self.reset(window, cx);
