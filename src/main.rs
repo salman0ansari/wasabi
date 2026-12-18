@@ -5,5 +5,6 @@
 mod model;
 mod paths;
 mod store;
+mod wa;
 
 fn main() {}

@@ -1,0 +1,603 @@
+//! The WhatsApp side: runs whatsapp-rust on its own Tokio runtime, turns its
+//! events into store writes, and tells the UI what changed.
+//!
+//! This is the only module that sees whatsapp-rust types.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures::channel::mpsc::UnboundedSender as UiSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::types::events::EventHandler;
+use whatsapp_rust::wacore::types::presence::ReceiptType;
+use whatsapp_rust::waproto::whatsapp as wa;
+
+use crate::model::{Kind, Link, Status};
+use crate::paths::Paths;
+use crate::store::{ME, NewMessage, Store, Writer};
+
+/// Requests from the UI.
+#[derive(Debug)]
+pub enum Command {
+    /// Unlink this device and delete all local data.
+    Logout,
+}
+
+/// Notifications for the UI.
+#[derive(Debug)]
+pub enum Update {
+    Link(Link),
+    /// Stored data changed: reload what's visible.
+    DataChanged,
+    /// Local data was wiped (after unlink).
+    Wiped,
+}
+
+/// Start the WhatsApp thread. It runs until the command sender is dropped.
+pub fn start(paths: Paths, ui: UiSender<Update>) -> UnboundedSender<Command> {
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    std::thread::Builder::new()
+        .name("wasabi-wa".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("wasabi-wa-rt")
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(supervise(paths, cmd_rx, ui));
+        })
+        .expect("spawn WhatsApp thread");
+    cmd_tx
+}
+
+enum End {
+    /// The UI went away: stop for good.
+    Quit,
+    /// Unlinked: wipe local data and start pairing again.
+    LoggedOut,
+    /// The client stopped for another reason: start it again.
+    Stopped,
+}
+
+async fn supervise(paths: Paths, mut commands: UnboundedReceiver<Command>, ui: UiSender<Update>) {
+    loop {
+        let end = session(&paths, &mut commands, &ui).await;
+        match end {
+            Ok(End::Quit) => return,
+            Ok(End::LoggedOut) => {
+                if let Err(e) = wipe(&paths) {
+                    log::error!("could not delete local data after unlink: {e:#}");
+                }
+                let _ = ui.unbounded_send(Update::Wiped);
+            }
+            Ok(End::Stopped) => {
+                let _ = ui.unbounded_send(Update::Link(Link::Offline));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => {
+                log::error!("WhatsApp session failed: {e:#}");
+                let _ = ui.unbounded_send(Update::Link(Link::Offline));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+/// Forwards every event, in order, without ever dropping one.
+struct Forward(UnboundedSender<Arc<Event>>);
+
+impl EventHandler for Forward {
+    fn handle_event(&self, event: Arc<Event>) {
+        let _ = self.0.send(event);
+    }
+}
+
+async fn session(
+    paths: &Paths,
+    commands: &mut UnboundedReceiver<Command>,
+    ui: &UiSender<Update>,
+) -> Result<End> {
+    paths.create_private()?;
+    let mut store = Store::open(&paths.app_db)?;
+    let wa_url = paths.wa_db.to_str().context("non-UTF-8 data path")?;
+    let backend = SqliteStore::open(wa_url)
+        .await
+        .context("open WhatsApp store")?;
+
+    let (event_tx, mut events) = unbounded_channel();
+    let bot = Bot::builder()
+        .with_backend(backend)
+        .with_event_handler(Forward(event_tx))
+        .build()
+        .await
+        .context("build WhatsApp client")?;
+    let client = bot.client();
+    let mut running = bot.spawn();
+    let _ = ui.unbounded_send(Update::Link(Link::Starting));
+
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else { continue };
+                match on_event(&event, &mut store, ui) {
+                    Ok(Some(End::LoggedOut)) => {
+                        stop(running).await;
+                        return Ok(End::LoggedOut);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::error!("could not store a WhatsApp event: {e:#}"),
+                }
+            }
+            command = commands.recv() => match command {
+                Some(Command::Logout) => {
+                    let report = client.logout().await;
+                    log::info!("logout: {report:?}");
+                    stop(running).await;
+                    return Ok(End::LoggedOut);
+                }
+                None => {
+                    stop(running).await;
+                    return Ok(End::Quit);
+                }
+            },
+            outcome = &mut running => {
+                log::warn!("WhatsApp client stopped: {outcome:?}");
+                return Ok(End::Stopped);
+            }
+        }
+    }
+}
+
+/// Stop the client and report whether its state was saved cleanly.
+async fn stop(running: BotHandle) {
+    let report = running.shutdown().await;
+    if report.is_clean() {
+        log::info!("WhatsApp client stopped cleanly");
+    } else {
+        log::warn!("WhatsApp client stopped with problems: {report:?}");
+    }
+}
+
+fn wipe(paths: &Paths) -> Result<()> {
+    if paths.account.exists() {
+        std::fs::remove_dir_all(&paths.account)?;
+    }
+    Ok(())
+}
+
+fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<Option<End>> {
+    let link = |l: Link| {
+        let _ = ui.unbounded_send(Update::Link(l));
+    };
+    let changed = || {
+        let _ = ui.unbounded_send(Update::DataChanged);
+    };
+    match event {
+        Event::PairingQrCode(qr) => link(Link::Pairing {
+            qr: Some(qr.code.clone()),
+            code: None,
+        }),
+        Event::PairSuccess(_) => link(Link::Starting),
+        Event::Connected(_) => link(Link::Online),
+        Event::Disconnected(_) => link(Link::Offline),
+        Event::LoggedOut(_) => return Ok(Some(End::LoggedOut)),
+        Event::Messages(batch) => {
+            store.write(|w| {
+                for m in batch.messages.iter() {
+                    ingest_live(w, &m.message, &m.info)?;
+                }
+                Ok(())
+            })?;
+            changed();
+        }
+        Event::Receipt(r) => {
+            let status = match r.r#type {
+                ReceiptType::Delivered => Status::Delivered,
+                ReceiptType::Read => Status::Read,
+                ReceiptType::Played => Status::Played,
+                _ => return Ok(None),
+            };
+            // Group ticks need every member's receipt: that comes with groups (M4).
+            if r.source.is_from_me || r.source.is_group || r.source.chat.server == Server::Group {
+                return Ok(None);
+            }
+            let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();
+            store.write(|w| w.apply_receipt(&jid(&r.source.chat), &ids, status))?;
+            changed();
+        }
+        Event::HistorySync(lazy) => {
+            if let Some(history) = lazy.get() {
+                store.write(|w| ingest_history(w, history))?;
+                changed();
+            }
+        }
+        Event::ContactUpdate(c) => {
+            store.write(|w| {
+                let a = &c.action;
+                if let (Some(lid), Some(pn)) = (a.lid_jid.as_deref(), a.pn_jid.as_deref()) {
+                    w.add_alias(&norm(lid), &norm(pn))?;
+                }
+                let name = a.full_name.as_deref().or(a.first_name.as_deref());
+                w.set_contact(&jid(&c.jid), name, None)
+            })?;
+            changed();
+        }
+        Event::PinUpdate(p) => {
+            store.write(|w| w.upsert_chat(&jid(&p.jid), None, None, p.action.pinned, None))?;
+            changed();
+        }
+        Event::ArchiveUpdate(a) => {
+            store.write(|w| w.upsert_chat(&jid(&a.jid), None, None, None, a.action.archived))?;
+            changed();
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// Canonical string form of a jid: no device part.
+fn jid(j: &Jid) -> String {
+    j.to_non_ad_string()
+}
+
+/// Same as [`jid`] for jids that arrive as strings.
+fn norm(s: &str) -> String {
+    s.parse::<Jid>()
+        .map(|j| j.to_non_ad_string())
+        .unwrap_or_else(|_| s.to_owned())
+}
+
+/// Chats wasabi doesn't show in the inbox yet (Status, Channels, broadcast lists).
+fn hidden_chat(chat: &str) -> bool {
+    chat.ends_with("@broadcast") || chat.ends_with("@newsletter")
+}
+
+fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Result<()> {
+    let src = &info.source;
+    let chat = jid(&src.chat);
+    if hidden_chat(&chat) {
+        return Ok(());
+    }
+    // The SDK tells us when a linked id and a phone number are the same person.
+    for (a, b) in [
+        (&Some(src.sender.clone()), &src.sender_alt),
+        (&Some(src.chat.clone()), &src.recipient_alt),
+    ] {
+        if let (Some(a), Some(b)) = (a, b) {
+            if a.is_lid() && b.is_pn() {
+                w.add_alias(&jid(a), &jid(b))?;
+            } else if a.is_pn() && b.is_lid() {
+                w.add_alias(&jid(b), &jid(a))?;
+            }
+        }
+    }
+    let sender = if src.is_from_me {
+        ME.to_owned()
+    } else {
+        jid(&src.sender)
+    };
+    if !src.is_from_me && !info.push_name.is_empty() {
+        w.set_contact(&sender, None, Some(&info.push_name))?;
+    }
+    apply_content(
+        w,
+        &chat,
+        &sender,
+        src.is_from_me,
+        info.id.as_ref(),
+        info.timestamp.as_secs(),
+        message,
+        if src.is_from_me {
+            Status::Sent
+        } else {
+            Status::Delivered
+        },
+        true,
+    )
+}
+
+fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
+    for m in &h.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (m.pn_jid.as_deref(), m.lid_jid.as_deref()) {
+            w.add_alias(&norm(lid), &norm(pn))?;
+        }
+    }
+    for p in &h.pushnames {
+        if let Some(id) = p.id.as_deref() {
+            w.set_contact(&norm(id), None, p.pushname.as_deref())?;
+        }
+    }
+    for conv in &h.conversations {
+        let chat = norm(&conv.id);
+        if hidden_chat(&chat) {
+            continue;
+        }
+        w.upsert_chat(
+            &chat,
+            conv.name.as_deref(),
+            conv.unread_count,
+            conv.pinned.map(|p| p > 0),
+            conv.archived,
+        )?;
+        for hm in &conv.messages {
+            let Some(info) = hm.message.as_option() else {
+                continue;
+            };
+            let Some(key) = info.key.as_option() else {
+                continue;
+            };
+            let (Some(id), Some(message)) = (key.id.as_deref(), info.message.as_option()) else {
+                continue;
+            };
+            let from_me = key.from_me.unwrap_or(false);
+            let sender = if from_me {
+                ME.to_owned()
+            } else {
+                info.participant
+                    .as_deref()
+                    .or(key.participant.as_deref())
+                    .map(norm)
+                    .unwrap_or_else(|| chat.clone())
+            };
+            if !from_me && let Some(name) = info.push_name.as_deref() {
+                w.set_contact(&sender, None, Some(name))?;
+            }
+            let ts = info.message_timestamp.unwrap_or(0) as i64;
+            apply_content(
+                w,
+                &chat,
+                &sender,
+                from_me,
+                id,
+                ts,
+                message,
+                history_status(info),
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn history_status(info: &wa::WebMessageInfo) -> Status {
+    use wa::web_message_info::Status as S;
+    match info.status {
+        Some(S::ServerAck) => Status::Sent,
+        Some(S::DeliveryAck) => Status::Delivered,
+        Some(S::Read) => Status::Read,
+        Some(S::Played) => Status::Played,
+        Some(S::Error) => Status::Failed,
+        _ => Status::Queued,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_content(
+    w: &Writer<'_>,
+    chat: &str,
+    sender: &str,
+    from_me: bool,
+    msg_id: &str,
+    ts: i64,
+    message: &wa::Message,
+    status: Status,
+    live: bool,
+) -> Result<()> {
+    match classify(message) {
+        Content::Show(kind, body) => {
+            w.insert_message(&NewMessage {
+                chat_jid: chat.to_owned(),
+                sender_jid: sender.to_owned(),
+                msg_id: msg_id.to_owned(),
+                from_me,
+                ts,
+                kind,
+                body,
+                status,
+                count_unread: live,
+            })?;
+        }
+        Content::Revoke(target) => {
+            // Admins can delete someone else's message: the key names the author.
+            let (author, author_is_me) = target.author(sender, from_me);
+            w.revoke(chat, &author, author_is_me, &target.id)?;
+        }
+        Content::Edit(target, body) => {
+            let (author, author_is_me) = target.author(sender, from_me);
+            w.edit(chat, &author, author_is_me, &target.id, &body)?;
+        }
+        Content::Skip => {}
+    }
+    Ok(())
+}
+
+/// What a protocol message points at.
+struct Target {
+    id: String,
+    /// The target was written by whoever sent this revoke or edit.
+    by_sender: bool,
+    participant: Option<String>,
+}
+
+impl Target {
+    fn from_key(key: &wa::MessageKey) -> Option<Target> {
+        Some(Target {
+            id: key.id.clone()?,
+            by_sender: key.from_me.unwrap_or(false),
+            participant: key.participant.as_deref().map(norm),
+        })
+    }
+
+    /// The original author: named in the key for group admin actions,
+    /// otherwise whoever sent the revoke or edit.
+    fn author(&self, sender: &str, from_me: bool) -> (String, bool) {
+        match &self.participant {
+            Some(p) if !self.by_sender => (p.clone(), false),
+            _ => (sender.to_owned(), from_me),
+        }
+    }
+}
+
+enum Content {
+    Show(Kind, Option<String>),
+    Revoke(Target),
+    Edit(Target, String),
+    Skip,
+}
+
+fn is_view_once(m: &wa::Message) -> bool {
+    m.view_once_message.is_set()
+        || m.view_once_message_v2.is_set()
+        || m.view_once_message_v2_extension.is_set()
+        || m.image_message
+            .as_option()
+            .and_then(|i| i.view_once)
+            .unwrap_or(false)
+        || m.video_message
+            .as_option()
+            .and_then(|v| v.view_once)
+            .unwrap_or(false)
+        || m.audio_message
+            .as_option()
+            .and_then(|a| a.view_once)
+            .unwrap_or(false)
+}
+
+fn classify(message: &wa::Message) -> Content {
+    use wa::message::protocol_message::Type;
+
+    // View-once content is never stored. Check before unwrapping the wrapper.
+    let outer = message;
+    let base = outer.get_base_message();
+    if is_view_once(outer) || is_view_once(base) {
+        return Content::Show(Kind::ViewOnce, None);
+    }
+
+    if let Some(pm) = base.protocol_message.as_option() {
+        let target = pm.key.as_option().and_then(Target::from_key);
+        return match (pm.r#type, target) {
+            (Some(Type::Revoke), Some(t)) => Content::Revoke(t),
+            (Some(Type::MessageEdit), Some(t)) => {
+                let body = pm.edited_message.as_option().and_then(text_of);
+                body.map_or(Content::Skip, |b| Content::Edit(t, b))
+            }
+            _ => Content::Skip,
+        };
+    }
+
+    let owned = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(text) = base.text_content() {
+        return Content::Show(Kind::Text, Some(text.to_owned()));
+    }
+    if let Some(m) = base.image_message.as_option() {
+        return Content::Show(Kind::Image, owned(m.caption.as_deref()));
+    }
+    if let Some(m) = base.video_message.as_option() {
+        return Content::Show(Kind::Video, owned(m.caption.as_deref()));
+    }
+    if let Some(m) = base.audio_message.as_option() {
+        let kind = if m.ptt.unwrap_or(false) {
+            Kind::Voice
+        } else {
+            Kind::Audio
+        };
+        return Content::Show(kind, None);
+    }
+    if let Some(m) = base.document_message.as_option() {
+        return Content::Show(
+            Kind::Document,
+            owned(m.caption.as_deref()).or_else(|| owned(m.file_name.as_deref())),
+        );
+    }
+    if base.sticker_message.is_set() {
+        return Content::Show(Kind::Sticker, None);
+    }
+    if let Some(m) = base.contact_message.as_option() {
+        return Content::Show(Kind::Contact, owned(m.display_name.as_deref()));
+    }
+    if base.contacts_array_message.is_set() {
+        return Content::Show(Kind::Contact, None);
+    }
+    if let Some(m) = base.location_message.as_option() {
+        return Content::Show(Kind::Location, owned(m.name.as_deref()));
+    }
+    if base.live_location_message.is_set() {
+        return Content::Show(Kind::Location, None);
+    }
+    for poll in [
+        &base.poll_creation_message,
+        &base.poll_creation_message_v2,
+        &base.poll_creation_message_v3,
+    ] {
+        if let Some(p) = poll.as_option() {
+            return Content::Show(Kind::Poll, owned(p.name.as_deref()));
+        }
+    }
+    // Reactions arrive in M2; key distribution and context carry no content.
+    if base.reaction_message.is_set() || is_only_noise(base) {
+        return Content::Skip;
+    }
+    Content::Show(Kind::Unsupported, None)
+}
+
+fn text_of(m: &wa::Message) -> Option<String> {
+    m.text_content()
+        .or_else(|| m.get_caption())
+        .map(str::to_owned)
+}
+
+/// True when a message carries nothing but delivery metadata.
+fn is_only_noise(m: &wa::Message) -> bool {
+    let mut rest = m.clone();
+    rest.message_context_info = Default::default();
+    rest.sender_key_distribution_message = Default::default();
+    rest == wa::Message::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_is_shown() {
+        let m = wa::Message::text("hello");
+        assert!(matches!(classify(&m), Content::Show(Kind::Text, Some(t)) if t == "hello"));
+    }
+
+    #[test]
+    fn empty_message_is_skipped() {
+        assert!(matches!(classify(&wa::Message::default()), Content::Skip));
+    }
+
+    #[test]
+    fn admin_revoke_targets_the_original_author() {
+        let by_admin = Target {
+            id: "X".into(),
+            by_sender: false,
+            participant: Some("a@s.whatsapp.net".into()),
+        };
+        assert_eq!(
+            by_admin.author(ME, true),
+            ("a@s.whatsapp.net".into(), false)
+        );
+        // Deleting your own group message: the key names you, not "me".
+        let own = Target {
+            id: "X".into(),
+            by_sender: true,
+            participant: Some("me-jid@s.whatsapp.net".into()),
+        };
+        assert_eq!(own.author(ME, true), (ME.into(), true));
+        let peer = Target {
+            id: "X".into(),
+            by_sender: true,
+            participant: None,
+        };
+        assert_eq!(
+            peer.author("b@s.whatsapp.net", false),
+            ("b@s.whatsapp.net".into(), false)
+        );
+    }
+}
