@@ -16,10 +16,16 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// The data folder is `~/.local/share/wasabi`, or `$WASABI_DATA` if set
+    /// (handy for a separate test profile next to the real one).
     pub fn new() -> Paths {
-        let root = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("wasabi");
+        let root = std::env::var_os("WASABI_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::data_local_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("wasabi")
+            });
         let account = root.join("accounts").join("default");
         Paths {
             wa_db: account.join("whatsapp.db"),
