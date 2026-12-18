@@ -24,6 +24,8 @@ use gpui::{
 pub enum AppEvent {
     Open,
     OpenChat(String),
+    /// Open a chat with the cursor in its message box.
+    ReplyTo(String),
     Quit,
 }
 
@@ -70,6 +72,11 @@ fn main() {
                             open_window(cx);
                             let view = cx.global::<Main>().view.clone();
                             view.update(cx, |view, cx| view.open_chat(chat, cx));
+                        }
+                        AppEvent::ReplyTo(chat) => {
+                            open_window(cx);
+                            let view = cx.global::<Main>().view.clone();
+                            view.update(cx, |view, cx| view.reply_to_chat(chat, cx));
                         }
                         AppEvent::Quit => cx.quit(),
                     });

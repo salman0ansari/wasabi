@@ -1216,6 +1216,13 @@ impl Wasabi {
         cx.notify();
     }
 
+    /// Open a chat ready to type, as from a notification's Reply.
+    pub fn reply_to_chat(&mut self, chat: String, cx: &mut Context<Self>) {
+        self.open_chat(chat, cx);
+        self.focus_composer = true;
+        cx.notify();
+    }
+
     /// Open the chat `by` places down (or up) the list from the open one.
     fn step_chat(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let here = self

@@ -69,15 +69,19 @@ pub fn show(n: Shown, opener: Opener) {
     let spawned = std::thread::Builder::new()
         .name("wasabi-notify".into())
         .spawn(move || {
-            let handle = match notify_rust::Notification::new()
+            let mut notification = notify_rust::Notification::new();
+            notification
                 .appname("wasabi")
                 .summary(&n.title)
                 .body(&escape(&n.body))
                 .hint(notify_rust::Hint::Category("im.received".into()))
                 .hint(notify_rust::Hint::DesktopEntry("wasabi".into()))
-                .action("default", "Open")
-                .show()
-            {
+                .action("default", "Open");
+            // One chat: a button to answer it, with the cursor in its box.
+            if n.open_chat.is_some() {
+                notification.action("reply", "Reply");
+            }
+            let handle = match notification.show() {
                 Ok(h) => h,
                 Err(e) => {
                     log::warn!("could not show a notification: {e}");
@@ -85,13 +89,13 @@ pub fn show(n: Shown, opener: Opener) {
                 }
             };
             handle.wait_for_action(|action| {
-                if action == "default" {
-                    let event = match n.open_chat {
-                        Some(chat) => crate::AppEvent::OpenChat(chat),
-                        None => crate::AppEvent::Open,
-                    };
-                    let _ = opener.unbounded_send(event);
-                }
+                let event = match (action, n.open_chat) {
+                    ("default", Some(chat)) => crate::AppEvent::OpenChat(chat),
+                    ("default", None) => crate::AppEvent::Open,
+                    ("reply", Some(chat)) => crate::AppEvent::ReplyTo(chat),
+                    _ => return,
+                };
+                let _ = opener.unbounded_send(event);
             });
         });
     if let Err(e) = spawned {
