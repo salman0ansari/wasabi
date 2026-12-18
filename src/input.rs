@@ -73,6 +73,9 @@ pub fn bind_keys(cx: &mut App) {
 /// Sent when Enter is pressed with non-blank text.
 pub struct Submitted(pub String);
 
+/// Ctrl+V with an image on the clipboard and no text.
+pub struct PastedImage(pub gpui::Image);
+
 /// The text changed (typed, deleted, pasted, cleared or set).
 pub struct Changed(pub SharedString);
 
@@ -174,6 +177,7 @@ pub struct Colors {
 
 impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Changed> for TextInput {}
+impl EventEmitter<PastedImage> for TextInput {}
 
 impl TextInput {
     /// Take new colours, as when the theme changes.
@@ -368,7 +372,20 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if item.text().is_none() {
+            let image = item.entries().iter().find_map(|e| match e {
+                gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                _ => None,
+            });
+            if let Some(image) = image {
+                cx.emit(PastedImage(image));
+            }
+            return;
+        }
+        if let Some(text) = item.text() {
             let text = if self.multiline {
                 text.replace("\r\n", "\n")
             } else {

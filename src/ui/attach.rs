@@ -59,28 +59,88 @@ impl Wasabi {
         });
         let task = cx.spawn(async move |this, cx| {
             let result = match dialog.await {
-                Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                    let label = paths
-                        .iter()
-                        .filter_map(|p| p.file_name())
-                        .map(|p| playback::filename(&p.to_string_lossy()))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    cx.background_executor()
-                        .spawn(async move {
-                            crate::media::prepare(paths, pick).map(|files| {
-                                Some(Draft::Ready {
-                                    files,
-                                    label,
-                                    preview: None,
-                                })
-                            })
-                        })
-                        .await
-                }
+                Ok(Ok(Some(paths))) if !paths.is_empty() => prepare(paths, pick, cx).await,
                 Ok(Ok(_)) => Ok(None),
                 _ => Err(anyhow::anyhow!("Could not open the desktop file picker.")),
             };
+            this.update(cx, |this, cx| {
+                this.attachment = result.unwrap_or_else(|e| {
+                    this.problem = Some(format!("{e:#}").into());
+                    None
+                });
+                this.focus_composer = true;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.attachment = Some(Draft::Picking { _task: task });
+        cx.notify();
+    }
+
+    /// Attach files dropped on the chat: photos and MP4s as media when they
+    /// all are, anything else as files.
+    pub(super) fn drop_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        let media = paths.iter().all(|p| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["jpg", "jpeg", "png", "webp", "mp4"]
+                    .iter()
+                    .any(|m| e.eq_ignore_ascii_case(m))
+            })
+        });
+        self.attach_paths(
+            paths,
+            if media { Pick::Media } else { Pick::File },
+            None,
+            cx,
+        );
+    }
+
+    /// Attach an image pasted into the message box, as a photo.
+    pub(super) fn paste_image(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
+        let ext = match image.format {
+            gpui::ImageFormat::Png => "png",
+            gpui::ImageFormat::Jpeg => "jpg",
+            gpui::ImageFormat::Webp => "webp",
+            _ => {
+                self.problem = Some("Paste a PNG, JPEG or WebP image.".into());
+                cx.notify();
+                return;
+            }
+        };
+        // Kept until the attachment is read, then removed with the folder.
+        let saved = tempfile::tempdir().and_then(|dir| {
+            let path = dir.path().join(format!("pasted.{ext}"));
+            std::fs::write(&path, &image.bytes)?;
+            Ok((dir, path))
+        });
+        match saved {
+            Ok((dir, path)) => self.attach_paths(vec![path], Pick::Media, Some(dir), cx),
+            Err(e) => {
+                self.problem = Some(format!("Couldn't paste the image: {e}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    fn attach_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        pick: Pick,
+        temp: Option<tempfile::TempDir>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.is_none()
+            || self.editing.is_some()
+            || self.replying_to.is_some()
+            || !matches!(self.attachment, None | Some(Draft::Menu))
+            || paths.is_empty()
+        {
+            return;
+        }
+        self.problem = None;
+        let task = cx.spawn(async move |this, cx| {
+            let result = prepare(paths, pick, cx).await;
+            drop(temp);
             this.update(cx, |this, cx| {
                 this.attachment = result.unwrap_or_else(|e| {
                     this.problem = Some(format!("{e:#}").into());
@@ -325,4 +385,29 @@ impl Wasabi {
                 }),
         )
     }
+}
+
+/// Read the chosen files into a draft, off the UI thread.
+async fn prepare(
+    paths: Vec<std::path::PathBuf>,
+    pick: Pick,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<Option<Draft>> {
+    let label = paths
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|p| playback::filename(&p.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    cx.background_executor()
+        .spawn(async move {
+            crate::media::prepare(paths, pick).map(|files| {
+                Some(Draft::Ready {
+                    files,
+                    label,
+                    preview: None,
+                })
+            })
+        })
+        .await
 }

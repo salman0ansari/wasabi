@@ -24,7 +24,7 @@ use gpui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::input::{self, Changed, Submitted, TextInput};
+use crate::input::{self, Changed, PastedImage, Submitted, TextInput};
 use crate::model::{
     ChatSummary, Kind, Link, MediaKey, Message, Status, format_pair_code, phone_digits,
 };
@@ -62,6 +62,7 @@ pub struct Wasabi {
     composer: Entity<TextInput>,
     _composer_sub: Subscription,
     _draft_sub: Subscription,
+    _paste_sub: Subscription,
     /// Unsent text per chat, as last saved; ahead of the stored copy.
     drafts: std::collections::HashMap<String, String>,
     /// Bumped per keystroke, so only the last pause saves a draft.
@@ -274,6 +275,9 @@ impl Wasabi {
         let draft_sub = cx.subscribe(&composer, |this: &mut Self, _, Changed(text), cx| {
             this.composer_changed(text.to_string(), cx);
         });
+        let paste_sub = cx.subscribe(&composer, |this: &mut Self, _, PastedImage(image), cx| {
+            this.paste_image(image, cx);
+        });
         let search_input = cx.new(|cx| TextInput::new("Search chats and messages", colors, cx));
         let picker_filter = cx.new(|cx| TextInput::new("Type to filter", colors, cx));
         let picker_subs = [
@@ -320,6 +324,7 @@ impl Wasabi {
             composer,
             _composer_sub: composer_sub,
             _draft_sub: draft_sub,
+            _paste_sub: paste_sub,
             drafts: Default::default(),
             draft_seq: 0,
             settings,
@@ -1686,7 +1691,18 @@ impl Wasabi {
             .size_full()
             .flex()
             .child(self.render_sidebar(cx))
-            .child(self.render_thread(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(rgba(0xffffff08)))
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.drop_files(paths.paths().to_vec(), cx);
+                    }))
+                    .child(self.render_thread(cx)),
+            )
             .children(self.info_panel(cx))
     }
 
