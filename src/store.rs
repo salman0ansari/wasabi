@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::model::{ChatSummary, Kind, Message, Status};
+use crate::model::{ChatSummary, Kind, Message, Quote, Status};
 
 /// Sender key used for our own messages, so the unique key stays stable no
 /// matter which of our devices or identities sent it.
@@ -75,7 +75,23 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;",
     // 5: small facts about the account, like one-time jobs already done.
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    // 6: replies keep what they quote, so the quote shows even when the
+    // original isn't loaded (or was never synced).
+    "
+    ALTER TABLE messages ADD COLUMN reply_id TEXT;
+    ALTER TABLE messages ADD COLUMN reply_sender TEXT;
+    ALTER TABLE messages ADD COLUMN reply_preview TEXT;
+    ",
 ];
+
+/// What a reply quotes, as it arrives.
+#[derive(Clone, Debug)]
+pub struct NewQuote {
+    pub msg_id: String,
+    /// The quoted message's author: a jid, or [`ME`].
+    pub sender: Option<String>,
+    pub preview: String,
+}
 
 /// A new incoming message worth telling the user about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +127,7 @@ pub struct NewMessage {
     pub count_unread: bool,
     /// The original encoded message. Never set for view-once content.
     pub raw: Option<Vec<u8>>,
+    pub quote: Option<NewQuote>,
 }
 
 pub struct Store {
@@ -252,9 +269,12 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, m.sender_jid,
                     COALESCE(ct.full_name, ct.push_name),
-                    m.from_me, m.ts, m.kind, m.body, m.edited, m.status
+                    m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
+                    m.reply_id, m.reply_sender, m.reply_preview,
+                    COALESCE(rc.full_name, rc.push_name)
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+             LEFT JOIN contacts rc ON rc.jid = m.reply_sender
              WHERE m.chat_jid = ?1 AND (m.ts, m.row) < (?2, ?3)
              ORDER BY m.ts DESC, m.row DESC
              LIMIT ?4",
@@ -273,6 +293,7 @@ impl Store {
                     body: r.get(8)?,
                     edited: r.get(9)?,
                     status: Status::from_i64(r.get(10)?),
+                    quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -282,6 +303,11 @@ impl Store {
                 && b.contains('@')
             {
                 m.body = Some(self.with_names(b));
+            }
+            if let Some(q) = &mut m.quote
+                && q.preview.contains('@')
+            {
+                q.preview = self.with_names(&q.preview);
             }
         }
         Ok(out)
@@ -535,9 +561,16 @@ impl Writer<'_> {
         } else {
             (m.kind, m.body.clone(), m.raw.as_deref())
         };
+        let quote_sender = match m.quote.as_ref().and_then(|q| q.sender.as_deref()) {
+            Some(ME) => Some(ME.to_owned()),
+            Some(jid) if self.is_me(jid)? => Some(ME.to_owned()),
+            Some(jid) => Some(self.resolve(jid)?),
+            None => None,
+        };
         let inserted = self.tx.execute(
-            "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw,
+                                   reply_id, reply_sender, reply_preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
             params![
                 chat,
@@ -548,7 +581,10 @@ impl Writer<'_> {
                 kind.as_str(),
                 body,
                 m.status as i64,
-                raw
+                raw,
+                m.quote.as_ref().map(|q| &q.msg_id),
+                quote_sender,
+                m.quote.as_ref().map(|q| &q.preview),
             ],
         )? == 1;
         if !inserted && !revoked {
@@ -631,6 +667,7 @@ impl Writer<'_> {
             status: Status::Queued,
             count_unread: false,
             raw: None,
+            quote: None,
         })?;
         self.tx.execute(
             "INSERT INTO outbox (row) SELECT row FROM messages
@@ -752,6 +789,15 @@ impl Writer<'_> {
         Ok(ids)
     }
 
+    /// Whether a jid is this account (its phone number or linked id).
+    fn is_me(&self, jid: &str) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key IN ('own_pn', 'own_lid') AND value = ?1)",
+            [jid],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -819,6 +865,24 @@ impl Writer<'_> {
         }
         Ok(())
     }
+}
+
+fn quote_from_row(
+    id: Option<String>,
+    sender: Option<String>,
+    preview: Option<String>,
+    name: Option<String>,
+) -> Option<Quote> {
+    let author = match sender.as_deref() {
+        Some(ME) => Some("You".to_owned()),
+        Some(jid) => Some(name.unwrap_or_else(|| display_jid(jid))),
+        None => None,
+    };
+    Some(Quote {
+        msg_id: id?,
+        author,
+        preview: preview.unwrap_or_default(),
+    })
 }
 
 /// Replace each "@" followed by a WhatsApp user number with "@" and the name
@@ -900,6 +964,7 @@ mod tests {
             status: Status::Sent,
             count_unread: true,
             raw: Some(b"raw".to_vec()),
+            quote: None,
         }
     }
 
@@ -1109,6 +1174,34 @@ mod tests {
         // A mute that has ended doesn't count.
         s.write(|w| w.set_muted(g, 1_000)).unwrap();
         assert!(s.notice(g, A, Kind::Text, Some("hi")).unwrap().is_some());
+    }
+
+    #[test]
+    fn replies_keep_their_quote_and_know_when_it_is_mine() {
+        let mut s = store();
+        let quote = |id: &str, sender: &str| NewQuote {
+            msg_id: id.into(),
+            sender: Some(sender.into()),
+            preview: "the original".into(),
+        };
+        s.write(|w| {
+            w.set_meta("own_pn", "555@s.whatsapp.net")?;
+            w.set_contact(A, Some("Asha"), None)?;
+            let mut m = msg(A, A, "2", 2, "a reply");
+            m.quote = Some(quote("1", "555@s.whatsapp.net"));
+            w.insert_message(&m)?;
+            let mut m = msg(A, ME, "3", 3, "my reply");
+            m.quote = Some(quote("2", A_LID));
+            w.add_alias(A_LID, A)?;
+            w.insert_message(&m)
+        })
+        .unwrap();
+        let m = s.messages(A, None, 10).unwrap();
+        let q = m[0].quote.clone().unwrap();
+        assert_eq!((q.msg_id.as_str(), q.author.as_deref()), ("1", Some("You")));
+        assert_eq!(q.preview, "the original");
+        // Quoted by linked id, shown by name through the alias.
+        assert_eq!(m[1].quote.clone().unwrap().author.as_deref(), Some("Asha"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, NewMessage, Notice, Outgoing, Store, Writer};
+use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, Store, Writer};
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -163,6 +163,7 @@ async fn session(
                     Err(e) => log::error!("could not store a WhatsApp event: {e:#}"),
                 }
                 if online && matches!(&*event, Event::Connected(_)) {
+                    remember_own_ids(&client, &mut store)?;
                     flush_outbox(&mut store, &sender)?;
                     if !resync_running && store.meta(CHAT_STATE_SNAPSHOT)?.is_none() {
                         resync_running = true;
@@ -284,6 +285,22 @@ async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
         SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
     client.send(request).await?;
     Ok(())
+}
+
+/// Save this account's own ids, so the store can tell when a reply quotes
+/// one of our messages.
+fn remember_own_ids(client: &Client, store: &mut Store) -> Result<()> {
+    let pn = client.pn().map(|j| jid(&j));
+    let lid = client.lid().map(|j| jid(&j));
+    store.write(|w| {
+        if let Some(pn) = &pn {
+            w.set_meta("own_pn", pn)?;
+        }
+        if let Some(lid) = &lid {
+            w.set_meta("own_lid", lid)?;
+        }
+        Ok(())
+    })
 }
 
 /// Set once wasabi holds a full copy of the chat settings (mute, pin,
@@ -650,6 +667,7 @@ fn apply_content(
                 body: body.clone(),
                 status,
                 count_unread: live,
+                quote: quote_of(message),
                 raw: (kind != Kind::ViewOnce)
                     .then(|| waproto::protobuf::Message::encode_to_vec(message)),
             })?;
@@ -674,6 +692,21 @@ fn apply_content(
         Content::Skip => {}
     }
     Ok(None)
+}
+
+/// What a reply quotes, if this message is one.
+fn quote_of(message: &wa::Message) -> Option<NewQuote> {
+    let context = message.context_info()?;
+    let msg_id = context.stanza_id.clone().filter(|id| !id.is_empty())?;
+    let preview = match context.quoted_message.as_option().map(classify) {
+        Some(Content::Show(kind, body)) => crate::store::preview(kind, body.as_deref()),
+        _ => "Message".to_owned(),
+    };
+    Some(NewQuote {
+        msg_id,
+        sender: context.participant.as_deref().map(norm),
+        preview,
+    })
 }
 
 /// What a protocol message points at.
@@ -972,6 +1005,22 @@ mod tests {
         assert!(id.starts_with("3EB0"));
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, new_message_id());
+    }
+
+    #[test]
+    fn replies_carry_their_quote() {
+        use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+        let original = wa::Message::text("the original");
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("ABC".into());
+        context.participant = Some("111:3@s.whatsapp.net".into());
+        context.quoted_message = waproto::protobuf::MessageField::from_box(Box::new(original));
+        let reply = wa::Message::text_with_context("a reply", context);
+        let q = quote_of(&reply).unwrap();
+        assert_eq!(q.msg_id, "ABC");
+        assert_eq!(q.sender.as_deref(), Some("111@s.whatsapp.net"));
+        assert_eq!(q.preview, "the original");
+        assert!(quote_of(&wa::Message::text("not a reply")).is_none());
     }
 
     #[test]

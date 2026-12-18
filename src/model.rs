@@ -32,6 +32,17 @@ pub struct Message {
     pub body: Option<String>,
     pub edited: bool,
     pub status: Status,
+    /// The message this one replies to.
+    pub quote: Option<Quote>,
+}
+
+/// The quoted part of a reply, as shown above its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quote {
+    pub msg_id: String,
+    /// "You", a contact name, or a number. None if WhatsApp didn't say.
+    pub author: Option<String>,
+    pub preview: String,
 }
 
 /// What a message is, for rendering. Media kinds are placeholders until M3.

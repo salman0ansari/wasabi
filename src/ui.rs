@@ -771,6 +771,9 @@ impl Wasabi {
                     .border_t_1()
                     .border_color(rgb(theme::BORDER))
                     .bg(rgb(theme::PANEL))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
                             .px_4()
@@ -927,6 +930,34 @@ fn chat_row(
         )
 }
 
+/// The quoted message shown at the top of a reply.
+fn quote_block(q: &crate::model::Quote) -> impl IntoElement {
+    div()
+        .my_0p5()
+        .pl_2()
+        .pr_3()
+        .py_1()
+        .rounded_md()
+        .border_l_2()
+        .border_color(rgb(theme::ACCENT))
+        .bg(rgb(theme::BG))
+        .text_xs()
+        .flex()
+        .flex_col()
+        .children(q.author.clone().map(|a| {
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::ACCENT))
+                .child(a)
+        }))
+        .child(
+            div()
+                .text_color(rgb(theme::MUTED))
+                .truncate()
+                .child(q.preview.clone()),
+        )
+}
+
 fn message_row(
     m: &Message,
     prev: Option<&Message>,
@@ -976,6 +1007,7 @@ fn message_row(
                     ),
             )
         })
+        .children(m.quote.as_ref().map(quote_block))
         .child(
             div()
                 .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
