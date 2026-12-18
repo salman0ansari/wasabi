@@ -17,6 +17,7 @@ impl Wasabi {
         self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
         self.plugins.grants = Grants::load();
         self.plugins.open = true;
+        self.focus_window = true;
         cx.notify();
     }
 

@@ -107,6 +107,9 @@ pub struct Wasabi {
     /// Where focus goes once the picker has done its job.
     focus_search: bool,
     focus_composer: bool,
+    /// Give the window itself focus at the next render, for a screen with no
+    /// field of its own, so Escape and shortcuts reach it.
+    focus_window: bool,
 }
 
 /// The overlay for picking a chat or a command.
@@ -379,6 +382,7 @@ impl Wasabi {
             focus: cx.focus_handle(),
             focus_search: false,
             focus_composer: false,
+            focus_window: false,
         };
         this.reload_chats(cx);
         this
@@ -1025,6 +1029,9 @@ impl Render for Wasabi {
         }
         self.focus_poll_field(window, cx);
         self.focus_prompt_input(window, cx);
+        if std::mem::take(&mut self.focus_window) {
+            self.focus.focus(window, cx);
+        }
         if let Some(chat) = self.add_member_later.take() {
             self.open_picker(PickerMode::AddMember(chat), window, cx);
         }
