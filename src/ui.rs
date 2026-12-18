@@ -6,6 +6,7 @@
 mod attach;
 mod emoji;
 mod files;
+pub(crate) mod frame;
 mod fuzzy;
 mod info;
 mod media;
@@ -55,6 +56,8 @@ fn icon(name: Icon, size: f32) -> gpui::Svg {
 }
 
 pub struct Wasabi {
+    pub(crate) placement: frame::Placement,
+    pending_save: Option<gpui::Task<()>>,
     paths: Arc<Paths>,
     commands: UnboundedSender<Command>,
     link: Link,
@@ -329,6 +332,8 @@ impl Wasabi {
         });
 
         let mut this = Wasabi {
+            placement: frame::Placement::load(),
+            pending_save: None,
             paths: Arc::new(paths),
             commands,
             link: Link::Starting,
@@ -1049,6 +1054,7 @@ impl Render for Wasabi {
         if let Some(chat) = self.add_member_later.take() {
             self.open_picker(PickerMode::AddMember(chat), window, cx);
         }
+        let floating = !window.is_maximized() && !window.is_fullscreen();
         let body = match &self.link {
             Link::Pairing { qr } => self.render_link(qr.clone(), cx).into_any_element(),
             Link::Starting if self.chats.is_empty() => {
@@ -1064,6 +1070,12 @@ impl Render for Wasabi {
         div()
             .size_full()
             .relative()
+            .overflow_hidden()
+            .when(floating, |d| {
+                d.rounded(px(24.))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+            })
             .track_focus(&self.focus)
             .key_context("Wasabi")
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
@@ -1094,6 +1106,7 @@ impl Render for Wasabi {
             .text_color(rgb(theme::text()))
             .text_sm()
             .child(body)
+            .child(self.controls(window, cx))
             .children(self.viewer.as_ref().map(|viewer| {
                 viewer.render(
                     self.thread.as_ref().map_or(&[], |t| t.messages.as_slice()),
@@ -1105,6 +1118,7 @@ impl Render for Wasabi {
             .children(self.poll_form_view(cx))
             .children(self.prompt_view(cx))
             .children(self.plugins_view(cx))
+            .when(floating, |d| d.children(frame::edges()))
     }
 }
 
@@ -2036,8 +2050,11 @@ impl Wasabi {
             .flex_col()
             .child(
                 div()
-                    .px_5()
-                    .py_3()
+                    .pl_5()
+                    .pr(px(106.))
+                    .h(px(64.))
+                    .flex_none()
+                    .items_center()
                     .border_b_1()
                     .border_color(rgb(theme::border()))
                     .bg(rgb(theme::panel()))
@@ -2071,9 +2088,10 @@ impl Wasabi {
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.search_open_chat(cx)),
                                     )
-                                    .child("🔍"),
+                                    .child(icon(Icon::Search, 18.)),
                             ),
                     )
+                    .child(frame::drag().flex_1().h_full())
                     .when(
                         thread.reached_start
                             && !thread.messages.is_empty()

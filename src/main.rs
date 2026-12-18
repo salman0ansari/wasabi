@@ -17,9 +17,7 @@ mod wa;
 mod watch;
 
 use futures::StreamExt;
-use gpui::{
-    App, Bounds, Entity, Global, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size,
-};
+use gpui::{App, Entity, Global, QuitMode, WindowOptions, prelude::*, px, size};
 
 /// Requests from outside the window: the tray icon and notification clicks.
 #[derive(Debug, Clone)]
@@ -105,10 +103,14 @@ fn open_window(cx: &mut App) {
         return;
     }
     let view = cx.global::<Main>().view.clone();
-    let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+    let bounds = view.read(cx).placement.bounds(cx);
     let opened = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            window_min_size: Some(size(px(760.), px(560.))),
+            app_owns_titlebar_drag: true,
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("wasabi".into()),
                 ..Default::default()
@@ -118,11 +120,15 @@ fn open_window(cx: &mut App) {
         },
         move |window, cx| {
             let closing_view = view.clone();
-            window.on_window_should_close(cx, move |_, cx| {
-                closing_view.update(cx, |view, _| view.close_media());
-                if !closing_view.read(cx).keeps_running_when_closed() {
-                    cx.quit();
-                }
+            view.update(cx, |_, cx| {
+                cx.observe_window_bounds(window, |this, w, cx| {
+                    this.placement.capture(w);
+                    this.save_placement(cx);
+                })
+                .detach()
+            });
+            window.on_window_should_close(cx, move |window, cx| {
+                closing_view.update(cx, |view, cx| view.closed(window, cx));
                 true
             });
             view
