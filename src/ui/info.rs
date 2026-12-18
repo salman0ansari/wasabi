@@ -1,25 +1,63 @@
 //! The group info panel beside a group's messages: what the group says
 //! about itself and who is in it. Read-only.
 use super::*;
-use crate::store::GroupInfo;
+use crate::store::{GroupInfo, MemberReceipt};
 
 #[derive(Default)]
 pub(super) struct InfoPanel {
     open: bool,
     /// The group shown, and what is known about it.
     info: Option<(String, Rc<GroupInfo>)>,
+    /// Showing who has our message in this row, instead of the group.
+    receipts: Option<(i64, Rc<Vec<MemberReceipt>>)>,
+}
+
+impl InfoPanel {
+    pub(super) fn close_receipts(&mut self) {
+        if self.receipts.take().is_some() {
+            self.open = false;
+        }
+    }
 }
 
 impl Wasabi {
     /// Show or hide the panel for the open group.
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.info.open = !self.info.open;
+        self.info.receipts = None;
+        self.load_info(cx);
+        cx.notify();
+    }
+
+    /// Show who has our message in this row.
+    pub(super) fn show_receipts(&mut self, row: i64, cx: &mut Context<Self>) {
+        self.info.open = true;
+        self.info.receipts = Some((row, Rc::default()));
         self.load_info(cx);
         cx.notify();
     }
 
     /// Re-read the open group's info, if the panel is showing.
     pub(super) fn load_info(&mut self, cx: &mut Context<Self>) {
+        if let Some((row, _)) = self.info.receipts {
+            let paths = self.paths.clone();
+            cx.spawn(async move |this, cx| {
+                let receipts = cx
+                    .background_executor()
+                    .spawn(async move { read(&paths, |s| s.receipts(row)) })
+                    .await;
+                this.update(cx, |this, cx| match receipts {
+                    Ok(receipts) if this.info.receipts.as_ref().is_some_and(|(r, _)| *r == row) => {
+                        this.info.receipts = Some((row, Rc::new(receipts)));
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("could not read receipts: {e:#}"),
+                })
+                .ok();
+            })
+            .detach();
+        }
         let Some(chat) = self.selected.clone().filter(|c| c.ends_with("@g.us")) else {
             self.info.info = None;
             return;
@@ -71,13 +109,66 @@ impl Wasabi {
                 .text_color(rgb(theme::accent()))
                 .child(text)
         };
-        let body: gpui::AnyElement = match info {
-            None => div()
+        let when = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .map(|d| {
+                    d.with_timezone(&chrono::Local)
+                        .format("%-d %b, %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default()
+        };
+        let body: gpui::AnyElement = match (&self.info.receipts, info) {
+            (Some((_, receipts)), _) => {
+                let line = |r: &MemberReceipt, ts: i64| {
+                    div()
+                        .px_4()
+                        .py_1p5()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(avatar(&r.name))
+                        .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::muted()))
+                                .child(when(ts)),
+                        )
+                };
+                let read: Vec<_> = receipts
+                    .iter()
+                    .filter_map(|r| r.read.map(|ts| line(r, ts)))
+                    .collect();
+                let delivered: Vec<_> = receipts
+                    .iter()
+                    .filter(|r| r.read.is_none())
+                    .filter_map(|r| r.delivered.map(|ts| line(r, ts)))
+                    .collect();
+                let nothing = read.is_empty() && delivered.is_empty();
+                div()
+                    .when(!read.is_empty(), |d| {
+                        d.child(heading("Read by".into())).children(read)
+                    })
+                    .when(!delivered.is_empty(), |d| {
+                        d.child(heading("Delivered to".into())).children(delivered)
+                    })
+                    .when(nothing, |d| {
+                        d.child(
+                            div()
+                                .p_4()
+                                .text_color(rgb(theme::muted()))
+                                .child("No receipts yet. Phones that read it will show here."),
+                        )
+                    })
+                    .into_any_element()
+            }
+            (None, None) => div()
                 .p_4()
                 .text_color(rgb(theme::muted()))
                 .child("Loading group info…")
                 .into_any_element(),
-            Some(info) => {
+            (None, Some(info)) => {
                 let created = info.created.map(|t| {
                     let date = chrono::DateTime::from_timestamp(t, 0)
                         .map(|d| {
@@ -156,7 +247,11 @@ impl Wasabi {
                         .border_b_1()
                         .border_color(rgb(theme::border()))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Group info")
+                        .child(if self.info.receipts.is_some() {
+                            "Message info"
+                        } else {
+                            "Group info"
+                        })
                         .child(
                             div()
                                 .id("close-info")

@@ -446,6 +446,8 @@ impl Wasabi {
         }
         self.selected = Some(jid.clone());
         self.mentions_open(&jid, cx);
+        // Receipts belong to a message in the chat we're leaving.
+        self.info.close_receipts();
         self.load_info(cx);
         self.editing = None;
         self.restore_draft(&jid, cx);
@@ -2615,6 +2617,16 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
                 )
             },
         )
+        .when(row.is_group && m.from_me && sent, |d| {
+            let view = row.view.clone();
+            d.child(item("info", "Info", false).on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.menu = None;
+                    this.show_receipts(row_id, cx);
+                })
+                .ok();
+            }))
+        })
         .child({
             let (view, commands) = (row.view.clone(), row.commands.clone());
             item("delete-me", "Delete for me", true).on_click(move |_, _, cx| {
