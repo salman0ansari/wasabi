@@ -6,6 +6,7 @@
 mod details;
 mod files;
 mod media;
+mod upload;
 pub use details::details;
 
 use std::sync::Arc;
@@ -29,6 +30,11 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    SendFiles {
+        chat: String,
+        files: Vec<crate::media::Attachment>,
+        caption: Option<String>,
+    },
     GetFile {
         key: MediaKey,
         kind: Kind,
@@ -236,7 +242,8 @@ async fn session(
 
     // Sends that were in flight when wasabi last stopped.
     store.write(|w| w.recover_outbox())?;
-    let (sender, mut sent) = start_sender(client.clone());
+    let (steps, mut uploads) = unbounded_channel::<upload::Step>();
+    let (sender, mut sent) = start_sender(client.clone(), steps);
     let mut online = false;
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
     // Changes to stored messages, once WhatsApp has its answer.
@@ -251,6 +258,7 @@ async fn session(
         }
         media.start(&mut store, &client, online);
         tokio::select! {
+            Some(step) = uploads.recv() => step.run(&mut store,cache_cap),
             result = files.next() => {
                 if let Some(completed) = result {files.finish(completed,&mut store, cache_cap);}
             }
@@ -321,6 +329,14 @@ async fn session(
                 }
             }
             command = commands.recv() => match command {
+                Some(Command::SendFiles{chat,files,caption}) => {
+                    if store.write(|w|upload::queue(w,&chat,files,caption)).is_err() {
+                        let _ = ui.unbounded_send(Update::Problem("Could not queue the attachment.".into()));
+                    } else {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {flush_outbox(&mut store,&sender)?;}
+                    }
+                }
                 Some(Command::GetFile{key,kind,reply}) => files.request(&mut store,online.then(||client.clone()),key,kind,reply),
                 Some(Command::Played(key)) => {
                     if online && key.sender != ME && let Ok(chat) = key.chat.parse::<Jid>() {
@@ -495,12 +511,15 @@ type SendOutcome = (i64, std::result::Result<(), String>);
 /// never holds up incoming events.
 fn start_sender(
     client: Arc<Client>,
+    steps: UnboundedSender<upload::Step>,
 ) -> (UnboundedSender<Outgoing>, UnboundedReceiver<SendOutcome>) {
     let (queue_tx, mut queue) = unbounded_channel::<Outgoing>();
     let (done_tx, done) = unbounded_channel();
     tokio::spawn(async move {
         while let Some(m) = queue.recv().await {
-            let result = send_one(&client, &m).await.map_err(|e| format!("{e:#}"));
+            let result = send_one(&client, &m, &steps)
+                .await
+                .map_err(|e| format!("{e:#}"));
             if done_tx.send((m.row, result)).is_err() {
                 break;
             }
@@ -509,53 +528,61 @@ fn start_sender(
     (queue_tx, done)
 }
 
-async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
+async fn send_one(
+    client: &Client,
+    m: &Outgoing,
+    steps: &UnboundedSender<upload::Step>,
+) -> Result<()> {
     let to: Jid = m.chat_jid.parse().context("bad chat address")?;
     let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
-    let message = match (&m.forward, &m.quote) {
-        (Some(ForwardBody::Raw(raw)), _) => {
-            use whatsapp_rust::wacore::proto_helpers::MessageExt;
-            <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
-                .context("stored message is unreadable")?
-                .prepare_for_forward()
-        }
-        (Some(ForwardBody::Text), _) => {
-            use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
-            let mut context = wa::ContextInfo::default();
-            context.is_forwarded = Some(true);
-            context.forwarding_score = Some(1);
-            wa::Message::text_with_context(m.body.clone(), context)
-        }
-        (None, None) => {
-            let mut message = wa::Message::default();
-            message.conversation = Some(m.body.clone());
-            message
-        }
-        (None, Some(q)) => {
-            use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
-            let mut context = wa::ContextInfo::default();
-            context.stanza_id = Some(q.msg_id.clone());
-            context.participant = Some(if q.sender == ME {
-                // Our own message: name us as its author, by the same kind
-                // of id the chat uses.
-                let own = if to.server == Server::Group {
-                    client.lid().or_else(|| client.pn())
+    let message = if let Some(raw) = &m.media {
+        upload::prepare(client, m, raw, steps).await?
+    } else {
+        match (&m.forward, &m.quote) {
+            (Some(ForwardBody::Raw(raw)), _) => {
+                use whatsapp_rust::wacore::proto_helpers::MessageExt;
+                <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
+                    .context("stored message is unreadable")?
+                    .prepare_for_forward()
+            }
+            (Some(ForwardBody::Text), _) => {
+                use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+                let mut context = wa::ContextInfo::default();
+                context.is_forwarded = Some(true);
+                context.forwarding_score = Some(1);
+                wa::Message::text_with_context(m.body.clone(), context)
+            }
+            (None, None) => {
+                let mut message = wa::Message::default();
+                message.conversation = Some(m.body.clone());
+                message
+            }
+            (None, Some(q)) => {
+                use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
+                let mut context = wa::ContextInfo::default();
+                context.stanza_id = Some(q.msg_id.clone());
+                context.participant = Some(if q.sender == ME {
+                    // Our own message: name us as its author, by the same kind
+                    // of id the chat uses.
+                    let own = if to.server == Server::Group {
+                        client.lid().or_else(|| client.pn())
+                    } else {
+                        client.pn()
+                    };
+                    own.map(|j| jid(&j)).context("own id unknown")?
                 } else {
-                    client.pn()
-                };
-                own.map(|j| jid(&j)).context("own id unknown")?
-            } else {
-                q.sender.clone()
-            });
-            // Quote the original as it was sent, or failing that its text.
-            let original = q
-                .raw
-                .as_deref()
-                .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
-                .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
-            context.quoted_message =
-                waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
-            wa::Message::text_with_context(m.body.clone(), context)
+                    q.sender.clone()
+                });
+                // Quote the original as it was sent, or failing that its text.
+                let original = q
+                    .raw
+                    .as_deref()
+                    .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
+                    .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
+                context.quoted_message =
+                    waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
+                wa::Message::text_with_context(m.body.clone(), context)
+            }
         }
     };
     let request =

@@ -140,6 +140,18 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM media_cache WHERE row = old.row;
     END;
     ",
+    // 13: queued uploads must survive cache eviction and app restarts.
+    "
+    CREATE TABLE uploads (
+        row INTEGER PRIMARY KEY REFERENCES messages(row) ON DELETE CASCADE,
+        data BLOB NOT NULL
+    );
+    CREATE TRIGGER forget_upload AFTER UPDATE OF kind ON messages
+    WHEN new.kind = 'deleted' BEGIN
+        DELETE FROM uploads WHERE row=old.row;
+        DELETE FROM outbox WHERE row=old.row;
+    END;
+    ",
 ];
 
 /// Only fetched for media in view. Ordinary thread reads stay small.
@@ -205,6 +217,7 @@ pub struct Outgoing {
     pub quote: Option<OutQuote>,
     /// A forward: the original as WhatsApp sent it, if stored.
     pub forward: Option<ForwardBody>,
+    pub media: Option<Vec<u8>>,
 }
 
 /// What a forward sends.
@@ -670,6 +683,9 @@ impl Writer<'_> {
         if !self.has_media(key)? {
             return Ok(None);
         }
+        if let Some(data) = self.upload_bytes(key)? {
+            return Ok(Some(MediaSource::Cached(data)));
+        }
         // Use a sequence rather than wall time so hits in the same tick
         // are ordered and clock changes have no effect.
         let hit = self.tx.execute(
@@ -1051,7 +1067,8 @@ impl Writer<'_> {
         let found = self
             .tx
             .query_row(
-                "SELECT kind, body, raw FROM messages WHERE row = ?1",
+                "SELECT kind, body, raw FROM messages WHERE row = ?1
+                 AND NOT EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
                 [source],
                 |r| {
                     Ok((
@@ -1066,7 +1083,7 @@ impl Writer<'_> {
             return Ok(false);
         };
         let sendable = match kind {
-            Kind::Deleted | Kind::ViewOnce => false,
+            Kind::Deleted | Kind::ViewOnce | Kind::Album => false,
             Kind::Text => raw.is_some() || body.is_some(),
             _ => raw.is_some(),
         };
@@ -1223,11 +1240,77 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// The local bubble, the file and its outbox entry commit together.
+    pub fn queue_media(&self, message: &NewMessage, bytes: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            message.from_me
+                && message.raw.is_some()
+                && message.status == Status::Queued
+                && matches!(
+                    message.kind,
+                    Kind::Image
+                        | Kind::Album
+                        | Kind::Sticker
+                        | Kind::Document
+                        | Kind::Voice
+                        | Kind::Video
+                )
+                && bytes.is_empty() == (message.kind == Kind::Album),
+            "invalid attachment"
+        );
+        if !self.insert_message(message)? {
+            return Ok(());
+        }
+        let row = self.tx.query_row(
+            "SELECT row FROM messages WHERE chat_jid=?1 AND msg_id=?2 AND sender_jid='me'",
+            params![self.resolve(&message.chat_jid)?, message.msg_id],
+            |r| r.get::<_, i64>(0),
+        )?;
+        self.tx
+            .execute("INSERT INTO outbox(row) VALUES (?1)", [row])?;
+        if !bytes.is_empty() {
+            self.tx.execute(
+                "INSERT INTO uploads(row,data) VALUES (?1,?2)",
+                params![row, bytes],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upload_bytes(&self, key: &MediaKey) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT u.data FROM uploads u JOIN messages m ON m.row=u.row
+            WHERE m.row=?1 AND m.msg_id=?2 AND m.chat_jid=?3 AND m.sender_jid='me'",
+                params![key.row, key.id, key.chat],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Commit CDN credentials before handing the message to WhatsApp.
+    /// A deliberate retry can reuse them without uploading the file twice.
+    pub fn uploaded(&self, key: &MediaKey, raw: &[u8], cap: i64) -> Result<()> {
+        anyhow::ensure!(self.has_media(key)? && self.tx.execute(
+            "UPDATE messages SET raw=?2 WHERE row=?1 AND EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
+            params![key.row,raw])?==1,"attachment was removed");
+        self.tx.execute(
+            "INSERT OR REPLACE INTO media_cache(row,used,data)
+            SELECT row,(SELECT COALESCE(MAX(used),0)+1 FROM media_cache),data FROM uploads
+            WHERE row=?1 AND length(data)<=?2",
+            params![key.row, cap],
+        )?;
+        self.tx
+            .execute("DELETE FROM uploads WHERE row=?1", [key.row])?;
+        self.trim_media(cap)
+    }
+
     /// Outbox messages not yet handed to WhatsApp, oldest first.
     pub fn outbox_pending(&self) -> Result<Vec<Outgoing>> {
         let mut st = self.tx.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, ''),
-                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw
+                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind
              FROM outbox o
              JOIN messages m ON m.row = o.row
              LEFT JOIN messages q ON q.chat_jid = m.chat_jid
@@ -1246,10 +1329,11 @@ impl Writer<'_> {
                 }),
                 _ => None,
             };
-            let forward = match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
-                (false, _) => None,
-                (true, Some(raw)) => Some(ForwardBody::Raw(raw)),
-                (true, None) => Some(ForwardBody::Text),
+            let (forward, media) = match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
+                (false, raw) if r.get::<_, String>(10)? != "text" => (None, raw),
+                (false, _) => (None, None),
+                (true, Some(raw)) => (Some(ForwardBody::Raw(raw)), None),
+                (true, None) => (Some(ForwardBody::Text), None),
             };
             Ok(Outgoing {
                 row: r.get(0)?,
@@ -1258,6 +1342,7 @@ impl Writer<'_> {
                 body: r.get(3)?,
                 quote,
                 forward,
+                media,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1311,7 +1396,7 @@ impl Writer<'_> {
     pub fn requeue(&self, row: i64) -> Result<bool> {
         let changed = self.tx.execute(
             "UPDATE messages SET status = ?2
-             WHERE row = ?1 AND sender_jid = 'me' AND kind = 'text' AND status IN (?3, ?4)",
+             WHERE row = ?1 AND sender_jid = 'me' AND kind IN ('text','image','video','sticker','document','voice','album','audio') AND status IN (?3, ?4)",
             params![
                 row,
                 Status::Queued as i64,
@@ -1547,6 +1632,35 @@ mod tests {
         m.kind = Kind::Image;
         s.write(|w| w.insert_message(&m)).unwrap();
         s.messages(A, None, 1).unwrap()[0].media_key()
+    }
+
+    #[test]
+    fn queued_files_survive_eviction_and_retries_reuse_the_upload() {
+        let mut db = store();
+        let mut m = msg(A, ME, "upload", 1, "photo");
+        m.kind = Kind::Image;
+        m.status = Status::Queued;
+        db.write(|w| w.queue_media(&m, b"photo")).unwrap();
+        let key = db.messages(A, None, 1).unwrap()[0].media_key();
+        db.write(|w| {
+            w.trim_media(0)?;
+            assert_eq!(w.upload_bytes(&key)?.as_deref(), Some(b"photo".as_slice()));
+            assert!(!w.queue_forward(B, "f", key.row, 2)?);
+            w.uploaded(&key, b"uploaded", 100)?;
+            assert!(w.upload_bytes(&key)?.is_none());
+            assert!(matches!(
+                w.media_source(&key)?,
+                Some(MediaSource::Cached(_))
+            ));
+            w.finish(key.row, Status::Failed)?;
+            assert!(w.requeue(key.row)?);
+            let sent = w.outbox_pending()?;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].msg_id, "upload");
+            assert_eq!(sent[0].media.as_deref(), Some(b"uploaded".as_slice()));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

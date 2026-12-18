@@ -87,6 +87,7 @@ pub struct Quote {
 pub enum Kind {
     Text,
     Image,
+    Album,
     Video,
     Audio,
     Voice,
@@ -111,6 +112,7 @@ impl Kind {
         match self {
             Kind::Text => "text",
             Kind::Image => "image",
+            Kind::Album => "album",
             Kind::Video => "video",
             Kind::Audio => "audio",
             Kind::Voice => "voice",
@@ -131,6 +133,7 @@ impl Kind {
         match s {
             "text" => Kind::Text,
             "image" => Kind::Image,
+            "album" => Kind::Album,
             "video" => Kind::Video,
             "audio" => Kind::Audio,
             "voice" => Kind::Voice,
@@ -152,6 +155,7 @@ impl Kind {
         match self {
             Kind::Text => "",
             Kind::Image => "Photo",
+            Kind::Album => "Album",
             Kind::Video => "Video",
             Kind::Audio => "Audio",
             Kind::Voice => "Voice message",

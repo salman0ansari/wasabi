@@ -149,3 +149,27 @@ mod tests {
         assert!(decode(&encoded(8193, 1, ImageFormat::Png)).is_none());
     }
 }
+
+#[derive(Debug)]
+pub struct Attachment {
+    pub payload: Payload,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum Payload {
+    Photo {
+        width: u32,
+        height: u32,
+        thumbnail: Vec<u8>,
+    },
+    Sticker {
+        animated: bool,
+    },
+    Document(String),
+    Video,
+    Voice {
+        seconds: u32,
+        waveform: Vec<u8>,
+    },
+}
