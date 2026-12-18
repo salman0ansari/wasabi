@@ -16,7 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, MessageTarget, Store, Writer};
+use crate::store::{ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, Store, Writer};
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -31,6 +31,10 @@ pub enum Command {
     },
     /// React to a stored message. An empty emoji takes our reaction back.
     React { row: i64, emoji: String },
+    /// Change the text of one of our messages.
+    Edit { row: i64, text: String },
+    /// Delete a message, for everyone (ours only) or just for me.
+    Delete { row: i64, for_everyone: bool },
     /// Send a failed or unknown message again.
     Retry { row: i64 },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
@@ -49,6 +53,8 @@ pub enum Update {
     Wiped,
     /// The phone-linking code, or why there is none.
     PairCode(Result<String, String>),
+    /// Something the user asked for went wrong; say so.
+    Problem(String),
     /// New incoming messages in chats that aren't muted.
     Notify(Vec<Notice>),
 }
@@ -149,8 +155,8 @@ async fn session(
     let (sender, mut sent) = start_sender(client.clone());
     let mut online = false;
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
-    // Reactions WhatsApp didn't take, to put back as they were.
-    let (unreacted_tx, mut unreacted) = unbounded_channel::<MessageTarget>();
+    // Changes to stored messages, once WhatsApp has its answer.
+    let (done_tx, mut done) = unbounded_channel::<Done>();
     let mut resync_running = false;
 
     loop {
@@ -186,8 +192,16 @@ async fn session(
                 let result = if done == Some(true) { "done" } else { "failed" };
                 store.write(|w| w.set_meta(CHAT_STATE_SNAPSHOT, result))?;
             }
-            Some(t) = unreacted.recv() => {
-                store.write(|w| w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()))?;
+            Some(d) = done.recv() => {
+                store.write(|w| match &d {
+                    Done::Unreacted(t) => w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()),
+                    Done::Edited(t, text) => w.edit(&t.chat_jid, ME, true, &t.msg_id, text),
+                    Done::Revoked(t) => w.revoke(&t.chat_jid, ME, true, &t.msg_id),
+                    Done::Failed(_) => Ok(()),
+                })?;
+                if let Done::Failed(problem) = d {
+                    let _ = ui.unbounded_send(Update::Problem(problem));
+                }
                 let _ = ui.unbounded_send(Update::DataChanged);
             }
             result = sent.recv() => {
@@ -258,7 +272,41 @@ async fn session(
                     let now = chrono::Utc::now().timestamp_millis();
                     store.write(|w| w.react(&target.chat_jid, &target.msg_id, ME, true, &emoji, now))?;
                     let _ = ui.unbounded_send(Update::DataChanged);
-                    tokio::spawn(send_reaction(client.clone(), target, emoji, unreacted_tx.clone()));
+                    tokio::spawn(send_reaction(client.clone(), target, emoji, done_tx.clone()));
+                }
+                Some(Command::Edit { row, text }) => {
+                    let target = store.write(|w| w.message_target(row))?;
+                    match target {
+                        Some(t) if t.from_me && online => {
+                            tokio::spawn(send_edit(client.clone(), t, text, done_tx.clone()));
+                        }
+                        Some(_) if !online => {
+                            let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Command::Delete { row, for_everyone }) => {
+                    let Some(t) = store.write(|w| w.message_target(row))? else {
+                        continue;
+                    };
+                    if for_everyone {
+                        if !t.from_me {
+                            continue;
+                        }
+                        if !online {
+                            let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                            continue;
+                        }
+                        tokio::spawn(send_revoke(client.clone(), t, done_tx.clone()));
+                    } else {
+                        store.write(|w| w.hide(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id))?;
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        // Tell our other devices; if this fails they keep it.
+                        if online {
+                            tokio::spawn(sync_delete_for_me(client.clone(), t));
+                        }
+                    }
                 }
                 Some(Command::Retry { row }) => {
                     if store.write(|w| w.requeue(row))? {
@@ -430,21 +478,38 @@ async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, Strin
     }
 }
 
+const OFFLINE: &str = "Not connected to WhatsApp. Try again once wasabi is online.";
+
+/// How a change to a stored message turned out.
+enum Done {
+    /// Our reaction wasn't taken: put the old one back.
+    Unreacted(MessageTarget),
+    Edited(MessageTarget, String),
+    Revoked(MessageTarget),
+    /// Something to tell the user.
+    Failed(String),
+}
+
+/// The chat and sender of a stored message, as WhatsApp addresses them.
+fn addressing(t: &MessageTarget) -> Result<(Jid, Option<Jid>, MessageId)> {
+    let chat: Jid = t.chat_jid.parse()?;
+    let sender = if chat.server == Server::Group && !t.from_me {
+        Some(t.sender_jid.parse()?)
+    } else {
+        None
+    };
+    Ok((chat, sender, MessageId::try_from(t.msg_id.clone())?))
+}
+
 /// Send our reaction; if WhatsApp doesn't take it, ask for it to be undone.
 async fn send_reaction(
     client: Arc<Client>,
     target: MessageTarget,
     emoji: String,
-    undo: UnboundedSender<MessageTarget>,
+    done: UnboundedSender<Done>,
 ) {
     let result = async {
-        let chat: Jid = target.chat_jid.parse()?;
-        let sender: Option<Jid> = if chat.server == Server::Group && !target.from_me {
-            Some(target.sender_jid.parse()?)
-        } else {
-            None
-        };
-        let id = MessageId::try_from(target.msg_id.clone())?;
+        let (chat, sender, id) = addressing(&target)?;
         let message = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)?;
         client.send_reaction(&message, &emoji).await?;
         anyhow::Ok(())
@@ -452,7 +517,66 @@ async fn send_reaction(
     .await;
     if let Err(e) = result {
         log::warn!("could not send a reaction: {e:#}");
-        let _ = undo.send(target);
+        let _ = done.send(Done::Unreacted(target));
+    }
+}
+
+async fn send_edit(
+    client: Arc<Client>,
+    target: MessageTarget,
+    text: String,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let (chat, _, id) = addressing(&target)?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, None, true)?;
+        let mut content = wa::Message::default();
+        content.conversation = Some(text.clone());
+        client
+            .edit_message(whatsapp_rust::EditRequest::new(message, content))
+            .await?;
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = done.send(match result {
+        Ok(()) => Done::Edited(target, text),
+        Err(e) => {
+            log::warn!("could not edit a message: {e:#}");
+            Done::Failed(format!("Couldn't edit the message: {e}"))
+        }
+    });
+}
+
+async fn send_revoke(client: Arc<Client>, target: MessageTarget, done: UnboundedSender<Done>) {
+    let result = async {
+        let (chat, _, id) = addressing(&target)?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, None, true)?;
+        client.revoke_message(&message).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = done.send(match result {
+        Ok(()) => Done::Revoked(target),
+        Err(e) => {
+            log::warn!("could not delete a message for everyone: {e:#}");
+            Done::Failed(format!("Couldn't delete the message for everyone: {e}"))
+        }
+    });
+}
+
+async fn sync_delete_for_me(client: Arc<Client>, target: MessageTarget) {
+    let result = async {
+        let (chat, sender, id) = addressing(&target)?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)?;
+        client
+            .chat_actions()
+            .delete_message_for_me(&message, true, Some(target.ts))
+            .await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        log::warn!("could not sync a delete-for-me: {e:#}");
     }
 }
 
@@ -522,6 +646,16 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
             if !notices.is_empty() {
                 let _ = ui.unbounded_send(Update::Notify(notices));
             }
+        }
+        Event::DeleteMessageForMeUpdate(d) => {
+            let chat = jid(&d.chat_jid);
+            let sender = d
+                .participant_jid
+                .as_ref()
+                .map(jid)
+                .unwrap_or_else(|| chat.clone());
+            store.write(|w| w.hide(&chat, &sender, d.from_me, &d.message_id))?;
+            changed();
         }
         Event::MuteUpdate(m) => {
             let until = match (m.action.muted, m.action.mute_end_timestamp) {

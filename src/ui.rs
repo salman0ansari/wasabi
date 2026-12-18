@@ -68,6 +68,12 @@ pub struct Wasabi {
     replying_to: Option<Message>,
     /// The message whose reaction picker is open.
     reacting: Option<i64>,
+    /// The message whose menu is open.
+    menu: Option<i64>,
+    /// Our message being edited in the message box.
+    editing: Option<Message>,
+    /// Something that went wrong, shown above the message box.
+    problem: Option<SharedString>,
 }
 
 /// Linking by phone number instead of the QR code.
@@ -159,6 +165,9 @@ impl Wasabi {
             opener,
             replying_to: None,
             reacting: None,
+            menu: None,
+            editing: None,
+            problem: None,
         };
         this.reload_chats(cx);
         this
@@ -171,6 +180,7 @@ impl Wasabi {
                 Update::Link(link) => self.link = link,
                 Update::DataChanged => data_changed = true,
                 Update::Notify(notices) => self.notify(notices, cx),
+                Update::Problem(problem) => self.problem = Some(problem.into()),
                 Update::PairCode(result) => {
                     self.phone.waiting = false;
                     self.phone.result = Some(result);
@@ -237,6 +247,9 @@ impl Wasabi {
         self.thread = None;
         self.replying_to = None;
         self.reacting = None;
+        self.menu = None;
+        self.editing = None;
+        self.problem = None;
         if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
@@ -373,6 +386,13 @@ impl Wasabi {
         if let Some(chat) = self.selected.clone() {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
+            self.problem = None;
+            if let Some(m) = self.editing.take() {
+                if Some(text.as_str()) != m.body.as_deref() {
+                    let _ = self.commands.send(Command::Edit { row: m.row, text });
+                }
+                return;
+            }
             let reply_to = self.replying_to.take().map(|m| m.row);
             let _ = self.commands.send(Command::SendText {
                 chat,
@@ -383,8 +403,32 @@ impl Wasabi {
     }
 
     fn start_reply(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            self.composer.update(cx, |c, cx| c.set_text("", window, cx));
+        }
+        self.menu = None;
         self.replying_to = Some(message);
         self.composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        let text = message.body.clone().unwrap_or_default();
+        self.composer
+            .update(cx, |c, cx| c.set_text(&text, window, cx));
+        self.replying_to = None;
+        self.menu = None;
+        self.editing = Some(message);
+        self.composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Leave replying or editing, clearing the message box after an edit.
+    fn cancel_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replying_to = None;
+        if self.editing.take().is_some() {
+            self.composer.update(cx, |c, cx| c.set_text("", window, cx));
+        }
         cx.notify();
     }
 
@@ -761,6 +805,7 @@ impl Wasabi {
         let commands = self.commands.clone();
         let view = cx.entity().downgrade();
         let reacting = self.reacting;
+        let menu = self.menu;
         div()
             .flex_1()
             .h_full()
@@ -782,6 +827,7 @@ impl Wasabi {
                     let row = Row {
                         is_group,
                         picking: reacting == Some(messages[ix].row),
+                        menu_open: menu == Some(messages[ix].row),
                         commands: &commands,
                         view: &view,
                     };
@@ -801,7 +847,9 @@ impl Wasabi {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(self.replying_to.as_ref().map(|m| reply_bar(m, cx)))
+                    .children(self.problem.clone().map(|p| problem_bar(p, cx)))
+                    .children(self.replying_to.as_ref().map(|m| compose_bar(m, false, cx)))
+                    .children(self.editing.as_ref().map(|m| compose_bar(m, true, cx)))
                     .child(
                         div()
                             .px_4()
@@ -986,8 +1034,32 @@ fn quote_block(q: &crate::model::Quote) -> impl IntoElement {
         )
 }
 
-/// Above the message box while replying: what's being replied to, and ✕.
-fn reply_bar(m: &Message, cx: &mut Context<Wasabi>) -> impl IntoElement {
+/// Above the message box: what went wrong, and ✕.
+fn problem_bar(problem: SharedString, cx: &mut Context<Wasabi>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .text_sm()
+        .text_color(rgb(theme::DANGER))
+        .child(div().flex_1().child(problem))
+        .child(
+            div()
+                .id("dismiss-problem")
+                .px_2()
+                .cursor_pointer()
+                .text_color(rgb(theme::MUTED))
+                .hover(|s| s.text_color(rgb(theme::TEXT)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.problem = None;
+                    cx.notify();
+                }))
+                .child("✕"),
+        )
+}
+
+/// Above the message box while replying or editing: the message, and ✕.
+fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl IntoElement {
     let author = if m.from_me {
         "You".to_owned()
     } else {
@@ -1006,21 +1078,22 @@ fn reply_bar(m: &Message, cx: &mut Context<Wasabi>) -> impl IntoElement {
                 .min_w_0()
                 .child(quote_block(&crate::model::Quote {
                     msg_id: m.msg_id.clone(),
-                    author: Some(format!("Replying to {author}")),
+                    author: Some(if editing {
+                        "Editing message".to_owned()
+                    } else {
+                        format!("Replying to {author}")
+                    }),
                     preview,
                 })),
         )
         .child(
             div()
-                .id("cancel-reply")
+                .id("cancel-compose")
                 .px_2()
                 .cursor_pointer()
                 .text_color(rgb(theme::MUTED))
                 .hover(|s| s.text_color(rgb(theme::TEXT)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.replying_to = None;
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_compose(window, cx)))
                 .child("✕"),
         )
 }
@@ -1033,6 +1106,8 @@ struct Row<'a> {
     is_group: bool,
     /// The reaction picker is open on this message.
     picking: bool,
+    /// The message menu is open on this message.
+    menu_open: bool,
     commands: &'a UnboundedSender<Command>,
     view: &'a WeakEntity<Wasabi>,
 }
@@ -1088,6 +1163,92 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
                     })
             })),
     )
+}
+
+/// How long WhatsApp lets a message be edited, and deleted for everyone.
+const EDIT_WINDOW_SECS: i64 = 15 * 60;
+const REVOKE_WINDOW_SECS: i64 = 48 * 3600;
+
+/// The open message menu beside a bubble: what can be done with it.
+fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
+    let age = chrono::Utc::now().timestamp() - m.ts;
+    let sent = !matches!(m.status, Status::Queued | Status::Failed | Status::Unknown);
+    let text = m.body.clone().filter(|_| m.kind == Kind::Text);
+    let can_edit = m.from_me && sent && text.is_some() && age < EDIT_WINDOW_SECS;
+    let can_revoke = m.from_me && sent && age < REVOKE_WINDOW_SECS;
+
+    let item = |id: &'static str, label: &'static str, danger: bool| {
+        div()
+            .id((id, m.row as u64))
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(if danger { theme::DANGER } else { theme::TEXT }))
+            .hover(|s| s.bg(rgb(theme::BORDER)))
+            .child(label)
+    };
+    let close = |view: &WeakEntity<Wasabi>, cx: &mut gpui::App| {
+        view.update(cx, |this, cx| {
+            this.menu = None;
+            cx.notify();
+        })
+        .ok();
+    };
+    let row_id = m.row;
+    div()
+        .flex()
+        .gap_0p5()
+        .p_0p5()
+        .rounded_lg()
+        .bg(rgb(theme::RAISED))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .children(text.map(|text| {
+            let view = row.view.clone();
+            item("copy", "Copy", false).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                close(&view, cx);
+            })
+        }))
+        .when(can_edit, |d| {
+            let view = row.view.clone();
+            let message = m.clone();
+            d.child(item("edit", "Edit", false).on_click(move |_, window, cx| {
+                let message = message.clone();
+                view.update(cx, |this, cx| this.start_edit(message, window, cx))
+                    .ok();
+            }))
+        })
+        .child({
+            let (view, commands) = (row.view.clone(), row.commands.clone());
+            item("delete-me", "Delete for me", true).on_click(move |_, _, cx| {
+                let _ = commands.send(Command::Delete {
+                    row: row_id,
+                    for_everyone: false,
+                });
+                close(&view, cx);
+            })
+        })
+        .when(can_revoke, |d| {
+            let (view, commands) = (row.view.clone(), row.commands.clone());
+            d.child(
+                item("delete-all", "Delete for everyone", true).on_click(move |_, _, cx| {
+                    let _ = commands.send(Command::Delete {
+                        row: row_id,
+                        for_everyone: true,
+                    });
+                    close(&view, cx);
+                }),
+            )
+        })
+        .child({
+            let view = row.view.clone();
+            item("menu-close", "✕", false)
+                .text_color(rgb(theme::MUTED))
+                .on_click(move |_, _, cx| close(&view, cx))
+        })
 }
 
 /// The open reaction picker beside a bubble.
@@ -1195,10 +1356,14 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
         );
     // Beside the bubble: the reaction picker when open, otherwise the
     // react and reply buttons, shown on hover.
-    let actions = (m.kind != Kind::Deleted).then(|| {
+    let actions = Some(()).map(|()| {
+        if row.menu_open {
+            return message_menu(m, &row).into_any_element();
+        }
         if row.picking {
             return reaction_picker(m, &row).into_any_element();
         }
+        let deleted = m.kind == Kind::Deleted;
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id((id, m.row as u64))
@@ -1208,25 +1373,37 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
                 .hover(|s| s.text_color(rgb(theme::ACCENT)))
                 .child(label)
         };
-        let (reply_view, react_view) = (view.clone(), view.clone());
+        let (reply_view, react_view, menu_view) = (view.clone(), view.clone(), view.clone());
         let (message, row_id) = (m.clone(), m.row);
         div()
             .flex()
             .gap_1()
             .opacity(0.)
             .group_hover("message", |s| s.opacity(1.))
-            .child(button("react", "🙂").on_click(move |_, _, cx| {
-                react_view
+            .when(!deleted, |d| {
+                d.child(button("react", "🙂").on_click(move |_, _, cx| {
+                    react_view
+                        .update(cx, |this, cx| {
+                            this.reacting = Some(row_id);
+                            this.menu = None;
+                            cx.notify();
+                        })
+                        .ok();
+                }))
+                .child(button("reply", "↩").on_click(move |_, window, cx| {
+                    let message = message.clone();
+                    reply_view
+                        .update(cx, |this, cx| this.start_reply(message, window, cx))
+                        .ok();
+                }))
+            })
+            .child(button("menu", "⋯").on_click(move |_, _, cx| {
+                menu_view
                     .update(cx, |this, cx| {
-                        this.reacting = Some(row_id);
+                        this.menu = Some(row_id);
+                        this.reacting = None;
                         cx.notify();
                     })
-                    .ok();
-            }))
-            .child(button("reply", "↩").on_click(move |_, window, cx| {
-                let message = message.clone();
-                reply_view
-                    .update(cx, |this, cx| this.start_reply(message, window, cx))
                     .ok();
             }))
             .into_any_element()

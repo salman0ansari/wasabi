@@ -329,6 +329,13 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    /// Replace the text, with the cursor at the end.
+    pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        self.reset(window, cx);
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
+    }
+
     fn reset(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
