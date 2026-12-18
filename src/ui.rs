@@ -163,6 +163,8 @@ struct Thread {
     list: ListState,
     loading_older: bool,
     reached_start: bool,
+    phone: Option<gpui::Task<()>>,
+    asked: bool,
 }
 
 impl Wasabi {
@@ -290,6 +292,12 @@ impl Wasabi {
         for update in batch {
             match update {
                 Update::Link(link) => self.link = link,
+                Update::HistoryStored => {
+                    if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
+                        t.reached_start = false;
+                        self.load_older(cx);
+                    }
+                }
                 Update::DataChanged => data_changed = true,
                 Update::Notify(notices) => self.notify(notices, cx),
                 Update::Problem(problem) => self.problem = Some(problem.into()),
@@ -428,6 +436,8 @@ impl Wasabi {
                     messages: Rc::new(messages),
                     list,
                     loading_older: false,
+                    phone: None,
+                    asked: false,
                 });
                 cx.notify();
             })
@@ -442,7 +452,13 @@ impl Wasabi {
         let Some(thread) = self.thread.as_mut() else {
             return;
         };
-        if thread.loading_older || thread.reached_start {
+        if thread.loading_older {
+            return;
+        }
+        if thread.reached_start {
+            if !thread.asked && self.link == Link::Online {
+                self.ask_phone(cx);
+            }
             return;
         }
         let Some(first) = thread.messages.first() else {
@@ -464,6 +480,13 @@ impl Wasabi {
                     return;
                 };
                 thread.loading_older = false;
+                if thread.messages.first().map(|m| (m.ts, m.row)) != Some(before) {
+                    return;
+                }
+                if !older.is_empty() {
+                    thread.phone = None;
+                    thread.asked = false;
+                }
                 thread.reached_start = older.len() < PAGE;
                 let n = older.len();
                 log::debug!(
@@ -477,6 +500,46 @@ impl Wasabi {
             .ok();
         })
         .detach();
+    }
+
+    /// A successful request only means the phone was asked. The page
+    /// arrives later in a normal history sync. Never poll the phone.
+    fn ask_phone(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.thread.as_mut() else {
+            return;
+        };
+        if t.phone.is_some() || !t.reached_start || t.loading_older {
+            return;
+        }
+        let Some(m) = t.messages.first() else { return };
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        let _ = self.commands.send(Command::Older {
+            chat: t.jid.clone(),
+            id: m.msg_id.clone(),
+            from_me: m.from_me,
+            ts: m.ts,
+            reply,
+        });
+        t.asked = true;
+        t.phone = Some(cx.spawn(async move |this, cx| {
+            let timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(30));
+            let sent = async {
+                if ack.await == Ok(true) {
+                    std::future::pending::<()>().await
+                }
+            };
+            let _ = futures::future::select(Box::pin(sent), timer).await;
+            this.update(cx, |this, cx| {
+                if let Some(t) = &mut this.thread {
+                    t.phone = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// Reload the open thread's loaded range plus anything newer, and tell
@@ -504,6 +567,10 @@ impl Wasabi {
                 let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
                     return;
                 };
+                if thread.messages.first().map(|m| (m.ts, m.row)) != from {
+                    this.refresh_thread(cx);
+                    return;
+                }
                 let same = thread
                     .messages
                     .iter()
@@ -1468,7 +1535,31 @@ impl Wasabi {
                     .border_color(rgb(theme::BORDER))
                     .bg(rgb(theme::PANEL))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(thread.name.clone()),
+                    .flex()
+                    .justify_between()
+                    .child(thread.name.clone())
+                    .when(
+                        thread.reached_start
+                            && !thread.messages.is_empty()
+                            && self.link == Link::Online,
+                        |d| {
+                            let action = div().id("older").text_xs().text_color(rgb(theme::ACCENT));
+                            if thread.phone.is_some() {
+                                d.child(action.child("Waiting for phone…"))
+                            } else {
+                                d.child(
+                                    action
+                                        .cursor_pointer()
+                                        .child(if thread.asked {
+                                            "Try older messages again"
+                                        } else {
+                                            "Load older messages"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| this.ask_phone(cx))),
+                                )
+                            }
+                        },
+                    ),
             )
             .child(
                 list(thread.list.clone(), move |ix, window, cx| {

@@ -26,6 +26,13 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    Older {
+        chat: String,
+        id: String,
+        from_me: bool,
+        ts: i64,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     /// Dropping the receiver cancels a load when the message leaves view.
     LoadMedia {
         key: MediaKey,
@@ -71,6 +78,7 @@ pub enum ChatAction {
 /// Notifications for the UI.
 #[derive(Debug)]
 pub enum Update {
+    HistoryStored,
     Link(Link),
     /// Stored data changed: reload what's visible.
     DataChanged,
@@ -264,6 +272,21 @@ async fn session(
                 }
             }
             command = commands.recv() => match command {
+                Some(Command::Older { chat, id, from_me, ts, mut reply }) => {
+                    if !online || reply.is_closed() {
+                        continue;
+                    }
+                    let Ok(jid) = chat.parse() else {continue};
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = reply.closed() => {}
+                            result = client.fetch_message_history(&jid, &id, from_me, ts.saturating_mul(1000), 60) => {
+                                let _ = reply.send(result.is_ok());
+                            }
+                        }
+                    });
+                }
                 Some(Command::LoadMedia { key, reply }) => media.request(key, reply),
                 Some(Command::Logout) => {
                     let report = client.logout().await;
@@ -814,6 +837,7 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
         Event::HistorySync(lazy) => {
             if let Some(history) = lazy.get() {
                 store.write(|w| ingest_history(w, history))?;
+                let _ = ui.unbounded_send(Update::HistoryStored);
                 changed();
             }
         }
@@ -931,13 +955,16 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
         if hidden_chat(&chat) {
             continue;
         }
-        w.upsert_chat(
-            &chat,
-            conv.name.as_deref(),
-            conv.unread_count,
-            conv.pinned.map(|p| p > 0),
-            conv.archived,
-        )?;
+        // Older pages must not undo current mute, archive or unread state.
+        if h.sync_type != wa::history_sync::HistorySyncType::OnDemand {
+            w.upsert_chat(
+                &chat,
+                conv.name.as_deref(),
+                conv.unread_count,
+                conv.pinned.map(|p| p > 0),
+                conv.archived,
+            )?;
+        }
         for hm in &conv.messages {
             let Some(info) = hm.message.as_option() else {
                 continue;
