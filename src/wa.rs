@@ -1006,13 +1006,14 @@ fn apply_content(
                 body: body.clone(),
                 status,
                 count_unread: live,
-                quote: quote_of(message),
+                quote: (kind != Kind::ViewOnce)
+                    .then(|| quote_of(message))
+                    .flatten(),
                 forwarded: {
                     use whatsapp_rust::wacore::proto_helpers::MessageExt;
                     message.is_forwarded()
                 },
-                raw: (kind != Kind::ViewOnce)
-                    .then(|| waproto::protobuf::Message::encode_to_vec(message)),
+                raw: stored_bytes(message),
             })?;
             if new && live && !from_me {
                 return Ok(Some(Fresh {
@@ -1097,34 +1098,26 @@ enum Content {
     Skip,
 }
 
-fn is_view_once(m: &wa::Message) -> bool {
-    m.view_once_message.is_set()
-        || m.view_once_message_v2.is_set()
-        || m.view_once_message_v2_extension.is_set()
-        || m.image_message
-            .as_option()
-            .and_then(|i| i.view_once)
-            .unwrap_or(false)
-        || m.video_message
-            .as_option()
-            .and_then(|v| v.view_once)
-            .unwrap_or(false)
-        || m.audio_message
-            .as_option()
-            .and_then(|a| a.view_once)
-            .unwrap_or(false)
+/// A reply can carry a full copy of another message in its context.
+fn stored_bytes(message: &wa::Message) -> Option<Vec<u8>> {
+    let mut current = Some(message);
+    while let Some(m) = current {
+        if m.is_view_once() {
+            return None;
+        }
+        current = m.context_info().and_then(|c| c.quoted_message.as_option());
+    }
+    Some(waproto::protobuf::Message::encode_to_vec(message))
 }
 
 fn classify(message: &wa::Message) -> Content {
     use wa::message::protocol_message::Type;
 
-    // View-once content is never stored. Check before unwrapping the wrapper.
-    let outer = message;
-    let base = outer.get_base_message();
-    if is_view_once(outer) || is_view_once(base) {
+    if message.is_view_once() {
         return Content::Show(Kind::ViewOnce, None);
     }
 
+    let base = message.get_base_message();
     if let Some(pm) = base.protocol_message.as_option() {
         let target = pm.key.as_option().and_then(Target::from_key);
         return match (pm.r#type, target) {
@@ -1388,6 +1381,34 @@ mod tests {
             }
             _ => panic!("not a reaction"),
         }
+    }
+
+    #[test]
+    fn view_once_inside_a_device_wrapper_or_quote_is_never_kept() {
+        use waproto::protobuf::MessageField;
+        let mut image = wa::message::ImageMessage::default();
+        image.caption = Some("private".into());
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(image);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut once = wa::Message::default();
+        once.view_once_message_v2 = MessageField::some(wrapper);
+        let mut device = wa::message::DeviceSentMessage::default();
+        device.message = MessageField::some(once);
+        let mut outer = wa::Message::default();
+        outer.device_sent_message = MessageField::some(device);
+        assert!(matches!(
+            classify(&outer),
+            Content::Show(Kind::ViewOnce, None)
+        ));
+        assert!(stored_bytes(&outer).is_none());
+
+        let mut context = wa::ContextInfo::default();
+        context.quoted_message = MessageField::some(outer);
+        let reply = wa::Message::text_with_context("reply", context);
+        assert!(stored_bytes(&reply).is_none());
+        assert!(stored_bytes(&wa::Message::text("ordinary")).is_some());
     }
 
     #[test]
