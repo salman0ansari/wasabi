@@ -15,6 +15,7 @@ futures = "0.3"
 getrandom = "0.3"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ksni = "0.3"
 log = "0.4"
 notify-rust = "4"

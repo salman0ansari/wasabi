@@ -6309,6 +6309,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
+ "image",
  "ksni",
  "log",
  "notify-rust",
