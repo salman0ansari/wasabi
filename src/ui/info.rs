@@ -6,7 +6,7 @@ use crate::wa::GroupAct;
 
 #[derive(Default)]
 pub(super) struct InfoPanel {
-    open: bool,
+    pub(super) open: bool,
     /// The group shown, and what is known about it.
     info: Option<(String, Rc<GroupInfo>)>,
     /// Showing who has our message in this row, instead of the group.
@@ -17,14 +17,6 @@ pub(super) struct InfoPanel {
     invite: Option<(String, String)>,
     /// Leaving was asked for once: the next click leaves.
     leave_armed: bool,
-}
-
-impl InfoPanel {
-    pub(super) fn close_receipts(&mut self) {
-        if self.receipts.take().is_some() {
-            self.open = false;
-        }
-    }
 }
 
 impl Wasabi {
@@ -136,7 +128,7 @@ impl Wasabi {
 
     /// The panel, when it's open on a group.
     pub(super) fn info_panel(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let chat = self.selected.as_deref().filter(|c| c.ends_with("@g.us"))?;
+        let chat = self.selected.as_deref()?;
         if !self.info.open {
             return None;
         }
@@ -210,6 +202,10 @@ impl Wasabi {
                     })
                     .into_any_element()
             }
+            (None, None) if !chat.ends_with("@g.us") => div()
+                .p_4()
+                .child(crate::store::display_jid(chat))
+                .into_any_element(),
             (None, None) => div()
                 .p_4()
                 .text_color(rgb(theme::muted()))
@@ -447,7 +443,7 @@ impl Wasabi {
         Some(
             div()
                 .id("group-info")
-                .w(px(300.))
+                .w_full()
                 .h_full()
                 .flex_none()
                 .border_l_1()
@@ -456,9 +452,11 @@ impl Wasabi {
                 .overflow_y_scroll()
                 .child(
                     div()
-                        .px_4()
-                        .py_3()
+                        .pl_4()
+                        .pr(px(108.))
+                        .h(px(64.))
                         .flex()
+                        .items_center()
                         .justify_between()
                         .border_b_1()
                         .border_color(rgb(theme::border()))
@@ -466,8 +464,9 @@ impl Wasabi {
                         .child(if self.info.receipts.is_some() {
                             "Message info"
                         } else {
-                            "Group info"
+                            "Chat info"
                         })
+                        .child(frame::drag().flex_1().h_full())
                         .child(
                             div()
                                 .id("close-info")
@@ -475,7 +474,7 @@ impl Wasabi {
                                 .text_color(rgb(theme::muted()))
                                 .hover(|s| s.text_color(rgb(theme::text())))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
-                                .child("✕"),
+                                .child(icon(Icon::X, 18.)),
                         ),
                 )
                 .child(body)

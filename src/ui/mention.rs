@@ -68,6 +68,15 @@ impl Wasabi {
         .detach();
     }
 
+    pub(super) fn member_line(&self) -> String {
+        self.mentions
+            .members
+            .iter()
+            .take(6)
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
     /// Whether we're an admin of the open group.
     pub(super) fn admin_here(&self) -> bool {
         self.mentions.admin

@@ -9,6 +9,7 @@ mod files;
 pub(crate) mod frame;
 mod fuzzy;
 mod info;
+mod layout;
 mod media;
 mod mention;
 mod nav;
@@ -62,6 +63,7 @@ fn icon(name: Icon, size: f32) -> gpui::Svg {
 
 pub struct Wasabi {
     pub(crate) placement: frame::Placement,
+    resizing: Option<layout::Divider>,
     pending_save: Option<gpui::Task<()>>,
     paths: Arc<Paths>,
     commands: UnboundedSender<Command>,
@@ -340,6 +342,7 @@ impl Wasabi {
 
         let mut this = Wasabi {
             placement: frame::Placement::load(),
+            resizing: None,
             pending_save: None,
             paths: Arc::new(paths),
             commands,
@@ -525,7 +528,7 @@ impl Wasabi {
         self.selected = Some(jid.clone());
         self.mentions_open(&jid, cx);
         // Receipts belong to a message in the chat we're leaving.
-        self.info.close_receipts();
+        self.info = Default::default();
         self.load_info(cx);
         self.editing = None;
         self.restore_draft(&jid, cx);
@@ -1065,7 +1068,7 @@ impl Render for Wasabi {
             Link::Starting if self.chats.is_empty() => {
                 centered(muted("Connecting to WhatsApp…")).into_any_element()
             }
-            _ => self.render_main(cx).into_any_element(),
+            _ => self.render_main(window, cx).into_any_element(),
         };
         let overlay = self
             .picker
@@ -1171,9 +1174,7 @@ impl Wasabi {
 
     /// Escape: close the innermost open thing.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.plugins.open {
-            self.close_plugins(cx);
-        } else if self.prompt.is_some() {
+        if self.prompt.is_some() {
             self.close_prompt(cx);
         } else if self.poll_form.is_some() {
             self.close_poll(cx);
@@ -1185,6 +1186,12 @@ impl Wasabi {
             self.menu = None;
             self.reacting = None;
             self.chat_menu = None;
+        } else if self.info.open {
+            self.toggle_info(cx);
+        } else if self.plugins.open {
+            self.close_plugins(cx);
+        } else if self.page != nav::Page::Chats {
+            self.navigate(nav::Page::Chats, false, cx);
         } else if self.attachment.take().is_some() {
             self.focus_main(window, cx);
         } else if self.replying_to.is_some() || self.editing.is_some() {
@@ -1784,12 +1791,18 @@ impl Wasabi {
             .child(status)
     }
 
-    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(window.viewport_size().width);
+        let l = layout::Layout::new(width, self.placement.inbox, self.placement.info);
+        let panel = self.panel_layer(&l, cx);
+        let open = panel.is_some();
+        let space = width - 80. - l.inbox - if open && !l.overlay { l.info } else { 0. };
+
         div()
             .size_full()
             .flex()
             .child(self.rail(cx))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(l.inbox, cx))
             .child(
                 div()
                     .flex_1()
@@ -1800,9 +1813,22 @@ impl Wasabi {
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                         this.drop_files(paths.paths().to_vec(), cx);
                     }))
-                    .child(self.render_thread(cx)),
+                    .relative()
+                    .overflow_hidden()
+                    .when(self.thread.is_some(), |d| {
+                        d.child(layout::wallpaper(
+                            space,
+                            f32::from(window.viewport_size().height),
+                        ))
+                    })
+                    .child(self.render_thread(space, cx)),
             )
-            .children(self.info_panel(cx))
+            .child(self.divider(layout::Divider::Inbox, 80. + l.inbox, cx))
+            .children(panel)
+            .when(open, |d| {
+                d.child(self.divider(layout::Divider::Info, l.info, cx))
+            })
+            .when_some(self.resizing, |d, s| d.child(self.resizing_layer(s, cx)))
     }
 
     /// While searching: chats whose names match, then matching messages.
@@ -1859,12 +1885,12 @@ impl Wasabi {
             })
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let inbox = self.inbox.clone();
         let count = inbox.len();
         let selected = self.selected.clone();
         let panel = div()
-            .w(px(self.placement.inbox))
+            .w(px(width))
             .flex_none()
             .h_full()
             .bg(rgb(theme::panel()))
@@ -1980,7 +2006,7 @@ impl Wasabi {
             })
     }
 
-    fn render_thread(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_thread(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(thread) = &self.thread else {
             return div()
                 .flex_1()
@@ -2032,74 +2058,27 @@ impl Wasabi {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .pl_5()
-                    .pr(px(106.))
-                    .h(px(64.))
-                    .flex_none()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(rgb(theme::border()))
-                    .bg(rgb(theme::panel()))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .id("thread-name")
-                                    .when(thread.jid.ends_with("@g.us"), |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.text_color(rgb(theme::accent())))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.toggle_info(cx)),
-                                            )
-                                    })
-                                    .child(thread.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id("search-in-chat")
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(rgb(theme::muted()))
-                                    .hover(|s| s.text_color(rgb(theme::text())))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.search_open_chat(cx)),
-                                    )
-                                    .child(icon(Icon::Search, 18.)),
-                            ),
-                    )
-                    .child(frame::drag().flex_1().h_full())
-                    .when(
-                        thread.reached_start
-                            && !thread.messages.is_empty()
-                            && self.link == Link::Online,
-                        |d| {
-                            let action =
-                                div().id("older").text_xs().text_color(rgb(theme::accent()));
-                            if thread.phone.is_some() {
-                                d.child(action.child("Waiting for phone…"))
-                            } else {
-                                d.child(
-                                    action
-                                        .cursor_pointer()
-                                        .child(if thread.asked {
-                                            "Try older messages again"
-                                        } else {
-                                            "Load older messages"
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| this.ask_phone(cx))),
-                                )
-                            }
-                        },
-                    ),
-            )
+            .child(self.thread_header(thread, width < 530., cx))
+            .child(div().flex().justify_center().when(
+                thread.reached_start && !thread.messages.is_empty() && self.link == Link::Online,
+                |d| {
+                    let action = div().id("older").text_xs().text_color(rgb(theme::accent()));
+                    if thread.phone.is_some() {
+                        d.child(action.child("Waiting for phone…"))
+                    } else {
+                        d.child(
+                            action
+                                .cursor_pointer()
+                                .child(if thread.asked {
+                                    "Try older messages again"
+                                } else {
+                                    "Load older messages"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.ask_phone(cx))),
+                        )
+                    }
+                },
+            ))
             .child(
                 list(thread.list.clone(), move |ix, window, cx| {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
