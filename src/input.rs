@@ -176,6 +176,12 @@ impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Changed> for TextInput {}
 
 impl TextInput {
+    /// Take new colours, as when the theme changes.
+    pub fn set_colors(&mut self, colors: Colors, cx: &mut Context<Self>) {
+        self.colors = colors;
+        cx.notify();
+    }
+
     pub fn new(placeholder: impl Into<SharedString>, colors: Colors, cx: &mut App) -> Self {
         TextInput {
             focus_handle: cx.focus_handle(),
