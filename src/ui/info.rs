@@ -676,6 +676,7 @@ impl Wasabi {
         let selected = self.selected_chat();
         let name = selected
             .map(|c| c.name.clone())
+            .or_else(|| self.thread.as_ref().map(|t| t.name.to_string()))
             .unwrap_or_else(|| crate::store::display_jid(chat));
         let muted = selected.is_some_and(|c| c.muted);
         let admin = group.is_some_and(|g| g.members.iter().any(|m| m.me && m.admin));

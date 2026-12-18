@@ -242,6 +242,7 @@ struct Search {
     _sub: Subscription,
     query: SharedString,
     hits: Rc<Vec<SearchHit>>,
+    contacts: Vec<crate::store::Member>,
     /// Search only this chat: its jid and name.
     scope: Option<(String, SharedString)>,
     /// Bumped per query, so a slow, stale search can't replace newer results.
@@ -395,6 +396,7 @@ impl Wasabi {
                 _sub: search_sub,
                 query: SharedString::default(),
                 hits: Rc::default(),
+                contacts: Vec::new(),
                 scope: None,
                 seq: 0,
             },
@@ -825,6 +827,7 @@ impl Wasabi {
         self.search.seq += 1;
         let seq = self.search.seq;
         self.search.query = query.clone();
+        self.search.contacts.clear();
         if query.trim().is_empty() {
             self.search.hits = Rc::default();
             cx.notify();
@@ -835,14 +838,26 @@ impl Wasabi {
         cx.spawn(async move |this, cx| {
             let hits = cx
                 .background_executor()
-                .spawn(async move { read(&paths, |s| s.search(&query, scope.as_deref(), 100)) })
+                .spawn(async move {
+                    read(&paths, |s| {
+                        let contacts = if scope.is_none() {
+                            s.new_contacts(&query, 20)?
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((s.search(&query, scope.as_deref(), 100)?, contacts))
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.search.seq != seq {
                     return;
                 }
                 match hits {
-                    Ok(hits) => this.search.hits = Rc::new(hits),
+                    Ok((hits, contacts)) => {
+                        this.search.hits = Rc::new(hits);
+                        this.search.contacts = contacts;
+                    }
                     Err(e) => log::warn!("search failed: {e:#}"),
                 }
                 cx.notify();
@@ -1863,7 +1878,7 @@ impl Wasabi {
             .take(20)
             .collect();
         let hits = self.search.hits.clone();
-        let nothing = chats.is_empty() && hits.is_empty();
+        let nothing = chats.is_empty() && hits.is_empty() && self.search.contacts.is_empty();
         let section = |title: &'static str| {
             div()
                 .px_4()
@@ -1887,6 +1902,28 @@ impl Wasabi {
                     })
                     .collect();
                 d.child(section("Chats")).children(rows)
+            })
+            .when(!self.search.contacts.is_empty(), |d| {
+                d.child(section("Start new chat"))
+                    .children(self.search.contacts.iter().map(|c| {
+                        let jid = c.jid.clone();
+                        div()
+                            .id(SharedString::from(jid.clone()))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .py_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::raised())))
+                            .child(self.portrait(&jid, &c.name, 44., cx))
+                            .child(div().min_w_0().truncate().child(c.name.clone()))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.clear_search(w, cx);
+                                this.open_chat(jid.clone(), cx);
+                                this.composer.focus_handle(cx).focus(w, cx);
+                            }))
+                    }))
             })
             .when(!hits.is_empty(), |d| {
                 let rows: Vec<_> = hits

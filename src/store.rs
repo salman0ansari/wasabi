@@ -1052,6 +1052,40 @@ impl Store {
         }))
     }
 
+    /// Saved contacts without an existing chat. Push names alone may
+    /// belong to strangers who happen to share a group with us.
+    pub fn new_contacts(&self, query: &str, limit: usize) -> Result<Vec<Member>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut st=self.conn.prepare_cached(
+            "SELECT ct.jid,ct.full_name FROM contacts ct
+             WHERE ct.full_name IS NOT NULL AND (ct.jid LIKE '%@s.whatsapp.net' OR ct.jid LIKE '%@lid')
+               AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.jid=ct.jid AND c.last_ts>0)
+               AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.alias=ct.jid)
+             ORDER BY ct.full_name COLLATE NOCASE")?;
+        let mut found = Vec::new();
+        let contacts = st.query_map([], |r| {
+            Ok(Member {
+                jid: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        for contact in contacts {
+            let c = contact?;
+            if c.name.to_lowercase().contains(&needle)
+                || (c.jid.ends_with("@s.whatsapp.net") && display_jid(&c.jid).contains(&needle))
+            {
+                found.push(c);
+                if found.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
     pub fn chat_name(&self, jid: &str) -> Result<String> {
         let name: Option<String> = self
             .conn
@@ -2736,6 +2770,22 @@ mod tests {
         // Taken once only.
         assert!(s.write(|w| w.take_poll_votes()).unwrap().is_empty());
         assert_eq!(s.write(|w| w.polls_without_options()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn new_chat_search_only_offers_saved_people_without_a_chat() {
+        let mut s = store();
+        s.write(|w| {
+            w.set_contact(A, Some("Éva"), None)?;
+            w.set_contact(B, None, Some("Éva"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.new_contacts("éVA", 10).unwrap().len(), 1);
+        assert_eq!(s.new_contacts("111", 10).unwrap()[0].jid, A);
+        s.write(|w| w.insert_message(&msg(A, A, "m", 1, "hey")))
+            .unwrap();
+        assert!(s.new_contacts("éva", 10).unwrap().is_empty());
     }
 
     #[test]
