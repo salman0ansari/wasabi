@@ -3,7 +3,9 @@
 mod input;
 mod model;
 mod paths;
+mod settings;
 mod store;
+mod tray;
 mod ui;
 mod wa;
 

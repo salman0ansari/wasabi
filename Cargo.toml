@@ -15,10 +15,13 @@ futures = "0.3"
 getrandom = "0.3"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+ksni = "0.3"
 log = "0.4"
 qrcode = { version = "0.15", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+toml = "0.8"
 unicode-segmentation = "1"
 wacore = "=0.8.0"
 waproto = "=0.8.0"
