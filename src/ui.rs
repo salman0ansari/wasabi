@@ -2058,7 +2058,7 @@ impl Wasabi {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.thread_header(thread, width < 530., cx))
+            .child(self.thread_header(thread, width < if self.info.open { 420. } else { 500. }, cx))
             .child(div().flex().justify_center().when(
                 thread.reached_start && !thread.messages.is_empty() && self.link == Link::Online,
                 |d| {
@@ -2081,8 +2081,21 @@ impl Wasabi {
             ))
             .child(
                 list(thread.list.clone(), move |ix, window, cx| {
-                    let prev = ix.checked_sub(1).map(|p| &messages[p]);
+                    let Some(album) = media::album_run(&messages, ix) else {
+                        return div().h(px(0.01)).into_any_element();
+                    };
+                    let prev = ix.checked_sub(1).and_then(|p| {
+                        if messages[p].kind == Kind::Album
+                            && messages[ix].details.album.as_ref() == Some(&messages[p].msg_id)
+                        {
+                            p.checked_sub(1).map(|n| &messages[n])
+                        } else {
+                            Some(&messages[p])
+                        }
+                    });
                     let row = Row {
+                        album,
+                        width,
                         is_group,
                         admin,
                         once: messages[ix].kind == Kind::ViewOnce
@@ -2592,6 +2605,8 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "�
 
 /// What a message row needs besides the message.
 struct Row<'a> {
+    album: &'a [Message],
+    width: f32,
     /// We're an admin of this group.
     admin: bool,
     busy: bool,
@@ -2878,8 +2893,10 @@ fn message_row(
     let retryable =
         m.from_me && m.kind == Kind::Text && matches!(m.status, Status::Failed | Status::Unknown);
     let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
-    let same_sender =
-        !new_day && prev.is_some_and(|p| p.from_me == m.from_me && p.sender_jid == m.sender_jid);
+    let same_sender = !new_day
+        && prev.is_some_and(|p| {
+            p.kind != Kind::Album && p.from_me == m.from_me && p.sender_jid == m.sender_jid
+        });
     let inline = m.has_original && matches!(m.kind, Kind::Image | Kind::Sticker);
     // No text of its own: show the type label as a muted placeholder.
     let placeholder = m.kind != Kind::Text && m.body.is_none();
@@ -2898,13 +2915,36 @@ fn message_row(
         meta = format!("Changed by {by} · {meta}");
     }
 
+    let grouped = !row.album.is_empty();
+    let compact = m.kind == Kind::Text
+        && m.details.link.is_none()
+        && !m.forwarded
+        && m.quote.is_none()
+        && plugin.notes.is_empty()
+        && !retryable;
+    let author = m
+        .sender_name
+        .clone()
+        .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid));
+    let hue = m
+        .sender_jid
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
+        % 360;
+    let colors = if theme::current().text > 0x888888 {
+        [0xa998ff, 0x79c9ff, 0x64d5bb, 0xff9e99, 0xffbb74, 0xfca7df]
+    } else {
+        [0x7738c2, 0x0068a0, 0x007768, 0xc44231, 0x955800, 0xaf316c]
+    };
+    let name_color = rgb(colors[hue as usize % colors.len()]);
     let bubble = div()
         .when(row.highlighted, |d| {
             d.border_2().border_color(rgb(theme::accent()))
         })
         .px_3()
-        .py_1p5()
-        .rounded_lg()
+        .py_2()
+        .rounded(px(13.))
+        .shadow_sm()
         .bg(rgb(if m.from_me {
             theme::bubble_out()
         } else {
@@ -2918,12 +2958,8 @@ fn message_row(
                 div()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::accent()))
-                    .child(
-                        m.sender_name
-                            .clone()
-                            .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid)),
-                    ),
+                    .text_color(name_color)
+                    .child(author.clone()),
             )
         })
         .when(m.forwarded, |d| {
@@ -2936,34 +2972,39 @@ fn message_row(
             )
         })
         .children(m.quote.as_ref().map(quote_block))
-        .when(
-            m.details.album.is_some()
-                && prev.is_none_or(|p| {
-                    p.sender_jid != m.sender_jid
-                        || (p.details.album != m.details.album
-                            && !(p.kind == Kind::Album
-                                && Some(&p.msg_id) == m.details.album.as_ref()))
-                }),
-            |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::accent()))
-                        .child("▦  Album"),
-                )
-            },
-        )
         .children(
             m.details
                 .link
                 .as_ref()
                 .map(|link| media::link_card(m.row, link, window, cx)),
         )
-        .when(inline, |d| {
-            d.child(media::inline(m, commands, view, window, cx))
+        .when(inline && !grouped, |d| {
+            d.child(media::tile(m, None, commands, view, window, cx))
+        })
+        .when(compact, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_3()
+                    .child(div().min_w_0().child(rich_text(m.row, &text)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::muted()))
+                            .child(meta.clone())
+                            .when(m.from_me, |d| d.children(tick(Some(m.status)))),
+                    ),
+            )
         })
         .when(
-            (!inline || m.body.is_some()) && !(row.once || (row.busy && m.kind == Kind::ViewOnce)),
+            !compact
+                && (!inline || m.body.is_some())
+                && !(row.once || (row.busy && m.kind == Kind::ViewOnce)),
             |d| {
                 d.child(
                     div()
@@ -2988,7 +3029,8 @@ fn message_row(
                 .child(format!("{note} — {by}"))
         }))
         .when(
-            (m.has_original
+            (!grouped
+                && m.has_original
                 && matches!(
                     m.kind,
                     Kind::Document
@@ -3001,43 +3043,54 @@ fn message_row(
                 || (row.once || (row.busy && m.kind == Kind::ViewOnce)),
             |d| d.child(files::actions(m, view, row.busy)),
         )
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_1()
-                .text_xs()
-                .text_color(rgb(theme::muted()))
-                .child(meta)
-                .when(
-                    m.from_me
-                        && m.has_original
-                        && m.kind != Kind::Text
-                        && matches!(m.status, Status::Failed | Status::Unknown),
-                    |d| {
-                        let commands = commands.clone();
-                        let row = m.row;
+        .when(!compact, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::muted()))
+                    .child(meta)
+                    .when(
+                        m.from_me
+                            && m.has_original
+                            && m.kind != Kind::Text
+                            && matches!(m.status, Status::Failed | Status::Unknown),
+                        |d| {
+                            let commands = commands.clone();
+                            let row = m.row;
+                            d.child(
+                                div()
+                                    .id(("retry-media", row as u64))
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::accent()))
+                                    .child("Send again")
+                                    .on_click(move |_, _, _| {
+                                        let _ = commands.send(Command::Retry { row });
+                                    }),
+                            )
+                        },
+                    )
+                    .when(m.from_me, |d| d.children(tick(Some(m.status))))
+                    .when(retryable, |d| {
                         d.child(
                             div()
-                                .id(("retry-media", row as u64))
-                                .cursor_pointer()
                                 .text_color(rgb(theme::accent()))
-                                .child("Send again")
-                                .on_click(move |_, _, _| {
-                                    let _ = commands.send(Command::Retry { row });
-                                }),
+                                .child("· Tap to retry"),
                         )
-                    },
-                )
-                .when(m.from_me, |d| d.children(tick(Some(m.status))))
-                .when(retryable, |d| {
-                    d.child(
-                        div()
-                            .text_color(rgb(theme::accent()))
-                            .child("· Tap to retry"),
-                    )
-                }),
-        );
+                    }),
+            )
+        })
+        .when(grouped, |d| {
+            d.child(div().mx(px(-8.)).mb(px(-4.)).mt_1().child(media::collage(
+                row.album,
+                (row.width - 130.).clamp(160., 384.),
+                &row,
+                window,
+                cx,
+            )))
+        });
     // Beside the bubble: the reaction picker when open, otherwise the
     // react and reply buttons, shown on hover.
     let actions = Some(()).map(|()| {
@@ -3048,14 +3101,14 @@ fn message_row(
             return reaction_picker(m, &row).into_any_element();
         }
         let deleted = m.kind == Kind::Deleted;
-        let button = |id: &'static str, label: &'static str| {
+        let button = |id: &'static str, label: Icon| {
             div()
                 .id((id, m.row as u64))
                 .px_1()
                 .cursor_pointer()
                 .text_color(rgb(theme::muted()))
                 .hover(|s| s.text_color(rgb(theme::accent())))
-                .child(label)
+                .child(icon(label, 15.))
         };
         let (reply_view, react_view, menu_view) = (view.clone(), view.clone(), view.clone());
         let (message, row_id) = (m.clone(), m.row);
@@ -3065,31 +3118,35 @@ fn message_row(
             .opacity(0.)
             .group_hover("message", |s| s.opacity(1.))
             .when(!deleted, |d| {
-                d.child(button("react", "🙂").on_click(move |_, _, cx| {
-                    react_view
-                        .update(cx, |this, cx| {
-                            this.reacting = Some(row_id);
-                            this.menu = None;
-                            cx.notify();
-                        })
-                        .ok();
-                }))
-                .child(button("reply", "↩").on_click(move |_, window, cx| {
+                d.child(
+                    button("react", Icon::FaceSlightlySmiling).on_click(move |_, _, cx| {
+                        react_view
+                            .update(cx, |this, cx| {
+                                this.reacting = Some(row_id);
+                                this.menu = None;
+                                cx.notify();
+                            })
+                            .ok();
+                    }),
+                )
+                .child(button("reply", Icon::Reply).on_click(move |_, window, cx| {
                     let message = message.clone();
                     reply_view
                         .update(cx, |this, cx| this.start_reply(message, window, cx))
                         .ok();
                 }))
             })
-            .child(button("menu", "⋯").on_click(move |_, _, cx| {
-                menu_view
-                    .update(cx, |this, cx| {
-                        this.menu = Some(row_id);
-                        this.reacting = None;
-                        cx.notify();
-                    })
-                    .ok();
-            }))
+            .child(
+                button("menu", Icon::EllipsisVertical).on_click(move |_, _, cx| {
+                    menu_view
+                        .update(cx, |this, cx| {
+                            this.menu = Some(row_id);
+                            this.reacting = None;
+                            cx.notify();
+                        })
+                        .ok();
+                }),
+            )
             .into_any_element()
     });
     let bubble = if retryable {
@@ -3106,8 +3163,19 @@ fn message_row(
         bubble.into_any_element()
     };
     // The bubble with its reactions hanging off the bottom edge.
+    let menu_view = view.clone();
+    let id = m.row;
     let bubble = div()
-        .max_w(gpui::relative(0.72))
+        .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+            menu_view
+                .update(cx, |this, cx| {
+                    this.menu = Some(id);
+                    this.reacting = None;
+                    cx.notify();
+                })
+                .ok();
+        })
+        .max_w(gpui::relative(if grouped { 0.91 } else { 0.76 }))
         .flex()
         .flex_col()
         .when(m.from_me, |d| d.items_end())
@@ -3119,17 +3187,18 @@ fn message_row(
         .w_full()
         .flex()
         .flex_col()
-        .pt(if same_sender { px(2.) } else { px(8.) })
+        .pt(if same_sender { px(3.) } else { px(14.) })
         .when(new_day, |d| {
             d.child(
                 div().w_full().flex().justify_center().py_2().child(
                     div()
                         .px_3()
                         .py_0p5()
-                        .rounded_md()
-                        .bg(rgb(theme::raised()))
+                        .rounded_full()
+                        .shadow_sm()
+                        .bg(rgb(theme::panel()))
                         .text_xs()
-                        .text_color(rgb(theme::muted()))
+                        .py_1()
                         .child(day_label(m.ts)),
                 ),
             )
@@ -3141,6 +3210,15 @@ fn message_row(
                 .items_center()
                 .gap_2()
                 .group("message")
+                .when(is_group && !m.from_me, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .size(px(32.))
+                            .self_start()
+                            .when(!same_sender, |d| d.child(avatar_size(&author, 32.))),
+                    )
+                })
                 .when(m.from_me, |d| d.justify_end())
                 // The actions sit on the inner side of the bubble.
                 .map(|d| {
@@ -3211,7 +3289,19 @@ fn tick(status: Option<Status>) -> Option<gpui::Div> {
         Status::Failed => ("⚠ Not sent", theme::danger()),
         Status::Unknown => ("? Status unknown", theme::warn()),
     };
-    Some(div().flex_none().text_color(rgb(color)).child(mark))
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .text_color(rgb(color))
+            .map(|d| match mark {
+                "✓" => d.child(icon(Icon::Check, 14.).text_color(rgb(color))),
+                "✓✓" => d.child(icon(Icon::CheckCheck, 15.).text_color(rgb(color))),
+                "🕓" => d.child(icon(Icon::Clock, 13.)),
+                _ => d.child(mark),
+            }),
+    )
 }
 
 fn avatar(name: &str) -> impl IntoElement {

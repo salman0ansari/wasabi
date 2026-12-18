@@ -18,7 +18,7 @@ impl Wasabi {
         self.viewer = None;
     }
 
-    fn get_file(&mut self, message: &Message, save: bool, cx: &mut Context<Self>) {
+    pub(super) fn get_file(&mut self, message: &Message, save: bool, cx: &mut Context<Self>) {
         let key = message.media_key();
         let kind = message.kind;
         if self.active.take().is_some_and(|a| a.key == key) {

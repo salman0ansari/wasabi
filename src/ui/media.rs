@@ -135,6 +135,7 @@ impl Viewer {
             .inset_0()
             .occlude()
             .bg(rgba(0x08090bef))
+            .text_color(rgb(0xffffff))
             .p_8()
             .flex()
             .items_center()
@@ -176,17 +177,173 @@ impl Viewer {
                         .child(step("Next ›", photos[(index + 1) % photos.len()])),
                 )
             })
+            .when_some(
+                messages.iter().find(|m| {
+                    m.media_key() == self.key && matches!(m.kind, Kind::Image | Kind::Sticker)
+                }),
+                |d, m| {
+                    let photo = m.clone();
+                    d.child(
+                        div()
+                            .id("save-viewer")
+                            .absolute()
+                            .left_4()
+                            .top_2()
+                            .child("Save as…")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.get_file(&photo, true, cx);
+                            })),
+                    )
+                },
+            )
             .child(div().absolute().right_4().top_2().child("Close  ×"))
     }
 }
 
-pub(super) fn inline(
+/// Only collapse uncomplicated consecutive photos. Keep failed sends,
+/// additional captions, reactions and plugin decisions individually reachable.
+pub(super) fn album_run(messages: &[Message], at: usize) -> Option<&[Message]> {
+    let m = &messages[at];
+    let eligible = |m: &Message| {
+        m.kind == Kind::Image
+            && m.has_original
+            && m.details.album.is_some()
+            && m.plugin.is_none()
+            && !matches!(
+                m.status,
+                crate::model::Status::Unknown | crate::model::Status::Failed
+            )
+    };
+    if m.kind == Kind::Album
+        && m.reactions.is_empty()
+        && m.plugin.is_none()
+        && !matches!(
+            m.status,
+            crate::model::Status::Unknown | crate::model::Status::Failed
+        )
+        && messages.get(at + 1).is_some_and(|n| {
+            eligible(n)
+                && n.sender_jid == m.sender_jid
+                && n.details.album.as_ref() == Some(&m.msg_id)
+        })
+    {
+        return None;
+    }
+    if !eligible(m) {
+        return Some(&[]);
+    }
+    let same = |n: &Message| {
+        eligible(n) && n.sender_jid == m.sender_jid && n.details.album == m.details.album
+    };
+    let extra = |n: &Message| {
+        n.body.as_deref().unwrap_or_default().is_empty()
+            && n.quote.is_none()
+            && n.reactions.is_empty()
+    };
+    if at > 0 && same(&messages[at - 1]) && extra(m) {
+        return None;
+    }
+    let len = 1 + messages[at + 1..]
+        .iter()
+        .take_while(|n| same(n) && extra(n))
+        .count();
+    Some(if len > 1 {
+        &messages[at..at + len]
+    } else {
+        &[]
+    })
+}
+
+pub(super) fn collage(
+    items: &[Message],
+    width: f32,
+    row: &super::Row<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let height = (width * 0.8).round();
+    let first = ((width - 2.) * if items.len() == 2 { 0.5 } else { 0.60 }).round();
+    let side = width - first - 2.;
+    let half = (height - 2.) / 2.;
+    let mut tile_at = |index: usize, w: f32, h: f32| {
+        tile(
+            &items[index],
+            Some((w, h)),
+            row.commands,
+            row.view,
+            window,
+            cx,
+        )
+    };
+    let left = tile_at(0, first, height);
+    let right = tile_at(1, side, if items.len() == 2 { height } else { half });
+    div()
+        .flex()
+        .gap(px(2.))
+        .w(px(width))
+        .h(px(height))
+        .child(left)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(right)
+                .when(items.len() > 2, |d| {
+                    let mut last = tile_at(2, side, half);
+                    if let Some(next) = items.get(3) {
+                        let key = next.media_key();
+                        let album = next.details.album.clone();
+                        let view = row.view.clone();
+                        last = last.child(
+                            div()
+                                .id(("more-photos", key.row as u64))
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x00000088))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xl()
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .child(format!("+{}", items.len() - 3))
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    view.update(cx, |this, cx| {
+                                        let picture = cx.new(|cx| {
+                                            cx.on_release(Picture::release_image).detach();
+                                            let mut p = Picture::default();
+                                            p.load(key.clone(), &this.commands, cx);
+                                            p
+                                        });
+                                        cx.observe(&picture, |_, _, cx| cx.notify()).detach();
+                                        this.viewer = Some(Viewer {
+                                            key: key.clone(),
+                                            album: album.clone(),
+                                            picture,
+                                        });
+                                        this.focus.focus(w, cx);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                }),
+                        );
+                    }
+                    d.child(last)
+                }),
+        )
+}
+
+pub(super) fn tile(
     message: &Message,
+    bounds: Option<(f32, f32)>,
     commands: &UnboundedSender<Command>,
     view: &WeakEntity<Wasabi>,
     window: &mut Window,
     cx: &mut App,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let key = message.media_key();
     let state = window.use_keyed_state(
         (SharedString::from(key.id.clone()), key.row as usize),
@@ -199,21 +356,35 @@ pub(super) fn inline(
     let picture = state.read(cx);
     let sticker = message.kind == Kind::Sticker;
     // Reserve the same space during loading, on failure and after decoding.
+    let (width, height) = bounds.unwrap_or(if sticker { (144., 144.) } else { (288., 208.) });
+    let save_view = view.clone();
+    let photo = message.clone();
     let frame = div()
         .id(("photo", key.row as u64))
+        .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+            cx.stop_propagation();
+            save_view
+                .update(cx, |this, cx| this.get_file(&photo, true, cx))
+                .ok();
+        })
         .relative()
         .flex()
         .items_center()
         .justify_center()
-        .w(px(if sticker { 144. } else { 288. }))
-        .h(px(if sticker { 144. } else { 208. }))
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
         .max_w_full()
         .rounded_md()
         .overflow_hidden()
         .text_xs()
         .text_color(rgb(theme::muted()))
         .when(!sticker, |d| d.bg(rgb(theme::bg())))
-        .children(picture.image.clone().map(|image| img(image).size_full()));
+        .children(picture.image.clone().map(|image| {
+            img(image)
+                .size_full()
+                .when(bounds.is_some(), |d| d.object_fit(gpui::ObjectFit::Cover))
+        }));
 
     if picture.error == Some(LoadError::Unavailable) {
         return frame.child(format!("{} unavailable", message.kind.label()));
@@ -233,7 +404,7 @@ pub(super) fn inline(
                     .bottom_1()
                     .rounded_md()
                     .bg(rgba(0x101216df))
-                    .text_color(rgb(theme::text()))
+                    .text_color(rgb(0xffffff))
                     .px_2()
                     .py_1()
                     .child(label),
