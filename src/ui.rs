@@ -1773,6 +1773,7 @@ impl Wasabi {
         };
         let messages = thread.messages.clone();
         let is_group = thread.jid.ends_with("@g.us");
+        let admin = self.admin_here();
         let commands = self.commands.clone();
         let view = cx.entity().downgrade();
         let reacting = self.reacting;
@@ -1843,6 +1844,7 @@ impl Wasabi {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
                     let row = Row {
                         is_group,
+                        admin,
                         once: messages[ix].kind == Kind::ViewOnce
                             && once.contains(&messages[ix].media_key()),
                         busy: active == Some(messages[ix].row),
@@ -2311,6 +2313,8 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "�
 
 /// What a message row needs besides the message.
 struct Row<'a> {
+    /// We're an admin of this group.
+    admin: bool,
     busy: bool,
     once: bool,
     is_group: bool,
@@ -2391,7 +2395,9 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
     let sent = !matches!(m.status, Status::Queued | Status::Failed | Status::Unknown);
     let text = m.body.clone().filter(|_| m.kind == Kind::Text);
     let can_edit = m.from_me && sent && text.is_some() && age < EDIT_WINDOW_SECS;
-    let can_revoke = m.from_me && sent && age < REVOKE_WINDOW_SECS;
+    // Admins may delete anyone's message; the server decides how late.
+    let can_revoke = (m.from_me && sent && age < REVOKE_WINDOW_SECS)
+        || (row.admin && !m.from_me && m.kind != Kind::Deleted);
 
     let item = |id: &'static str, label: &'static str, danger: bool| {
         div()

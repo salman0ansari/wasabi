@@ -12,6 +12,8 @@ pub(super) struct Mentions {
     query: Option<String>,
     /// Names picked in this message, with whom they stand for.
     picked: Vec<(String, String)>,
+    /// We're an admin of this group, so can delete others' messages.
+    admin: bool,
 }
 
 /// The most names offered at once.
@@ -46,13 +48,16 @@ impl Wasabi {
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             let wanted = chat.clone();
-            let members = cx
-                .background_executor()
-                .spawn(async move { read(&paths, |s| s.members(&wanted)) })
-                .await;
+            let members =
+                cx.background_executor()
+                    .spawn(async move {
+                        read(&paths, |s| Ok((s.members(&wanted)?, s.am_admin(&wanted)?)))
+                    })
+                    .await;
             this.update(cx, |this, cx| match members {
-                Ok(members) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
+                Ok((members, admin)) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
                     this.mentions.members = Rc::new(members);
+                    this.mentions.admin = admin;
                     cx.notify();
                 }
                 Ok(_) => {}
@@ -61,6 +66,11 @@ impl Wasabi {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether we're an admin of the open group.
+    pub(super) fn admin_here(&self) -> bool {
+        self.mentions.admin
     }
 
     /// The composer changed: is a mention being typed?
