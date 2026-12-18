@@ -1,26 +1,76 @@
-//! Decode a single still for the thread and the larger photo view.
+//! Decode photos and bounded sticker animations away from the UI thread.
 
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
+};
 
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 20_000_000;
 
-#[derive(Debug)]
 pub struct Preview {
     /// GPUI expects blue and red swapped, including on transparent pixels.
-    pub bgra: RgbaImage,
+    pub frames: Vec<image::Frame>,
     pub thumbnail: bool,
 }
 
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preview")
+            .field("frames", &self.frames.len())
+            .finish()
+    }
+}
+
 impl Preview {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() as u64 > MAX_BYTES {
+            return None;
+        }
+        if image::guess_format(bytes).ok()? == ImageFormat::WebP {
+            let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if decoder.has_animation() && decoder.dimensions().0.max(decoder.dimensions().1) <= 512
+            {
+                let mut frames = Vec::new();
+                let mut budget = 24 * 1024 * 1024;
+                for frame in decoder.into_frames().take(120) {
+                    let frame = frame.ok()?;
+                    let min = image::Delay::from_numer_denom_ms(20, 1);
+                    let delay = if frame.delay() < min {
+                        min
+                    } else {
+                        frame.delay()
+                    };
+                    let mut pixels = image::imageops::thumbnail(
+                        frame.buffer(),
+                        frame.buffer().width().div_ceil(2),
+                        frame.buffer().height().div_ceil(2),
+                    );
+                    if pixels.len() > budget {
+                        break;
+                    }
+                    budget -= pixels.len();
+                    for p in pixels.pixels_mut() {
+                        p.0.swap(0, 2);
+                    }
+                    frames.push(image::Frame::from_parts(pixels, 0, 0, delay));
+                }
+                return (!frames.is_empty()).then_some(Self {
+                    frames,
+                    thumbnail: false,
+                });
+            }
+        }
+        decode(bytes).map(|pixels| Self::new(pixels, false))
+    }
+
     pub fn new(mut pixels: RgbaImage, thumbnail: bool) -> Self {
         for pixel in pixels.pixels_mut() {
             pixel.0.swap(0, 2);
         }
         Self {
-            bgra: pixels,
+            frames: vec![image::Frame::new(pixels)],
             thumbnail,
         }
     }

@@ -883,7 +883,12 @@ impl Render for Wasabi {
             .text_color(rgb(theme::TEXT))
             .text_sm()
             .child(body)
-            .children(self.viewer.as_ref().map(|viewer| viewer.render(cx)))
+            .children(self.viewer.as_ref().map(|viewer| {
+                viewer.render(
+                    self.thread.as_ref().map_or(&[], |t| t.messages.as_slice()),
+                    cx,
+                )
+            }))
             .children(overlay)
     }
 }
@@ -2259,6 +2264,20 @@ fn message_row(
             )
         })
         .children(m.quote.as_ref().map(quote_block))
+        .when(
+            m.details.album.is_some()
+                && prev.is_none_or(|p| {
+                    p.sender_jid != m.sender_jid || p.details.album != m.details.album
+                }),
+            |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::ACCENT))
+                        .child("▦  Album"),
+                )
+            },
+        )
         .children(
             m.details
                 .link

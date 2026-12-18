@@ -173,8 +173,7 @@ async fn load(
         }
     };
     tokio::task::spawn_blocking(move || {
-        if let Some(pixels) = bytes.as_deref().and_then(decode) {
-            let preview = Preview::new(pixels, false);
+        if let Some(preview) = bytes.as_deref().and_then(Preview::decode) {
             return Ok((preview, if cache { bytes } else { None }));
         }
         let pixels = thumbnail
@@ -265,7 +264,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!preview.thumbnail);
-        assert_eq!(preview.bgra.as_raw(), &[3, 2, 1, 255]);
+        assert_eq!(preview.frames[0].buffer().as_raw(), &[3, 2, 1, 255]);
         assert!(download.is_none());
 
         let mut sticker = wa::message::StickerMessage::default();

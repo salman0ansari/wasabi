@@ -44,9 +44,7 @@ impl Picture {
                 match result {
                     Ok(preview) => {
                         this.thumbnail = preview.thumbnail;
-                        this.image = Some(Arc::new(RenderImage::new([image::Frame::new(
-                            preview.bgra,
-                        )])));
+                        this.image = Some(Arc::new(RenderImage::new(preview.frames)));
                     }
                     Err(error) => this.error = Some(error),
                 }
@@ -58,6 +56,7 @@ impl Picture {
 }
 
 pub(super) struct Viewer {
+    album: Option<String>,
     key: MediaKey,
     picture: Entity<Picture>,
 }
@@ -71,8 +70,46 @@ impl Viewer {
         })
     }
 
-    pub fn render(&self, cx: &mut Context<Wasabi>) -> impl IntoElement {
-        let image = self.picture.read(cx).image.clone();
+    pub fn render(&self, messages: &[Message], cx: &mut Context<Wasabi>) -> impl IntoElement {
+        let picture = self.picture.read(cx);
+        let image = picture.image.clone();
+        let photos: Vec<_> = messages
+            .iter()
+            .filter(|m| {
+                self.album.is_some()
+                    && m.details.album == self.album
+                    && m.sender_jid == self.key.sender
+                    && m.kind == Kind::Image
+                    && m.has_original
+            })
+            .collect();
+        let index = photos
+            .iter()
+            .position(|m| m.row == self.key.row)
+            .unwrap_or(0);
+        let step = |label: &'static str, next: &Message| {
+            let key = next.media_key();
+            div()
+                .id(label)
+                .cursor_pointer()
+                .px_3()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let Some(viewer) = this.viewer.as_mut() else {
+                        return;
+                    };
+                    viewer.key = key.clone();
+                    viewer.picture = cx.new(|cx| {
+                        cx.on_release(Picture::release_image).detach();
+                        let mut p = Picture::default();
+                        p.load(key.clone(), &this.commands, cx);
+                        p
+                    });
+                    cx.observe(&viewer.picture, |_, _, cx| cx.notify()).detach();
+                    cx.notify();
+                }))
+        };
         div()
             .id("photo-viewer")
             .absolute()
@@ -82,7 +119,32 @@ impl Viewer {
             .p_8()
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
+            .when(image.is_none(), |d| {
+                d.child(super::centered(if picture.error.is_some() {
+                    "Photo unavailable"
+                } else {
+                    "Loading…"
+                }))
+            })
             .children(image.map(|image| img(image).size_full()))
+            .when(photos.len() > 1, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .gap_3()
+                        .child(step(
+                            "‹ Previous",
+                            photos[(index + photos.len() - 1) % photos.len()],
+                        ))
+                        .child(format!("{} / {}", index + 1, photos.len()))
+                        .child(step("Next ›", photos[(index + 1) % photos.len()])),
+                )
+            })
             .child(div().absolute().right_4().top_2().child("Close  ×"))
     }
 }
@@ -154,9 +216,11 @@ pub(super) fn inline(
     }
     if picture.image.is_some() {
         let view = view.clone();
+        let album = message.details.album.clone();
         return frame.cursor_pointer().on_click(move |_, window, cx| {
             view.update(cx, |this, cx| {
                 this.viewer = Some(Viewer {
+                    album: album.clone(),
                     key: key.clone(),
                     picture: state.clone(),
                 });
@@ -218,9 +282,7 @@ pub(super) fn link_card(
                         .await;
                     if let Some(preview) = decoded {
                         this.update(cx, |p, cx| {
-                            p.image = Some(Arc::new(RenderImage::new([image::Frame::new(
-                                preview.bgra,
-                            )])));
+                            p.image = Some(Arc::new(RenderImage::new(preview.frames)));
                             cx.notify();
                         })
                         .ok();
