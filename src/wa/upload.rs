@@ -256,6 +256,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attachment_metadata_round_trips_before_the_upload() {
+        for (payload, expected) in [
+            (Payload::Video, Kind::Video),
+            (
+                Payload::Voice {
+                    seconds: 3,
+                    waveform: vec![2, 5, 7],
+                },
+                Kind::Voice,
+            ),
+            (Payload::Sticker { animated: true }, Kind::Sticker),
+            (Payload::Document("notes.pdf".into()), Kind::Document),
+        ] {
+            let (kind, body, message) = template(payload, 123, Some("caption".into()));
+            assert_eq!(kind, expected);
+            let raw = message.encode_to_vec();
+            let recovered = wa::Message::decode_from_slice(&raw).unwrap();
+            assert!(matches!(classify(&recovered),Content::Show(k,b) if k == kind && b == body));
+            let meta = details(kind, body.as_deref(), Some(&raw));
+            match kind {
+                Kind::Voice => {
+                    assert_eq!(meta.seconds, Some(3));
+                    assert_eq!(meta.waveform, [2, 5, 7]);
+                }
+                Kind::Sticker => assert_eq!(
+                    recovered.sticker_message.as_option().unwrap().is_animated,
+                    Some(true)
+                ),
+                Kind::Document => {
+                    assert_eq!(meta.filename.as_deref(), Some("notes.pdf"));
+                    assert_eq!(meta.size, Some(123));
+                }
+                Kind::Video => assert_eq!(meta.size, Some(123)),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn late_upload_results_cannot_change_a_replacement_message() {
         let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
         let file = Attachment {

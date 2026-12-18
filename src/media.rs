@@ -144,6 +144,57 @@ mod tests {
     }
 
     #[test]
+    fn animated_stickers_bound_frame_count_and_preserve_timing() {
+        // Build a tiny 8x8 WebP animation from one lossless image chunk.
+        let still = encoded(8, 8, ImageFormat::WebP);
+        let mut bytes = b"RIFF____WEBP".to_vec();
+        let mut chunk = |tag: &[u8; 4], data: &[u8]| {
+            bytes.extend(tag);
+            bytes.extend((data.len() as u32).to_le_bytes());
+            bytes.extend(data);
+            if data.len() % 2 == 1 {
+                bytes.push(0);
+            }
+        };
+        chunk(b"VP8X", &[2, 0, 0, 0, 7, 0, 0, 7, 0, 0]);
+        chunk(b"ANIM", &[0; 6]);
+        for i in 0..121 {
+            let mut frame = vec![
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                7,
+                0,
+                0,
+                7,
+                0,
+                0,
+                if i == 0 { 1 } else { 80 },
+                0,
+                0,
+                0,
+            ];
+            frame.extend(&still[12..]);
+            chunk(b"ANMF", &frame);
+        }
+        let length = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&length.to_le_bytes());
+        let preview = Preview::decode(&bytes).unwrap();
+        assert_eq!(preview.frames.len(), 120);
+        assert_eq!(
+            preview.frames[0].delay(),
+            image::Delay::from_numer_denom_ms(20, 1)
+        );
+        assert_eq!(
+            preview.frames[1].delay(),
+            image::Delay::from_numer_denom_ms(80, 1)
+        );
+    }
+
+    #[test]
     fn rejects_broken_or_oversized_images() {
         assert!(decode(b"broken").is_none());
         assert!(decode(&encoded(8193, 1, ImageFormat::Png)).is_none());
