@@ -256,6 +256,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_upload_results_cannot_change_a_replacement_message() {
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let file = Attachment {
+            payload: Payload::Document("one.pdf".into()),
+            bytes: vec![42],
+        };
+        db.write(|w| queue(w, "a", vec![file], None)).unwrap();
+        let key = db.messages("a", None, 1).unwrap()[0].media_key();
+        db.write(|w| {
+            w.hide("a", ME, true, &key.id)?;
+            w.queue_text("a", "new", "keep", 1, None)?;
+            w.server_ack(&key.id, false)
+        })
+        .unwrap();
+        assert!(db.write(|w| w.uploaded(&key, b"stale", 100)).is_err());
+        let pending = db.write(|w| w.outbox_pending()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].msg_id, "new");
+    }
+
+    #[test]
     fn album_is_queued_parent_first_and_children_share_its_id() {
         let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
         let photo = || Attachment {
@@ -268,6 +289,10 @@ mod tests {
         };
         db.write(|w| queue(w, "a", vec![photo(), photo()], Some("hello".into())))
             .unwrap();
+        let pending = db.write(|w| w.outbox_pending()).unwrap();
+        let captioned =
+            wa::Message::decode_from_slice(pending[1].media.as_deref().unwrap()).unwrap();
+        assert!(matches!(classify(&captioned), Content::Show(Kind::Image, Some(t)) if t=="hello"));
         let rows = db.messages("a", None, 10).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, Kind::Album);

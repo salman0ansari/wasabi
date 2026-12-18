@@ -243,7 +243,7 @@ async fn session(
     // Sends that were in flight when wasabi last stopped.
     store.write(|w| w.recover_outbox())?;
     let (steps, mut uploads) = unbounded_channel::<upload::Step>();
-    let (sender, mut sent) = start_sender(client.clone(), steps);
+    let (sender, mut failures) = start_sender(client.clone(), steps);
     let mut online = false;
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
     // Changes to stored messages, once WhatsApp has its answer.
@@ -319,14 +319,12 @@ async fn session(
                 }
                 let _ = ui.unbounded_send(Update::DataChanged);
             }
-            result = sent.recv() => {
-                // The sender task only fails a send it couldn't hand over.
-                let Some((row, result)) = result else { continue };
-                if let Err(e) = result {
-                    log::warn!("send failed: {e}");
-                    store.write(|w| w.finish(row, Status::Failed))?;
-                    let _ = ui.unbounded_send(Update::DataChanged);
-                }
+            Some(id) = failures.recv() => {
+                // The original row may have been deleted while uploading.
+                // Handle a failure like a negative ACK for that message id.
+                log::warn!("could not hand message to WhatsApp");
+                store.write(|w| w.server_ack(&id, false))?;
+                let _ = ui.unbounded_send(Update::DataChanged);
             }
             command = commands.recv() => match command {
                 Some(Command::SendFiles{chat,files,caption}) => {
@@ -505,27 +503,31 @@ async fn session(
     }
 }
 
-type SendOutcome = (i64, std::result::Result<(), String>);
-
 /// A task that sends outbox messages one at a time, in order, so a slow send
 /// never holds up incoming events.
 fn start_sender(
     client: Arc<Client>,
     steps: UnboundedSender<upload::Step>,
-) -> (UnboundedSender<Outgoing>, UnboundedReceiver<SendOutcome>) {
+) -> (UnboundedSender<Outgoing>, UnboundedReceiver<String>) {
     let (queue_tx, mut queue) = unbounded_channel::<Outgoing>();
-    let (done_tx, done) = unbounded_channel();
+    let (failed, failures) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(m) = queue.recv().await {
-            let result = send_one(&client, &m, &steps)
-                .await
-                .map_err(|e| format!("{e:#}"));
-            if done_tx.send((m.row, result)).is_err() {
-                break;
-            }
+        // End the current upload and discard queued work on logout.
+        tokio::select! {
+            biased;
+            _ = failed.closed() => {}
+            _ = async {
+                while let Some(m) = queue.recv().await {
+                    if send_one(&client, &m, &steps).await.is_err()
+                        && failed.send(m.msg_id).is_err()
+                    {
+                        break;
+                    }
+                }
+            } => {}
         }
     });
-    (queue_tx, done)
+    (queue_tx, failures)
 }
 
 async fn send_one(
@@ -1480,6 +1482,47 @@ fn is_only_noise(m: &wa::Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_pages_preserve_current_chat_settings_and_do_not_duplicate_messages() {
+        use waproto::protobuf::MessageField;
+        let chat = "123@s.whatsapp.net";
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        db.write(|w| {
+            w.upsert_chat(chat, Some("Current"), Some(3), Some(true), Some(true))?;
+            w.queue_text(chat, "now", "latest", 20, None)
+        })
+        .unwrap();
+        let before = db.chats().unwrap();
+
+        let mut key = wa::MessageKey::default();
+        key.id = Some("old".into());
+        key.from_me = Some(false);
+        let mut info = wa::WebMessageInfo::default();
+        info.message_timestamp = Some(10);
+        info.key = MessageField::some(key);
+        info.message = MessageField::some(wa::Message::text("earlier"));
+        let mut entry = wa::HistorySyncMsg::default();
+        entry.message = MessageField::some(info);
+        let mut conv = wa::Conversation::default();
+        conv.id = chat.into();
+        conv.name = Some("Old name".into());
+        conv.unread_count = Some(0);
+        conv.archived = Some(false);
+        conv.pinned = Some(0);
+        conv.messages.push(entry);
+        let mut page = wa::HistorySync::default();
+        page.sync_type = wa::history_sync::HistorySyncType::OnDemand;
+        page.conversations.push(conv);
+        for _ in 0..2 {
+            db.write(|w| ingest_history(w, &page)).unwrap();
+        }
+        assert_eq!(db.chats().unwrap(), before);
+        let rows = db.messages(chat, None, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].msg_id, "old");
+        assert_eq!(rows[1].msg_id, "now");
+    }
 
     #[test]
     fn plain_text_is_shown() {
