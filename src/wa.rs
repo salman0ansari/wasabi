@@ -142,6 +142,8 @@ async fn session(
     store.write(|w| w.recover_outbox())?;
     let (sender, mut sent) = start_sender(client.clone());
     let mut online = false;
+    let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
+    let mut resync_running = false;
 
     loop {
         tokio::select! {
@@ -162,7 +164,18 @@ async fn session(
                 }
                 if online && matches!(&*event, Event::Connected(_)) {
                     flush_outbox(&mut store, &sender)?;
+                    if !resync_running && store.meta(CHAT_STATE_SNAPSHOT)?.is_none() {
+                        resync_running = true;
+                        tokio::spawn(resync_chat_state(client.clone(), resynced_tx.clone()));
+                    }
                 }
+            }
+            done = resynced.recv() => {
+                resync_running = false;
+                // One attempt per account, whatever the result: repeated
+                // snapshot requests are how a client gets refused.
+                let result = if done == Some(true) { "done" } else { "failed" };
+                store.write(|w| w.set_meta(CHAT_STATE_SNAPSHOT, result))?;
             }
             result = sent.recv() => {
                 // The sender task only fails a send it couldn't hand over.
@@ -271,6 +284,40 @@ async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
         SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
     client.send(request).await?;
     Ok(())
+}
+
+/// Set once wasabi holds a full copy of the chat settings (mute, pin,
+/// archive, read). Versions before mute support never stored mutes.
+const CHAT_STATE_SNAPSHOT: &str = "chat_state_snapshot_v1";
+
+/// Rebuild the chat settings from the server's snapshot. Its events arrive
+/// through the normal handlers, even when the final integrity check fails.
+/// Runs once per account: asking often gets a client refused.
+async fn resync_chat_state(client: Arc<Client>, done: UnboundedSender<bool>) {
+    use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+    let collections = [
+        WAPatchName::Regular,
+        WAPatchName::RegularHigh,
+        WAPatchName::RegularLow,
+    ];
+    let ok = match client
+        .resync_app_state(collections, AppStateResyncMode::Snapshot)
+        .await
+    {
+        Ok(report) if report.all_synced() => {
+            log::info!("chat settings resynced");
+            true
+        }
+        Ok(report) => {
+            log::warn!("chat settings partly resynced: {report:?}");
+            false
+        }
+        Err(e) => {
+            log::warn!("could not resync chat settings: {e}");
+            false
+        }
+    };
+    let _ = done.send(ok);
 }
 
 /// Send read receipts (grouped by sender in groups) and sync the chat's read
