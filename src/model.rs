@@ -41,6 +41,26 @@ pub struct Message {
     pub forwarded: bool,
 }
 
+/// A download can finish after a message was deleted and its row reused.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MediaKey {
+    pub row: i64,
+    pub chat: String,
+    pub sender: String,
+    pub id: String,
+}
+
+impl Message {
+    pub fn media_key(&self) -> MediaKey {
+        MediaKey {
+            row: self.row,
+            chat: self.chat_jid.clone(),
+            sender: self.sender_jid.clone(),
+            id: self.msg_id.clone(),
+        }
+    }
+}
+
 /// One emoji's reactions to a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reaction {

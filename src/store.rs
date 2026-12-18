@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::model::{ChatSummary, Kind, Message, Quote, Reaction, Status};
+use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status};
 
 /// Sender key used for our own messages, so the unique key stays stable no
 /// matter which of our devices or identities sent it.
@@ -126,7 +126,29 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chats ADD COLUMN draft TEXT;",
     // 11: forwarded messages, ours and others'.
     "ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;",
+    // 12: original media, evicted in order of last use. Deleting a message
+    // also deletes its download, even if the message stays as a placeholder.
+    "
+    CREATE TABLE media_cache (
+        row INTEGER PRIMARY KEY REFERENCES messages(row) ON DELETE CASCADE,
+        used INTEGER NOT NULL,
+        data BLOB NOT NULL
+    );
+    CREATE INDEX media_by_use ON media_cache(used, length(data));
+    CREATE TRIGGER forget_media AFTER UPDATE OF kind ON messages
+    WHEN new.kind != old.kind BEGIN
+        DELETE FROM media_cache WHERE row = old.row;
+    END;
+    ",
 ];
+
+/// Only fetched for media in view. Ordinary thread reads stay small.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MediaSource {
+    Cached(Vec<u8>),
+    /// Encoded WhatsApp message containing the download information.
+    Original(Vec<u8>),
+}
 
 /// A message that matches a search.
 #[derive(Clone, Debug)]
@@ -599,6 +621,73 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// An exact match matters both before and after the network wait.
+    fn has_media(&self, key: &MediaKey) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             WHERE row = ?1 AND chat_jid = ?2 AND sender_jid = ?3 AND msg_id = ?4
+               AND kind IN ('image', 'sticker') AND raw IS NOT NULL)",
+            params![key.row, key.chat, key.sender, key.id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn media_source(&self, key: &MediaKey) -> Result<Option<MediaSource>> {
+        if !self.has_media(key)? {
+            return Ok(None);
+        }
+        // Use a sequence rather than wall time so hits in the same tick
+        // are ordered and clock changes have no effect.
+        let hit = self.tx.execute(
+            "UPDATE media_cache SET used = (SELECT MAX(used) + 1 FROM media_cache)
+             WHERE row = ?1",
+            [key.row],
+        )?;
+        let source = if hit == 1 {
+            self.tx.query_row(
+                "SELECT data FROM media_cache WHERE row = ?1",
+                [key.row],
+                |r| Ok(MediaSource::Cached(r.get(0)?)),
+            )?
+        } else {
+            self.tx
+                .query_row("SELECT raw FROM messages WHERE row = ?1", [key.row], |r| {
+                    Ok(MediaSource::Original(r.get(0)?))
+                })?
+        };
+        Ok(Some(source))
+    }
+
+    /// False means the message went away while the download was running.
+    pub fn cache_media(&self, key: &MediaKey, data: &[u8], cap: i64) -> Result<bool> {
+        if !self.has_media(key)? {
+            return Ok(false);
+        }
+        if !data.is_empty() && data.len() as i64 <= cap {
+            self.tx.execute(
+                "INSERT OR REPLACE INTO media_cache (row, used, data)
+                 VALUES (?1, (SELECT COALESCE(MAX(used), 0) + 1 FROM media_cache), ?2)",
+                params![key.row, data],
+            )?;
+            self.trim_media(cap)?;
+        }
+        Ok(true)
+    }
+
+    /// Keep the newest prefix that fits, also when the cap drops at startup.
+    pub fn trim_media(&self, cap: i64) -> Result<()> {
+        self.tx.execute(
+            "DELETE FROM media_cache WHERE row IN (
+                SELECT row FROM (
+                    SELECT row, SUM(length(data)) OVER (ORDER BY used DESC) AS bytes
+                    FROM media_cache
+                ) WHERE bytes > ?1
+             )",
+            [cap],
+        )?;
+        Ok(())
+    }
+
     /// Map a jid to its canonical form if an alias is known.
     pub fn resolve(&self, jid: &str) -> Result<String> {
         if jid == ME {
@@ -1418,6 +1507,96 @@ mod tests {
     const A_LID: &str = "999@lid";
     const B: &str = "222@s.whatsapp.net";
     const G: &str = "123-456@g.us";
+
+    fn photo(s: &mut Store, id: &str) -> MediaKey {
+        let mut m = msg(A, A, id, 1, "caption");
+        m.kind = Kind::Image;
+        s.write(|w| w.insert_message(&m)).unwrap();
+        s.messages(A, None, 1).unwrap()[0].media_key()
+    }
+
+    #[test]
+    fn media_cache_evicts_by_bytes_and_last_use() {
+        let mut s = store();
+        let a = photo(&mut s, "1");
+        let b = photo(&mut s, "2");
+        let c = photo(&mut s, "3");
+        s.write(|w| {
+            w.cache_media(&a, b"aa", 5)?;
+            w.cache_media(&b, b"bbb", 5)?;
+            assert_eq!(
+                w.media_source(&a)?,
+                Some(MediaSource::Cached(b"aa".to_vec()))
+            );
+            w.cache_media(&c, b"cccccc", 5)?;
+            assert!(matches!(
+                w.media_source(&c)?,
+                Some(MediaSource::Original(_))
+            ));
+            w.cache_media(&c, b"ccc", 5)?;
+            assert!(matches!(
+                w.media_source(&b)?,
+                Some(MediaSource::Original(_))
+            ));
+            assert!(matches!(w.media_source(&a)?, Some(MediaSource::Cached(_))));
+            w.trim_media(2)?;
+            assert!(matches!(
+                w.media_source(&c)?,
+                Some(MediaSource::Original(_))
+            ));
+            w.trim_media(0)?;
+            assert!(w.cache_media(&a, b"aa", 0)?);
+            assert!(matches!(
+                w.media_source(&a)?,
+                Some(MediaSource::Original(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn deleting_media_also_forgets_downloads_and_rejects_late_results() {
+        let mut s = store();
+        let a = photo(&mut s, "1");
+        let b = photo(&mut s, "2");
+        s.write(|w| {
+            w.cache_media(&a, b"aa", 10)?;
+            w.cache_media(&b, b"bb", 10)?;
+            w.revoke(A, A, false, "1")?;
+            w.hide(A, A, false, "2")?;
+            assert!(!w.cache_media(&a, b"late", 10)?);
+            assert_eq!(w.media_source(&a)?, None);
+            Ok(())
+        })
+        .unwrap();
+        let c = photo(&mut s, "3");
+        assert_eq!(b.row, c.row);
+        assert!(!s.write(|w| w.cache_media(&b, b"late", 10)).unwrap());
+        assert_eq!(
+            s.conn
+                .query_row("SELECT COUNT(*) FROM media_cache", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn missing_originals_and_view_once_are_never_cacheable() {
+        let mut s = store();
+        for (id, kind) in [("old", Kind::Image), ("once", Kind::ViewOnce)] {
+            let mut m = msg(A, A, id, 1, "");
+            m.kind = kind;
+            if kind == Kind::Image {
+                m.raw = None;
+            }
+            s.write(|w| w.insert_message(&m)).unwrap();
+            let key = s.messages(A, None, 1).unwrap()[0].media_key();
+            assert_eq!(s.write(|w| w.media_source(&key)).unwrap(), None);
+            assert!(!s.write(|w| w.cache_media(&key, b"data", 10)).unwrap());
+        }
+    }
 
     #[test]
     fn duplicate_messages_are_stored_once() {

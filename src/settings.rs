@@ -13,6 +13,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// How much of a new message its notification shows.
     pub notification_preview: Preview,
+    /// Maximum downloaded media kept per account. Zero disables caching.
+    pub media_cache_mib: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,7 @@ impl Default for Settings {
         Settings {
             close_to_tray: true,
             notification_preview: Preview::Full,
+            media_cache_mib: 256,
         }
     }
 }
@@ -79,6 +82,9 @@ mod tests {
     fn missing_keys_take_defaults() {
         let s: Settings = toml::from_str("").unwrap();
         assert!(s.close_to_tray);
+        assert_eq!(s.media_cache_mib, 256);
+        let s: Settings = toml::from_str("media_cache_mib = 0").unwrap();
+        assert_eq!(s.media_cache_mib, 0);
         let s: Settings = toml::from_str("close_to_tray = false").unwrap();
         assert!(!s.close_to_tray);
         assert_eq!(s.notification_preview, Preview::Full);
