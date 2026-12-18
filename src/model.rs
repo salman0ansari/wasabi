@@ -42,6 +42,26 @@ pub struct Message {
     /// Reactions, one entry per emoji, in the order they were first used.
     pub reactions: Vec<Reaction>,
     pub forwarded: bool,
+    /// A poll's options and votes, for polls.
+    pub poll: Option<Poll>,
+}
+
+/// A poll's options with their votes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poll {
+    pub options: Vec<PollOption>,
+    /// How many people have voted.
+    pub voters: u32,
+    /// Voters may choose more than one option.
+    pub multiple: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollOption {
+    pub name: String,
+    pub votes: u32,
+    /// We chose it.
+    pub mine: bool,
 }
 
 /// A download can finish after a message was deleted and its row reused.
