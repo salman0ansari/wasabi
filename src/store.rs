@@ -400,7 +400,7 @@ impl Store {
                     COALESCE(ct.full_name, ct.push_name),
                     m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
                     m.reply_id, m.reply_sender, m.reply_preview,
-                    COALESCE(rc.full_name, rc.push_name), m.forwarded
+                    COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
@@ -425,6 +425,7 @@ impl Store {
                     quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
                     reactions: Vec::new(),
                     forwarded: r.get(15)?,
+                    has_original: r.get(16)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

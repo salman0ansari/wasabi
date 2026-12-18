@@ -31,6 +31,8 @@ pub struct Message {
     pub from_me: bool,
     pub ts: i64,
     pub kind: Kind,
+    /// The first history import did not keep download information.
+    pub has_original: bool,
     pub body: Option<String>,
     pub edited: bool,
     pub status: Status,
@@ -79,7 +81,7 @@ pub struct Quote {
     pub preview: String,
 }
 
-/// What a message is, for rendering. Media kinds are placeholders until M3.
+/// What a message is, for rendering. Media may have a caption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,

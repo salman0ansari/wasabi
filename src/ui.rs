@@ -3,6 +3,8 @@
 //! Rendering never touches the database. Reads run on GPUI's background
 //! executor, and results are applied on the UI thread.
 
+mod media;
+
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,6 +58,7 @@ pub struct Wasabi {
     archived_count: usize,
     selected: Option<String>,
     thread: Option<Thread>,
+    viewer: Option<media::Viewer>,
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     font: SharedString,
@@ -236,6 +239,7 @@ impl Wasabi {
             archived_count: 0,
             selected: None,
             thread: None,
+            viewer: None,
             unlink_armed: false,
             font: ui_font(cx),
             composer,
@@ -298,6 +302,7 @@ impl Wasabi {
                     self.rebuild_inbox();
                     self.selected = None;
                     self.thread = None;
+                    self.viewer = None;
                     self.unlink_armed = false;
                 }
             }
@@ -368,6 +373,7 @@ impl Wasabi {
         self.editing = None;
         self.restore_draft(&jid, cx);
         self.thread = None;
+        self.viewer = None;
         self.replying_to = None;
         self.reacting = None;
         self.menu = None;
@@ -506,6 +512,14 @@ impl Wasabi {
                     .count();
                 if same == thread.messages.len() && same == fresh.len() {
                     return;
+                }
+                if this
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|viewer| !viewer.still_present(&fresh))
+                {
+                    this.viewer = None;
+                    this.focus_composer = true;
                 }
                 let old_len = thread.messages.len();
                 thread.messages = Rc::new(fresh);
@@ -802,6 +816,7 @@ impl Render for Wasabi {
             .text_color(rgb(theme::TEXT))
             .text_sm()
             .child(body)
+            .children(self.viewer.as_ref().map(|viewer| viewer.render(cx)))
             .children(overlay)
     }
 }
@@ -820,6 +835,7 @@ impl Wasabi {
             self.close_picker(window, cx);
             return;
         }
+        self.viewer = None;
         self.picker.mode = Some(mode);
         self.picker.query.clear();
         self.picker
@@ -849,6 +865,8 @@ impl Wasabi {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.mode.is_some() {
             self.close_picker(window, cx);
+        } else if self.viewer.take().is_some() {
+            self.focus_main(window, cx);
         } else if self.menu.is_some() || self.reacting.is_some() || self.chat_menu.is_some() {
             self.menu = None;
             self.reacting = None;
@@ -1453,7 +1471,7 @@ impl Wasabi {
                     .child(thread.name.clone()),
             )
             .child(
-                list(thread.list.clone(), move |ix, _window, _cx| {
+                list(thread.list.clone(), move |ix, window, cx| {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
                     let row = Row {
                         is_group,
@@ -1463,7 +1481,7 @@ impl Wasabi {
                         commands: &commands,
                         view: &view,
                     };
-                    message_row(&messages[ix], prev, row).into_any_element()
+                    message_row(&messages[ix], prev, row, window, cx).into_any_element()
                 })
                 .flex_1()
                 .px_5()
@@ -2080,7 +2098,13 @@ fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
         }))
 }
 
-fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoElement {
+fn message_row(
+    m: &Message,
+    prev: Option<&Message>,
+    row: Row<'_>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> impl IntoElement {
     let Row {
         is_group,
         commands,
@@ -2092,9 +2116,11 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
     let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
     let same_sender =
         !new_day && prev.is_some_and(|p| p.from_me == m.from_me && p.sender_jid == m.sender_jid);
+    let inline = m.has_original && matches!(m.kind, Kind::Image | Kind::Sticker);
     // No text of its own: show the type label as a muted placeholder.
     let placeholder = m.kind != Kind::Text && m.body.is_none();
     let text: String = match (&m.body, m.kind) {
+        (Some(b), _) if inline => b.clone(),
         (Some(b), Kind::Text) => b.clone(),
         (Some(b), k) => format!("{} · {b}", k.label()),
         (None, k) => k.label().to_owned(),
@@ -2142,15 +2168,20 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
             )
         })
         .children(m.quote.as_ref().map(quote_block))
-        .child(
-            div()
-                .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
-                .child(if placeholder {
-                    text.into_any_element()
-                } else {
-                    rich_text(m.row, &text)
-                }),
-        )
+        .when(inline, |d| {
+            d.child(media::inline(m, commands, view, window, cx))
+        })
+        .when(!inline || m.body.is_some(), |d| {
+            d.child(
+                div()
+                    .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
+                    .child(if placeholder {
+                        text.into_any_element()
+                    } else {
+                        rich_text(m.row, &text)
+                    }),
+            )
+        })
         .child(
             div()
                 .flex()
