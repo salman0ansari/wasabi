@@ -124,32 +124,28 @@ fn closer(s: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Web links: http(s)://… or www.…, starting a word, up to the next space,
-/// without trailing punctuation.
+/// Links: web addresses with a scheme or starting "www.", and email
+/// addresses. linkify finds where each one ends, leaving out trailing
+/// punctuation and an unmatched closing bracket.
 fn find_links(text: &str) -> Vec<(Range<usize>, String)> {
-    let mut links = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        let starts =
-            rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www.");
-        if starts && !wordy(text[..i].chars().next_back()) {
-            let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let url = rest[..len].trim_end_matches(['.', ',', '!', '?', ':', ';', ')', '\'', '"']);
-            if url.len() > "www.".len() {
-                let target = if url.starts_with("www.") {
-                    format!("https://{url}")
-                } else {
-                    url.to_owned()
-                };
-                links.push((i..i + url.len(), target));
-                i += url.len();
-                continue;
-            }
-        }
-        i += rest.chars().next().map_or(1, char::len_utf8);
-    }
-    links
+    let mut finder = linkify::LinkFinder::new();
+    finder.url_must_have_scheme(false);
+    finder
+        .links(text)
+        .filter_map(|link| {
+            let found = link.as_str();
+            let target = match link.kind() {
+                linkify::LinkKind::Email => format!("mailto:{found}"),
+                _ if found.starts_with("www.") => format!("https://{found}"),
+                // Only web links: not file.txt, ftp:// or a bare domain.
+                _ if found.starts_with("https://") || found.starts_with("http://") => {
+                    found.to_owned()
+                }
+                _ => return None,
+            };
+            Some((link.start()..link.end(), target))
+        })
+        .collect()
 }
 
 /// Cut overlapping styles into stretches that each carry all their styles.
@@ -271,6 +267,16 @@ mod tests {
         assert_eq!(&f.text[f.links[0].0.clone()], "https://example.com/a?b=1");
         assert!(f.runs.iter().all(|(_, m)| m.link));
         assert!(parse("notawww.thing").links.is_empty());
+        assert!(parse("see readme.md or ftp://x.org").links.is_empty());
+        let f = parse("(https://en.wikipedia.org/wiki/Rust_(programming_language)) mail me@example.com");
+        let urls: Vec<_> = f.links.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "mailto:me@example.com"
+            ]
+        );
     }
 
     #[test]
