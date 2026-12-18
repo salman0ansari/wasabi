@@ -6280,6 +6280,7 @@ dependencies = [
  "qrcode",
  "rusqlite",
  "tokio",
+ "unicode-segmentation",
  "wacore",
  "waproto",
  "whatsapp-rust",

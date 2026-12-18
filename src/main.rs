@@ -1,5 +1,6 @@
 //! wasabi: a fast WhatsApp desktop client.
 
+mod input;
 mod model;
 mod paths;
 mod store;
@@ -21,6 +22,7 @@ fn main() {
 
     gpui_platform::application().run(move |cx: &mut App| {
         log::info!("app started, opening window");
+        input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         let opening = cx.open_window(
             WindowOptions {
