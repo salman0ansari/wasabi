@@ -66,6 +66,8 @@ pub struct Wasabi {
     opener: notify::Opener,
     /// The message the next one sent replies to.
     replying_to: Option<Message>,
+    /// The message whose reaction picker is open.
+    reacting: Option<i64>,
 }
 
 /// Linking by phone number instead of the QR code.
@@ -156,6 +158,7 @@ impl Wasabi {
             },
             opener,
             replying_to: None,
+            reacting: None,
         };
         this.reload_chats(cx);
         this
@@ -233,6 +236,7 @@ impl Wasabi {
         self.selected = Some(jid.clone());
         self.thread = None;
         self.replying_to = None;
+        self.reacting = None;
         if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
@@ -756,6 +760,7 @@ impl Wasabi {
         let is_group = thread.jid.ends_with("@g.us");
         let commands = self.commands.clone();
         let view = cx.entity().downgrade();
+        let reacting = self.reacting;
         div()
             .flex_1()
             .h_full()
@@ -774,7 +779,13 @@ impl Wasabi {
             .child(
                 list(thread.list.clone(), move |ix, _window, _cx| {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
-                    message_row(&messages[ix], prev, is_group, &commands, &view).into_any_element()
+                    let row = Row {
+                        is_group,
+                        picking: reacting == Some(messages[ix].row),
+                        commands: &commands,
+                        view: &view,
+                    };
+                    message_row(&messages[ix], prev, row).into_any_element()
                 })
                 .flex_1()
                 .px_5()
@@ -1014,13 +1025,113 @@ fn reply_bar(m: &Message, cx: &mut Context<Wasabi>) -> impl IntoElement {
         )
 }
 
-fn message_row(
-    m: &Message,
-    prev: Option<&Message>,
+/// The quick reactions offered by the picker.
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+/// What a message row needs besides the message.
+struct Row<'a> {
     is_group: bool,
-    commands: &UnboundedSender<Command>,
-    view: &WeakEntity<Wasabi>,
-) -> impl IntoElement {
+    /// The reaction picker is open on this message.
+    picking: bool,
+    commands: &'a UnboundedSender<Command>,
+    view: &'a WeakEntity<Wasabi>,
+}
+
+/// React with `emoji`, or take it back if it's already our reaction.
+fn toggle_reaction(m: &Message, emoji: &str, commands: &UnboundedSender<Command>) {
+    let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+    let _ = commands.send(Command::React {
+        row: m.row,
+        emoji: if mine {
+            String::new()
+        } else {
+            emoji.to_owned()
+        },
+    });
+}
+
+/// The reactions under a bubble: one pill per emoji, ours outlined.
+fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<impl IntoElement> {
+    if m.reactions.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .gap_1()
+            .mt(px(-4.))
+            .px_2()
+            .children(m.reactions.iter().enumerate().map(|(i, r)| {
+                let commands = commands.clone();
+                let message = m.clone();
+                let emoji = r.emoji.clone();
+                div()
+                    .id(("reaction", (m.row as u64) << 8 | i as u64))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if r.mine { theme::ACCENT } else { theme::BORDER }))
+                    .bg(rgb(theme::RAISED))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| toggle_reaction(&message, &emoji, &commands))
+                    .child(r.emoji.clone())
+                    .when(r.count > 1, |d| {
+                        d.child(
+                            div()
+                                .text_color(rgb(theme::MUTED))
+                                .child(r.count.to_string()),
+                        )
+                    })
+            })),
+    )
+}
+
+/// The open reaction picker beside a bubble.
+fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
+    div()
+        .flex()
+        .gap_0p5()
+        .px_1()
+        .py_0p5()
+        .rounded_full()
+        .bg(rgb(theme::RAISED))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .children(QUICK_REACTIONS.iter().map(|emoji| {
+            let commands = row.commands.clone();
+            let view = row.view.clone();
+            let message = m.clone();
+            let mine = m.reactions.iter().any(|r| r.mine && r.emoji == *emoji);
+            div()
+                .id(SharedString::from(format!("pick-{}-{emoji}", m.row)))
+                .px_1()
+                .rounded_full()
+                .cursor_pointer()
+                .when(mine, |d| d.bg(rgb(theme::BORDER)))
+                .hover(|s| s.bg(rgb(theme::BORDER)))
+                .on_click(move |_, _, cx| {
+                    toggle_reaction(&message, emoji, &commands);
+                    view.update(cx, |this, cx| {
+                        this.reacting = None;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .child(*emoji)
+        }))
+}
+
+fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoElement {
+    let Row {
+        is_group,
+        commands,
+        view,
+        ..
+    } = row;
     let retryable =
         m.from_me && m.kind == Kind::Text && matches!(m.status, Status::Failed | Status::Unknown);
     let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
@@ -1039,7 +1150,6 @@ fn message_row(
     }
 
     let bubble = div()
-        .max_w(gpui::relative(0.72))
         .px_3()
         .py_1p5()
         .rounded_lg()
@@ -1083,24 +1193,43 @@ fn message_row(
                     d.child(div().text_color(rgb(theme::ACCENT)).child("· Tap to retry"))
                 }),
         );
-    // Shown beside the bubble on hover.
-    let reply_button = (m.kind != Kind::Deleted).then(|| {
-        let view = view.clone();
-        let message = m.clone();
+    // Beside the bubble: the reaction picker when open, otherwise the
+    // react and reply buttons, shown on hover.
+    let actions = (m.kind != Kind::Deleted).then(|| {
+        if row.picking {
+            return reaction_picker(m, &row).into_any_element();
+        }
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id((id, m.row as u64))
+                .px_1()
+                .cursor_pointer()
+                .text_color(rgb(theme::MUTED))
+                .hover(|s| s.text_color(rgb(theme::ACCENT)))
+                .child(label)
+        };
+        let (reply_view, react_view) = (view.clone(), view.clone());
+        let (message, row_id) = (m.clone(), m.row);
         div()
-            .id(("reply", m.row as u64))
-            .px_1()
-            .cursor_pointer()
-            .text_color(rgb(theme::MUTED))
+            .flex()
+            .gap_1()
             .opacity(0.)
             .group_hover("message", |s| s.opacity(1.))
-            .hover(|s| s.text_color(rgb(theme::ACCENT)))
-            .on_click(move |_, window, cx| {
-                let message = message.clone();
-                view.update(cx, |this, cx| this.start_reply(message, window, cx))
+            .child(button("react", "🙂").on_click(move |_, _, cx| {
+                react_view
+                    .update(cx, |this, cx| {
+                        this.reacting = Some(row_id);
+                        cx.notify();
+                    })
                     .ok();
-            })
-            .child("↩")
+            }))
+            .child(button("reply", "↩").on_click(move |_, window, cx| {
+                let message = message.clone();
+                reply_view
+                    .update(cx, |this, cx| this.start_reply(message, window, cx))
+                    .ok();
+            }))
+            .into_any_element()
     });
     let bubble = if retryable {
         let row = m.row;
@@ -1115,6 +1244,15 @@ fn message_row(
     } else {
         bubble.into_any_element()
     };
+    // The bubble with its reactions hanging off the bottom edge.
+    let bubble = div()
+        .max_w(gpui::relative(0.72))
+        .flex()
+        .flex_col()
+        .when(m.from_me, |d| d.items_end())
+        .when(!m.from_me, |d| d.items_start())
+        .child(bubble)
+        .children(reaction_pills(m, commands));
 
     div()
         .w_full()
@@ -1143,12 +1281,12 @@ fn message_row(
                 .gap_2()
                 .group("message")
                 .when(m.from_me, |d| d.justify_end())
-                // The reply button sits on the inner side of the bubble.
+                // The actions sit on the inner side of the bubble.
                 .map(|d| {
                     if m.from_me {
-                        d.children(reply_button).child(bubble)
+                        d.children(actions).child(bubble)
                     } else {
-                        d.child(bubble).children(reply_button)
+                        d.child(bubble).children(actions)
                     }
                 }),
         )
