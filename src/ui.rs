@@ -3,6 +3,7 @@
 //! Rendering never touches the database. Reads run on GPUI's background
 //! executor, and results are applied on the UI thread.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -53,7 +54,8 @@ pub struct Wasabi {
 struct Thread {
     jid: String,
     name: SharedString,
-    messages: Vec<Message>,
+    /// Shared with the list renderer; cloning the Rc is free.
+    messages: Rc<Vec<Message>>,
     list: ListState,
     loading_older: bool,
     reached_start: bool,
@@ -167,7 +169,7 @@ impl Wasabi {
                     reached_start: messages.len() < PAGE,
                     jid,
                     name: name.into(),
-                    messages,
+                    messages: Rc::new(messages),
                     list,
                     loading_older: false,
                 });
@@ -208,7 +210,11 @@ impl Wasabi {
                 thread.loading_older = false;
                 thread.reached_start = older.len() < PAGE;
                 let n = older.len();
-                thread.messages.splice(0..0, older);
+                log::debug!(
+                    "loaded {n} older messages ({} in view)",
+                    thread.messages.len() + n
+                );
+                Rc::make_mut(&mut thread.messages).splice(0..0, older);
                 thread.list.splice(0..0, n);
                 cx.notify();
             })
@@ -252,7 +258,7 @@ impl Wasabi {
                     return;
                 }
                 let old_len = thread.messages.len();
-                thread.messages = fresh;
+                thread.messages = Rc::new(fresh);
                 thread
                     .list
                     .splice(same..old_len, thread.messages.len() - same);
@@ -483,7 +489,7 @@ impl Wasabi {
                 })))
                 .into_any_element();
         };
-        let messages: Arc<[Message]> = thread.messages.clone().into();
+        let messages = thread.messages.clone();
         let is_group = thread.jid.ends_with("@g.us");
         div()
             .flex_1()
