@@ -1,5 +1,6 @@
 //! wasabi: a fast WhatsApp desktop client.
 
+mod format;
 mod input;
 mod model;
 mod notify;
