@@ -90,18 +90,18 @@ impl Wasabi {
 
     /// Members matching a query, best first.
     fn matching(&self, query: &str) -> Vec<Member> {
-        let mut found: Vec<(u8, &Member)> = self
+        let mut fuzzy = super::fuzzy::Fuzzy::new(query);
+        let mut found: Vec<(u32, &Member)> = self
             .mentions
             .members
             .iter()
             .filter_map(|m| {
-                let by_number = m.jid.starts_with(query).then_some(2);
-                match_rank(&m.name, query)
-                    .or(by_number)
-                    .map(|rank| (rank, m))
+                // A typed number finds the member, after any name matches.
+                let by_number = m.jid.starts_with(query).then_some(0);
+                fuzzy.score(&m.name).or(by_number).map(|score| (score, m))
             })
             .collect();
-        found.sort_by_key(|(rank, _)| *rank);
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         found
             .into_iter()
             .take(SHOWN)

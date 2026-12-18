@@ -54,28 +54,26 @@ fn lines(query: &str) -> Vec<Line> {
             })
             .collect();
     }
-    // An exact name or shortcode first, then as the palette ranks.
-    let rank = |text: &str| {
+    // An exact name or shortcode first, then the best fuzzy matches.
+    let mut fuzzy = super::fuzzy::Fuzzy::new(query);
+    let mut score = |text: &str| {
         if text.eq_ignore_ascii_case(query) {
-            Some(0)
+            Some(u32::MAX)
         } else {
-            match_rank(text, query).map(|r| r + 1)
+            fuzzy.score(text)
         }
     };
-    let mut found: Vec<(u8, &'static str)> = emojis::iter()
+    let mut found: Vec<(u32, &'static str)> = emojis::iter()
         .filter_map(|e| {
+            let by_name = score(e.name());
             let by_code = e
                 .shortcodes()
-                .filter_map(|c| rank(&c.replace('_', " ")))
-                .min();
-            rank(e.name())
-                .into_iter()
-                .chain(by_code)
-                .min()
-                .map(|r| (r, e.as_str()))
+                .filter_map(|c| score(&c.replace('_', " ")))
+                .max();
+            by_name.max(by_code).map(|s| (s, e.as_str()))
         })
         .collect();
-    found.sort_by_key(|(rank, _)| *rank);
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     rows(found.into_iter().map(|(_, e)| e).collect())
 }
 
@@ -200,5 +198,9 @@ mod tests {
         assert_eq!(first("thumbs up"), "👍");
         assert_eq!(first("heart"), "❤️");
         assert!(lines("qqqqqq").is_empty());
+        // Exact names win, and a letter or two missing still finds it.
+        assert_eq!(first("cat"), "🐱");
+        assert_eq!(first("thmbs up"), "👍");
+        assert_eq!(first("fire"), "🔥");
     }
 }

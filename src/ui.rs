@@ -6,6 +6,7 @@
 mod attach;
 mod emoji;
 mod files;
+mod fuzzy;
 mod info;
 mod media;
 mod mention;
@@ -1157,8 +1158,7 @@ impl Wasabi {
         if matches!(self.picker.mode, Some(PickerMode::Emoji(_))) {
             return Vec::new();
         }
-        let query = self.picker.query.as_str();
-        let matches = |text: &str| match_rank(text, query).is_some();
+        let mut fuzzy = fuzzy::Fuzzy::new(&self.picker.query);
         let mut out = Vec::new();
         if matches!(self.picker.mode, Some(PickerMode::Palette)) {
             use crate::wa::ChatAction;
@@ -1273,36 +1273,32 @@ impl Wasabi {
                     ),
                 ]);
             }
-            out.extend(
-                commands
-                    .into_iter()
-                    .filter(|(label, _)| matches(label))
-                    .map(|(label, command)| Choice::Command(label, command)),
-            );
+            out.extend(commands.into_iter().filter_map(|(label, command)| {
+                Some((fuzzy.score(&label)?, Choice::Command(label, command)))
+            }));
         }
         // Only people can be added to a group.
         let people_only = matches!(self.picker.mode, Some(PickerMode::AddMember(_)));
-        out.extend(
-            self.chats
-                .iter()
-                .filter(|c| !people_only || c.jid.ends_with("@s.whatsapp.net"))
-                .filter(|c| matches(&c.name))
-                .take(50)
-                .map(|c| Choice::Chat {
+        let mut chats: Vec<_> = self
+            .chats
+            .iter()
+            .filter(|c| !people_only || c.jid.ends_with("@s.whatsapp.net"))
+            .filter_map(|c| Some((fuzzy.score(&c.name)?, c)))
+            .collect();
+        // The sort is stable: among equal matches the inbox order holds.
+        chats.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        out.extend(chats.into_iter().take(50).map(|(score, c)| {
+            (
+                score,
+                Choice::Chat {
                     jid: c.jid.clone(),
                     name: c.name.clone(),
-                }),
-        );
-        // Best matches first; the sort is stable, so commands stay ahead of
-        // chats and the inbox order holds among equals.
-        out.sort_by_key(|choice| {
-            let label = match choice {
-                Choice::Command(label, _) => label,
-                Choice::Chat { name, .. } => name,
-            };
-            match_rank(label, query)
-        });
-        out
+                },
+            )
+        }));
+        // Best matches first; commands stay ahead of chats among equals.
+        out.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        out.into_iter().map(|(_, choice)| choice).collect()
     }
 
     /// Reapply the theme file whenever it changes.
@@ -2149,26 +2145,6 @@ fn input_colors() -> input::Colors {
         cursor: rgb(theme::accent()),
         selection: rgba((theme::accent() << 8) | 0x44),
     }
-}
-
-/// How well `text` matches a lowercase query: 0 at its start, 1 at the
-/// start of a word, 2 anywhere; None if not at all.
-fn match_rank(text: &str, query: &str) -> Option<u8> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let text = text.to_lowercase();
-    let at = text.find(query)?;
-    if at == 0 {
-        return Some(0);
-    }
-    let word_start = text.match_indices(query).any(|(i, _)| {
-        !text[..i]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric)
-    });
-    Some(if word_start { 1 } else { 2 })
 }
 
 /// A message found by search: its chat and time, then who said what.
@@ -3341,19 +3317,5 @@ fn day_label(ts: i64) -> String {
         0 => "Today".into(),
         1 => "Yesterday".into(),
         _ => local(ts).format("%A, %-d %B %Y").to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::match_rank;
-
-    #[test]
-    fn matches_rank_by_where_they_start() {
-        assert_eq!(match_rank("Show archived chats", "show"), Some(0));
-        assert_eq!(match_rank("Show archived chats", "arch"), Some(1));
-        assert_eq!(match_rank("Search messages", "arch"), Some(2));
-        assert_eq!(match_rank("Search messages", "zzz"), None);
-        assert_eq!(match_rank("anything", ""), Some(0));
     }
 }
