@@ -636,6 +636,46 @@ impl Writer<'_> {
         Ok(changed)
     }
 
+    /// Clear a chat's unread count. Returns the unread messages as
+    /// (sender, id) pairs, for read receipts.
+    pub fn take_unread(&self, chat: &str) -> Result<Vec<(String, String)>> {
+        let chat = self.resolve(chat)?;
+        let unread: i64 = self
+            .tx
+            .query_row("SELECT unread FROM chats WHERE jid = ?1", [&chat], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or(0);
+        if unread <= 0 {
+            return Ok(Vec::new());
+        }
+        let ids = self
+            .tx
+            .prepare(
+                "SELECT sender_jid, msg_id FROM messages
+                 WHERE chat_jid = ?1 AND from_me = 0
+                 ORDER BY ts DESC, row DESC LIMIT ?2",
+            )?
+            .query_map(params![chat, unread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.tx
+            .execute("UPDATE chats SET unread = 0 WHERE jid = ?1", [&chat])?;
+        Ok(ids)
+    }
+
+    /// Read state changed elsewhere (e.g. on the phone).
+    pub fn set_read(&self, chat: &str, read: bool) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let sql = if read {
+            "UPDATE chats SET unread = 0 WHERE jid = ?1"
+        } else {
+            "UPDATE chats SET unread = MAX(unread, 1) WHERE jid = ?1"
+        };
+        self.tx.execute(sql, [chat])?;
+        Ok(())
+    }
+
     /// After a restart: sends that were handed over but never confirmed
     /// may or may not have gone out. Mark them unknown instead of resending.
     pub fn recover_outbox(&self) -> Result<()> {
@@ -852,6 +892,28 @@ mod tests {
         // Sent messages can't be retried.
         s.write(|w| w.server_ack("X1", true)).unwrap();
         assert!(!s.write(|w| w.requeue(row)).unwrap());
+    }
+
+    #[test]
+    fn opening_a_chat_takes_only_its_unread_messages() {
+        let mut s = store();
+        let b = "222@s.whatsapp.net";
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "old"))?;
+            w.insert_message(&msg(A, ME, "2", 2, "mine"))?;
+            w.insert_message(&msg(A, A, "3", 3, "new"))?;
+            w.insert_message(&msg(A, A, "4", 4, "newer"))?;
+            w.set_read(A, true)?;
+            w.set_read(A, false)?; // marked unread: count becomes 1
+            w.insert_message(&msg(b, b, "9", 5, "other chat"))
+        })
+        .unwrap();
+        let taken = s.write(|w| w.take_unread(A)).unwrap();
+        assert_eq!(taken, vec![(A.to_owned(), "4".to_owned())]);
+        assert!(s.write(|w| w.take_unread(A)).unwrap().is_empty());
+        let chats = s.chats().unwrap();
+        assert_eq!(chats.iter().find(|c| c.jid == A).unwrap().unread, 0);
+        assert_eq!(chats.iter().find(|c| c.jid == b).unwrap().unread, 1);
     }
 
     #[test]
