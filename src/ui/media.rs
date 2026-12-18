@@ -180,3 +180,98 @@ pub(super) fn inline(
         .inset_0(),
     )
 }
+
+pub(super) fn link_card(
+    row: i64,
+    link: &crate::model::LinkCard,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let url = link.url.clone();
+    let mut card = div()
+        .id(("link-card", row as u64))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_2()
+        .rounded_md()
+        .bg(rgba(0x00000040))
+        .w(px(314.))
+        .max_w_full()
+        .on_click(move |_, _, cx| cx.open_url(&url));
+    if let Some(bytes) = &link.thumbnail {
+        let picture = window.use_keyed_state(
+            (SharedString::from(link.url.clone()), row as usize),
+            cx,
+            |_, cx: &mut Context<Picture>| {
+                cx.on_release(Picture::release_image).detach();
+                let bytes = bytes.clone();
+                let request = cx.spawn(async move |this, cx| {
+                    let decoded = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::media::decode(&bytes)
+                                .map(|p| crate::media::Preview::new(p, true))
+                        })
+                        .await;
+                    if let Some(preview) = decoded {
+                        this.update(cx, |p, cx| {
+                            p.image = Some(Arc::new(RenderImage::new([image::Frame::new(
+                                preview.bgra,
+                            )])));
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                });
+                Picture {
+                    request: Some(request),
+                    ..Default::default()
+                }
+            },
+        );
+        card = card.child(
+            div().size(px(56.)).flex_shrink_0().children(
+                picture
+                    .read(cx)
+                    .image
+                    .clone()
+                    .map(|image| img(image).size_full()),
+            ),
+        );
+    }
+    card.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .when(!link.title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(link.title.clone()),
+                )
+            })
+            .when(!link.description.is_empty(), |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(link.description.clone()),
+                )
+            })
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::LINK))
+                    .child(link.url.clone()),
+            ),
+    )
+}

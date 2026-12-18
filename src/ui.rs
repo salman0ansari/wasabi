@@ -2259,6 +2259,12 @@ fn message_row(
             )
         })
         .children(m.quote.as_ref().map(quote_block))
+        .children(
+            m.details
+                .link
+                .as_ref()
+                .map(|link| media::link_card(m.row, link, window, cx)),
+        )
         .when(inline, |d| {
             d.child(media::inline(m, commands, view, window, cx))
         })

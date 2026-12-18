@@ -3,7 +3,9 @@
 //!
 //! This is the only module that sees whatsapp-rust types.
 
+mod details;
 mod media;
+pub use details::details;
 
 use std::sync::Arc;
 use std::time::Duration;

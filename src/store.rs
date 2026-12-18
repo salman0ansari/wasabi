@@ -400,7 +400,10 @@ impl Store {
                     COALESCE(ct.full_name, ct.push_name),
                     m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
                     m.reply_id, m.reply_sender, m.reply_preview,
-                    COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL
+                    COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL,
+                    CASE WHEN m.kind IN ('image','video','audio','voice','document')
+                         OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.')))
+                         THEN m.raw END
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
@@ -410,6 +413,10 @@ impl Store {
         )?;
         let mut out = stmt
             .query_map(params![chat, ts, row, limit as i64], |r| {
+                let kind = Kind::parse(&r.get::<_, String>(7)?);
+                let body: Option<String> = r.get(8)?;
+                let details =
+                    crate::wa::details(kind, body.as_deref(), r.get_ref(17)?.as_blob().ok());
                 Ok(Message {
                     row: r.get(0)?,
                     chat_jid: r.get(1)?,
@@ -418,8 +425,9 @@ impl Store {
                     sender_name: r.get(4)?,
                     from_me: r.get(5)?,
                     ts: r.get(6)?,
-                    kind: Kind::parse(&r.get::<_, String>(7)?),
-                    body: r.get(8)?,
+                    kind,
+                    body,
+                    details,
                     edited: r.get(9)?,
                     status: Status::from_i64(r.get(10)?),
                     quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),

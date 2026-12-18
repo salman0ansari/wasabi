@@ -33,6 +33,7 @@ pub struct Message {
     pub kind: Kind,
     /// The first history import did not keep download information.
     pub has_original: bool,
+    pub details: Details,
     pub body: Option<String>,
     pub edited: bool,
     pub status: Status,
@@ -303,4 +304,23 @@ mod tests {
         assert_eq!(format_pair_code("ABCD1234"), "ABCD-1234");
         assert_eq!(format_pair_code("ABC"), "ABC");
     }
+}
+
+/// Small fields used by a chat row. Download keys stay in the adapter.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Details {
+    pub album: Option<String>,
+    pub filename: Option<String>,
+    pub size: Option<u64>,
+    pub seconds: Option<u32>,
+    pub waveform: Vec<u8>,
+    pub link: Option<LinkCard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkCard {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub thumbnail: Option<std::sync::Arc<[u8]>>,
 }
