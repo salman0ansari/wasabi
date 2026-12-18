@@ -9,11 +9,13 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    Context, FollowMode, Hsla, IntoElement, ListAlignment, ListState, Render, SharedString, Window,
-    canvas, div, fill, list, point, prelude::*, px, rgb, size, uniform_list,
+    Context, Entity, Focusable, FollowMode, Hsla, IntoElement, ListAlignment, ListState, Render,
+    SharedString, Subscription, Window, canvas, div, fill, list, point, prelude::*, px, rgb, rgba,
+    size, uniform_list,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::input::{self, Submitted, TextInput};
 use crate::model::{ChatSummary, Kind, Link, Message, Status};
 use crate::paths::Paths;
 use crate::store::Store;
@@ -49,6 +51,8 @@ pub struct Wasabi {
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     font: SharedString,
+    composer: Entity<TextInput>,
+    _composer_sub: Subscription,
 }
 
 struct Thread {
@@ -83,6 +87,17 @@ impl Wasabi {
         })
         .detach();
 
+        let colors = input::Colors {
+            text: rgb(theme::TEXT),
+            placeholder: rgb(theme::MUTED),
+            cursor: rgb(theme::ACCENT),
+            selection: rgba(0x9bd35a44),
+        };
+        let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx));
+        let composer_sub = cx.subscribe(&composer, |this: &mut Self, _, Submitted(text), _| {
+            this.send(text.clone());
+        });
+
         let mut this = Wasabi {
             paths: Arc::new(paths),
             commands,
@@ -92,6 +107,8 @@ impl Wasabi {
             thread: None,
             unlink_armed: false,
             font: ui_font(cx),
+            composer,
+            _composer_sub: composer_sub,
         };
         this.reload_chats(cx);
         this
@@ -267,6 +284,12 @@ impl Wasabi {
             .ok();
         })
         .detach();
+    }
+
+    fn send(&mut self, text: String) {
+        if let Some(chat) = self.selected.clone() {
+            let _ = self.commands.send(Command::SendText { chat, text });
+        }
     }
 
     fn unlink(&mut self, cx: &mut Context<Self>) {
@@ -515,6 +538,22 @@ impl Wasabi {
                 .px_5()
                 .py_2(),
             )
+            .child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::PANEL))
+                    .child(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(rgb(theme::RAISED))
+                            .child(self.composer.clone()),
+                    ),
+            )
             .into_any_element()
     }
 }
@@ -538,7 +577,10 @@ fn chat_row(
         .cursor_pointer()
         .when(selected, |d| d.bg(rgb(theme::SELECTED)))
         .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::RAISED))))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_chat(jid.clone(), cx)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_chat(jid.clone(), cx);
+            this.composer.focus_handle(cx).focus(window, cx);
+        }))
         .child(avatar(&chat.name))
         .child(
             div()
