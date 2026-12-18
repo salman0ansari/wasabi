@@ -77,6 +77,8 @@ pub struct Wasabi {
     search: Search,
     /// The message to outline after jumping to it from search.
     highlight: Option<i64>,
+    /// The chat whose actions are showing (opened by right-click).
+    chat_menu: Option<String>,
 }
 
 /// The sidebar search: what's typed and what it found.
@@ -193,6 +195,7 @@ impl Wasabi {
                 seq: 0,
             },
             highlight: None,
+            chat_menu: None,
         };
         this.reload_chats(cx);
         this
@@ -896,7 +899,8 @@ impl Wasabi {
                     uniform_list(
                         "chats",
                         count,
-                        cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let menu = this.chat_menu.clone();
                             range
                                 .map(|ix| {
                                     if header && ix == 0 {
@@ -906,6 +910,9 @@ impl Wasabi {
                                     let chat = &inbox[ix - offset];
                                     let is_selected =
                                         selected.as_deref() == Some(chat.jid.as_str());
+                                    if menu.as_deref() == Some(chat.jid.as_str()) {
+                                        return chat_actions_row(chat, cx).into_any_element();
+                                    }
                                     chat_row(chat, is_selected, cx).into_any_element()
                                 })
                                 .collect()
@@ -1125,6 +1132,70 @@ fn hit_row(hit: &SearchHit, selected: bool, cx: &mut Context<Wasabi>) -> gpui::S
         )
 }
 
+/// A chat row turned into its actions, after a right-click.
+fn chat_actions_row(chat: &ChatSummary, cx: &mut Context<Wasabi>) -> gpui::Stateful<gpui::Div> {
+    use crate::wa::ChatAction;
+    let actions = [
+        (
+            if chat.pinned { "Unpin" } else { "Pin" },
+            ChatAction::Pin(!chat.pinned),
+        ),
+        (
+            if chat.muted { "Unmute" } else { "Mute" },
+            ChatAction::Mute(!chat.muted),
+        ),
+        (
+            if chat.archived {
+                "Unarchive"
+            } else {
+                "Archive"
+            },
+            ChatAction::Archive(!chat.archived),
+        ),
+    ];
+    let unread = (chat.unread == 0).then_some(("Mark unread", ChatAction::MarkUnread));
+    let button = |label: &'static str| {
+        div()
+            .id(label)
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .hover(|s| s.bg(rgb(theme::BORDER)))
+            .child(label)
+    };
+    div()
+        .id(SharedString::from(format!("actions-{}", chat.jid)))
+        .w_full()
+        .h(px(64.))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_1()
+        .bg(rgb(theme::RAISED))
+        .children(actions.into_iter().chain(unread).map(|(label, action)| {
+            let chat = chat.jid.clone();
+            button(label).on_click(cx.listener(move |this, _, _, cx| {
+                let _ = this.commands.send(Command::ChatAction {
+                    chat: chat.clone(),
+                    action,
+                });
+                this.chat_menu = None;
+                cx.notify();
+            }))
+        }))
+        .child(div().flex_1())
+        .child(
+            button("✕")
+                .text_color(rgb(theme::MUTED))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.chat_menu = None;
+                    cx.notify();
+                })),
+        )
+}
+
 fn chat_row(
     chat: &ChatSummary,
     selected: bool,
@@ -1148,6 +1219,13 @@ fn chat_row(
             this.open_chat(jid.clone(), cx);
             this.composer.focus_handle(cx).focus(window, cx);
         }))
+        .on_mouse_down(gpui::MouseButton::Right, {
+            let jid = chat.jid.clone();
+            cx.listener(move |this, _, _, cx| {
+                this.chat_menu = Some(jid.clone());
+                cx.notify();
+            })
+        })
         .child(avatar(&chat.name))
         .child(
             div()
