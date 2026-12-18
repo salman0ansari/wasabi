@@ -34,6 +34,17 @@ pub struct Message {
     pub status: Status,
     /// The message this one replies to.
     pub quote: Option<Quote>,
+    /// Reactions, one entry per emoji, in the order they were first used.
+    pub reactions: Vec<Reaction>,
+}
+
+/// One emoji's reactions to a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: u32,
+    /// Whether one of them is ours.
+    pub mine: bool,
 }
 
 /// The quoted part of a reply, as shown above its text.

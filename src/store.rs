@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::model::{ChatSummary, Kind, Message, Quote, Status};
+use crate::model::{ChatSummary, Kind, Message, Quote, Reaction, Status};
 
 /// Sender key used for our own messages, so the unique key stays stable no
 /// matter which of our devices or identities sent it.
@@ -82,6 +82,18 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE messages ADD COLUMN reply_sender TEXT;
     ALTER TABLE messages ADD COLUMN reply_preview TEXT;
     ",
+    // 7: one reaction per person per message. A removed reaction stays as
+    // an empty emoji, so an older event arriving late can't bring it back.
+    "
+    CREATE TABLE reactions (
+        chat_jid TEXT NOT NULL,
+        msg_id   TEXT NOT NULL,
+        reactor  TEXT NOT NULL,
+        emoji    TEXT NOT NULL,
+        ts       INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, msg_id, reactor)
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// What a reply quotes, as it arrives.
@@ -111,6 +123,17 @@ pub struct Outgoing {
     pub msg_id: String,
     pub body: String,
     pub quote: Option<OutQuote>,
+}
+
+/// A message we're reacting to.
+#[derive(Clone, Debug)]
+pub struct ReactionTarget {
+    pub chat_jid: String,
+    pub msg_id: String,
+    pub sender_jid: String,
+    pub from_me: bool,
+    /// Our reaction before this one: emoji and time.
+    pub mine: Option<(String, i64)>,
 }
 
 /// What an outgoing reply quotes.
@@ -306,10 +329,19 @@ impl Store {
                     edited: r.get(9)?,
                     status: Status::from_i64(r.get(10)?),
                     quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
+                    reactions: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         out.reverse();
+        let mut reactions = self.reactions(chat, ts, row, limit)?;
+        if !reactions.is_empty() {
+            for m in &mut out {
+                if let Some(r) = reactions.remove(&m.msg_id) {
+                    m.reactions = r;
+                }
+            }
+        }
         for m in &mut out {
             if let Some(b) = &m.body
                 && b.contains('@')
@@ -321,6 +353,42 @@ impl Store {
             {
                 q.preview = self.with_names(&q.preview);
             }
+        }
+        Ok(out)
+    }
+
+    /// Reactions to the same page of messages [`Self::messages`] loads, by
+    /// message id.
+    fn reactions(
+        &self,
+        chat: &str,
+        ts: i64,
+        row: i64,
+        limit: usize,
+    ) -> Result<std::collections::HashMap<String, Vec<Reaction>>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT msg_id, emoji, COUNT(*), MAX(reactor = 'me') FROM reactions
+             WHERE chat_jid = ?1 AND emoji != '' AND msg_id IN (
+                 SELECT msg_id FROM messages
+                 WHERE chat_jid = ?1 AND (ts, row) < (?2, ?3)
+                 ORDER BY ts DESC, row DESC LIMIT ?4)
+             GROUP BY msg_id, emoji
+             ORDER BY MIN(ts)",
+        )?;
+        let mut out: std::collections::HashMap<String, Vec<Reaction>> = Default::default();
+        let rows = stmt.query_map(params![chat, ts, row, limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Reaction {
+                    emoji: r.get(1)?,
+                    count: r.get(2)?,
+                    mine: r.get(3)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (id, reaction) = row?;
+            out.entry(id).or_default().push(reaction);
         }
         Ok(out)
     }
@@ -662,6 +730,83 @@ impl Writer<'_> {
             "UPDATE messages SET body = ?4, edited = 1
              WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
             params![chat, sender, msg_id, body],
+        )?;
+        Ok(())
+    }
+
+    /// What's needed to address a stored message, and our current reaction
+    /// to it (emoji, time), if any.
+    pub fn reaction_target(&self, row: i64) -> Result<Option<ReactionTarget>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT m.chat_jid, m.msg_id, m.sender_jid, m.from_me, r.emoji, r.ts
+                 FROM messages m
+                 LEFT JOIN reactions r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
+                     AND r.reactor = 'me'
+                 WHERE m.row = ?1",
+                [row],
+                |r| {
+                    let emoji: Option<String> = r.get(4)?;
+                    let ts: Option<i64> = r.get(5)?;
+                    Ok(ReactionTarget {
+                        chat_jid: r.get(0)?,
+                        msg_id: r.get(1)?,
+                        sender_jid: r.get(2)?,
+                        from_me: r.get(3)?,
+                        mine: emoji.zip(ts),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Put our reaction back as it was, after a send that failed.
+    pub fn restore_reaction(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        previous: Option<&(String, i64)>,
+    ) -> Result<()> {
+        match previous {
+            Some((emoji, ts)) => self.tx.execute(
+                "INSERT OR REPLACE INTO reactions (chat_jid, msg_id, reactor, emoji, ts)
+                 VALUES (?1, ?2, 'me', ?3, ?4)",
+                params![chat, msg_id, emoji, ts],
+            )?,
+            None => self.tx.execute(
+                "DELETE FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2 AND reactor = 'me'",
+                params![chat, msg_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Record someone's reaction to a message. An empty emoji removes it.
+    /// Only the newest reaction per person counts, whatever order they
+    /// arrive in.
+    pub fn react(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        reactor: &str,
+        reactor_is_me: bool,
+        emoji: &str,
+        ts_ms: i64,
+    ) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let reactor = if reactor_is_me || reactor == ME || self.is_me(reactor)? {
+            ME.to_owned()
+        } else {
+            self.resolve(reactor)?
+        };
+        self.tx.execute(
+            "INSERT INTO reactions (chat_jid, msg_id, reactor, emoji, ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (chat_jid, msg_id, reactor) DO UPDATE
+             SET emoji = excluded.emoji, ts = excluded.ts
+             WHERE excluded.ts >= reactions.ts",
+            params![chat, msg_id, reactor, emoji, ts_ms],
         )?;
         Ok(())
     }
@@ -1024,6 +1169,8 @@ mod tests {
 
     const A: &str = "111@s.whatsapp.net";
     const A_LID: &str = "999@lid";
+    const B: &str = "222@s.whatsapp.net";
+    const G: &str = "123-456@g.us";
 
     #[test]
     fn duplicate_messages_are_stored_once() {
@@ -1275,6 +1422,52 @@ mod tests {
         // And the reply shows its quote locally right away.
         let shown = s.messages(A, None, 10).unwrap()[1].quote.clone().unwrap();
         assert_eq!(shown.preview, "question?");
+    }
+
+    #[test]
+    fn reactions_group_by_emoji_and_keep_only_the_newest() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(G, A, "1", 1, "hello"))?;
+            w.react(G, "1", A, false, "👍", 10)?;
+            w.react(G, "1", B, false, "👍", 11)?;
+            w.react(G, "1", ME, true, "❤️", 12)?;
+            // Asha changes her mind; then an older event arrives late.
+            w.react(G, "1", A, false, "😂", 20)?;
+            w.react(G, "1", A, false, "👍", 15)?;
+            // And we take ours back.
+            w.react(G, "1", ME, true, "", 30)?;
+            w.react(G, "1", ME, true, "❤️", 25)
+        })
+        .unwrap();
+        let m = s.messages(G, None, 10).unwrap();
+        let r: Vec<_> = m[0]
+            .reactions
+            .iter()
+            .map(|r| (r.emoji.as_str(), r.count, r.mine))
+            .collect();
+        assert_eq!(r, vec![("👍", 1, false), ("😂", 1, false)]);
+    }
+
+    #[test]
+    fn a_failed_reaction_is_put_back() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "hello"))?;
+            w.react(A, "1", ME, true, "👍", 10)
+        })
+        .unwrap();
+        let row = s.messages(A, None, 10).unwrap()[0].row;
+        let target = s.write(|w| w.reaction_target(row)).unwrap().unwrap();
+        assert_eq!(target.mine, Some(("👍".to_owned(), 10)));
+        s.write(|w| {
+            w.react(A, "1", ME, true, "❤️", 20)?;
+            w.restore_reaction(A, "1", target.mine.as_ref())
+        })
+        .unwrap();
+        assert_eq!(s.messages(A, None, 10).unwrap()[0].reactions[0].emoji, "👍");
+        s.write(|w| w.restore_reaction(A, "1", None)).unwrap();
+        assert!(s.messages(A, None, 10).unwrap()[0].reactions.is_empty());
     }
 
     #[test]
