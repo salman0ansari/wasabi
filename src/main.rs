@@ -56,10 +56,19 @@ fn main() {
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
     gpui_platform::application()
+        .with_assets(ui::Icons)
         // Quitting is always decided here: on close (per the setting) or from the tray.
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             log::info!("app started, opening window");
+            if let Err(e) =
+                cx.text_system()
+                    .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                        "../assets/InterVariable.ttf"
+                    ))])
+            {
+                log::warn!("Could not load Inter: {e}");
+            }
             input::bind_keys(cx);
             ui::bind_keys(cx);
             let view = cx

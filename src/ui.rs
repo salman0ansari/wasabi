@@ -41,6 +41,19 @@ const PAGE: usize = 60;
 
 mod theme;
 
+use gpui_kit_assets::IconName as Icon;
+gpui_kit_assets::icon_assets!(pub(crate) Icons, [
+    MessageCircleMore, CircleDashed, Phone, Users, Star, Archive, Puzzle, Settings,
+    CircleUserRound, Search, ListFilter, Video, EllipsisVertical, FaceSlightlySmiling,
+    Mic, Paperclip, SendHorizontal, X, Minus, Square, Copy, ChevronRight, ArrowLeft,
+    Bell, Pencil, Pin, Moon, Sun, Check, CheckCheck, Image, FileText, Sticker,
+    ChartColumn, BellOff, Reply, Download, Play, Pause, UserRound, LogOut, Clock,
+    Link, File, Music, Heart, Trash, Forward, Plus, Info, MessageSquare
+]);
+fn icon(name: Icon, size: f32) -> gpui::Svg {
+    gpui::svg().path(name.path()).size(px(size)).flex_none()
+}
+
 pub struct Wasabi {
     paths: Arc<Paths>,
     commands: UnboundedSender<Command>,
@@ -268,7 +281,7 @@ impl Wasabi {
         })
         .detach();
 
-        theme::apply(theme::load());
+        theme::apply(theme::load(settings.dark_mode));
         Self::watch_config(cx);
         let colors = input_colors();
         let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx).multiline());
@@ -289,7 +302,7 @@ impl Wasabi {
         let paste_sub = cx.subscribe(&composer, |this: &mut Self, _, PastedImage(image), cx| {
             this.paste_image(image, cx);
         });
-        let search_input = cx.new(|cx| TextInput::new("Search chats and messages", colors, cx));
+        let search_input = cx.new(|cx| TextInput::new("Search or start new chat", colors, cx));
         let picker_filter = cx.new(|cx| TextInput::new("Type to filter", colors, cx));
         let picker_subs = [
             cx.subscribe(&picker_filter, |this: &mut Self, _, Changed(text), cx| {
@@ -987,6 +1000,7 @@ impl Wasabi {
 /// default ("system UI") doesn't resolve on many Linux desktops.
 fn ui_font(cx: &gpui::App) -> SharedString {
     const PREFERRED: &[&str] = &[
+        "Inter Variable",
         "Inter",
         "Noto Sans",
         "Cantarell",
@@ -1345,7 +1359,7 @@ impl Wasabi {
                 let plugins_changed = paths.iter().any(|p| p.starts_with(&plugins));
                 let updated = this.update(cx, |this, cx| {
                     if theme_changed {
-                        this.set_theme(theme::load(), cx);
+                        this.set_theme(theme::load(this.settings.dark_mode), cx);
                     }
                     if plugins_changed {
                         crate::plugins::request(crate::plugins::Request::Reload);
@@ -1881,7 +1895,7 @@ impl Wasabi {
                         .items_center()
                         .gap_2()
                         .text_sm()
-                        .child(div().text_color(rgb(theme::muted())).child("🔍"))
+                        .child(icon(Icon::Search, 18.).text_color(rgb(theme::muted())))
                         .children(self.search.scope.as_ref().map(|(_, name)| {
                             div()
                                 .id("search-scope")

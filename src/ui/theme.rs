@@ -1,4 +1,4 @@
-//! Colours. Dark by default; `~/.config/wasabi/theme.toml` changes any of
+//! Colours. Light by default; `~/.config/wasabi/theme.toml` changes any of
 //! them, and edits to it show at once:
 //!
 //! ```toml
@@ -38,26 +38,42 @@ macro_rules! palette {
 }
 
 palette! {
-    bg = 0x0e1013,
-    panel = 0x14171c,
-    raised = 0x1b1f26,
-    selected = 0x222832,
-    border = 0x262b35,
-    text = 0xe7e9ee,
-    muted = 0x8b91a1,
-    accent = 0x9bd35a,
-    bubble_out = 0x24361f,
-    bubble_in = 0x1d2129,
-    warn = 0xe3b341,
-    danger = 0xe5534b,
-    link = 0x58a6ff,
-    /// Read ticks: a distinct colour, so read and delivered never look alike.
-    read = 0x5cb8f0,
+    bg = 0x101517,
+    panel = 0x191f22,
+    raised = 0x252d30,
+    selected = 0x183e33,
+    border = 0x2d3639,
+    text = 0xeff5f3,
+    muted = 0xa2adaa,
+    accent = 0x39d891,
+    bubble_out = 0x104c38,
+    bubble_in = 0x242d31,
+    warn = 0xf3bb58,
+    danger = 0xfa776b,
+    link = 0x6abafe,
+    read = 0x66dac5,
 }
+
+pub const LIGHT: Palette = Palette {
+    bg: 0xf9f4ef,
+    panel: 0xffffff,
+    raised: 0xf4f4f4,
+    selected: 0xedfaf1,
+    border: 0xe9eaea,
+    text: 0x101113,
+    muted: 0x64686d,
+    accent: 0x008944,
+    bubble_out: 0xddfad5,
+    bubble_in: 0xffffff,
+    warn: 0xad6200,
+    danger: 0xc83732,
+    link: 0x0967af,
+    read: 0x007469,
+};
 
 thread_local! {
     // The UI runs on one thread; colours are read there only.
-    static CURRENT: Cell<Palette> = const { Cell::new(DARK) };
+    static CURRENT: Cell<Palette> = const { Cell::new(LIGHT) };
 }
 
 /// The colours in use.
@@ -65,17 +81,18 @@ pub fn current() -> Palette {
     CURRENT.with(Cell::get)
 }
 
-/// The theme file's palette, or the dark one without a file.
-pub fn load() -> Palette {
+/// The theme file's palette, overrides on top of the selected base.
+pub fn load(dark: bool) -> Palette {
+    let base = if dark { DARK } else { LIGHT };
     match std::fs::read_to_string(path()) {
         Ok(text) => {
-            let (palette, problems) = parse(&text);
+            let (palette, problems) = parse(&text, base);
             for problem in problems {
                 log::warn!("theme: {problem}");
             }
             palette
         }
-        Err(_) => DARK,
+        Err(_) => base,
     }
 }
 
@@ -91,11 +108,11 @@ pub fn path() -> PathBuf {
         .join("theme.toml")
 }
 
-/// The palette a theme file describes: the dark one with the file's
+/// The palette a theme file describes: the selected palette with the file's
 /// colours laid over it. Problems are returned to be reported; the rest
 /// of the file still applies.
-pub fn parse(text: &str) -> (Palette, Vec<String>) {
-    let mut palette = DARK;
+pub fn parse(text: &str, base: Palette) -> (Palette, Vec<String>) {
+    let mut palette = base;
     let mut problems = Vec::new();
     match toml::from_str::<BTreeMap<String, String>>(text) {
         Ok(colours) => {
@@ -133,6 +150,7 @@ mod tests {
             glow = "#ffffff"
             text = "white"
             "##,
+            DARK,
         );
         assert_eq!(palette.accent, 0xe0a458);
         assert_eq!(palette.bubble_out, 0x3a2c1a);
@@ -143,7 +161,7 @@ mod tests {
 
     #[test]
     fn a_broken_theme_keeps_the_dark_colours() {
-        let (palette, problems) = parse("accent = ");
+        let (palette, problems) = parse("accent = ", DARK);
         assert_eq!(palette, DARK);
         assert_eq!(problems.len(), 1);
     }

@@ -11,6 +11,7 @@ pub struct Settings {
     /// Closing the window keeps wasabi running in the tray, connected and
     /// receiving messages. When false, closing the window quits.
     pub close_to_tray: bool,
+    pub dark_mode: bool,
     /// How much of a new message its notification shows.
     pub notification_preview: Preview,
     /// Maximum downloaded media kept per account. Zero disables caching.
@@ -33,6 +34,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             close_to_tray: true,
+            dark_mode: false,
             notification_preview: Preview::Full,
             media_cache_mib: 256,
         }
