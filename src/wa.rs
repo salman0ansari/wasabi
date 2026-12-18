@@ -16,7 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, Store, Writer};
+use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, ReactionTarget, Store, Writer};
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -29,6 +29,8 @@ pub enum Command {
         text: String,
         reply_to: Option<i64>,
     },
+    /// React to a stored message. An empty emoji takes our reaction back.
+    React { row: i64, emoji: String },
     /// Send a failed or unknown message again.
     Retry { row: i64 },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
@@ -147,6 +149,8 @@ async fn session(
     let (sender, mut sent) = start_sender(client.clone());
     let mut online = false;
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
+    // Reactions WhatsApp didn't take, to put back as they were.
+    let (unreacted_tx, mut unreacted) = unbounded_channel::<ReactionTarget>();
     let mut resync_running = false;
 
     loop {
@@ -181,6 +185,10 @@ async fn session(
                 // snapshot requests are how a client gets refused.
                 let result = if done == Some(true) { "done" } else { "failed" };
                 store.write(|w| w.set_meta(CHAT_STATE_SNAPSHOT, result))?;
+            }
+            Some(t) = unreacted.recv() => {
+                store.write(|w| w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()))?;
+                let _ = ui.unbounded_send(Update::DataChanged);
             }
             result = sent.recv() => {
                 // The sender task only fails a send it couldn't hand over.
@@ -238,6 +246,19 @@ async fn session(
                         });
                         let _ = ui.unbounded_send(Update::PairCode(result));
                     });
+                }
+                Some(Command::React { row, emoji }) => {
+                    if !online {
+                        log::info!("not reacting while offline");
+                        continue;
+                    }
+                    let Some(target) = store.write(|w| w.reaction_target(row))? else {
+                        continue;
+                    };
+                    let now = chrono::Utc::now().timestamp_millis();
+                    store.write(|w| w.react(&target.chat_jid, &target.msg_id, ME, true, &emoji, now))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    tokio::spawn(send_reaction(client.clone(), target, emoji, unreacted_tx.clone()));
                 }
                 Some(Command::Retry { row }) => {
                     if store.write(|w| w.requeue(row))? {
@@ -406,6 +427,32 @@ async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, Strin
         .await
     {
         log::warn!("could not sync read state: {e}");
+    }
+}
+
+/// Send our reaction; if WhatsApp doesn't take it, ask for it to be undone.
+async fn send_reaction(
+    client: Arc<Client>,
+    target: ReactionTarget,
+    emoji: String,
+    undo: UnboundedSender<ReactionTarget>,
+) {
+    let result = async {
+        let chat: Jid = target.chat_jid.parse()?;
+        let sender: Option<Jid> = if chat.server == Server::Group && !target.from_me {
+            Some(target.sender_jid.parse()?)
+        } else {
+            None
+        };
+        let id = MessageId::try_from(target.msg_id.clone())?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)?;
+        client.send_reaction(&message, &emoji).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        log::warn!("could not send a reaction: {e:#}");
+        let _ = undo.send(target);
     }
 }
 
@@ -661,6 +708,26 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 history_status(info),
                 false,
             )?;
+            // Reactions to this message, from anyone, as of the sync.
+            for r in &info.reactions {
+                let Some(rk) = r.key.as_option() else {
+                    continue;
+                };
+                let reactor_is_me = rk.from_me.unwrap_or(false);
+                let reactor = match rk.participant.as_deref() {
+                    _ if reactor_is_me => ME.to_owned(),
+                    Some(p) => norm(p),
+                    None => chat.clone(),
+                };
+                w.react(
+                    &chat,
+                    id,
+                    &reactor,
+                    reactor_is_me,
+                    r.text.as_deref().unwrap_or(""),
+                    r.sender_timestamp_ms.unwrap_or(ts * 1000),
+                )?;
+            }
         }
     }
     Ok(())
@@ -724,6 +791,11 @@ fn apply_content(
             let (author, author_is_me) = target.author(sender, from_me);
             w.edit(chat, &author, author_is_me, &target.id, &body)?;
         }
+        Content::React { id, emoji, ts_ms } => {
+            // Reactions without a time sort by when the message was sent.
+            let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
+            w.react(chat, &id, sender, from_me, &emoji, ts_ms)?;
+        }
         Content::Skip => {}
     }
     Ok(None)
@@ -775,6 +847,12 @@ enum Content {
     Show(Kind, Option<String>),
     Revoke(Target),
     Edit(Target, String),
+    /// A reaction to the message with this id. An empty emoji removes it.
+    React {
+        id: String,
+        emoji: String,
+        ts_ms: i64,
+    },
     Skip,
 }
 
@@ -884,10 +962,21 @@ fn classify(message: &wa::Message) -> Content {
     if let Some(text) = business_text(base) {
         return Content::Show(Kind::Text, Some(text));
     }
-    // Bookkeeping that isn't a message of its own: reactions (M2), poll votes,
-    // pins, keep-in-chat, album headers, encrypted edits and key material.
-    if base.reaction_message.is_set()
-        || base.enc_reaction_message.is_set()
+    if let Some(r) = base.reaction_message.as_option() {
+        let id = r.key.as_option().and_then(|k| k.id.clone());
+        return match id {
+            Some(id) => Content::React {
+                id,
+                emoji: r.text.clone().unwrap_or_default(),
+                ts_ms: r.sender_timestamp_ms.unwrap_or(0),
+            },
+            None => Content::Skip,
+        };
+    }
+    // Bookkeeping that isn't a message of its own: encrypted reactions (from
+    // announcement groups), poll votes, pins, keep-in-chat, album headers,
+    // encrypted edits and key material.
+    if base.enc_reaction_message.is_set()
         || base.poll_update_message.is_set()
         || base.pin_in_chat_message.is_set()
         || base.keep_in_chat_message.is_set()
@@ -1040,6 +1129,24 @@ mod tests {
         assert!(id.starts_with("3EB0"));
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, new_message_id());
+    }
+
+    #[test]
+    fn reactions_are_recognised() {
+        let mut key = wa::MessageKey::default();
+        key.id = Some("ABC".into());
+        let mut reaction = wa::message::ReactionMessage::default();
+        reaction.key = waproto::protobuf::MessageField::some(key);
+        reaction.text = Some("👍".into());
+        reaction.sender_timestamp_ms = Some(1234);
+        let mut m = wa::Message::default();
+        m.reaction_message = waproto::protobuf::MessageField::some(reaction);
+        match classify(&m) {
+            Content::React { id, emoji, ts_ms } => {
+                assert_eq!((id.as_str(), emoji.as_str(), ts_ms), ("ABC", "👍", 1234));
+            }
+            _ => panic!("not a reaction"),
+        }
     }
 
     #[test]
