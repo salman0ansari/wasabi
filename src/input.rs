@@ -260,6 +260,10 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_text(window, cx)
+    }
+
+    pub fn submit_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Enter while composing with an IME confirms the composition instead.
         if self.marked_range.is_some() {
             return;

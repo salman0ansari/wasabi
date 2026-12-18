@@ -254,7 +254,7 @@ impl Wasabi {
         cx.notify();
     }
 
-    pub(super) fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn composer_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let mut area = div().flex().flex_col().gap_2();
         let discard = button("discard-file", "Cancel").on_click(cx.listener(|this, _, _, cx| {
             this.attachment = None;
@@ -264,15 +264,7 @@ impl Wasabi {
         if let Some(draft) = &self.attachment {
             let row = div().flex().items_center().gap_2().text_sm();
             let controls = match draft {
-                Draft::Menu => {
-                    let choose = |label, pick| {
-                        button(label, label)
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick(pick, cx)))
-                    };
-                    row.child(choose("Photos / MP4", Pick::Media))
-                        .child(choose("File", Pick::File))
-                        .child(choose("Sticker", Pick::Sticker))
-                }
+                Draft::Menu => return self.composer_input(cx).into_any_element(),
                 Draft::Picking { .. } => row.child("Preparing attachment…"),
                 Draft::Recording { started, .. } => {
                     let elapsed = started.elapsed().as_secs();
@@ -341,49 +333,147 @@ impl Wasabi {
                 }
             };
             area = area.child(controls.child(discard));
-            if !draft.caption() && !matches!(draft, Draft::Menu) {
-                return area;
+            if !draft.caption() {
+                return area.into_any_element();
             }
         }
-        let buttons =
+        area.child(self.composer_input(cx)).into_any_element()
+    }
+
+    fn composer_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::AnimationExt;
+        let open = matches!(self.attachment, Some(Draft::Menu));
+        let normal =
             self.editing.is_none() && self.replying_to.is_none() && self.attachment.is_none();
-        area.child(
+        let text = !self.composer.read(cx).text().trim().is_empty();
+        let control = |id: &'static str| {
             div()
+                .id(id)
+                .size(px(34.))
+                .rounded_full()
+                .flex_none()
+                .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap_2()
-                .when(buttons, |d| {
-                    d.child(
-                        button("attach", "＋").on_click(cx.listener(|this, _, _, cx| {
-                            this.attachment = Some(Draft::Menu);
-                            cx.notify();
-                        })),
-                    )
-                })
-                .child(
-                    button("emoji", "🙂").on_click(cx.listener(|this, _, window, cx| {
+                .justify_center()
+                .hover(|d| d.bg(rgb(theme::raised())))
+        };
+        div()
+            .flex()
+            .relative()
+            .items_center()
+            .gap_1()
+            .child(
+                control("emoji")
+                    .child(icon(Icon::FaceSlightlySmiling, 21.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if open {
+                            this.attachment = None;
+                        }
                         this.open_emoji(super::emoji::EmojiTarget::Composer, window, cx)
                     })),
+            )
+            .when(normal || open, |d| {
+                d.child(
+                    control("attach")
+                        .child(icon(Icon::Paperclip, 21.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.attachment = (!open).then_some(Draft::Menu);
+                            cx.notify();
+                        })),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px_4()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(rgb(theme::raised()))
-                        .child(self.composer.clone()),
-                )
-                .when(buttons, |d| {
-                    d.child(button("record", "Record").on_click(cx.listener(
-                        |this, _, window, cx| {
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mx_1()
+                    .px_4()
+                    .py_2()
+                    .rounded(px(19.))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .child(self.composer.clone()),
+            )
+            .when(normal && !text, |d| {
+                d.child(
+                    control("record")
+                        .child(icon(Icon::Mic, 21.))
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.focus.focus(window, cx);
                             this.record(cx);
-                        },
-                    )))
-                }),
-        )
+                        })),
+                )
+            })
+            .when(text && self.attachment.is_none(), |d| {
+                d.child(
+                    control("send")
+                        .bg(rgb(theme::accent()))
+                        .hover(|d| d.bg(rgb(0x047443)))
+                        .child(icon(Icon::SendHorizontal, 18.).text_color(rgb(0xffffff)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.composer
+                                .update(cx, |input, cx| input.submit_text(window, cx))
+                        })),
+                )
+            })
+            .when(open, |d| {
+                let option = |name: Icon, label: &'static str| {
+                    div()
+                        .id(label)
+                        .p_2()
+                        .rounded_lg()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(theme::raised())))
+                        .child(icon(name, 18.).text_color(rgb(theme::accent())))
+                        .child(label)
+                };
+                d.child(
+                    div()
+                        .id("attachments")
+                        .absolute()
+                        .bottom(px(54.))
+                        .left(px(24.))
+                        .w(px(216.))
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(rgb(theme::border()))
+                        .shadow_md()
+                        .bg(rgb(theme::panel()))
+                        .p_2()
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.attachment = None;
+                            cx.notify();
+                        }))
+                        .children(
+                            [
+                                (Icon::Image, "Photos and videos", Pick::Media),
+                                (Icon::FileText, "Document", Pick::File),
+                                (Icon::Sticker, "Sticker", Pick::Sticker),
+                            ]
+                            .map(|(name, label, pick)| {
+                                option(name, label).on_click(
+                                    cx.listener(move |this, _, _, cx| this.pick(pick, cx)),
+                                )
+                            }),
+                        )
+                        .child(option(Icon::ChartColumn, "Poll").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.attachment = None;
+                                this.start_poll(cx);
+                            },
+                        )))
+                        .with_animation(
+                            "fade-attach",
+                            gpui::Animation::new(Duration::from_millis(100)),
+                            |d, t| d.opacity(t),
+                        ),
+                )
+            })
     }
 }
 
