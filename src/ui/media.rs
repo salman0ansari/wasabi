@@ -347,7 +347,7 @@ pub(super) fn link_card(
                     .truncate()
                     .text_xs()
                     .text_color(rgb(theme::LINK))
-                    .child(link.url.clone()),
+                    .child(link.host.clone()),
             ),
     )
 }

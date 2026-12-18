@@ -99,7 +99,7 @@ pub enum Kind {
     Event,
     /// A call record shown in the chat.
     Call,
-    /// View-once media: never stored, opened on the phone for now.
+    /// Only a placeholder persists. Live media can be opened once in memory.
     ViewOnce,
     /// Deleted for everyone: the content is gone, only a placeholder stays.
     Deleted,
@@ -324,6 +324,7 @@ pub struct Details {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkCard {
     pub url: String,
+    pub host: String,
     pub title: String,
     pub description: String,
     pub thumbnail: Option<std::sync::Arc<[u8]>>,

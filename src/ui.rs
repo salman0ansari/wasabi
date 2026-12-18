@@ -20,7 +20,9 @@ use gpui::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::input::{self, Changed, Submitted, TextInput};
-use crate::model::{ChatSummary, Kind, Link, Message, Status, format_pair_code, phone_digits};
+use crate::model::{
+    ChatSummary, Kind, Link, MediaKey, Message, Status, format_pair_code, phone_digits,
+};
 use crate::notify;
 use crate::paths::Paths;
 use crate::settings::Settings;
@@ -64,7 +66,7 @@ pub struct Wasabi {
     active: Option<files::Active>,
     attachment: Option<attach::Draft>,
     once: Rc<std::collections::HashSet<crate::model::MediaKey>>,
-    video: Option<tempfile::NamedTempFile>,
+    video: Option<(MediaKey, tempfile::NamedTempFile)>,
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     font: SharedString,
@@ -601,12 +603,16 @@ impl Wasabi {
                     this.viewer = None;
                     this.focus_composer = true;
                 }
-                if this.active.as_ref().is_some_and(|a| {
+                let removed = |key: &MediaKey| {
                     !fresh.iter().any(|m| {
-                        m.row == a.key.row && m.kind != Kind::Deleted && m.media_key() == a.key
+                        m.row == key.row && m.kind != Kind::Deleted && m.media_key() == *key
                     })
-                }) {
+                };
+                if this.active.as_ref().is_some_and(|a| removed(&a.key)) {
                     this.active = None;
+                }
+                if this.video.as_ref().is_some_and(|(key, _)| removed(key)) {
+                    this.video = None;
                 }
                 let old_len = thread.messages.len();
                 thread.messages = Rc::new(fresh);
@@ -2318,7 +2324,10 @@ fn message_row(
         .when(
             m.details.album.is_some()
                 && prev.is_none_or(|p| {
-                    p.sender_jid != m.sender_jid || p.details.album != m.details.album
+                    p.sender_jid != m.sender_jid
+                        || (p.details.album != m.details.album
+                            && !(p.kind == Kind::Album
+                                && Some(&p.msg_id) == m.details.album.as_ref()))
                 }),
             |d| {
                 d.child(

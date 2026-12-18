@@ -98,7 +98,7 @@ impl Wasabi {
                                 async move { playback::system_video(&paths.account, &file.bytes) },
                             )
                             .await?;
-                        this.update(cx, |this, _| this.video = Some(temp))?;
+                        this.update(cx, |this, _| this.video = Some((key.clone(), temp)))?;
                         return Ok(());
                     }
                     Kind::Audio | Kind::Voice | Kind::Video => {
@@ -194,11 +194,11 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
                 .seconds
                 .map(|s| format!("{}:{:02}", s / 60, s % 60)),
         )
-        .children(
-            m.details
-                .size
-                .map(|s| format!("{:.1} MiB", s as f64 / 1048576.)),
-        )
+        .children(m.details.size.map(|s| match s {
+            0..1024 => format!("{s} B"),
+            1024..1048576 => format!("{:.1} KiB", s as f64 / 1024.),
+            _ => format!("{:.1} MiB", s as f64 / 1048576.),
+        }))
         .when(m.kind != Kind::ViewOnce && (!busy || !play), |d| {
             d.child(button(
                 "save-file",

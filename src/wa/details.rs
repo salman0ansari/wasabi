@@ -23,7 +23,11 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
         .as_ref()
         .filter(|m| !m.is_view_once())
         .map(|m| m.get_base_message());
-    if let Some(url) = link {
+    if let Some(url) = link
+        && let Ok(parsed) = url::Url::parse(&url)
+        && matches!(parsed.scheme(), "https" | "http")
+        && let Some(host) = parsed.host_str()
+    {
         // Never navigate to a different URL supplied only by the card.
         let card = base
             .and_then(|m| m.extended_text_message.as_option())
@@ -42,6 +46,7 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
                 .collect()
         };
         out.link = Some(LinkCard {
+            host: host.into(),
             title: short(card.and_then(|c| c.title.as_deref())),
             description: short(card.and_then(|c| c.description.as_deref())),
             thumbnail: card
@@ -127,5 +132,6 @@ mod tests {
         let changed = read("https://two.test");
         assert_eq!(changed.url, "https://two.test");
         assert!(changed.title.is_empty());
+        assert_eq!(read("https://one.test@two.test/path").host, "two.test");
     }
 }
