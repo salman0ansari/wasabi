@@ -1037,13 +1037,28 @@ fn on_event(
                 ReceiptType::Played => Status::Played,
                 _ => return Ok(None),
             };
-            // Group ticks need every member's receipt: that comes with groups (M4).
             if r.source.is_from_me && status == Status::Played {
                 for id in &r.message_ids {
                     files.forget(&jid(&r.source.chat), id.as_ref());
                 }
             }
-            if r.source.is_from_me || r.source.is_group || r.source.chat.server == Server::Group {
+            if r.source.is_from_me {
+                return Ok(None);
+            }
+            if r.source.is_group || r.source.chat.server == Server::Group {
+                // Each member's receipt: ticks move once everyone's are in.
+                let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();
+                let ts = r.timestamp.as_secs();
+                store.write(|w| {
+                    w.member_receipt(
+                        &jid(&r.source.chat),
+                        &ids,
+                        &jid(&r.source.sender),
+                        status,
+                        ts,
+                    )
+                })?;
+                changed();
                 return Ok(None);
             }
             let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();

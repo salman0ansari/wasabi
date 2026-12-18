@@ -208,7 +208,28 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_jid, poll_id)
     ) WITHOUT ROWID;
     ",
+    // 19: each member's receipts for our own group messages.
+    "
+    CREATE TABLE receipts (
+        chat_jid TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        member TEXT NOT NULL,
+        delivered INTEGER,
+        read INTEGER,
+        played INTEGER,
+        PRIMARY KEY (chat_jid, msg_id, member)
+    ) WITHOUT ROWID;
+    ",
 ];
+
+/// One member's receipt for our message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberReceipt {
+    pub name: String,
+    /// Unix seconds.
+    pub delivered: Option<i64>,
+    pub read: Option<i64>,
+}
 
 /// An encrypted poll vote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -637,6 +658,40 @@ impl Store {
             voters,
             multiple: selectable != 1,
         }))
+    }
+
+    /// Who has our message in this row: each member with when it was
+    /// delivered and read (unix seconds), those who read it first.
+    pub fn receipts(&self, row: i64) -> Result<Vec<MemberReceipt>> {
+        let mut out: Vec<MemberReceipt> = self
+            .conn
+            .prepare_cached(
+                "SELECT r.member, COALESCE(ct.full_name, ct.push_name), r.delivered,
+                        COALESCE(r.read, r.played)
+                 FROM messages m
+                 JOIN receipts r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
+                 LEFT JOIN aliases a ON a.alias = r.member
+                 LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, r.member)
+                 WHERE m.row = ?1 AND m.sender_jid = 'me'",
+            )?
+            .query_map([row], |r| {
+                let jid: String = r.get(0)?;
+                let name: Option<String> = r.get(1)?;
+                Ok(MemberReceipt {
+                    name: name.unwrap_or_else(|| display_jid(&jid)),
+                    delivered: r.get(2)?,
+                    read: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        out.sort_by_key(|r| {
+            (
+                r.read.is_none(),
+                std::cmp::Reverse(r.read),
+                r.name.to_lowercase(),
+            )
+        });
+        Ok(out)
     }
 
     /// Whether we're an admin of a group, as last fetched.
@@ -1982,6 +2037,64 @@ impl Writer<'_> {
     }
 
     /// Apply a delivery or read receipt to our own messages. Never moves a tick back.
+    /// One group member's receipt for our own messages. Once every member
+    /// has delivered (or read) a message, its ticks say so.
+    pub fn member_receipt(
+        &self,
+        chat: &str,
+        msg_ids: &[String],
+        member: &str,
+        status: Status,
+        ts: i64,
+    ) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let member = self.resolve(member)?;
+        let column = match status {
+            Status::Delivered => "delivered",
+            Status::Read => "read",
+            Status::Played => "played",
+            _ => return Ok(()),
+        };
+        // A read or played message was delivered too.
+        let sql = format!(
+            "INSERT INTO receipts (chat_jid, msg_id, member, delivered, {column})
+             SELECT ?1, ?2, ?3, ?4, ?4 WHERE EXISTS
+                 (SELECT 1 FROM messages WHERE chat_jid = ?1 AND sender_jid = 'me' AND msg_id = ?2)
+             ON CONFLICT (chat_jid, msg_id, member) DO UPDATE
+                 SET {column} = COALESCE({column}, excluded.{column}),
+                     delivered = COALESCE(delivered, excluded.delivered)"
+        );
+        let members: i64 = self.tx.query_row(
+            "SELECT count(*) FROM members m WHERE m.chat_jid = ?1
+             AND m.jid NOT IN (SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid'))",
+            [&chat],
+            |r| r.get(0),
+        )?;
+        for id in msg_ids {
+            self.tx.execute(&sql, params![chat, id, member, ts])?;
+            if members == 0 {
+                continue;
+            }
+            let (delivered, read): (i64, i64) = self.tx.query_row(
+                "SELECT count(delivered), count(read) FROM receipts
+                 WHERE chat_jid = ?1 AND msg_id = ?2",
+                params![chat, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let all = if read >= members {
+                Some(Status::Read)
+            } else if delivered >= members {
+                Some(Status::Delivered)
+            } else {
+                None
+            };
+            if let Some(all) = all {
+                self.apply_receipt(&chat, std::slice::from_ref(id), all)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply_receipt(&self, chat: &str, msg_ids: &[String], status: Status) -> Result<()> {
         let chat = self.resolve(chat)?;
         let mut select = self.tx.prepare_cached(
@@ -2480,6 +2593,35 @@ mod tests {
         // Taken once only.
         assert!(s.write(|w| w.take_poll_votes()).unwrap().is_empty());
         assert_eq!(s.write(|w| w.polls_without_options()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn group_ticks_wait_for_every_member() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(G, ME, "M1", 1, "hello all"))?;
+            w.set_members(G, &[(A.into(), false), (B.into(), false)])
+        })
+        .unwrap();
+        let status = |s: &Store| s.messages(G, None, 5).unwrap()[0].status;
+        let ids = ["M1".to_owned()];
+        s.write(|w| w.member_receipt(G, &ids, A, Status::Read, 10))
+            .unwrap();
+        assert_eq!(status(&s), Status::Sent);
+        s.write(|w| w.member_receipt(G, &ids, B, Status::Delivered, 11))
+            .unwrap();
+        assert_eq!(status(&s), Status::Delivered);
+        s.write(|w| w.member_receipt(G, &ids, B, Status::Read, 12))
+            .unwrap();
+        assert_eq!(status(&s), Status::Read);
+        // Receipts for messages that aren't ours are ignored.
+        s.write(|w| w.member_receipt(G, &["X".to_owned()], A, Status::Read, 13))
+            .unwrap();
+        let row = s.messages(G, None, 5).unwrap()[0].row;
+        let receipts = s.receipts(row).unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].read, Some(12));
+        assert!(receipts.iter().all(|r| r.delivered.is_some()));
     }
 
     #[test]
