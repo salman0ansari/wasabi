@@ -34,6 +34,8 @@ mod theme {
     pub const BUBBLE_IN: u32 = 0x1d2129;
     pub const WARN: u32 = 0xe3b341;
     pub const DANGER: u32 = 0xe5534b;
+    /// Read ticks: a distinct colour, so read and delivered never look alike.
+    pub const READ: u32 = 0x5cb8f0;
 }
 
 pub struct Wasabi {
@@ -517,13 +519,11 @@ fn chat_row(
     cx: &mut Context<Wasabi>,
 ) -> gpui::Stateful<gpui::Div> {
     let jid = chat.jid.clone();
-    let preview = match (&chat.last_preview, chat.last_from_me) {
-        (Some(p), true) => format!("{}{p}", tick(chat.last_status)),
-        (Some(p), false) => p.clone(),
-        (None, _) => String::new(),
-    };
+    let preview = chat.last_preview.clone().unwrap_or_default();
+    let last_tick = chat.last_from_me.then(|| tick(chat.last_status)).flatten();
     div()
         .id(SharedString::from(chat.jid.clone()))
+        .w_full()
         .h(px(64.))
         .px_4()
         .flex()
@@ -571,9 +571,12 @@ fn chat_row(
                         .gap_2()
                         .child(
                             div()
-                                .truncate()
+                                .min_w_0()
+                                .flex()
+                                .gap_1()
                                 .text_color(rgb(theme::MUTED))
-                                .child(preview),
+                                .children(last_tick)
+                                .child(div().truncate().child(preview)),
                         )
                         .when(chat.unread > 0, |d| {
                             d.child(
@@ -595,7 +598,8 @@ fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl Into
     let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
     let same_sender =
         !new_day && prev.is_some_and(|p| p.from_me == m.from_me && p.sender_jid == m.sender_jid);
-    let placeholder = matches!(m.kind, Kind::Deleted | Kind::Unsupported | Kind::ViewOnce);
+    // No text of its own: show the type label as a muted placeholder.
+    let placeholder = m.kind != Kind::Text && m.body.is_none();
     let text: String = match (&m.body, m.kind) {
         (Some(b), Kind::Text) => b.clone(),
         (Some(b), k) => format!("{} · {b}", k.label()),
@@ -604,9 +608,6 @@ fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl Into
     let mut meta = short_clock(m.ts);
     if m.edited {
         meta = format!("Edited · {meta}");
-    }
-    if m.from_me {
-        meta = format!("{meta} {}", tick(Some(m.status)).trim_end());
     }
 
     let bubble = div()
@@ -644,13 +645,11 @@ fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl Into
             div()
                 .flex()
                 .justify_end()
+                .gap_1()
                 .text_xs()
-                .text_color(rgb(if m.status == Status::Failed {
-                    theme::DANGER
-                } else {
-                    theme::MUTED
-                }))
-                .child(meta),
+                .text_color(rgb(theme::MUTED))
+                .child(meta)
+                .when(m.from_me, |d| d.children(tick(Some(m.status)))),
         );
 
     div()
@@ -681,16 +680,17 @@ fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl Into
         )
 }
 
-fn tick(status: Option<Status>) -> &'static str {
-    match status {
-        Some(Status::Queued) => "🕓 ",
-        Some(Status::Sent) => "✓ ",
-        Some(Status::Delivered) => "✓✓ ",
-        Some(Status::Read | Status::Played) => "✓✓ ",
-        Some(Status::Failed) => "⚠ ",
-        Some(Status::Unknown) => "? ",
-        None => "",
-    }
+/// The delivery mark for an outgoing message, coloured by state.
+fn tick(status: Option<Status>) -> Option<gpui::Div> {
+    let (mark, color) = match status? {
+        Status::Queued => ("🕓", theme::MUTED),
+        Status::Sent => ("✓", theme::MUTED),
+        Status::Delivered => ("✓✓", theme::MUTED),
+        Status::Read | Status::Played => ("✓✓", theme::READ),
+        Status::Failed => ("⚠ Not sent", theme::DANGER),
+        Status::Unknown => ("? Status unknown", theme::WARN),
+    };
+    Some(div().flex_none().text_color(rgb(color)).child(mark))
 }
 
 fn avatar(name: &str) -> impl IntoElement {
