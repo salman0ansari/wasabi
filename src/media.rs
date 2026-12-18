@@ -7,6 +7,31 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaIm
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 20_000_000;
 
+#[derive(Debug)]
+pub struct Preview {
+    /// GPUI expects blue and red swapped, including on transparent pixels.
+    pub bgra: RgbaImage,
+    pub thumbnail: bool,
+}
+
+impl Preview {
+    pub fn new(mut pixels: RgbaImage, thumbnail: bool) -> Self {
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Self {
+            bgra: pixels,
+            thumbnail,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadError {
+    Unavailable,
+    Retry,
+}
+
 /// Only accept the image formats used for photos, stickers and thumbnails.
 /// Bound dimensions and decoded bytes independently of the network limit.
 pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {

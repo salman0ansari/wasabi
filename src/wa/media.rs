@@ -1,0 +1,233 @@
+//! On-demand photos and stickers. Only the session touches the store.
+//! Dropping the session aborts its jobs, including on unlink.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use whatsapp_rust::download::DownloadLimits;
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::download::Downloadable;
+use whatsapp_rust::waproto::whatsapp as wa;
+
+use crate::media::{LoadError, MAX_BYTES, Preview, decode};
+use crate::model::MediaKey;
+use crate::store::{MediaSource, Store};
+
+type Reply = oneshot::Sender<Result<Preview, LoadError>>;
+
+pub(super) struct Loader {
+    cap: i64,
+    pending: VecDeque<(MediaKey, Reply)>,
+    running: JoinSet<Option<Loaded>>,
+}
+
+pub(super) struct Loaded {
+    key: MediaKey,
+    reply: Reply,
+    preview: Preview,
+    /// Keep only successful downloads, never thumbnails.
+    download: Option<Vec<u8>>,
+}
+
+impl Loader {
+    pub fn new(cap: i64) -> Self {
+        Self {
+            cap,
+            pending: VecDeque::new(),
+            running: JoinSet::new(),
+        }
+    }
+
+    pub fn request(&mut self, key: MediaKey, reply: Reply) {
+        self.pending.retain(|(_, tx)| !tx.is_closed());
+        self.pending.push_back((key, reply));
+    }
+
+    pub fn start(&mut self, store: &mut Store, client: &Arc<Client>, online: bool) {
+        while self.running.len() < 2 {
+            let Some((key, mut reply)) = self.pending.pop_front() else {
+                break;
+            };
+            if reply.is_closed() {
+                continue;
+            }
+            let source = match store.write(|w| w.media_source(&key)) {
+                Ok(Some(source)) => source,
+                Ok(None) => {
+                    let _ = reply.send(Err(LoadError::Unavailable));
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("could not read media cache: {e}");
+                    let _ = reply.send(Err(LoadError::Retry));
+                    continue;
+                }
+            };
+            let client = online.then(|| client.clone());
+            self.running.spawn(async move {
+                let result = load(source, client.as_deref(), &mut reply).await;
+                match result {
+                    Ok((preview, download)) => Some(Loaded {
+                        key,
+                        reply,
+                        preview,
+                        download,
+                    }),
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        None
+                    }
+                }
+            });
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Loaded> {
+        match self.running.join_next().await {
+            Some(result) => result.ok().flatten(),
+            None => std::future::pending().await,
+        }
+    }
+
+    pub fn finish(&self, store: &mut Store, loaded: Loaded) {
+        let Loaded {
+            key,
+            reply,
+            preview,
+            download,
+        } = loaded;
+        if reply.is_closed() {
+            return;
+        }
+        let data = download.as_deref().unwrap_or_default();
+        match store.write(|w| w.cache_media(&key, data, self.cap)) {
+            Ok(true) => {
+                let _ = reply.send(Ok(preview));
+            }
+            Ok(false) => {
+                let _ = reply.send(Err(LoadError::Unavailable));
+            }
+            Err(e) => {
+                log::warn!("could not cache media: {e}");
+                let _ = reply.send(Err(LoadError::Retry));
+            }
+        }
+    }
+}
+
+fn attachment(message: &wa::Message) -> Option<(&dyn Downloadable, Option<&[u8]>)> {
+    // Older databases may contain a wrapped view-once photo.
+    if message.is_view_once() {
+        return None;
+    }
+    let base = message.get_base_message();
+    if let Some(photo) = base.image_message.as_option() {
+        return Some((photo, photo.jpeg_thumbnail.as_deref()));
+    }
+    let sticker = base.sticker_message.as_option()?;
+    Some((sticker, sticker.png_thumbnail.as_deref()))
+}
+
+async fn download(client: &Client, item: &dyn Downloadable) -> Option<Vec<u8>> {
+    // Ordinary chat attachments use encrypted media on WhatsApp's CDN.
+    if !item.is_encrypted()
+        || item.static_url().is_some()
+        || item.file_length().is_some_and(|n| n > MAX_BYTES)
+    {
+        return None;
+    }
+    let limits = DownloadLimits::new(MAX_BYTES + 32, MAX_BYTES);
+    tokio::time::timeout(Duration::from_secs(30), client.download(item, limits))
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn load(
+    source: MediaSource,
+    client: Option<&Client>,
+    reply: &mut Reply,
+) -> Result<(Preview, Option<Vec<u8>>), LoadError> {
+    let (bytes, thumbnail, cache) = match source {
+        MediaSource::Cached(bytes) => (Some(bytes), None, false),
+        MediaSource::Original(raw) => {
+            let message = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
+                .map_err(|_| LoadError::Unavailable)?;
+            let (item, thumbnail) = attachment(&message).ok_or(LoadError::Unavailable)?;
+            let bytes = match client {
+                Some(client) => tokio::select! {
+                    _ = reply.closed() => return Err(LoadError::Unavailable),
+                    result = download(client, item) => result,
+                },
+                None => None,
+            };
+            (bytes, thumbnail.map(<[u8]>::to_vec), true)
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Some(pixels) = bytes.as_deref().and_then(decode) {
+            let preview = Preview::new(pixels, false);
+            return Ok((preview, if cache { bytes } else { None }));
+        }
+        let pixels = thumbnail
+            .as_deref()
+            .and_then(decode)
+            .ok_or(LoadError::Retry)?;
+        Ok((Preview::new(pixels, true), None))
+    })
+    .await
+    .map_err(|_| LoadError::Retry)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use waproto::protobuf::{Message, MessageField};
+
+    fn sample() -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]))
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[tokio::test]
+    async fn offline_reads_cached_media_or_the_embedded_preview() {
+        let (mut tx, _rx) = oneshot::channel();
+        let (preview, download) = load(MediaSource::Cached(sample()), None, &mut tx)
+            .await
+            .unwrap();
+        assert!(!preview.thumbnail);
+        assert_eq!(preview.bgra.as_raw(), &[3, 2, 1, 255]);
+        assert!(download.is_none());
+
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.png_thumbnail = Some(sample());
+        let mut message = wa::Message::default();
+        message.sticker_message = MessageField::some(sticker);
+        let source = MediaSource::Original(message.encode_to_vec());
+        let (preview, download) = load(source, None, &mut tx).await.unwrap();
+        assert!(preview.thumbnail);
+        assert!(download.is_none());
+    }
+
+    #[tokio::test]
+    async fn even_an_old_view_once_record_cannot_supply_a_thumbnail() {
+        let (mut tx, _rx) = oneshot::channel();
+        let mut photo = wa::message::ImageMessage::default();
+        photo.view_once = Some(true);
+        photo.jpeg_thumbnail = Some(sample());
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(photo);
+        let source = MediaSource::Original(message.encode_to_vec());
+        assert_eq!(
+            load(source, None, &mut tx).await.unwrap_err(),
+            LoadError::Unavailable
+        );
+    }
+}

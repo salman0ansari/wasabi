@@ -3,6 +3,8 @@
 //!
 //! This is the only module that sees whatsapp-rust types.
 
+mod media;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +16,8 @@ use whatsapp_rust::wacore::types::events::EventHandler;
 use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Kind, Link, Status};
+use crate::media::{LoadError, Preview};
+use crate::model::{Kind, Link, MediaKey, Status};
 use crate::paths::Paths;
 use crate::store::{
     ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, Store, Writer,
@@ -23,6 +26,11 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    /// Dropping the receiver cancels a load when the message leaves view.
+    LoadMedia {
+        key: MediaKey,
+        reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
+    },
     /// Unlink this device and delete all local data.
     Logout,
     /// Send a text message to a chat, optionally as a reply to a stored message.
@@ -85,7 +93,7 @@ struct Fresh {
 }
 
 /// Start the WhatsApp thread. It runs until the command sender is dropped.
-pub fn start(paths: Paths, ui: UiSender<Update>) -> UnboundedSender<Command> {
+pub fn start(paths: Paths, ui: UiSender<Update>, cache_mib: u32) -> UnboundedSender<Command> {
     let (cmd_tx, cmd_rx) = unbounded_channel();
     std::thread::Builder::new()
         .name("wasabi-wa".into())
@@ -96,7 +104,12 @@ pub fn start(paths: Paths, ui: UiSender<Update>) -> UnboundedSender<Command> {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(supervise(paths, cmd_rx, ui));
+            rt.block_on(supervise(
+                paths,
+                cmd_rx,
+                ui,
+                i64::from(cache_mib) * 1024 * 1024,
+            ));
         })
         .expect("spawn WhatsApp thread");
     cmd_tx
@@ -111,9 +124,14 @@ enum End {
     Stopped,
 }
 
-async fn supervise(paths: Paths, mut commands: UnboundedReceiver<Command>, ui: UiSender<Update>) {
+async fn supervise(
+    paths: Paths,
+    mut commands: UnboundedReceiver<Command>,
+    ui: UiSender<Update>,
+    cache_cap: i64,
+) {
     loop {
-        let end = session(&paths, &mut commands, &ui).await;
+        let end = session(&paths, &mut commands, &ui, cache_cap).await;
         match end {
             Ok(End::Quit) => return,
             Ok(End::LoggedOut) => {
@@ -148,9 +166,12 @@ async fn session(
     paths: &Paths,
     commands: &mut UnboundedReceiver<Command>,
     ui: &UiSender<Update>,
+    cache_cap: i64,
 ) -> Result<End> {
     paths.create_private()?;
     let mut store = Store::open(&paths.app_db)?;
+    store.write(|w| w.trim_media(cache_cap))?;
+    let mut media = media::Loader::new(cache_cap);
     let wa_url = paths.wa_db.to_str().context("non-UTF-8 data path")?;
     let backend = SqliteStore::open(wa_url)
         .await
@@ -177,7 +198,13 @@ async fn session(
     let mut resync_running = false;
 
     loop {
+        media.start(&mut store, &client, online);
         tokio::select! {
+            loaded = media.next() => {
+                if let Some(loaded) = loaded {
+                    media.finish(&mut store, loaded);
+                }
+            }
             event = events.recv() => {
                 let Some(event) = event else { continue };
                 match &*event {
@@ -237,6 +264,7 @@ async fn session(
                 }
             }
             command = commands.recv() => match command {
+                Some(Command::LoadMedia { key, reply }) => media.request(key, reply),
                 Some(Command::Logout) => {
                     let report = client.logout().await;
                     log::info!("logout: {report:?}");
