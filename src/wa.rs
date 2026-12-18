@@ -24,7 +24,8 @@ use crate::media::{LoadError, Preview};
 use crate::model::{Kind, Link, MediaKey, Status};
 use crate::paths::Paths;
 use crate::store::{
-    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, Store, Writer,
+    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, PendingVote,
+    PollSource, Store, Writer,
 };
 
 /// Requests from the UI.
@@ -80,6 +81,19 @@ pub enum Command {
     ChatAction {
         chat: String,
         action: ChatAction,
+    },
+    /// Ask a question with these options, one or many to choose.
+    CreatePoll {
+        chat: String,
+        question: String,
+        options: Vec<String>,
+        multiple: bool,
+    },
+    /// Vote on the poll in this row: the options chosen, by number. None
+    /// takes our vote back.
+    Vote {
+        row: i64,
+        choices: Vec<usize>,
     },
     /// Refresh a group's member list, for mentions.
     LoadMembers {
@@ -247,6 +261,18 @@ async fn session(
 
     // Sends that were in flight when wasabi last stopped.
     store.write(|w| w.recover_outbox())?;
+    // Polls stored before wasabi kept their options.
+    store.write(|w| {
+        for (chat, id, raw) in w.polls_without_options()? {
+            let poll = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
+                .ok()
+                .and_then(|m| poll_def(&m));
+            if let Some((options, selectable)) = poll {
+                w.set_poll_options(&chat, &id, &options, selectable)?;
+            }
+        }
+        Ok(())
+    })?;
     let (steps, mut uploads) = unbounded_channel::<upload::Step>();
     let (sender, mut failures) = start_sender(client.clone(), steps);
     let mut online = false;
@@ -290,6 +316,12 @@ async fn session(
                 if matches!(&*event, Event::Messages(_) | Event::HistorySync(_) | Event::DeleteMessageForMeUpdate(_)) {
                     files.prune(&mut store);
                 }
+                if online
+                    && matches!(&*event, Event::Messages(_) | Event::HistorySync(_) | Event::Connected(_))
+                    && let Err(e) = open_votes(&mut store, &client, &done_tx)
+                {
+                    log::warn!("could not open poll votes: {e:#}");
+                }
                 if online && matches!(&*event, Event::Connected(_)) {
                     remember_own_ids(&client, &mut store)?;
                     flush_outbox(&mut store, &sender)?;
@@ -318,6 +350,19 @@ async fn session(
                         ChatAction::MarkUnread => w.set_read(chat, false),
                     },
                     Done::Group(chat, facts) => w.set_group(chat, facts),
+                    Done::Voted(v, choices) => w.poll_vote(&v.chat_jid, &v.poll_id, &v.voter, v.ts_ms, choices),
+                    Done::PollSent(chat, message, id) => apply_content(
+                        w,
+                        chat,
+                        ME,
+                        true,
+                        id,
+                        chrono::Utc::now().timestamp(),
+                        message,
+                        Status::Sent,
+                        false,
+                    )
+                    .map(|_| ()),
                     Done::Failed(_) => Ok(()),
                 })?;
                 if let Done::Failed(problem) = d {
@@ -471,6 +516,22 @@ async fn session(
                     }
                     let last = store.write(|w| w.last_message_target(&chat))?;
                     tokio::spawn(chat_action(client.clone(), chat, action, last, done_tx.clone()));
+                }
+                Some(Command::CreatePoll { chat, question, options, multiple }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(create_poll(client.clone(), chat, question, options, multiple, done_tx.clone()));
+                }
+                Some(Command::Vote { row, choices }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    if let Some((target, poll)) = store.write(|w| w.poll_source(row))? {
+                        tokio::spawn(send_vote(client.clone(), target, poll, choices, done_tx.clone()));
+                    }
                 }
                 Some(Command::LoadMembers { chat }) => {
                     if online {
@@ -712,6 +773,10 @@ enum Done {
     Revoked(MessageTarget),
     ChatChanged(String, ChatAction),
     Group(String, crate::store::GroupFacts),
+    /// A vote opened: the options chosen, by number.
+    Voted(PendingVote, Vec<usize>),
+    /// Our poll went out: its chat and the message as sent.
+    PollSent(String, Arc<wa::Message>, String),
     /// Something to tell the user.
     Failed(String),
 }
@@ -1151,6 +1216,33 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 history_status(info),
                 false,
             )?;
+            // Votes on this poll as of the sync, already decrypted.
+            if !info.poll_updates.is_empty()
+                && let Some(options) = poll_options(message)
+            {
+                for u in &info.poll_updates {
+                    let Some(vk) = u.poll_update_message_key.as_option() else {
+                        continue;
+                    };
+                    let voter = match vk.participant.as_deref() {
+                        _ if vk.from_me.unwrap_or(false) => ME.to_owned(),
+                        Some(p) => norm(p),
+                        None => chat.clone(),
+                    };
+                    let hashes = u
+                        .vote
+                        .as_option()
+                        .map(|v| v.selected_options.clone())
+                        .unwrap_or_default();
+                    w.poll_vote(
+                        &chat,
+                        id,
+                        &voter,
+                        u.sender_timestamp_ms.unwrap_or(ts * 1000),
+                        &chosen(&options, &hashes),
+                    )?;
+                }
+            }
             // Reactions to this message, from anyone, as of the sync.
             for r in &info.reactions {
                 let Some(rk) = r.key.as_option() else {
@@ -1221,6 +1313,11 @@ fn apply_content(
                 },
                 raw: stored_bytes(message),
             })?;
+            if kind == Kind::Poll
+                && let Some((options, selectable)) = poll_def(message)
+            {
+                w.set_poll_options(chat, msg_id, &options, selectable)?;
+            }
             if new && live && !from_me {
                 let once = if kind == Kind::ViewOnce {
                     w.once_key(chat, sender, msg_id)?
@@ -1251,9 +1348,217 @@ fn apply_content(
             let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
             w.react(chat, &id, sender, from_me, &emoji, ts_ms)?;
         }
+        Content::Vote {
+            poll_id,
+            payload,
+            iv,
+            ts_ms,
+        } => {
+            // Opened later, once the poll is known: see open_votes.
+            w.pend_poll_vote(&PendingVote {
+                chat_jid: chat.to_owned(),
+                poll_id,
+                voter: if from_me {
+                    ME.to_owned()
+                } else {
+                    sender.to_owned()
+                },
+                ts_ms: if ts_ms > 0 { ts_ms } else { ts * 1000 },
+                payload,
+                iv,
+            })?;
+        }
         Content::Skip => {}
     }
     Ok(None)
+}
+
+/// A poll's options, in order, if this is a poll.
+fn poll_options(message: &wa::Message) -> Option<Vec<String>> {
+    poll_def(message).map(|(options, _)| options)
+}
+
+/// A poll's options and how many each voter may choose (0 for any).
+fn poll_def(message: &wa::Message) -> Option<(Vec<String>, u32)> {
+    let base = message.get_base_message();
+    [
+        &base.poll_creation_message,
+        &base.poll_creation_message_v2,
+        &base.poll_creation_message_v3,
+    ]
+    .into_iter()
+    .find_map(|p| p.as_option())
+    .map(|p| {
+        let options = p
+            .options
+            .iter()
+            .map(|o| o.option_name.clone().unwrap_or_default())
+            .collect();
+        (options, p.selectable_options_count.unwrap_or(0))
+    })
+}
+
+/// Which options, by number, a vote's option hashes stand for.
+fn chosen(options: &[String], hashes: &[Vec<u8>]) -> Vec<usize> {
+    use whatsapp_rust::wacore::poll::compute_option_hash;
+    options
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| {
+            let hash = compute_option_hash(name);
+            hashes.iter().any(|h| h.as_slice() == hash.as_slice())
+        })
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+async fn create_poll(
+    client: Arc<Client>,
+    chat: String,
+    question: String,
+    options: Vec<String>,
+    multiple: bool,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let to: Jid = chat.parse()?;
+        let created = client
+            .polls()
+            .create(to, &question, &options, if multiple { 0 } else { 1 })
+            .await?;
+        let sent = created.send_result();
+        // Keep the secret with our copy: opening votes needs it.
+        let mut message = (*sent.message).clone();
+        let context = message.message_context_info.get_or_insert_default();
+        if context.message_secret.is_none() {
+            context.message_secret = Some(created.secret().as_bytes().to_vec());
+        }
+        anyhow::Ok((Arc::new(message), sent.message_id.as_str().to_owned()))
+    }
+    .await;
+    let _ = done.send(match result {
+        Ok((message, id)) => Done::PollSent(chat, message, id),
+        Err(e) => {
+            log::warn!("could not create a poll: {e:#}");
+            Done::Failed(format!("Couldn't send the poll: {e}"))
+        }
+    });
+}
+
+async fn send_vote(
+    client: Arc<Client>,
+    target: MessageTarget,
+    poll: PollSource,
+    choices: Vec<usize>,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let message = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&poll.raw)
+            .context("stored poll is unreadable")?;
+        let options = poll_options(&message).context("not a poll")?;
+        let secret = message
+            .message_context_info
+            .as_option()
+            .and_then(|c| c.message_secret.clone())
+            .context("poll has no secret")?;
+        let own = client.pn().context("own id unknown")?;
+        let creator: Jid = if poll.from_me {
+            own
+        } else {
+            poll.creator.parse()?
+        };
+        let names: Vec<String> = choices
+            .iter()
+            .filter_map(|&ix| options.get(ix).cloned())
+            .collect();
+        client
+            .polls()
+            .vote_raw(
+                target.chat_jid.parse::<Jid>()?,
+                &target.msg_id,
+                &creator,
+                &secret,
+                &names,
+            )
+            .await?;
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = done.send(match result {
+        Ok(()) => Done::Voted(
+            PendingVote {
+                chat_jid: target.chat_jid,
+                poll_id: target.msg_id,
+                voter: ME.to_owned(),
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+                payload: Vec::new(),
+                iv: Vec::new(),
+            },
+            choices,
+        ),
+        Err(e) => {
+            log::warn!("could not vote: {e:#}");
+            Done::Failed(format!("Couldn't send your vote: {e}"))
+        }
+    });
+}
+
+/// Decrypt the votes whose polls are now known, each on its own task.
+fn open_votes(store: &mut Store, client: &Arc<Client>, done: &UnboundedSender<Done>) -> Result<()> {
+    for (vote, poll) in store.write(|w| w.take_poll_votes())? {
+        tokio::spawn(open_vote(client.clone(), vote, poll, done.clone()));
+    }
+    Ok(())
+}
+
+async fn open_vote(
+    client: Arc<Client>,
+    vote: PendingVote,
+    poll: PollSource,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let message = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&poll.raw)
+            .context("stored poll is unreadable")?;
+        let options = poll_options(&message).context("not a poll")?;
+        let secret = message
+            .message_context_info
+            .as_option()
+            .and_then(|c| c.message_secret.clone())
+            .context("poll has no secret")?;
+        let own = client.pn().context("own id unknown")?;
+        let creator: Jid = if poll.from_me {
+            own.clone()
+        } else {
+            poll.creator.parse()?
+        };
+        let voter: Jid = if vote.voter == ME {
+            own
+        } else {
+            vote.voter.parse()?
+        };
+        let hashes = client
+            .polls()
+            .decrypt_vote_raw(
+                whatsapp_rust::PollVoteCiphertext {
+                    enc_payload: &vote.payload,
+                    enc_iv: &vote.iv,
+                },
+                &secret,
+                &vote.poll_id,
+                &creator,
+                &voter,
+            )
+            .await?;
+        anyhow::Ok(chosen(&options, &hashes))
+    }
+    .await;
+    match result {
+        Ok(choices) => {
+            let _ = done.send(Done::Voted(vote, choices));
+        }
+        Err(e) => log::warn!("could not open a poll vote: {e:#}"),
+    }
 }
 
 /// What a reply quotes, if this message is one.
@@ -1306,6 +1611,13 @@ enum Content {
     React {
         id: String,
         emoji: String,
+        ts_ms: i64,
+    },
+    /// An encrypted vote on the poll with this id.
+    Vote {
+        poll_id: String,
+        payload: Vec<u8>,
+        iv: Vec<u8>,
         ts_ms: i64,
     },
     Skip,
@@ -1466,6 +1778,26 @@ fn classify(message: &wa::Message) -> Content {
                 ts_ms: r.sender_timestamp_ms.unwrap_or(0),
             },
             None => Content::Skip,
+        };
+    }
+    if let Some(u) = base.poll_update_message.as_option() {
+        let poll_id = u
+            .poll_creation_message_key
+            .as_option()
+            .and_then(|k| k.id.clone());
+        let vote = u.vote.as_option();
+        return match (
+            poll_id,
+            vote.and_then(|v| v.enc_payload.clone()),
+            vote.and_then(|v| v.enc_iv.clone()),
+        ) {
+            (Some(poll_id), Some(payload), Some(iv)) => Content::Vote {
+                poll_id,
+                payload,
+                iv,
+                ts_ms: u.sender_timestamp_ms.unwrap_or(0),
+            },
+            _ => Content::Skip,
         };
     }
     // Bookkeeping that isn't a message of its own: encrypted reactions (from
@@ -1665,6 +1997,30 @@ mod tests {
         assert!(id.starts_with("3EB0"));
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, new_message_id());
+    }
+
+    #[test]
+    fn votes_map_back_to_options() {
+        use whatsapp_rust::wacore::poll::compute_option_hash;
+        let options = ["Pizza".to_owned(), "Sushi".to_owned(), "Tacos".to_owned()];
+        let hashes = vec![
+            compute_option_hash("Tacos").to_vec(),
+            compute_option_hash("Pizza").to_vec(),
+        ];
+        assert_eq!(chosen(&options, &hashes), [0, 2]);
+        assert!(chosen(&options, &[]).is_empty());
+
+        let mut key = wa::MessageKey::default();
+        key.id = Some("POLL".into());
+        let mut enc = wa::message::PollEncValue::default();
+        enc.enc_payload = Some(vec![1, 2]);
+        enc.enc_iv = Some(vec![3]);
+        let mut update = wa::message::PollUpdateMessage::default();
+        update.poll_creation_message_key = waproto::protobuf::MessageField::some(key);
+        update.vote = waproto::protobuf::MessageField::some(enc);
+        let mut m = wa::Message::default();
+        m.poll_update_message = waproto::protobuf::MessageField::some(update);
+        assert!(matches!(classify(&m), Content::Vote { poll_id, .. } if poll_id == "POLL"));
     }
 
     #[test]
