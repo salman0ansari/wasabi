@@ -15,12 +15,12 @@ use gpui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::input::{self, Submitted, TextInput};
+use crate::input::{self, Changed, Submitted, TextInput};
 use crate::model::{ChatSummary, Kind, Link, Message, Status, format_pair_code, phone_digits};
 use crate::notify;
 use crate::paths::Paths;
 use crate::settings::Settings;
-use crate::store::Store;
+use crate::store::{SearchHit, Store};
 use crate::wa::{Command, Update};
 
 /// Messages loaded per page when opening a chat or scrolling up.
@@ -74,6 +74,19 @@ pub struct Wasabi {
     editing: Option<Message>,
     /// Something that went wrong, shown above the message box.
     problem: Option<SharedString>,
+    search: Search,
+    /// The message to outline after jumping to it from search.
+    highlight: Option<i64>,
+}
+
+/// The sidebar search: what's typed and what it found.
+struct Search {
+    input: Entity<TextInput>,
+    _sub: Subscription,
+    query: SharedString,
+    hits: Rc<Vec<SearchHit>>,
+    /// Bumped per query, so a slow, stale search can't replace newer results.
+    seq: u64,
 }
 
 /// Linking by phone number instead of the QR code.
@@ -138,6 +151,10 @@ impl Wasabi {
         let composer_sub = cx.subscribe(&composer, |this: &mut Self, _, Submitted(text), _| {
             this.send(text.clone());
         });
+        let search_input = cx.new(|cx| TextInput::new("Search chats and messages", colors, cx));
+        let search_sub = cx.subscribe(&search_input, |this: &mut Self, _, Changed(text), cx| {
+            this.run_search(text.clone(), cx);
+        });
 
         let mut this = Wasabi {
             paths: Arc::new(paths),
@@ -168,6 +185,14 @@ impl Wasabi {
             menu: None,
             editing: None,
             problem: None,
+            search: Search {
+                input: search_input,
+                _sub: search_sub,
+                query: SharedString::default(),
+                hits: Rc::default(),
+                seq: 0,
+            },
+            highlight: None,
         };
         this.reload_chats(cx);
         this
@@ -243,6 +268,12 @@ impl Wasabi {
         if self.selected.as_deref() == Some(jid.as_str()) {
             return;
         }
+        self.open_chat_at(jid, None, cx);
+    }
+
+    /// Open a chat at its newest message, or around `at` (row, time).
+    fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, cx: &mut Context<Self>) {
+        self.highlight = at.map(|(row, _)| row);
         self.selected = Some(jid.clone());
         self.thread = None;
         self.replying_to = None;
@@ -260,7 +291,16 @@ impl Wasabi {
                 .background_executor()
                 .spawn(async move {
                     read(&paths, |s| {
-                        Ok((s.chat_name(&chat)?, s.messages(&chat, None, PAGE)?))
+                        let messages = match at {
+                            None => s.messages(&chat, None, PAGE)?,
+                            // Some context above the target, then on to the newest.
+                            Some((row, ts)) => {
+                                let mut m = s.messages(&chat, Some((ts, row)), 20)?;
+                                m.extend(s.messages_from(&chat, (ts, row))?);
+                                m
+                            }
+                        };
+                        Ok((s.chat_name(&chat)?, messages))
                     })
                 })
                 .await;
@@ -272,6 +312,11 @@ impl Wasabi {
                 let (name, messages) = loaded.unwrap_or_default();
                 let list = ListState::new(messages.len(), ListAlignment::Bottom, px(800.));
                 list.set_follow_mode(FollowMode::Tail);
+                if let Some((row, _)) = at
+                    && let Some(ix) = messages.iter().position(|m| m.row == row)
+                {
+                    list.scroll_to_reveal_item(ix);
+                }
                 let weak = cx.entity().downgrade();
                 list.set_scroll_handler(move |event, _window, cx| {
                     if event.visible_range.start < 8 {
@@ -279,7 +324,7 @@ impl Wasabi {
                     }
                 });
                 this.thread = Some(Thread {
-                    reached_start: messages.len() < PAGE,
+                    reached_start: at.is_none() && messages.len() < PAGE,
                     jid,
                     name: name.into(),
                     messages: Rc::new(messages),
@@ -410,6 +455,43 @@ impl Wasabi {
         self.replying_to = Some(message);
         self.composer.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn run_search(&mut self, query: SharedString, cx: &mut Context<Self>) {
+        self.search.seq += 1;
+        let seq = self.search.seq;
+        self.search.query = query.clone();
+        if query.trim().is_empty() {
+            self.search.hits = Rc::default();
+            cx.notify();
+            return;
+        }
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let hits = cx
+                .background_executor()
+                .spawn(async move { read(&paths, |s| s.search(&query, None, 100)) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.search.seq != seq {
+                    return;
+                }
+                match hits {
+                    Ok(hits) => this.search.hits = Rc::new(hits),
+                    Err(e) => log::warn!("search failed: {e:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .input
+            .update(cx, |input, cx| input.set_text("", window, cx));
     }
 
     fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
@@ -677,6 +759,60 @@ impl Wasabi {
             .child(self.render_thread(cx))
     }
 
+    /// While searching: chats whose names match, then matching messages.
+    fn render_search_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let needle = self.search.query.trim().to_lowercase();
+        let chats: Vec<&ChatSummary> = self
+            .chats
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains(&needle))
+            .take(20)
+            .collect();
+        let hits = self.search.hits.clone();
+        let nothing = chats.is_empty() && hits.is_empty();
+        let section = |title: &'static str| {
+            div()
+                .px_4()
+                .pt_3()
+                .pb_1()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::ACCENT))
+                .child(title)
+        };
+        div()
+            .id("search-results")
+            .flex_1()
+            .overflow_y_scroll()
+            .when(!chats.is_empty(), |d| {
+                let rows: Vec<_> = chats
+                    .into_iter()
+                    .map(|c| {
+                        let selected = self.selected.as_deref() == Some(c.jid.as_str());
+                        chat_row(c, selected, cx)
+                    })
+                    .collect();
+                d.child(section("Chats")).children(rows)
+            })
+            .when(!hits.is_empty(), |d| {
+                let rows: Vec<_> = hits
+                    .iter()
+                    .map(|h| hit_row(h, self.highlight == Some(h.row), cx))
+                    .collect();
+                d.child(section("Messages")).children(rows)
+            })
+            .when(nothing, |d| {
+                d.child(
+                    div()
+                        .px_4()
+                        .py_6()
+                        .text_sm()
+                        .text_color(rgb(theme::MUTED))
+                        .child("Nothing found"),
+                )
+            })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot, label) = match self.link {
             Link::Online => (theme::ACCENT, "Online"),
@@ -725,25 +861,59 @@ impl Wasabi {
                     ),
             )
             .child(
-                uniform_list(
-                    "chats",
-                    count,
-                    cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
-                        range
-                            .map(|ix| {
-                                if header && ix == 0 {
-                                    return archive_row(show_archived, archived_count, cx)
-                                        .into_any_element();
-                                }
-                                let chat = &inbox[ix - offset];
-                                let is_selected = selected.as_deref() == Some(chat.jid.as_str());
-                                chat_row(chat, is_selected, cx).into_any_element()
-                            })
-                            .collect()
-                    }),
-                )
-                .flex_1(),
+                div().px_3().pb_3().child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(rgb(theme::RAISED))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().text_color(rgb(theme::MUTED)).child("🔍"))
+                        .child(div().flex_1().min_w_0().child(self.search.input.clone()))
+                        .when(!self.search.query.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id("clear-search")
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::MUTED))
+                                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_search(window, cx)
+                                    }))
+                                    .child("✕"),
+                            )
+                        }),
+                ),
             )
+            .when(!self.search.query.trim().is_empty(), |d| {
+                d.child(self.render_search_results(cx))
+            })
+            .when(self.search.query.trim().is_empty(), |d| {
+                d.child(
+                    uniform_list(
+                        "chats",
+                        count,
+                        cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                            range
+                                .map(|ix| {
+                                    if header && ix == 0 {
+                                        return archive_row(show_archived, archived_count, cx)
+                                            .into_any_element();
+                                    }
+                                    let chat = &inbox[ix - offset];
+                                    let is_selected =
+                                        selected.as_deref() == Some(chat.jid.as_str());
+                                    chat_row(chat, is_selected, cx).into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1(),
+                )
+            })
             .when(self.has_tray, |d| {
                 d.child(
                     div()
@@ -806,6 +976,7 @@ impl Wasabi {
         let view = cx.entity().downgrade();
         let reacting = self.reacting;
         let menu = self.menu;
+        let highlight = self.highlight;
         div()
             .flex_1()
             .h_full()
@@ -828,6 +999,7 @@ impl Wasabi {
                         is_group,
                         picking: reacting == Some(messages[ix].row),
                         menu_open: menu == Some(messages[ix].row),
+                        highlighted: highlight == Some(messages[ix].row),
                         commands: &commands,
                         view: &view,
                     };
@@ -906,6 +1078,51 @@ fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::St
                     .child(count.to_string()),
             )
         })
+}
+
+/// A message found by search: its chat and time, then who said what.
+fn hit_row(hit: &SearchHit, selected: bool, cx: &mut Context<Wasabi>) -> gpui::Stateful<gpui::Div> {
+    let (jid, row, ts) = (hit.chat_jid.clone(), hit.row, hit.ts);
+    div()
+        .id(("hit", row as u64))
+        .w_full()
+        .px_4()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .cursor_pointer()
+        .when(selected, |d| d.bg(rgb(theme::SELECTED)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::RAISED))))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_chat_at(jid.clone(), Some((row, ts)), cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(hit.chat_name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(short_time(hit.ts)),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(theme::MUTED))
+                .truncate()
+                .child(format!("{}: {}", hit.author, hit.snippet)),
+        )
 }
 
 fn chat_row(
@@ -1108,6 +1325,8 @@ struct Row<'a> {
     picking: bool,
     /// The message menu is open on this message.
     menu_open: bool,
+    /// Jumped to from search.
+    highlighted: bool,
     commands: &'a UnboundedSender<Command>,
     view: &'a WeakEntity<Wasabi>,
 }
@@ -1311,6 +1530,9 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
     }
 
     let bubble = div()
+        .when(row.highlighted, |d| {
+            d.border_2().border_color(rgb(theme::ACCENT))
+        })
         .px_3()
         .py_1p5()
         .rounded_lg()
