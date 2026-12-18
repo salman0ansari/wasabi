@@ -268,7 +268,9 @@ mod tests {
         assert!(f.runs.iter().all(|(_, m)| m.link));
         assert!(parse("notawww.thing").links.is_empty());
         assert!(parse("see readme.md or ftp://x.org").links.is_empty());
-        let f = parse("(https://en.wikipedia.org/wiki/Rust_(programming_language)) mail me@example.com");
+        let f = parse(
+            "(https://en.wikipedia.org/wiki/Rust_(programming_language)) mail me@example.com",
+        );
         let urls: Vec<_> = f.links.iter().map(|(_, u)| u.as_str()).collect();
         assert_eq!(
             urls,
