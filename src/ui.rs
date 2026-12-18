@@ -85,15 +85,50 @@ pub struct Wasabi {
     highlight: Option<i64>,
     /// The chat whose actions are showing (opened by right-click).
     chat_menu: Option<String>,
-    forward: Forwarding,
+    picker: Picker,
+    focus: gpui::FocusHandle,
+    /// Where focus goes once the picker has done its job.
+    focus_search: bool,
+    focus_composer: bool,
 }
 
-/// Choosing where to forward a message.
-struct Forwarding {
-    message: Option<Message>,
+/// The overlay for picking a chat or a command.
+struct Picker {
+    mode: Option<PickerMode>,
     filter: Entity<TextInput>,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
     query: String,
+}
+
+enum PickerMode {
+    /// Where to forward the message in this row.
+    Forward(i64),
+    /// Ctrl+K: commands and chats.
+    Palette,
+}
+
+/// One choice in the picker.
+enum Choice {
+    Command(String, PaletteCommand),
+    Chat { jid: String, name: String },
+}
+
+#[derive(Clone, Copy)]
+enum PaletteCommand {
+    Search,
+    ToggleArchive,
+    ToggleCloseToTray,
+    Chat(crate::wa::ChatAction),
+}
+
+gpui::actions!(wasabi, [OpenPalette, Cancel]);
+
+/// App-wide shortcuts. Call once at startup.
+pub fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([
+        gpui::KeyBinding::new("ctrl-k", OpenPalette, None),
+        gpui::KeyBinding::new("escape", Cancel, None),
+    ]);
 }
 
 /// The sidebar search: what's typed and what it found.
@@ -172,11 +207,21 @@ impl Wasabi {
             this.composer_changed(text.to_string(), cx);
         });
         let search_input = cx.new(|cx| TextInput::new("Search chats and messages", colors, cx));
-        let forward_filter = cx.new(|cx| TextInput::new("Forward to…", colors, cx));
-        let forward_sub = cx.subscribe(&forward_filter, |this: &mut Self, _, Changed(text), cx| {
-            this.forward.query = text.trim().to_lowercase();
-            cx.notify();
-        });
+        let picker_filter = cx.new(|cx| TextInput::new("Type to filter", colors, cx));
+        let picker_subs = [
+            cx.subscribe(&picker_filter, |this: &mut Self, _, Changed(text), cx| {
+                this.picker.query = text.trim().to_lowercase();
+                cx.notify();
+            }),
+            // Enter takes the first match.
+            // The input may have cleared itself first; go by what was entered.
+            cx.subscribe(&picker_filter, |this: &mut Self, _, Submitted(text), cx| {
+                this.picker.query = text.trim().to_lowercase();
+                if let Some(choice) = this.choices().into_iter().next() {
+                    this.choose(choice, cx);
+                }
+            }),
+        ];
         let search_sub = cx.subscribe(&search_input, |this: &mut Self, _, Changed(text), cx| {
             this.run_search(text.clone(), cx);
         });
@@ -222,12 +267,15 @@ impl Wasabi {
             },
             highlight: None,
             chat_menu: None,
-            forward: Forwarding {
-                message: None,
-                filter: forward_filter,
-                _sub: forward_sub,
+            picker: Picker {
+                mode: None,
+                filter: picker_filter,
+                _subs: picker_subs,
                 query: String::new(),
             },
+            focus: cx.focus_handle(),
+            focus_search: false,
+            focus_composer: false,
         };
         this.reload_chats(cx);
         this
@@ -721,7 +769,13 @@ fn read<T: Default>(
 }
 
 impl Render for Wasabi {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus moves asked for where no window was at hand.
+        if std::mem::take(&mut self.focus_search) {
+            self.search.input.focus_handle(cx).focus(window, cx);
+        } else if std::mem::take(&mut self.focus_composer) {
+            self.focus_main(window, cx);
+        }
         let body = match &self.link {
             Link::Pairing { qr } => self.render_link(qr.clone(), cx).into_any_element(),
             Link::Starting if self.chats.is_empty() => {
@@ -730,13 +784,19 @@ impl Render for Wasabi {
             _ => self.render_main(cx).into_any_element(),
         };
         let overlay = self
-            .forward
-            .message
+            .picker
+            .mode
             .is_some()
-            .then(|| self.render_forward(cx));
+            .then(|| self.render_picker(cx).into_any_element());
         div()
             .size_full()
             .relative()
+            .track_focus(&self.focus)
+            .key_context("Wasabi")
+            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
+                this.open_picker(PickerMode::Palette, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
             .font_family(self.font.clone())
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
@@ -749,65 +809,232 @@ impl Render for Wasabi {
 impl Wasabi {
     fn start_forward(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.forward.message = Some(message);
-        self.forward.query.clear();
-        self.forward
+        self.open_picker(PickerMode::Forward(message.row), window, cx);
+    }
+
+    fn open_picker(&mut self, mode: PickerMode, window: &mut Window, cx: &mut Context<Self>) {
+        // Ctrl+K again closes the palette.
+        if matches!(mode, PickerMode::Palette)
+            && matches!(self.picker.mode, Some(PickerMode::Palette))
+        {
+            self.close_picker(window, cx);
+            return;
+        }
+        self.picker.mode = Some(mode);
+        self.picker.query.clear();
+        self.picker
             .filter
             .update(cx, |input, cx| input.set_text("", window, cx));
-        self.forward.filter.focus_handle(cx).focus(window, cx);
+        self.picker.filter.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    fn close_forward(&mut self, cx: &mut Context<Self>) {
-        self.forward.message = None;
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker.mode = None;
+        self.focus_main(window, cx);
         cx.notify();
     }
 
-    /// The chat picker for a forward, over everything else.
-    fn render_forward(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = &self.forward.query;
+    /// Focus the composer, or with no chat open, the window itself, so
+    /// shortcuts keep working.
+    fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_some() {
+            self.composer.focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// Escape: close the innermost open thing.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.mode.is_some() {
+            self.close_picker(window, cx);
+        } else if self.menu.is_some() || self.reacting.is_some() || self.chat_menu.is_some() {
+            self.menu = None;
+            self.reacting = None;
+            self.chat_menu = None;
+        } else if self.replying_to.is_some() || self.editing.is_some() {
+            self.cancel_compose(cx);
+        } else if !self.search.query.is_empty() {
+            self.clear_search(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// What the picker offers for the current filter.
+    fn choices(&self) -> Vec<Choice> {
+        let query = self.picker.query.as_str();
+        let matches = |text: &str| match_rank(text, query).is_some();
+        let mut out = Vec::new();
+        if matches!(self.picker.mode, Some(PickerMode::Palette)) {
+            use crate::wa::ChatAction;
+            let mut commands = vec![
+                ("Search messages".to_owned(), PaletteCommand::Search),
+                (
+                    if self.show_archived {
+                        "Back to chats"
+                    } else {
+                        "Show archived chats"
+                    }
+                    .to_owned(),
+                    PaletteCommand::ToggleArchive,
+                ),
+                (
+                    if self.settings.close_to_tray {
+                        "Closing the window: quit wasabi instead"
+                    } else {
+                        "Closing the window: keep running in the tray"
+                    }
+                    .to_owned(),
+                    PaletteCommand::ToggleCloseToTray,
+                ),
+            ];
+            if let Some(chat) = self.selected_chat() {
+                let name = &chat.name;
+                let verb = |on: bool, yes: &str, no: &str| if on { no } else { yes }.to_owned();
+                commands.extend([
+                    (
+                        format!("{} {name}", verb(chat.pinned, "Pin", "Unpin")),
+                        PaletteCommand::Chat(ChatAction::Pin(!chat.pinned)),
+                    ),
+                    (
+                        format!("{} {name}", verb(chat.muted, "Mute", "Unmute")),
+                        PaletteCommand::Chat(ChatAction::Mute(!chat.muted)),
+                    ),
+                    (
+                        format!("{} {name}", verb(chat.archived, "Archive", "Unarchive")),
+                        PaletteCommand::Chat(ChatAction::Archive(!chat.archived)),
+                    ),
+                    (
+                        format!("Mark {name} unread"),
+                        PaletteCommand::Chat(ChatAction::MarkUnread),
+                    ),
+                ]);
+            }
+            out.extend(
+                commands
+                    .into_iter()
+                    .filter(|(label, _)| matches(label))
+                    .map(|(label, command)| Choice::Command(label, command)),
+            );
+        }
+        out.extend(
+            self.chats
+                .iter()
+                .filter(|c| matches(&c.name))
+                .take(50)
+                .map(|c| Choice::Chat {
+                    jid: c.jid.clone(),
+                    name: c.name.clone(),
+                }),
+        );
+        // Best matches first; the sort is stable, so commands stay ahead of
+        // chats and the inbox order holds among equals.
+        out.sort_by_key(|choice| {
+            let label = match choice {
+                Choice::Command(label, _) => label,
+                Choice::Chat { name, .. } => name,
+            };
+            match_rank(label, query)
+        });
+        out
+    }
+
+    fn selected_chat(&self) -> Option<&ChatSummary> {
+        let jid = self.selected.as_deref()?;
+        self.chats.iter().find(|c| c.jid == jid)
+    }
+
+    fn choose(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let mode = self.picker.mode.take();
+        self.focus_composer = true;
+        match (mode, choice) {
+            (Some(PickerMode::Forward(row)), Choice::Chat { jid, .. }) => {
+                let _ = self.commands.send(Command::Forward { row, chat: jid });
+            }
+            (_, Choice::Chat { jid, .. }) => {
+                if let Some(chat) = self.chats.iter().find(|c| c.jid == jid)
+                    && chat.archived != self.show_archived
+                {
+                    self.toggle_archive(cx);
+                }
+                self.open_chat(jid, cx);
+            }
+            (_, Choice::Command(_, command)) => match command {
+                PaletteCommand::Search => {
+                    self.focus_composer = false;
+                    self.focus_search = true;
+                }
+                PaletteCommand::ToggleArchive => self.toggle_archive(cx),
+                PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(cx),
+                PaletteCommand::Chat(action) => {
+                    if let Some(chat) = self.selected.clone() {
+                        let _ = self.commands.send(Command::ChatAction { chat, action });
+                    }
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    /// The picker overlay, over everything else.
+    fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = match &self.picker.mode {
+            Some(PickerMode::Forward(_)) => "Forward message",
+            _ => "Go to a chat or command",
+        };
         let rows: Vec<_> = self
-            .chats
-            .iter()
-            .filter(|c| query.is_empty() || c.name.to_lowercase().contains(query.as_str()))
-            .take(50)
-            .map(|c| {
-                let chat = c.jid.clone();
-                div()
-                    .id(SharedString::from(format!("fwd-{}", c.jid)))
+            .choices()
+            .into_iter()
+            .enumerate()
+            .map(|(ix, choice)| {
+                let row = div()
+                    .id(("choice", ix))
                     .px_4()
                     .py_2()
                     .flex()
                     .items_center()
                     .gap_3()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::RAISED)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(m) = this.forward.message.take() {
-                            let _ = this.commands.send(Command::Forward {
-                                row: m.row,
-                                chat: chat.clone(),
-                            });
-                        }
-                        cx.notify();
-                    }))
-                    .child(avatar(&c.name))
-                    .child(div().truncate().child(c.name.clone()))
+                    // The first choice is what Enter picks.
+                    .when(ix == 0, |d| d.bg(rgb(theme::RAISED)))
+                    .hover(|s| s.bg(rgb(theme::RAISED)));
+                let row = match &choice {
+                    Choice::Chat { name, .. } => row
+                        .child(avatar(name))
+                        .child(div().truncate().child(name.clone())),
+                    Choice::Command(label, _) => row
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .flex()
+                                .justify_center()
+                                .text_color(rgb(theme::ACCENT))
+                                .child("›"),
+                        )
+                        .child(div().truncate().child(label.clone())),
+                };
+                let choice = std::cell::Cell::new(Some(choice));
+                row.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(choice) = choice.take() {
+                        this.choose(choice, cx);
+                    }
+                }))
             })
             .collect();
         div()
-            .id("forward-overlay")
+            .id("picker-overlay")
             .absolute()
             .inset_0()
             .bg(rgba(0x00000099))
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| this.close_forward(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.close_picker(window, cx)))
             .child(
                 div()
-                    .id("forward-panel")
-                    .w(px(420.))
+                    .id("picker-panel")
+                    .w(px(460.))
                     .h(px(520.))
                     .rounded_lg()
                     .bg(rgb(theme::PANEL))
@@ -824,14 +1051,16 @@ impl Wasabi {
                             .flex()
                             .justify_between()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Forward message")
+                            .child(title)
                             .child(
                                 div()
-                                    .id("close-forward")
+                                    .id("close-picker")
                                     .cursor_pointer()
                                     .text_color(rgb(theme::MUTED))
                                     .hover(|s| s.text_color(rgb(theme::TEXT)))
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_forward(cx)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_picker(window, cx)
+                                    }))
                                     .child("✕"),
                             ),
                     )
@@ -842,12 +1071,12 @@ impl Wasabi {
                                 .py_1p5()
                                 .rounded_lg()
                                 .bg(rgb(theme::RAISED))
-                                .child(self.forward.filter.clone()),
+                                .child(self.picker.filter.clone()),
                         ),
                     )
                     .child(
                         div()
-                            .id("forward-chats")
+                            .id("picker-choices")
                             .flex_1()
                             .overflow_y_scroll()
                             .children(rows),
@@ -1309,6 +1538,26 @@ fn archive_row(inside: bool, count: usize, cx: &mut Context<Wasabi>) -> gpui::St
                     .child(count.to_string()),
             )
         })
+}
+
+/// How well `text` matches a lowercase query: 0 at its start, 1 at the
+/// start of a word, 2 anywhere; None if not at all.
+fn match_rank(text: &str, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let text = text.to_lowercase();
+    let at = text.find(query)?;
+    if at == 0 {
+        return Some(0);
+    }
+    let word_start = text.match_indices(query).any(|(i, _)| {
+        !text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+    });
+    Some(if word_start { 1 } else { 2 })
 }
 
 /// A message found by search: its chat and time, then who said what.
@@ -2187,5 +2436,19 @@ fn day_label(ts: i64) -> String {
         0 => "Today".into(),
         1 => "Yesterday".into(),
         _ => local(ts).format("%A, %-d %B %Y").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_rank;
+
+    #[test]
+    fn matches_rank_by_where_they_start() {
+        assert_eq!(match_rank("Show archived chats", "show"), Some(0));
+        assert_eq!(match_rank("Show archived chats", "arch"), Some(1));
+        assert_eq!(match_rank("Search messages", "arch"), Some(2));
+        assert_eq!(match_rank("Search messages", "zzz"), None);
+        assert_eq!(match_rank("anything", ""), Some(0));
     }
 }

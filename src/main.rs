@@ -53,6 +53,7 @@ fn main() {
         .run(move |cx: &mut App| {
             log::info!("app started, opening window");
             input::bind_keys(cx);
+            ui::bind_keys(cx);
             let view = cx
                 .new(|cx| ui::Wasabi::new(paths, commands, ui_rx, settings, has_tray, app_tx, cx));
             cx.set_global(Main { view });
