@@ -912,10 +912,13 @@ impl Writer<'_> {
         )?;
         let (kind, body, raw) = if revoked {
             (Kind::Deleted, None, None)
+        } else if m.kind == Kind::ViewOnce {
+            (Kind::ViewOnce, None, None)
         } else {
             (m.kind, m.body.clone(), m.raw.as_deref())
         };
-        let quote_sender = match m.quote.as_ref().and_then(|q| q.sender.as_deref()) {
+        let quote = m.quote.as_ref().filter(|_| kind != Kind::ViewOnce);
+        let quote_sender = match quote.and_then(|q| q.sender.as_deref()) {
             Some(ME) => Some(ME.to_owned()),
             Some(jid) if self.is_me(jid)? => Some(ME.to_owned()),
             Some(jid) => Some(self.resolve(jid)?),
@@ -936,13 +939,21 @@ impl Writer<'_> {
                 body,
                 m.status as i64,
                 raw,
-                m.quote.as_ref().map(|q| &q.msg_id),
+                quote.map(|q| &q.msg_id),
                 quote_sender,
-                m.quote.as_ref().map(|q| &q.preview),
+                quote.map(|q| &q.preview),
                 m.forwarded,
             ],
         )? == 1;
-        if !inserted && !revoked {
+        if !inserted && !revoked && kind == Kind::ViewOnce {
+            // A more complete copy can reveal that an old import was private.
+            self.tx.execute(
+                "UPDATE messages SET kind = 'view_once', raw = NULL, body = NULL,
+                     reply_id = NULL, reply_sender = NULL, reply_preview = NULL, edited = 0
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
+                params![chat, sender, m.msg_id],
+            )?;
+        } else if !inserted && !revoked {
             // Seen again (e.g. history after a live copy): fill in what the
             // stored copy lacks, and upgrade a type wasabi couldn't read before.
             self.tx.execute(
@@ -950,7 +961,7 @@ impl Writer<'_> {
                      raw = COALESCE(raw, ?4),
                      kind = CASE WHEN kind = 'unsupported' THEN ?5 ELSE kind END,
                      body = CASE WHEN kind = 'unsupported' THEN ?6 ELSE body END
-                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')",
                 params![chat, sender, m.msg_id, raw, kind.as_str(), body],
             )?;
         }
@@ -1026,7 +1037,7 @@ impl Writer<'_> {
         };
         self.tx.execute(
             "UPDATE messages SET body = ?4, edited = 1
-             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')",
             params![chat, sender, msg_id, body],
         )?;
         Ok(())
@@ -1724,6 +1735,36 @@ mod tests {
         assert_eq!(
             s.conn
                 .query_row("SELECT COUNT(*) FROM media_cache", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn private_messages_cannot_be_restored_by_edits_or_replays() {
+        let mut db = store();
+        let old = photo(&mut db, "old");
+        db.write(|w| {
+            w.cache_media(&old, b"preview", 10)?;
+            for id in ["old", "new"] {
+                let mut private = msg(A, A, id, 2, "secret");
+                private.kind = Kind::ViewOnce;
+                w.insert_message(&private)?;
+                w.edit(A, A, false, id, "edited secret")?;
+                w.insert_message(&msg(A, A, id, 2, "duplicate"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for m in db.messages(A, None, 10).unwrap() {
+            assert_eq!(m.kind, Kind::ViewOnce);
+            assert!(!m.has_original && !m.edited && m.body.is_none());
+            assert!(!db.write(|w| w.queue_forward(B, "copy", m.row, 3)).unwrap());
+        }
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM media_cache", [], |r| r
                     .get::<_, i64>(0))
                 .unwrap(),
             0

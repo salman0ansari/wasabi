@@ -21,7 +21,7 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
     });
     let base = message
         .as_ref()
-        .filter(|m| !m.is_view_once())
+        .filter(|m| !is_once(m))
         .map(|m| m.get_base_message());
     if let Some(url) = link
         && let Ok(parsed) = url::Url::parse(&url)

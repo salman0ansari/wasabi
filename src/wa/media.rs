@@ -120,7 +120,7 @@ impl Loader {
 
 fn attachment(message: &wa::Message) -> Option<(&dyn Downloadable, Option<&[u8]>)> {
     // Older databases may contain a wrapped view-once photo.
-    if message.is_view_once() {
+    if super::is_once(message) {
         return None;
     }
     let base = message.get_base_message();

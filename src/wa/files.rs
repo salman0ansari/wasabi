@@ -98,7 +98,7 @@ impl Files {
                 _ => None,
             }
         };
-        let Some(message) = message.filter(|m| m.is_view_once() == once) else {
+        let Some(message) = message.filter(|m| is_once(m) == once) else {
             let _ = reply.send(Err(LoadError::Unavailable));
             return;
         };

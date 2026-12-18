@@ -543,9 +543,10 @@ async fn send_one(
         match (&m.forward, &m.quote) {
             (Some(ForwardBody::Raw(raw)), _) => {
                 use whatsapp_rust::wacore::proto_helpers::MessageExt;
-                <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
-                    .context("stored message is unreadable")?
-                    .prepare_for_forward()
+                let original = <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
+                    .context("stored message is unreadable")?;
+                anyhow::ensure!(!contains_once(&original), "cannot forward view-once media");
+                original.prepare_for_forward()
             }
             (Some(ForwardBody::Text), _) => {
                 use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
@@ -580,6 +581,7 @@ async fn send_one(
                     .raw
                     .as_deref()
                     .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
+                    .filter(|m| !contains_once(m))
                     .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
                 context.quoted_message =
                     waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
@@ -1262,22 +1264,70 @@ enum Content {
     Skip,
 }
 
+/// The SDK follows device and ephemeral envelopes for legacy view-once
+/// wrappers. A media item may itself be inside an album or another envelope.
+fn is_once(m: &wa::Message) -> bool {
+    if m.is_view_once()
+        || m.get_base_message()
+            .ptv_message
+            .as_option()
+            .is_some_and(|v| v.view_once == Some(true))
+    {
+        return true;
+    }
+    macro_rules! nested {
+        ($($field:ident),+) => {
+            $(m.$field.as_option().and_then(|w|w.message.as_option()).is_some_and(is_once))||+
+        };
+    }
+    nested!(
+        device_sent_message,
+        ephemeral_message,
+        associated_child_message,
+        document_with_caption_message,
+        group_mentioned_message,
+        bot_invoke_message,
+        poll_creation_option_image_message,
+        event_cover_image,
+        group_status_message,
+        group_status_message_v2,
+        group_status_mention_message,
+        status_add_yours,
+        status_mention_message,
+        question_message,
+        question_reply_message,
+        spoiler_message,
+        lottie_sticker_message,
+        audio_sticker_message,
+        limit_sharing_message,
+        newsletter_admin_profile_message,
+        newsletter_admin_profile_message_v2,
+        poll_creation_message_v4,
+        bot_forwarded_message,
+        edited_message
+    )
+}
+
 /// A reply can carry a full copy of another message in its context.
-fn stored_bytes(message: &wa::Message) -> Option<Vec<u8>> {
+fn contains_once(message: &wa::Message) -> bool {
     let mut current = Some(message);
     while let Some(m) = current {
-        if m.is_view_once() {
-            return None;
+        if is_once(m) {
+            return true;
         }
         current = m.context_info().and_then(|c| c.quoted_message.as_option());
     }
-    Some(waproto::protobuf::Message::encode_to_vec(message))
+    false
+}
+
+fn stored_bytes(message: &wa::Message) -> Option<Vec<u8>> {
+    (!contains_once(message)).then(|| waproto::protobuf::Message::encode_to_vec(message))
 }
 
 fn classify(message: &wa::Message) -> Content {
     use wa::message::protocol_message::Type;
 
-    if message.is_view_once() {
+    if is_once(message) {
         return Content::Show(Kind::ViewOnce, None);
     }
 
@@ -1600,7 +1650,8 @@ mod tests {
         let mut once = wa::Message::default();
         once.view_once_message_v2 = MessageField::some(wrapper);
         let mut device = wa::message::DeviceSentMessage::default();
-        device.message = MessageField::some(once);
+        let album_item = wacore::proto_helpers::wrap_as_album_child(once, Default::default());
+        device.message = MessageField::some(album_item);
         let mut outer = wa::Message::default();
         outer.device_sent_message = MessageField::some(device);
         assert!(matches!(
