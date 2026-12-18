@@ -1,0 +1,794 @@
+//! The window: link screen, inbox and thread.
+//!
+//! Rendering never touches the database. Reads run on GPUI's background
+//! executor, and results are applied on the UI thread.
+
+use std::sync::Arc;
+
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedReceiver;
+use gpui::{
+    Context, FollowMode, Hsla, IntoElement, ListAlignment, ListState, Render, SharedString, Window,
+    canvas, div, fill, list, point, prelude::*, px, rgb, size, uniform_list,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::model::{ChatSummary, Kind, Link, Message, Status};
+use crate::paths::Paths;
+use crate::store::Store;
+use crate::wa::{Command, Update};
+
+/// Messages loaded per page when opening a chat or scrolling up.
+const PAGE: usize = 60;
+
+mod theme {
+    pub const BG: u32 = 0x0e1013;
+    pub const PANEL: u32 = 0x14171c;
+    pub const RAISED: u32 = 0x1b1f26;
+    pub const SELECTED: u32 = 0x222832;
+    pub const BORDER: u32 = 0x262b35;
+    pub const TEXT: u32 = 0xe7e9ee;
+    pub const MUTED: u32 = 0x8b91a1;
+    pub const ACCENT: u32 = 0x9bd35a;
+    pub const BUBBLE_OUT: u32 = 0x24361f;
+    pub const BUBBLE_IN: u32 = 0x1d2129;
+    pub const WARN: u32 = 0xe3b341;
+    pub const DANGER: u32 = 0xe5534b;
+}
+
+pub struct Wasabi {
+    paths: Arc<Paths>,
+    commands: UnboundedSender<Command>,
+    link: Link,
+    chats: Vec<ChatSummary>,
+    selected: Option<String>,
+    thread: Option<Thread>,
+    /// First click on Unlink arms it; the second click unlinks.
+    unlink_armed: bool,
+    font: SharedString,
+}
+
+struct Thread {
+    jid: String,
+    name: SharedString,
+    messages: Vec<Message>,
+    list: ListState,
+    loading_older: bool,
+    reached_start: bool,
+}
+
+impl Wasabi {
+    pub fn new(
+        paths: Paths,
+        commands: UnboundedSender<Command>,
+        mut updates: UnboundedReceiver<Update>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Apply updates from the WhatsApp thread on the UI thread, in order.
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = updates.next().await {
+                // Coalesce a burst (e.g. history sync) into one refresh.
+                let mut batch = vec![first];
+                while let Ok(more) = updates.try_recv() {
+                    batch.push(more);
+                }
+                if this.update(cx, |this, cx| this.apply(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut this = Wasabi {
+            paths: Arc::new(paths),
+            commands,
+            link: Link::Starting,
+            chats: Vec::new(),
+            selected: None,
+            thread: None,
+            unlink_armed: false,
+            font: ui_font(cx),
+        };
+        this.reload_chats(cx);
+        this
+    }
+
+    fn apply(&mut self, batch: Vec<Update>, cx: &mut Context<Self>) {
+        let mut data_changed = false;
+        for update in batch {
+            match update {
+                Update::Link(link) => self.link = link,
+                Update::DataChanged => data_changed = true,
+                Update::Wiped => {
+                    self.chats.clear();
+                    self.selected = None;
+                    self.thread = None;
+                    self.unlink_armed = false;
+                }
+            }
+        }
+        if data_changed {
+            self.reload_chats(cx);
+            self.refresh_thread(cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_chats(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let chats = cx
+                .background_executor()
+                .spawn(async move { read(&paths, |s| s.chats()) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.chats = chats.unwrap_or_default();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(jid.as_str()) {
+            return;
+        }
+        self.selected = Some(jid.clone());
+        self.thread = None;
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let chat = jid.clone();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    read(&paths, |s| {
+                        Ok((s.chat_name(&chat)?, s.messages(&chat, None, PAGE)?))
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                // The user may have moved on while this loaded.
+                if this.selected.as_deref() != Some(jid.as_str()) {
+                    return;
+                }
+                let (name, messages) = loaded.unwrap_or_default();
+                let list = ListState::new(messages.len(), ListAlignment::Bottom, px(800.));
+                list.set_follow_mode(FollowMode::Tail);
+                let weak = cx.entity().downgrade();
+                list.set_scroll_handler(move |event, _window, cx| {
+                    if event.visible_range.start < 8 {
+                        weak.update(cx, |this, cx| this.load_older(cx)).ok();
+                    }
+                });
+                this.thread = Some(Thread {
+                    reached_start: messages.len() < PAGE,
+                    jid,
+                    name: name.into(),
+                    messages,
+                    list,
+                    loading_older: false,
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Load the page before the oldest loaded message and insert it above,
+    /// keeping the reader's position.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        if thread.loading_older || thread.reached_start {
+            return;
+        }
+        let Some(first) = thread.messages.first() else {
+            return;
+        };
+        thread.loading_older = true;
+        let before = (first.ts, first.row);
+        let jid = thread.jid.clone();
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let chat = jid.clone();
+            let older = cx
+                .background_executor()
+                .spawn(async move { read(&paths, |s| s.messages(&chat, Some(before), PAGE)) })
+                .await
+                .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
+                    return;
+                };
+                thread.loading_older = false;
+                thread.reached_start = older.len() < PAGE;
+                let n = older.len();
+                thread.messages.splice(0..0, older);
+                thread.list.splice(0..0, n);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reload the open thread's loaded range plus anything newer, and tell
+    /// the list only about rows that actually changed.
+    fn refresh_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread.as_ref() else {
+            return;
+        };
+        let jid = thread.jid.clone();
+        let from = thread.messages.first().map(|m| (m.ts, m.row));
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let chat = jid.clone();
+            let fresh = cx
+                .background_executor()
+                .spawn(async move {
+                    read(&paths, |s| match from {
+                        Some(from) => s.messages_from(&chat, from),
+                        None => s.messages(&chat, None, PAGE),
+                    })
+                })
+                .await;
+            let Ok(fresh) = fresh else { return };
+            this.update(cx, |this, cx| {
+                let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
+                    return;
+                };
+                let same = thread
+                    .messages
+                    .iter()
+                    .zip(&fresh)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if same == thread.messages.len() && same == fresh.len() {
+                    return;
+                }
+                let old_len = thread.messages.len();
+                thread.messages = fresh;
+                thread
+                    .list
+                    .splice(same..old_len, thread.messages.len() - same);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn unlink(&mut self, cx: &mut Context<Self>) {
+        if !self.unlink_armed {
+            self.unlink_armed = true;
+        } else {
+            self.unlink_armed = false;
+            let _ = self.commands.send(Command::Logout);
+        }
+        cx.notify();
+    }
+}
+
+/// The first installed font from a short list of good UI fonts. GPUI's own
+/// default ("system UI") doesn't resolve on many Linux desktops.
+fn ui_font(cx: &gpui::App) -> SharedString {
+    const PREFERRED: &[&str] = &[
+        "Inter",
+        "Noto Sans",
+        "Cantarell",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Ubuntu",
+    ];
+    let installed = cx.text_system().all_font_names();
+    PREFERRED
+        .iter()
+        .find(|f| installed.iter().any(|i| i == *f))
+        .map(|f| SharedString::from(*f))
+        .unwrap_or_else(|| "sans-serif".into())
+}
+
+/// Run a read against a fresh read-only connection. A missing database
+/// (nothing linked yet) reads as empty.
+fn read<T: Default>(
+    paths: &Paths,
+    f: impl FnOnce(&Store) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if !paths.app_db.exists() {
+        return Ok(T::default());
+    }
+    let store = Store::open_read(&paths.app_db)?;
+    // The WhatsApp thread creates the schema; until then there's nothing to read.
+    if !store.is_ready()? {
+        return Ok(T::default());
+    }
+    f(&store).inspect_err(|e| log::error!("read failed: {e:#}"))
+}
+
+impl Render for Wasabi {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match &self.link {
+            Link::Pairing { qr, .. } => self.render_link(qr.clone()).into_any_element(),
+            Link::Starting if self.chats.is_empty() => {
+                centered(muted("Connecting to WhatsApp…")).into_any_element()
+            }
+            _ => self.render_main(cx).into_any_element(),
+        };
+        div()
+            .size_full()
+            .font_family(self.font.clone())
+            .bg(rgb(theme::BG))
+            .text_color(rgb(theme::TEXT))
+            .text_sm()
+            .child(body)
+    }
+}
+
+impl Wasabi {
+    fn render_link(&self, qr: Option<String>) -> impl IntoElement {
+        let code: gpui::AnyElement = match qr {
+            Some(qr) => qr_code(&qr).into_any_element(),
+            None => div()
+                .size(px(264.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(muted("Waiting for a code…"))
+                .into_any_element(),
+        };
+        centered(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_5()
+                .max_w(px(440.))
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Link wasabi"),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(theme::WARN))
+                        .text_color(rgb(theme::WARN))
+                        .child(
+                            "wasabi is an unofficial WhatsApp client. It isn't made or approved by \
+                             WhatsApp or Meta, and using it could get your account restricted.",
+                        ),
+                )
+                .child(div().p_3().rounded_lg().bg(gpui::white()).child(code))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_color(rgb(theme::MUTED))
+                        .child("1. Open WhatsApp on your phone")
+                        .child("2. Settings → Linked devices → Link a device")
+                        .child("3. Point your phone at this code"),
+                ),
+        )
+    }
+
+    fn render_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(self.render_sidebar(cx))
+            .child(self.render_thread())
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (dot, label) = match self.link {
+            Link::Online => (theme::ACCENT, "Online"),
+            Link::Offline => (theme::DANGER, "Offline: showing saved chats"),
+            _ => (theme::WARN, "Connecting…"),
+        };
+        let visible: Vec<ChatSummary> =
+            self.chats.iter().filter(|c| !c.archived).cloned().collect();
+        let selected = self.selected.clone();
+        let count = visible.len();
+
+        div()
+            .w(px(340.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::PANEL))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("wasabi"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(div().size_2().rounded_full().bg(rgb(dot)))
+                            .child(label),
+                    ),
+            )
+            .child(
+                uniform_list(
+                    "chats",
+                    count,
+                    cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                        range
+                            .map(|ix| {
+                                let chat = &visible[ix];
+                                let is_selected = selected.as_deref() == Some(chat.jid.as_str());
+                                chat_row(chat, is_selected, cx).into_any_element()
+                            })
+                            .collect()
+                    }),
+                )
+                .flex_1(),
+            )
+            .child(
+                div()
+                    .id("unlink")
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if self.unlink_armed {
+                        rgb(theme::DANGER)
+                    } else {
+                        rgb(theme::MUTED)
+                    })
+                    .hover(|s| s.text_color(rgb(theme::DANGER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.unlink(cx)))
+                    .child(if self.unlink_armed {
+                        "Click again to unlink and delete all local data"
+                    } else {
+                        "Unlink this device"
+                    }),
+            )
+    }
+
+    fn render_thread(&self) -> impl IntoElement {
+        let Some(thread) = &self.thread else {
+            return div()
+                .flex_1()
+                .h_full()
+                .child(centered(muted(if self.selected.is_some() {
+                    "Loading…"
+                } else {
+                    "Select a chat"
+                })))
+                .into_any_element();
+        };
+        let messages: Arc<[Message]> = thread.messages.clone().into();
+        let is_group = thread.jid.ends_with("@g.us");
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::PANEL))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(thread.name.clone()),
+            )
+            .child(
+                list(thread.list.clone(), move |ix, _window, _cx| {
+                    let prev = ix.checked_sub(1).map(|p| &messages[p]);
+                    message_row(&messages[ix], prev, is_group).into_any_element()
+                })
+                .flex_1()
+                .px_5()
+                .py_2(),
+            )
+            .into_any_element()
+    }
+}
+
+fn chat_row(
+    chat: &ChatSummary,
+    selected: bool,
+    cx: &mut Context<Wasabi>,
+) -> gpui::Stateful<gpui::Div> {
+    let jid = chat.jid.clone();
+    let preview = match (&chat.last_preview, chat.last_from_me) {
+        (Some(p), true) => format!("{}{p}", tick(chat.last_status)),
+        (Some(p), false) => p.clone(),
+        (None, _) => String::new(),
+    };
+    div()
+        .id(SharedString::from(chat.jid.clone()))
+        .h(px(64.))
+        .px_4()
+        .flex()
+        .items_center()
+        .gap_3()
+        .cursor_pointer()
+        .when(selected, |d| d.bg(rgb(theme::SELECTED)))
+        .when(!selected, |d| d.hover(|s| s.bg(rgb(theme::RAISED))))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_chat(jid.clone(), cx)))
+        .child(avatar(&chat.name))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(chat.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(rgb(if chat.unread > 0 {
+                                    theme::ACCENT
+                                } else {
+                                    theme::MUTED
+                                }))
+                                .child(short_time(chat.last_ts)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(rgb(theme::MUTED))
+                                .child(preview),
+                        )
+                        .when(chat.unread > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(rgb(theme::ACCENT))
+                                    .text_color(rgb(theme::BG))
+                                    .text_xs()
+                                    .child(chat.unread.to_string()),
+                            )
+                        }),
+                ),
+        )
+}
+
+fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl IntoElement {
+    let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
+    let same_sender =
+        !new_day && prev.is_some_and(|p| p.from_me == m.from_me && p.sender_jid == m.sender_jid);
+    let placeholder = matches!(m.kind, Kind::Deleted | Kind::Unsupported | Kind::ViewOnce);
+    let text: String = match (&m.body, m.kind) {
+        (Some(b), Kind::Text) => b.clone(),
+        (Some(b), k) => format!("{} · {b}", k.label()),
+        (None, k) => k.label().to_owned(),
+    };
+    let mut meta = short_clock(m.ts);
+    if m.edited {
+        meta = format!("Edited · {meta}");
+    }
+    if m.from_me {
+        meta = format!("{meta} {}", tick(Some(m.status)).trim_end());
+    }
+
+    let bubble = div()
+        .max_w(gpui::relative(0.72))
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(rgb(if m.from_me {
+            theme::BUBBLE_OUT
+        } else {
+            theme::BUBBLE_IN
+        }))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .when(is_group && !m.from_me && !same_sender, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::ACCENT))
+                    .child(
+                        m.sender_name
+                            .clone()
+                            .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid)),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .when(placeholder, |d| d.italic().text_color(rgb(theme::MUTED)))
+                .child(text),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .text_xs()
+                .text_color(rgb(if m.status == Status::Failed {
+                    theme::DANGER
+                } else {
+                    theme::MUTED
+                }))
+                .child(meta),
+        );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .pt(if same_sender { px(2.) } else { px(8.) })
+        .when(new_day, |d| {
+            d.child(
+                div().w_full().flex().justify_center().py_2().child(
+                    div()
+                        .px_3()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(theme::RAISED))
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(day_label(m.ts)),
+                ),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .when(m.from_me, |d| d.justify_end())
+                .child(bubble),
+        )
+}
+
+fn tick(status: Option<Status>) -> &'static str {
+    match status {
+        Some(Status::Queued) => "🕓 ",
+        Some(Status::Sent) => "✓ ",
+        Some(Status::Delivered) => "✓✓ ",
+        Some(Status::Read | Status::Played) => "✓✓ ",
+        Some(Status::Failed) => "⚠ ",
+        Some(Status::Unknown) => "? ",
+        None => "",
+    }
+}
+
+fn avatar(name: &str) -> impl IntoElement {
+    let initial: String = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "#".into());
+    let hue = name
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+        % 360;
+    div()
+        .flex_none()
+        .size(px(40.))
+        .rounded_full()
+        .bg(Hsla {
+            h: hue as f32 / 360.,
+            s: 0.35,
+            l: 0.32,
+            a: 1.,
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(initial)
+}
+
+/// Draw a QR code as black squares on white.
+fn qr_code(data: &str) -> impl IntoElement {
+    let side = px(240.);
+    let code = qrcode::QrCode::new(data.as_bytes()).ok();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let Some(code) = &code else { return };
+            let width = code.width();
+            let cell = bounds.size.width / width as f32;
+            for (i, color) in code.to_colors().iter().enumerate() {
+                if *color == qrcode::Color::Dark {
+                    let (x, y) = ((i % width) as f32, (i / width) as f32);
+                    let origin = point(bounds.origin.x + cell * x, bounds.origin.y + cell * y);
+                    window.paint_quad(fill(
+                        gpui::Bounds::new(origin, size(cell, cell)),
+                        gpui::black(),
+                    ));
+                }
+            }
+        },
+    )
+    .size(side)
+}
+
+fn centered(child: impl IntoElement) -> impl IntoElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(child)
+}
+
+fn muted(text: &'static str) -> impl IntoElement {
+    div().text_color(rgb(theme::MUTED)).child(text)
+}
+
+fn local(ts: i64) -> chrono::DateTime<chrono::Local> {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+}
+
+fn day(ts: i64) -> chrono::NaiveDate {
+    local(ts).date_naive()
+}
+
+fn short_clock(ts: i64) -> String {
+    local(ts).format("%H:%M").to_string()
+}
+
+fn short_time(ts: i64) -> String {
+    let today = chrono::Local::now().date_naive();
+    let d = day(ts);
+    if d == today {
+        short_clock(ts)
+    } else if today.signed_duration_since(d).num_days() < 7 {
+        local(ts).format("%a").to_string()
+    } else {
+        local(ts).format("%d/%m/%y").to_string()
+    }
+}
+
+fn day_label(ts: i64) -> String {
+    let today = chrono::Local::now().date_naive();
+    match today.signed_duration_since(day(ts)).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => local(ts).format("%A, %-d %B %Y").to_string(),
+    }
+}
