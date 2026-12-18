@@ -59,6 +59,9 @@ pub fn bind_keys(cx: &mut App) {
 /// Sent when Enter is pressed with non-blank text.
 pub struct Submitted(pub String);
 
+/// The text changed (typed, deleted, pasted, cleared or set).
+pub struct Changed(pub SharedString);
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -82,6 +85,7 @@ pub struct Colors {
 }
 
 impl EventEmitter<Submitted> for TextInput {}
+impl EventEmitter<Changed> for TextInput {}
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, colors: Colors, cx: &mut App) -> Self {
@@ -334,6 +338,7 @@ impl TextInput {
         self.reset(window, cx);
         self.content = text.to_owned().into();
         self.selected_range = text.len()..text.len();
+        cx.emit(Changed(self.content.clone()));
     }
 
     fn reset(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -345,6 +350,7 @@ impl TextInput {
         self.last_bounds = None;
         self.is_selecting = false;
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Changed(self.content.clone()));
         cx.notify();
     }
 }
@@ -429,6 +435,7 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Changed(self.content.clone()));
         cx.notify();
     }
 
