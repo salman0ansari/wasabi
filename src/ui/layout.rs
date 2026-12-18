@@ -187,7 +187,7 @@ impl Wasabi {
                     .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
-                    .child(avatar_size(&thread.name, 43.))
+                    .child(self.portrait(&thread.jid, &thread.name, 43., cx))
                     .child(
                         div()
                             .min_w_0()

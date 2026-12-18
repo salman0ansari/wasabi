@@ -110,12 +110,16 @@ impl Wasabi {
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Settings, false, cx))),
             )
             .child(
-                item(
-                    "profile-rail",
-                    Icon::CircleUserRound,
-                    !self.plugins.open && self.page == Page::Profile,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Profile, false, cx))),
+                div()
+                    .id("profile-rail")
+                    .cursor_pointer()
+                    .rounded_full()
+                    .p_1()
+                    .hover(|s| s.bg(rgb(theme::raised())))
+                    .child(self.own_photo(36., cx))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.navigate(Page::Profile, false, cx)),
+                    ),
             )
     }
 
@@ -166,8 +170,15 @@ impl Wasabi {
                         .items_center()
                         .py_5()
                         .gap_3()
-                        .child(icon(Icon::CircleUserRound, 84.).text_color(rgb(theme::accent())))
-                        .child("You"),
+                        .child(self.own_photo(94., cx))
+                        .child("You")
+                        .when_some(self.own_jid.as_deref(), |d, jid| {
+                            d.child(
+                                div()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(crate::store::display_jid(jid)),
+                            )
+                        }),
                 )
                 .child(muted("Manage your profile on your phone."))
             })

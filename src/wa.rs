@@ -6,6 +6,7 @@
 mod details;
 mod files;
 mod media;
+mod portrait;
 mod upload;
 pub use details::details;
 
@@ -31,6 +32,10 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    Portrait {
+        address: String,
+        reply: tokio::sync::oneshot::Sender<Option<Preview>>,
+    },
     SendFiles {
         chat: String,
         files: Vec<crate::media::Attachment>,
@@ -463,6 +468,17 @@ async fn session(
                             }
                         }
                     });
+                }
+                Some(Command::Portrait{address,mut reply})=>{
+                    if online && !reply.is_closed() {
+                        let client=client.clone();
+                        tokio::spawn(async move{
+                            tokio::select!{
+                                _=reply.closed()=>{},
+                                result=portrait::fetch(&client,&address)=>{let _=reply.send(result);}
+                            }
+                        });
+                    }
                 }
                 Some(Command::LoadMedia { key, reply }) => media.request(key, reply),
                 Some(Command::Logout) => {

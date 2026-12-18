@@ -301,6 +301,7 @@ pub(super) fn collage(
                                 .id(("more-photos", key.row as u64))
                                 .absolute()
                                 .inset_0()
+                                .rounded(px(10.))
                                 .bg(rgba(0x00000088))
                                 .flex()
                                 .items_center()
@@ -383,6 +384,7 @@ pub(super) fn tile(
         .children(picture.image.clone().map(|image| {
             img(image)
                 .size_full()
+                .rounded(px(10.))
                 .when(bounds.is_some(), |d| d.object_fit(gpui::ObjectFit::Cover))
         }));
 

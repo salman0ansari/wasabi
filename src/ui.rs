@@ -15,6 +15,7 @@ mod mention;
 mod nav;
 mod plugins;
 mod poll;
+mod portrait;
 mod prompt;
 
 use std::rc::Rc;
@@ -62,6 +63,8 @@ fn icon(name: Icon, size: f32) -> gpui::Svg {
 }
 
 pub struct Wasabi {
+    portraits: Entity<portrait::Portraits>,
+    own_jid: Option<String>,
     pub(crate) placement: frame::Placement,
     resizing: Option<layout::Divider>,
     pending_save: Option<gpui::Task<()>>,
@@ -340,7 +343,11 @@ impl Wasabi {
             this.run_search(text.clone(), cx);
         });
 
+        let portraits = cx.new(|_| portrait::Portraits::default());
+        cx.observe(&portraits, |_, _, cx| cx.notify()).detach();
         let mut this = Wasabi {
+            portraits,
+            own_jid: None,
             placement: frame::Placement::load(),
             resizing: None,
             pending_save: None,
@@ -422,7 +429,11 @@ impl Wasabi {
         let mut data_changed = false;
         for update in batch {
             match update {
-                Update::Link(link) => self.link = link,
+                Update::Link(link) => {
+                    self.portraits
+                        .update(cx, |p, _| p.online = link == Link::Online);
+                    self.link = link;
+                }
                 Update::OnceAvailable(keys) => self.once = Rc::new(keys),
                 Update::HistoryStored => {
                     if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
@@ -451,6 +462,8 @@ impl Wasabi {
                     self.phone.result = Some(result);
                 }
                 Update::Wiped => {
+                    self.portraits.update(cx, |p, cx| p.clear(cx));
+                    self.own_jid = None;
                     self.chats.clear();
                     self.info = Default::default();
                     self.rebuild_inbox();
@@ -475,10 +488,14 @@ impl Wasabi {
         cx.spawn(async move |this, cx| {
             let chats = cx
                 .background_executor()
-                .spawn(async move { read(&paths, |s| s.chats()) })
+                .spawn(async move {
+                    read(&paths, |s| {
+                        Ok((s.chats()?, s.meta("own_pn")?.or(s.meta("own_lid")?)))
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
-                this.chats = chats.unwrap_or_default();
+                (this.chats, this.own_jid) = chats.unwrap_or_default();
                 // The open chat may have been renamed, or named at last.
                 if let Some(thread) = this.thread.as_mut()
                     && let Some(chat) = this.chats.iter().find(|c| c.jid == thread.jid)
@@ -1866,7 +1883,7 @@ impl Wasabi {
                     .into_iter()
                     .map(|c| {
                         let selected = self.selected.as_deref() == Some(c.jid.as_str());
-                        chat_row(c, selected, cx)
+                        chat_row(c, selected, self, cx)
                     })
                     .collect();
                 d.child(section("Chats")).children(rows)
@@ -2000,7 +2017,7 @@ impl Wasabi {
                                                 return chat_actions_row(chat, muting, cx)
                                                     .into_any_element();
                                             }
-                                            chat_row(chat, is_selected, cx).into_any_element()
+                                            chat_row(chat, is_selected, this, cx).into_any_element()
                                         })
                                         .collect()
                                 },
@@ -2055,6 +2072,7 @@ impl Wasabi {
         let reacting = self.reacting;
         let menu = self.menu;
         let highlight = self.highlight;
+        let portraits = self.portraits.clone();
         let revealed = self.revealed.clone();
         let once = self.once.clone();
         let active = self.active.as_ref().map(|a| a.key.row);
@@ -2099,6 +2117,7 @@ impl Wasabi {
                         }
                     });
                     let row = Row {
+                        portraits: &portraits,
                         album,
                         width,
                         is_group,
@@ -2296,6 +2315,7 @@ fn chat_actions_row(
 fn chat_row(
     chat: &ChatSummary,
     selected: bool,
+    view: &Wasabi,
     cx: &mut Context<Wasabi>,
 ) -> gpui::Stateful<gpui::Div> {
     let jid = chat.jid.clone();
@@ -2331,7 +2351,7 @@ fn chat_row(
                         cx.notify();
                     })
                 })
-                .child(avatar_size(&chat.name, 56.))
+                .child(view.portrait(&chat.jid, &chat.name, 56., cx))
                 .child(
                     div()
                         .flex_1()
@@ -2610,6 +2630,7 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "�
 
 /// What a message row needs besides the message.
 struct Row<'a> {
+    portraits: &'a Entity<portrait::Portraits>,
     album: &'a [Message],
     width: f32,
     /// We're an admin of this group.
@@ -3221,7 +3242,16 @@ fn message_row(
                             .flex_none()
                             .size(px(32.))
                             .self_start()
-                            .when(!same_sender, |d| d.child(avatar_size(&author, 32.))),
+                            .when(!same_sender, |d| {
+                                d.child(portrait::portrait(
+                                    row.portraits,
+                                    commands,
+                                    &m.sender_jid,
+                                    &author,
+                                    32.,
+                                    cx,
+                                ))
+                            }),
                     )
                 })
                 .when(m.from_me, |d| d.justify_end())

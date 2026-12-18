@@ -265,7 +265,7 @@ impl Wasabi {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(avatar_size(&m.name, 32.))
+                            .child(self.portrait(&m.jid, &m.name, 32., cx))
                             .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
                             .when(m.admin, |d| {
                                 d.child(
@@ -727,7 +727,7 @@ impl Wasabi {
                     .pt_4()
                     .pb_5()
                     .gap_1()
-                    .child(avatar_size(&name, 94.))
+                    .child(self.portrait(chat, &name, 94., cx))
                     .child(
                         div()
                             .flex()
