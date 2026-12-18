@@ -8,6 +8,7 @@ mod model;
 mod notify;
 mod paths;
 mod playback;
+mod plugins;
 mod settings;
 mod store;
 mod tray;
@@ -47,7 +48,8 @@ fn main() {
     let paths = paths::Paths::new();
     let settings = settings::Settings::load();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
-    let commands = wa::start(paths.clone(), ui_tx, settings.media_cache_mib);
+    let commands = wa::start(paths.clone(), ui_tx.clone(), settings.media_cache_mib);
+    plugins::start(ui_tx, commands.clone());
     let (app_tx, mut app_rx) = futures::channel::mpsc::unbounded();
     let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });

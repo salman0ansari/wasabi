@@ -44,6 +44,20 @@ pub struct Message {
     pub forwarded: bool,
     /// A poll's options and votes, for polls.
     pub poll: Option<Poll>,
+    /// What plugins asked about showing it.
+    pub plugin: Option<PluginView>,
+}
+
+/// How plugins asked for a message to be shown. The message itself is
+/// unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginView {
+    /// The plugin that hid it.
+    pub hidden_by: Option<String>,
+    /// Text shown in place of the message's own, and the plugin's name.
+    pub replaced: Option<(String, String)>,
+    /// Notes shown under it, each with its plugin's name.
+    pub notes: Vec<(String, String)>,
 }
 
 /// A poll's options with their votes.

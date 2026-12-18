@@ -1,0 +1,75 @@
+/// The interface between wasabi and its plugins.
+///
+/// A plugin is a WASM component built against this world. It runs in a
+/// sandbox with no files, network or environment; everything it can do
+/// goes through `host`, and each host call checks the permissions the
+/// user granted it.
+package wasabi:plugin@0.1.0;
+
+interface types {
+    /// A message as a plugin sees it. View-once content never reaches
+    /// plugins.
+    record message {
+        /// The chat's WhatsApp address, such as 123@s.whatsapp.net or
+        /// 456@g.us.
+        chat: string,
+        chat-name: string,
+        sender: string,
+        sender-name: string,
+        from-me: bool,
+        id: string,
+        /// Unix seconds.
+        timestamp: s64,
+        /// text, image, video, voice, document, sticker, poll, ...
+        kind: string,
+        /// The text, or a media caption.
+        text: option<string>,
+    }
+
+    /// How a message should be shown. The original always stays stored.
+    variant display {
+        /// Show it as it is.
+        keep,
+        /// Hide it behind a "hidden by a plugin" line the user can open.
+        hide,
+        /// Show this text in place of the message's own.
+        replace(string),
+        /// Show the message with this note under it.
+        note(string),
+    }
+
+    /// An entry the plugin adds to the Ctrl+K palette.
+    record command {
+        id: string,
+        title: string,
+    }
+}
+
+interface host {
+    /// Write a line to wasabi's log, prefixed with the plugin's id.
+    log: func(text: string);
+
+    /// Send a text message. Needs the `send` permission and a chat in the
+    /// plugin's scope; rate-limited.
+    send-text: func(chat: string, text: string) -> result<_, string>;
+
+    /// Put text in the message box of the open chat, for the user to send.
+    /// Needs the `ui` permission.
+    set-draft: func(text: string) -> result<_, string>;
+}
+
+world plugin {
+    use types.{message, display, command};
+    import host;
+
+    /// The palette entries this plugin offers. Needs the `ui` permission.
+    export commands: func() -> list<command>;
+
+    /// One of this plugin's palette entries was chosen, with the open chat
+    /// if there is one.
+    export run-command: func(id: string, chat: option<string>);
+
+    /// A new message arrived or was sent, in a chat in the plugin's scope.
+    /// Needs the `messages` permission.
+    export on-message: func(message: message) -> display;
+}

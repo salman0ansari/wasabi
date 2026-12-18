@@ -220,6 +220,19 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_jid, msg_id, member)
     ) WITHOUT ROWID;
     ",
+    // 20: what plugins asked about showing a message.
+    "
+    CREATE TABLE plugin_shown (
+        chat_jid TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        plugin TEXT NOT NULL,
+        hide INTEGER NOT NULL DEFAULT 0,
+        replace TEXT,
+        note TEXT,
+        PRIMARY KEY (chat_jid, sender_jid, msg_id, plugin)
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// One member's receipt for our message.
@@ -774,6 +787,7 @@ impl Store {
                     quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
                     reactions: Vec::new(),
                     poll: None,
+                    plugin: None,
                     forwarded: r.get(15)?,
                     has_original: r.get(16)?,
                 })
@@ -791,6 +805,16 @@ impl Store {
         for m in out.iter_mut().filter(|m| m.kind == Kind::Poll) {
             m.poll = self.poll(chat, &m.msg_id)?;
         }
+        let any_plugin: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM plugin_shown WHERE chat_jid = ?1)",
+            [chat],
+            |r| r.get(0),
+        )?;
+        if any_plugin {
+            for m in &mut out {
+                m.plugin = self.plugin_view(chat, &m.sender_jid, &m.msg_id)?;
+            }
+        }
         for m in &mut out {
             if let Some(b) = &m.body
                 && b.contains('@')
@@ -804,6 +828,42 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    fn plugin_view(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Result<Option<crate::model::PluginView>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT plugin, hide, replace, note FROM plugin_shown
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 ORDER BY plugin",
+        )?;
+        let mut view = crate::model::PluginView::default();
+        let rows = st.query_map(params![chat, sender, msg_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (plugin, hide, replace, note) = row?;
+            if hide && view.hidden_by.is_none() {
+                view.hidden_by = Some(plugin.clone());
+            }
+            if let Some(text) = replace
+                && view.replaced.is_none()
+            {
+                view.replaced = Some((text, plugin.clone()));
+            }
+            if let Some(note) = note {
+                view.notes.push((note, plugin));
+            }
+        }
+        Ok((view != Default::default()).then_some(view))
     }
 
     /// Reactions to the same page of messages [`Self::messages`] loads, by
@@ -1880,6 +1940,30 @@ impl Writer<'_> {
         self.set_members(chat, &facts.members)
     }
 
+    /// Keep what a plugin asked about showing a message; the latest from
+    /// each plugin wins.
+    pub fn plugin_shown(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+        plugin: &str,
+        shown: &crate::plugins::Shown,
+    ) -> Result<()> {
+        use crate::plugins::Shown;
+        let (hide, replace, note) = match shown {
+            Shown::Hide => (true, None, None),
+            Shown::Replace(text) => (false, Some(text.as_str()), None),
+            Shown::Note(text) => (false, None, Some(text.as_str())),
+        };
+        self.tx.execute(
+            "INSERT OR REPLACE INTO plugin_shown (chat_jid, sender_jid, msg_id, plugin, hide, replace, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![chat, sender, msg_id, plugin, hide, replace, note],
+        )?;
+        Ok(())
+    }
+
     /// A group we just made or joined: list it, as of `ts`, before any
     /// message arrives.
     pub fn joined(&self, chat: &str, ts: i64) -> Result<()> {
@@ -2611,6 +2695,30 @@ mod tests {
         // Taken once only.
         assert!(s.write(|w| w.take_poll_votes()).unwrap().is_empty());
         assert_eq!(s.write(|w| w.polls_without_options()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plugins_mark_messages_without_changing_them() {
+        use crate::plugins::Shown;
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "M1", 1, "buy now!!"))?;
+            w.insert_message(&msg(A, A, "M2", 2, "hola"))?;
+            w.plugin_shown(A, A, "M1", "Spam", &Shown::Hide)?;
+            w.plugin_shown(A, A, "M2", "Translate", &Shown::Note("hello".into()))?;
+            w.plugin_shown(A, A, "M2", "Upper", &Shown::Replace("HOLA".into()))
+        })
+        .unwrap();
+        let page = s.messages(A, None, 10).unwrap();
+        assert_eq!(page[0].body.as_deref(), Some("buy now!!"));
+        assert_eq!(
+            page[0].plugin.as_ref().unwrap().hidden_by.as_deref(),
+            Some("Spam")
+        );
+        let view = page[1].plugin.clone().unwrap();
+        assert_eq!(view.notes, [("hello".to_owned(), "Translate".to_owned())]);
+        assert_eq!(view.replaced, Some(("HOLA".to_owned(), "Upper".to_owned())));
+        assert_eq!(page[1].body.as_deref(), Some("hola"));
     }
 
     #[test]

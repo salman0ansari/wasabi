@@ -1,0 +1,756 @@
+//! Plugins: WASM components that see messages, add palette commands and
+//! act through wasabi, each in its own sandbox on the plugin thread.
+//!
+//! A plugin lives in `~/.config/wasabi/plugins/<folder>/` as `plugin.toml`
+//! (its id, name and the permissions it asks for) and `plugin.wasm`. It
+//! runs only once the user enables it, which grants what it asks for; what
+//! it was granted is kept in `~/.config/wasabi/plugins.toml`. Every call
+//! into a plugin has a time and memory limit: one that overruns, traps or
+//! fails to load is turned off and the user is told.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+
+use futures::channel::mpsc::UnboundedSender as UiSender;
+
+use crate::wa::{Command, Update};
+
+mod bindings {
+    wasmtime::component::bindgen!({ path: "wit/wasabi.wit", world: "plugin" });
+}
+
+use bindings::Plugin;
+use bindings::wasabi::plugin::{host as wit_host, types as wit_types};
+use wit_types::{Display, Message as PluginMessage};
+
+/// What a plugin may ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    /// See new messages and change how they're shown.
+    Messages,
+    /// Send messages on its own.
+    Send,
+    /// Add palette commands and fill the message box.
+    Ui,
+}
+
+impl Permission {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Permission::Messages => "Read new messages and change how they're shown",
+            Permission::Send => "Send messages on your behalf",
+            Permission::Ui => "Add commands and fill in the message box",
+        }
+    }
+}
+
+/// `plugin.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+
+impl Manifest {
+    fn parse(text: &str) -> Result<Manifest> {
+        let m: Manifest = toml::from_str(text)?;
+        if m.id.is_empty()
+            || !m
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("a plugin id is lowercase letters, digits and dashes");
+        }
+        Ok(m)
+    }
+}
+
+/// What the user allowed one plugin.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grant {
+    pub enabled: bool,
+    pub permissions: Vec<Permission>,
+    /// The chats it may see and send to; empty for all.
+    pub chats: Vec<String>,
+}
+
+/// `~/.config/wasabi/plugins.toml`: each plugin's grant, by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Grants(pub BTreeMap<String, Grant>);
+
+impl Grants {
+    fn path() -> PathBuf {
+        config_dir().join("plugins.toml")
+    }
+
+    pub fn load() -> Grants {
+        match std::fs::read_to_string(Self::path()) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+                log::warn!("ignoring unreadable plugins.toml: {e}");
+                Grants::default()
+            }),
+            Err(_) => Grants::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+}
+
+fn config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("wasabi")
+}
+
+/// A plugin found on disk.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub manifest: Manifest,
+    pub wasm: PathBuf,
+}
+
+/// Every plugin folder with a readable manifest and a component, by id.
+/// Broken folders are logged and skipped.
+pub fn discover(root: &Path) -> Vec<Found> {
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Found> = dirs
+        .flatten()
+        .filter_map(|d| {
+            let dir = d.path();
+            let manifest = std::fs::read_to_string(dir.join("plugin.toml"))
+                .context("no plugin.toml")
+                .and_then(|t| Manifest::parse(&t));
+            let wasm = dir.join("plugin.wasm");
+            match manifest {
+                Ok(manifest) if wasm.is_file() => Some(Found { manifest, wasm }),
+                Ok(_) => {
+                    log::warn!("plugin in {} has no plugin.wasm", dir.display());
+                    None
+                }
+                Err(e) => {
+                    log::warn!("skipping plugin folder {}: {e:#}", dir.display());
+                    None
+                }
+            }
+        })
+        .collect();
+    found.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    found.dedup_by(|a, b| a.manifest.id == b.manifest.id);
+    found
+}
+
+pub fn plugins_dir() -> PathBuf {
+    config_dir().join("plugins")
+}
+
+/// A palette entry offered by a plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCommand {
+    pub plugin: String,
+    pub id: String,
+    pub title: String,
+}
+
+/// How a plugin asked for a message to be shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Hide,
+    Replace(String),
+    Note(String),
+}
+
+/// A new message, for plugins that may see its chat.
+#[derive(Clone, Debug)]
+pub struct NewMessage {
+    pub chat: String,
+    pub chat_name: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub from_me: bool,
+    pub id: String,
+    pub ts: i64,
+    pub kind: String,
+    pub text: Option<String>,
+}
+
+pub enum Request {
+    /// Read the plugin folder and grants again, and start what's enabled.
+    Reload,
+    Message(NewMessage),
+    Run {
+        plugin: String,
+        id: String,
+        chat: Option<String>,
+    },
+}
+
+/// How long one call into a plugin may run.
+const CALL_LIMIT: Duration = Duration::from_millis(500);
+/// How often the clock that enforces it ticks.
+const TICK: Duration = Duration::from_millis(10);
+/// The most memory one plugin may hold.
+const MEMORY_LIMIT: usize = 64 << 20;
+/// Sends one plugin may make in a minute.
+const SENDS_PER_MINUTE: usize = 5;
+
+/// The plugin thread's requests, once it's started.
+static REQUESTS: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<Request>>> =
+    std::sync::OnceLock::new();
+
+/// Hand a request to the plugin thread, if it's running.
+pub fn request(r: Request) {
+    if let Some(tx) = REQUESTS.get()
+        && let Ok(tx) = tx.lock()
+    {
+        let _ = tx.send(r);
+    }
+}
+
+/// Start the plugin thread; it runs for the rest of the process.
+pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Command>) {
+    let (tx, rx) = mpsc::channel();
+    if REQUESTS.set(std::sync::Mutex::new(tx)).is_err() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("wasabi-plugins".into())
+        .spawn(move || {
+            let engine = match engine() {
+                Ok(engine) => engine,
+                Err(e) => {
+                    log::error!("plugins are off: {e:#}");
+                    return;
+                }
+            };
+            // The clock: calls run until it passes their deadline.
+            let clock = engine.weak();
+            std::thread::Builder::new()
+                .name("wasabi-plugin-clock".into())
+                .spawn(move || {
+                    while let Some(engine) = clock.upgrade() {
+                        engine.increment_epoch();
+                        drop(engine);
+                        std::thread::sleep(TICK);
+                    }
+                })
+                .ok();
+            let mut host = Host {
+                engine,
+                ui,
+                wa,
+                running: Vec::new(),
+            };
+            host.reload();
+            for request in rx {
+                match request {
+                    Request::Reload => host.reload(),
+                    Request::Message(m) => host.message(&m),
+                    Request::Run { plugin, id, chat } => host.run(&plugin, &id, chat.as_deref()),
+                }
+            }
+        })
+        .expect("spawn plugin thread");
+}
+
+fn engine() -> Result<Engine> {
+    let mut config = Config::new();
+    config.epoch_interruption(true);
+    config.wasm_component_model(true);
+    Engine::new(&config).map_err(why)
+}
+
+/// What went wrong in a plugin, said plainly.
+fn why(e: wasmtime::Error) -> anyhow::Error {
+    match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => anyhow::anyhow!("it took too long"),
+        Some(trap) => anyhow::anyhow!("it crashed ({trap})"),
+        None => anyhow::anyhow!("{e:#}"),
+    }
+}
+
+/// What a running plugin's sandbox holds.
+struct State {
+    id: String,
+    granted: HashSet<Permission>,
+    /// The chats it may see and send to; None for all.
+    chats: Option<HashSet<String>>,
+    wasi: WasiCtx,
+    table: ResourceTable,
+    limits: StoreLimits,
+    sent: VecDeque<Instant>,
+    ui: UiSender<Update>,
+    wa: tokio::sync::mpsc::UnboundedSender<Command>,
+}
+
+impl State {
+    fn may_see(&self, chat: &str) -> bool {
+        self.chats.as_ref().is_none_or(|c| c.contains(chat))
+    }
+}
+
+impl WasiView for State {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+impl wit_types::Host for State {}
+
+impl wit_host::Host for State {
+    fn log(&mut self, text: String) {
+        let text: String = text.chars().take(500).collect();
+        log::info!("plugin {}: {text}", self.id);
+    }
+
+    fn send_text(&mut self, chat: String, text: String) -> Result<(), String> {
+        if !self.granted.contains(&Permission::Send) {
+            return Err("this plugin may not send messages".into());
+        }
+        if !self.may_see(&chat) {
+            return Err("that chat is outside this plugin's chats".into());
+        }
+        if text.trim().is_empty() {
+            return Err("nothing to send".into());
+        }
+        if !rate_ok(&mut self.sent, Instant::now()) {
+            return Err(format!("at most {SENDS_PER_MINUTE} messages a minute"));
+        }
+        self.wa
+            .send(Command::SendText {
+                chat,
+                text,
+                reply_to: None,
+            })
+            .map_err(|_| "wasabi is shutting down".to_owned())
+    }
+
+    fn set_draft(&mut self, text: String) -> Result<(), String> {
+        if !self.granted.contains(&Permission::Ui) {
+            return Err("this plugin may not use the message box".into());
+        }
+        let _ = self.ui.unbounded_send(Update::PluginDraft(text));
+        Ok(())
+    }
+}
+
+/// Count a send in the last minute's window; false once it's full.
+fn rate_ok(sent: &mut VecDeque<Instant>, now: Instant) -> bool {
+    while sent
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+    {
+        sent.pop_front();
+    }
+    if sent.len() >= SENDS_PER_MINUTE {
+        return false;
+    }
+    sent.push_back(now);
+    true
+}
+
+struct Running {
+    id: String,
+    name: String,
+    store: Store<State>,
+    plugin: Plugin,
+}
+
+struct Host {
+    engine: Engine,
+    ui: UiSender<Update>,
+    wa: tokio::sync::mpsc::UnboundedSender<Command>,
+    running: Vec<Running>,
+}
+
+impl Host {
+    fn reload(&mut self) {
+        self.running.clear();
+        let grants = Grants::load();
+        for found in discover(&plugins_dir()) {
+            let Some(grant) = grants.0.get(&found.manifest.id).filter(|g| g.enabled) else {
+                continue;
+            };
+            match self.load(&found, grant) {
+                Ok(running) => {
+                    log::info!("plugin {} started", running.id);
+                    self.running.push(running);
+                }
+                Err(e) => self.problem(&found.manifest.name, &e),
+            }
+        }
+        self.publish_commands();
+    }
+
+    fn load(&self, found: &Found, grant: &Grant) -> Result<Running> {
+        let component = Component::from_file(&self.engine, &found.wasm)
+            .map_err(|e| anyhow::anyhow!("not a WASM component: {e}"))?;
+        let mut linker = Linker::new(&self.engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(why)?;
+        Plugin::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s).map_err(why)?;
+        // Only what it both asked for and was given.
+        let granted = found
+            .manifest
+            .permissions
+            .iter()
+            .copied()
+            .filter(|p| grant.permissions.contains(p))
+            .collect();
+        let state = State {
+            id: found.manifest.id.clone(),
+            granted,
+            chats: (!grant.chats.is_empty()).then(|| grant.chats.iter().cloned().collect()),
+            // No files, network, environment or standard streams.
+            wasi: WasiCtx::builder().build(),
+            table: ResourceTable::new(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(MEMORY_LIMIT)
+                .instances(16)
+                .build(),
+            sent: VecDeque::new(),
+            ui: self.ui.clone(),
+            wa: self.wa.clone(),
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        deadline(&mut store);
+        let plugin = Plugin::instantiate(&mut store, &component, &linker).map_err(why)?;
+        Ok(Running {
+            id: found.manifest.id.clone(),
+            name: found.manifest.name.clone(),
+            store,
+            plugin,
+        })
+    }
+
+    /// Ask every running plugin with the `ui` permission for its commands.
+    fn publish_commands(&mut self) {
+        let mut all = Vec::new();
+        let mut failed = Vec::new();
+        for (ix, r) in self.running.iter_mut().enumerate() {
+            if !r.store.data().granted.contains(&Permission::Ui) {
+                continue;
+            }
+            deadline(&mut r.store);
+            match r.plugin.call_commands(&mut r.store) {
+                Ok(commands) => all.extend(commands.into_iter().take(20).map(|c| PluginCommand {
+                    plugin: r.id.clone(),
+                    id: c.id,
+                    title: c.title.chars().take(80).collect(),
+                })),
+                Err(e) => failed.push((ix, e)),
+            }
+        }
+        self.turn_off(failed);
+        let _ = self.ui.unbounded_send(Update::PluginCommands(all));
+    }
+
+    fn message(&mut self, m: &NewMessage) {
+        let message = PluginMessage {
+            chat: m.chat.clone(),
+            chat_name: m.chat_name.clone(),
+            sender: m.sender.clone(),
+            sender_name: m.sender_name.clone(),
+            from_me: m.from_me,
+            id: m.id.clone(),
+            timestamp: m.ts,
+            kind: m.kind.clone(),
+            text: m.text.clone(),
+        };
+        let mut failed = Vec::new();
+        for (ix, r) in self.running.iter_mut().enumerate() {
+            let state = r.store.data();
+            if !state.granted.contains(&Permission::Messages) || !state.may_see(&m.chat) {
+                continue;
+            }
+            deadline(&mut r.store);
+            let shown = match r.plugin.call_on_message(&mut r.store, &message) {
+                Ok(Display::Keep) => None,
+                Ok(Display::Hide) => Some(Shown::Hide),
+                Ok(Display::Replace(text)) => Some(Shown::Replace(text)),
+                Ok(Display::Note(text)) => Some(Shown::Note(text.chars().take(500).collect())),
+                Err(e) => {
+                    failed.push((ix, e));
+                    continue;
+                }
+            };
+            if let Some(shown) = shown {
+                let _ = self.wa.send(Command::PluginShown {
+                    chat: m.chat.clone(),
+                    sender: m.sender.clone(),
+                    msg_id: m.id.clone(),
+                    plugin: r.name.clone(),
+                    shown,
+                });
+            }
+        }
+        self.turn_off(failed);
+    }
+
+    fn run(&mut self, plugin: &str, id: &str, chat: Option<&str>) {
+        let Some(ix) = self.running.iter().position(|r| r.id == plugin) else {
+            return;
+        };
+        let r = &mut self.running[ix];
+        // The open chat is only passed on if the plugin may see it.
+        let chat = chat.filter(|c| r.store.data().may_see(c));
+        deadline(&mut r.store);
+        if let Err(e) = r.plugin.call_run_command(&mut r.store, id, chat) {
+            self.turn_off(vec![(ix, e)]);
+        }
+    }
+
+    /// Stop the plugins that failed, and say why.
+    fn turn_off(&mut self, mut failed: Vec<(usize, wasmtime::Error)>) {
+        failed.sort_by_key(|(ix, _)| std::cmp::Reverse(*ix));
+        for (ix, e) in failed {
+            let r = self.running.remove(ix);
+            self.problem(&r.name, &why(e));
+        }
+    }
+
+    fn problem(&self, name: &str, e: &anyhow::Error) {
+        log::warn!("plugin {name} stopped: {e:#}");
+        let _ = self.ui.unbounded_send(Update::Problem(format!(
+            "Plugin {name} was turned off: {e}"
+        )));
+    }
+}
+
+/// Give the next call its time limit.
+fn deadline(store: &mut Store<State>) {
+    store.set_epoch_deadline((CALL_LIMIT.as_millis() / TICK.as_millis()) as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifests_need_a_plain_id() {
+        let m =
+            Manifest::parse("id = \"echo\"\nname = \"Echo\"\npermissions = [\"messages\", \"ui\"]")
+                .unwrap();
+        assert_eq!(m.permissions, [Permission::Messages, Permission::Ui]);
+        assert!(Manifest::parse("id = \"Bad Id\"\nname = \"x\"").is_err());
+        assert!(Manifest::parse("id = \"x\"\nname = \"x\"\npermissions = [\"root\"]").is_err());
+    }
+
+    #[test]
+    fn grants_round_trip() {
+        let mut g = Grants::default();
+        g.0.insert(
+            "echo".into(),
+            Grant {
+                enabled: true,
+                permissions: vec![Permission::Ui],
+                chats: vec![],
+            },
+        );
+        let text = toml::to_string_pretty(&g).unwrap();
+        assert_eq!(toml::from_str::<Grants>(&text).unwrap(), g);
+    }
+
+    #[test]
+    fn sends_are_limited_per_minute() {
+        let mut sent = VecDeque::new();
+        let t = Instant::now();
+        for _ in 0..SENDS_PER_MINUTE {
+            assert!(rate_ok(&mut sent, t));
+        }
+        assert!(!rate_ok(&mut sent, t + Duration::from_secs(30)));
+        assert!(rate_ok(&mut sent, t + Duration::from_secs(61)));
+    }
+
+    /// Load the example plugin, when it has been built, and run it the way
+    /// wasabi does. Build it with
+    /// `cargo build --release --target wasm32-wasip2` in plugins/echo.
+    #[test]
+    fn the_echo_plugin_runs_in_its_sandbox() {
+        let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/plugins/wasm32-wasip2/release/wasabi_echo.wasm");
+        if !wasm.is_file() {
+            eprintln!("skipped: example plugin not built");
+            return;
+        }
+        let manifest = Manifest::parse(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/echo/plugin.toml"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
+        let (wa, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine_config = Config::new();
+        engine_config.wasm_component_model(true);
+        // No clock in this test, so no deadline either.
+        let host_engine = Engine::new(&engine_config).unwrap();
+        let mut host = Host {
+            engine: host_engine,
+            ui,
+            wa,
+            running: Vec::new(),
+        };
+        let grant = Grant {
+            enabled: true,
+            permissions: vec![Permission::Messages, Permission::Ui],
+            chats: vec![],
+        };
+        let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
+        host.running.push(running);
+
+        host.publish_commands();
+        let Ok(Some(Update::PluginCommands(commands))) = ui_rx.try_recv().map(Some) else {
+            panic!("no commands published");
+        };
+        assert_eq!(commands[0].title, "Echo: say hello");
+
+        let message = |text: &str| NewMessage {
+            chat: "1@s.whatsapp.net".into(),
+            chat_name: "A".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: "A".into(),
+            from_me: false,
+            id: "M".into(),
+            ts: 1,
+            kind: "text".into(),
+            text: Some(text.into()),
+        };
+        let shown =
+            |wa_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| match wa_rx.try_recv() {
+                Ok(Command::PluginShown { shown, .. }) => Some(shown),
+                _ => None,
+            };
+        host.message(&message("hello"));
+        assert_eq!(shown(&mut wa_rx), None);
+        host.message(&message("please plugin hide this"));
+        assert_eq!(shown(&mut wa_rx), Some(Shown::Hide));
+        host.message(&message("plugin shout"));
+        assert_eq!(
+            shown(&mut wa_rx),
+            Some(Shown::Replace("PLUGIN SHOUT".into()))
+        );
+        host.message(&message("a plugin note"));
+        assert_eq!(
+            shown(&mut wa_rx),
+            Some(Shown::Note("seen by echo, from A".into()))
+        );
+
+        host.run("echo", "hello", None);
+        let Ok(Some(Update::PluginDraft(text))) = ui_rx.try_recv().map(Some) else {
+            panic!("no draft");
+        };
+        assert_eq!(text, "hello from the echo plugin");
+        assert_eq!(host.running.len(), 1, "the plugin is still running");
+    }
+
+    /// A plugin that never returns is stopped at its deadline and turned
+    /// off, and the user is told.
+    #[test]
+    fn a_stalled_plugin_is_turned_off() {
+        let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/plugins/wasm32-wasip2/release/wasabi_echo.wasm");
+        if !wasm.is_file() {
+            eprintln!("skipped: example plugin not built");
+            return;
+        }
+        let manifest =
+            Manifest::parse("id = \"echo\"\nname = \"Echo\"\npermissions = [\"messages\"]")
+                .unwrap();
+        let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
+        let (wa, _wa_rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = engine().unwrap();
+        let clock = engine.clone();
+        let ticking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tick = ticking.clone();
+        let ticker = std::thread::spawn(move || {
+            while tick.load(std::sync::atomic::Ordering::Relaxed) {
+                clock.increment_epoch();
+                std::thread::sleep(TICK);
+            }
+        });
+        let mut host = Host {
+            engine,
+            ui,
+            wa,
+            running: Vec::new(),
+        };
+        let grant = Grant {
+            enabled: true,
+            permissions: vec![Permission::Messages],
+            chats: vec![],
+        };
+        let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
+        host.running.push(running);
+        let started = Instant::now();
+        host.message(&NewMessage {
+            chat: "1@s.whatsapp.net".into(),
+            chat_name: "A".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: "A".into(),
+            from_me: false,
+            id: "M".into(),
+            ts: 1,
+            kind: "text".into(),
+            text: Some("plugin stall".into()),
+        });
+        ticking.store(false, std::sync::atomic::Ordering::Relaxed);
+        ticker.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the call was not cut off"
+        );
+        assert!(host.running.is_empty(), "the plugin should be off");
+        let Ok(Some(Update::Problem(problem))) = ui_rx.try_recv().map(Some) else {
+            panic!("the user was not told");
+        };
+        assert_eq!(problem, "Plugin Echo was turned off: it took too long");
+    }
+
+    #[test]
+    fn discovery_skips_broken_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(good.join("plugin.toml"), "id = \"good\"\nname = \"Good\"").unwrap();
+        std::fs::write(good.join("plugin.wasm"), b"\0asm").unwrap();
+        let no_wasm = root.path().join("nowasm");
+        std::fs::create_dir_all(&no_wasm).unwrap();
+        std::fs::write(no_wasm.join("plugin.toml"), "id = \"nowasm\"\nname = \"N\"").unwrap();
+        let found = discover(root.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].manifest.id, "good");
+    }
+}

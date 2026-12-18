@@ -9,6 +9,7 @@ mod files;
 mod info;
 mod media;
 mod mention;
+mod plugins;
 mod poll;
 mod prompt;
 
@@ -90,6 +91,9 @@ pub struct Wasabi {
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
     prompt: Option<prompt::Prompt>,
+    plugins: plugins::PluginsView,
+    /// Messages hidden by a plugin that the user chose to see.
+    revealed: std::collections::HashSet<i64>,
     /// Open the add-member picker for this group at the next render.
     add_member_later: Option<String>,
     focus_prompt: bool,
@@ -136,6 +140,9 @@ enum PaletteCommand {
     Search,
     SearchChat,
     CreatePoll,
+    Plugins,
+    /// The plugin command at this place in the list.
+    Plugin(usize),
     NewGroup,
     JoinGroup,
     GroupInfo,
@@ -356,6 +363,8 @@ impl Wasabi {
             info: Default::default(),
             poll_form: None,
             prompt: None,
+            plugins: Default::default(),
+            revealed: Default::default(),
             add_member_later: None,
             focus_prompt: false,
             focus_poll: None,
@@ -394,6 +403,14 @@ impl Wasabi {
                     self.show_invite(chat, link, cx);
                 }
                 Update::Open(chat) => self.open_chat(chat, cx),
+                Update::PluginCommands(commands) => self.plugins.commands = commands,
+                Update::PluginDraft(text) => {
+                    if self.selected.is_some() && self.editing.is_none() {
+                        self.composer
+                            .update(cx, |input, cx| input.replace(&text, cx));
+                        self.focus_composer = true;
+                    }
+                }
                 Update::PairCode(result) => {
                     self.phone.waiting = false;
                     self.phone.result = Some(result);
@@ -1065,6 +1082,7 @@ impl Render for Wasabi {
             .children(overlay)
             .children(self.poll_form_view(cx))
             .children(self.prompt_view(cx))
+            .children(self.plugins_view(cx))
     }
 }
 
@@ -1110,7 +1128,9 @@ impl Wasabi {
 
     /// Escape: close the innermost open thing.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt.is_some() {
+        if self.plugins.open {
+            self.close_plugins(cx);
+        } else if self.prompt.is_some() {
             self.close_prompt(cx);
         } else if self.poll_form.is_some() {
             self.close_poll(cx);
@@ -1145,6 +1165,7 @@ impl Wasabi {
             let mut commands = vec![
                 ("Search messages".to_owned(), PaletteCommand::Search),
                 ("New group".to_owned(), PaletteCommand::NewGroup),
+                ("Plugins".to_owned(), PaletteCommand::Plugins),
                 ("Join a group by link".to_owned(), PaletteCommand::JoinGroup),
                 (
                     if self.show_archived {
@@ -1165,6 +1186,13 @@ impl Wasabi {
                     PaletteCommand::ToggleCloseToTray,
                 ),
             ];
+            commands.extend(
+                self.plugins
+                    .commands
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, c)| (c.title.clone(), PaletteCommand::Plugin(ix))),
+            );
             use crate::settings::Preview;
             commands.extend(
                 [
@@ -1401,6 +1429,11 @@ impl Wasabi {
                     self.search_open_chat(cx);
                 }
                 PaletteCommand::NewGroup => self.ask(prompt::Ask::NewGroup, "", cx),
+                PaletteCommand::Plugins => {
+                    self.focus_composer = false;
+                    self.open_plugins(cx);
+                }
+                PaletteCommand::Plugin(ix) => self.run_plugin_command(ix),
                 PaletteCommand::JoinGroup => self.ask(prompt::Ask::Join, "", cx),
                 PaletteCommand::GroupInfo => self.open_info(cx),
                 PaletteCommand::Rename => {
@@ -1949,6 +1982,7 @@ impl Wasabi {
         let reacting = self.reacting;
         let menu = self.menu;
         let highlight = self.highlight;
+        let revealed = self.revealed.clone();
         let once = self.once.clone();
         let active = self.active.as_ref().map(|a| a.key.row);
         div()
@@ -2032,6 +2066,7 @@ impl Wasabi {
                         picking: reacting == Some(messages[ix].row),
                         menu_open: menu == Some(messages[ix].row),
                         highlighted: highlight == Some(messages[ix].row),
+                        revealed: revealed.contains(&messages[ix].row),
                         commands: &commands,
                         view: &view,
                     };
@@ -2598,8 +2633,34 @@ struct Row<'a> {
     menu_open: bool,
     /// Jumped to from search.
     highlighted: bool,
+    /// Hidden by a plugin, but the user asked to see it.
+    revealed: bool,
     commands: &'a UnboundedSender<Command>,
     view: &'a WeakEntity<Wasabi>,
+}
+
+/// A message a plugin hid: one line saying so, which shows it on click.
+fn hidden_line(m: &Message, by: &str, view: &WeakEntity<Wasabi>) -> impl IntoElement {
+    let (row, view) = (m.row, view.clone());
+    div().py_1().flex().justify_center().child(
+        div()
+            .id(("hidden", row as u64))
+            .px_3()
+            .py_0p5()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(theme::muted()))
+            .hover(|s| s.bg(rgb(theme::raised())))
+            .on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.revealed.insert(row);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .child(format!("1 message hidden by {by} · Show")),
+    )
 }
 
 /// React with `emoji`, or take it back if it's already our reaction.
@@ -2833,13 +2894,17 @@ fn message_row(
     row: Row<'_>,
     window: &mut Window,
     cx: &mut gpui::App,
-) -> impl IntoElement {
+) -> gpui::AnyElement {
     let Row {
         is_group,
         commands,
         view,
         ..
     } = row;
+    let plugin = m.plugin.clone().unwrap_or_default();
+    if let Some(by) = plugin.hidden_by.clone().filter(|_| !row.revealed) {
+        return hidden_line(m, &by, view).into_any_element();
+    }
     let retryable =
         m.from_me && m.kind == Kind::Text && matches!(m.status, Status::Failed | Status::Unknown);
     let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
@@ -2849,6 +2914,7 @@ fn message_row(
     // No text of its own: show the type label as a muted placeholder.
     let placeholder = m.kind != Kind::Text && m.body.is_none();
     let text: String = match (&m.body, m.kind) {
+        _ if plugin.replaced.is_some() => plugin.replaced.clone().unwrap_or_default().0,
         (Some(b), _) if inline => b.clone(),
         (Some(b), Kind::Text) => b.clone(),
         (Some(b), k) => format!("{} · {b}", k.label()),
@@ -2857,6 +2923,9 @@ fn message_row(
     let mut meta = short_clock(m.ts);
     if m.edited {
         meta = format!("Edited · {meta}");
+    }
+    if let Some((_, by)) = &plugin.replaced {
+        meta = format!("Changed by {by} · {meta}");
     }
 
     let bubble = div()
@@ -2938,6 +3007,16 @@ fn message_row(
             },
         )
         .children(m.poll.as_ref().map(|p| poll_block(m.row, p, commands)))
+        .children(plugin.notes.iter().map(|(note, by)| {
+            div()
+                .mt_1()
+                .pl_2()
+                .border_l_2()
+                .border_color(rgb(theme::border()))
+                .text_xs()
+                .text_color(rgb(theme::muted()))
+                .child(format!("{note} — {by}"))
+        }))
         .when(
             (m.has_original
                 && matches!(
@@ -3102,6 +3181,7 @@ fn message_row(
                     }
                 }),
         )
+        .into_any_element()
 }
 
 /// Message text with WhatsApp formatting applied and links clickable.

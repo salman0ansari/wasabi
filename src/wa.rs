@@ -108,6 +108,14 @@ pub enum Command {
     JoinGroup {
         link: String,
     },
+    /// A plugin asked for a message to be shown differently.
+    PluginShown {
+        chat: String,
+        sender: String,
+        msg_id: String,
+        plugin: String,
+        shown: crate::plugins::Shown,
+    },
     /// Refresh a group's member list, for mentions.
     LoadMembers {
         chat: String,
@@ -181,13 +189,21 @@ pub enum Update {
     Invite(String, String),
     /// A group we just made or joined: open it.
     Open(String),
+    /// A plugin filled the message box.
+    PluginDraft(String),
+    /// The palette commands running plugins offer.
+    PluginCommands(Vec<crate::plugins::PluginCommand>),
 }
 
-/// A message stored for the first time that arrived live from someone else.
+/// A message stored for the first time that arrived live: from someone
+/// else, or from our phone.
 struct Fresh {
+    from_me: bool,
     once: Option<(MediaKey, Box<wa::Message>)>,
     chat: String,
     sender: String,
+    id: String,
+    ts: i64,
     kind: Kind,
     body: Option<String>,
 }
@@ -590,6 +606,10 @@ async fn session(
                         continue;
                     }
                     tokio::spawn(join_group(client.clone(), link, ui.clone(), done_tx.clone()));
+                }
+                Some(Command::PluginShown { chat, sender, msg_id, plugin, shown }) => {
+                    store.write(|w| w.plugin_shown(&chat, &sender, &msg_id, &plugin, &shown))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
                 }
                 Some(Command::LoadMembers { chat }) => {
                     if online {
@@ -1208,7 +1228,29 @@ fn on_event(
                 if let Some((key, message)) = f.once {
                     files.remember(key, message);
                 }
-                notices.extend(store.notice(&f.chat, &f.sender, f.kind, f.body.as_deref())?);
+                if !f.from_me {
+                    notices.extend(store.notice(&f.chat, &f.sender, f.kind, f.body.as_deref())?);
+                }
+                // View-once content never reaches plugins.
+                if f.kind != Kind::ViewOnce {
+                    crate::plugins::request(crate::plugins::Request::Message(
+                        crate::plugins::NewMessage {
+                            chat_name: store.chat_name(&f.chat)?,
+                            sender_name: if f.from_me {
+                                "You".to_owned()
+                            } else {
+                                store.chat_name(&f.sender)?
+                            },
+                            chat: f.chat,
+                            sender: f.sender,
+                            from_me: f.from_me,
+                            id: f.id,
+                            ts: f.ts,
+                            kind: f.kind.as_str().to_owned(),
+                            text: f.body,
+                        },
+                    ));
+                }
             }
             if !notices.is_empty() {
                 let _ = ui.unbounded_send(Update::Notify(notices));
@@ -1535,7 +1577,7 @@ fn apply_content(
             {
                 w.set_poll_options(chat, msg_id, &options, selectable)?;
             }
-            if new && live && !from_me {
+            if new && live {
                 let once = if kind == Kind::ViewOnce {
                     w.once_key(chat, sender, msg_id)?
                         .map(|key| (key, Box::new(message.clone())))
@@ -1543,9 +1585,12 @@ fn apply_content(
                     None
                 };
                 return Ok(Some(Fresh {
+                    from_me,
                     once,
                     chat: w.resolve(chat)?,
                     sender: w.resolve(sender)?,
+                    id: msg_id.to_owned(),
+                    ts,
                     kind,
                     body,
                 }));
