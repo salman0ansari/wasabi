@@ -7,6 +7,10 @@ use crate::wa::GroupAct;
 #[derive(Default)]
 pub(super) struct InfoPanel {
     pub(super) open: bool,
+    pub(super) items: Rc<Vec<Message>>,
+    gallery_limit: usize,
+    more: bool,
+    loading: Option<gpui::Task<()>>,
     /// The group shown, and what is known about it.
     info: Option<(String, Rc<GroupInfo>)>,
     /// Showing who has our message in this row, instead of the group.
@@ -23,6 +27,9 @@ impl Wasabi {
     /// Show or hide the panel for the open group.
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.info.open = !self.info.open;
+        self.info.gallery_limit = 0;
+        self.info.loading = None;
+        self.info.items = Rc::default();
         self.info.receipts = None;
         self.info.member = None;
         self.info.leave_armed = false;
@@ -97,6 +104,9 @@ impl Wasabi {
             })
             .detach();
         }
+        if self.info.open && self.info.receipts.is_none() {
+            self.load_gallery(cx);
+        }
         let Some(chat) = self.selected.clone().filter(|c| c.ends_with("@g.us")) else {
             self.info.info = None;
             return;
@@ -127,7 +137,12 @@ impl Wasabi {
     }
 
     /// The panel, when it's open on a group.
-    pub(super) fn info_panel(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn info_panel(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let chat = self.selected.as_deref()?;
         if !self.info.open {
             return None;
@@ -202,29 +217,13 @@ impl Wasabi {
                     })
                     .into_any_element()
             }
-            (None, None) if !chat.ends_with("@g.us") => div()
-                .p_4()
-                .child(crate::store::display_jid(chat))
-                .into_any_element(),
-            (None, None) => div()
-                .p_4()
-                .text_color(rgb(theme::muted()))
-                .child("Loading group info…")
+            (None, _) if self.info.gallery_limit > 0 => {
+                self.gallery(width, window, cx).into_any_element()
+            }
+            (None, None) => self
+                .summary(chat, None, width, window, cx)
                 .into_any_element(),
             (None, Some(info)) => {
-                let created = info.created.map(|t| {
-                    let date = chrono::DateTime::from_timestamp(t, 0)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%-d %B %Y")
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    match &info.creator {
-                        Some(who) => format!("Created by {who}, {date}"),
-                        None => format!("Created {date}"),
-                    }
-                });
                 let admin = info.members.iter().any(|m| m.me && m.admin);
                 let small = |id: SharedString, label: &'static str, danger: bool| {
                     div()
@@ -266,7 +265,7 @@ impl Wasabi {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(avatar(&m.name))
+                            .child(avatar_size(&m.name, 32.))
                             .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
                             .when(m.admin, |d| {
                                 d.child(
@@ -277,7 +276,7 @@ impl Wasabi {
                                         .border_color(rgb(theme::border()))
                                         .text_xs()
                                         .text_color(rgb(theme::accent()))
-                                        .child("Admin"),
+                                        .child("Group Admin"),
                                 )
                             });
                         let (promote, remove) = (m.jid.clone(), m.jid.clone());
@@ -332,24 +331,22 @@ impl Wasabi {
                     .map(|(_, link)| link.clone());
                 let armed = self.info.leave_armed;
                 div()
-                    .when_some(info.description.clone(), |d, text| {
-                        d.child(heading("Description".into()))
-                            .child(div().px_4().text_sm().child(super::rich_text(-1, &text)))
-                    })
-                    .when_some(created, |d, text| {
-                        d.child(
-                            div()
-                                .px_4()
-                                .pt_3()
-                                .text_xs()
-                                .text_color(rgb(theme::muted()))
-                                .child(text),
-                        )
-                    })
-                    .child(heading(match info.members.len() {
-                        1 => "1 member".to_owned(),
-                        n => format!("{n} members"),
-                    }))
+                    .child(self.summary(chat, Some(&info), width, window, cx))
+                    .child(
+                        div()
+                            .px_4()
+                            .pt_3()
+                            .pb_1()
+                            .flex()
+                            .justify_between()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Participants")
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::muted()))
+                                    .child(info.members.len().to_string()),
+                            ),
+                    )
                     .children(members)
                     .when(admin, |d| {
                         d.child(
@@ -365,24 +362,6 @@ impl Wasabi {
                                         cx.notify();
                                     }),
                                 ))
-                                .child(small("info-rename".into(), "Rename", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(chat) = this.selected_chat() {
-                                            let (jid, name) = (chat.jid.clone(), chat.name.clone());
-                                            this.ask(prompt::Ask::Rename(jid), &name, cx);
-                                        }
-                                    }),
-                                ))
-                                .child(
-                                    small("info-describe".into(), "Edit description", false)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(jid) = this.selected.clone() {
-                                                let now =
-                                                    this.group_description().unwrap_or_default();
-                                                this.ask(prompt::Ask::Describe(jid), &now, cx);
-                                            }
-                                        })),
-                                )
                                 .child(small("info-invite".into(), "Invite link", false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.group_command(GroupAct::Invite(false), cx)
@@ -449,20 +428,41 @@ impl Wasabi {
                 .border_l_1()
                 .border_color(rgb(theme::border()))
                 .bg(rgb(theme::panel()))
-                .overflow_y_scroll()
+                .flex()
+                .flex_col()
                 .child(
                     div()
                         .pl_4()
                         .pr(px(108.))
                         .h(px(64.))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_between()
                         .border_b_1()
                         .border_color(rgb(theme::border()))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .when(
+                            self.info.gallery_limit > 0 && self.info.receipts.is_none(),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .id("back-info")
+                                        .pr_2()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.info.gallery_limit = 0;
+                                            this.load_gallery(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::ArrowLeft, 18.)),
+                                )
+                            },
+                        )
                         .child(if self.info.receipts.is_some() {
                             "Message info"
+                        } else if self.info.gallery_limit > 0 {
+                            "Shared items"
                         } else {
                             "Chat info"
                         })
@@ -477,8 +477,364 @@ impl Wasabi {
                                 .child(icon(Icon::X, 18.)),
                         ),
                 )
-                .child(body)
+                .child(
+                    div()
+                        .id(if self.info.gallery_limit > 0 {
+                            "gallery-body"
+                        } else {
+                            "info-body"
+                        })
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(body),
+                )
                 .into_any_element(),
         )
+    }
+}
+
+impl Wasabi {
+    fn load_gallery(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        let paths = self.paths.clone();
+        let limit = self.info.gallery_limit.max(6);
+        self.info.loading = Some(cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_executor()
+                .spawn(async move { read(&paths, |s| s.shared(&chat, limit + 1)) })
+                .await;
+            this.update(cx, |this, cx| {
+                match page {
+                    Ok(mut items) => {
+                        this.info.more = items.len() > limit;
+                        items.truncate(limit);
+                        if this.viewer.as_ref().is_some_and(|v| {
+                            v.still_present(&this.info.items)
+                                && !v.still_present(&items)
+                                && !this
+                                    .thread
+                                    .as_ref()
+                                    .is_some_and(|t| v.still_present(&t.messages))
+                        }) {
+                            this.viewer = None;
+                        }
+                        this.info.items = Rc::new(items);
+                    }
+                    Err(e) => log::warn!("could not read shared items: {e:#}"),
+                }
+                this.info.loading = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn gallery(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let all = self.info.gallery_limit > 0;
+        let side = ((width - 44.) / 3.).floor();
+        let view = cx.weak_entity();
+        let mut grid = div().id("gallery-grid").flex().flex_wrap().gap(px(4.));
+        for m in self
+            .info
+            .items
+            .iter()
+            .take(if all { usize::MAX } else { 6 })
+        {
+            if m.kind == Kind::Image {
+                grid = grid.child(
+                    media::tile(m, Some((side, side)), &self.commands, &view, window, cx)
+                        .rounded(px(10.)),
+                );
+                continue;
+            }
+            let (symbol, label) = match m.kind {
+                Kind::Video => (Icon::Play, "Video".to_owned()),
+                Kind::Document => (
+                    Icon::FileText,
+                    m.details
+                        .filename
+                        .clone()
+                        .unwrap_or_else(|| "Document".into()),
+                ),
+                _ => (
+                    Icon::Link,
+                    m.details
+                        .link
+                        .as_ref()
+                        .map(|l| l.host.clone())
+                        .unwrap_or_default(),
+                ),
+            };
+            let item = m.clone();
+            grid = grid.child(
+                div()
+                    .id(("shared-item", m.row as u64))
+                    .size(px(side))
+                    .p_1()
+                    .rounded(px(10.))
+                    .bg(rgb(theme::raised()))
+                    .hover(|s| s.bg(rgb(theme::selected())))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(symbol, 24.))
+                    .child(div().max_w_full().truncate().text_xs().child(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(link) = &item.details.link {
+                            cx.open_url(&link.url);
+                        } else {
+                            this.get_file(&item, item.kind == Kind::Document, cx);
+                        }
+                    })),
+            );
+        }
+        let empty = self.info.items.is_empty();
+        let loading = self.info.loading.is_some();
+        div()
+            .px(px(14.))
+            .pb_3()
+            .when(!all, |d| {
+                d.rounded(px(14.))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+            })
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("Media, links and docs")
+                    .when(!all && !empty, |d| {
+                        d.child(
+                            div()
+                                .id("show-gallery")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_color(rgb(theme::accent()))
+                                .child("Show all")
+                                .child(
+                                    icon(Icon::ChevronRight, 16.).text_color(rgb(theme::accent())),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.info.gallery_limit = 18;
+                                    this.load_gallery(cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(empty, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::muted()))
+                        .child(if loading {
+                            "Loading…"
+                        } else {
+                            "No shared items yet"
+                        }),
+                )
+            })
+            .child(grid)
+            .when(all && self.info.more, |d| {
+                d.child(
+                    div()
+                        .id("more-shared")
+                        .py_3()
+                        .text_color(rgb(theme::accent()))
+                        .cursor_pointer()
+                        .child(if loading { "Loading…" } else { "Load more" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.info.loading.is_none() {
+                                this.info.gallery_limit += 18;
+                                this.load_gallery(cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+    }
+
+    fn summary(
+        &self,
+        chat: &str,
+        group: Option<&GroupInfo>,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let selected = self.selected_chat();
+        let name = selected
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| crate::store::display_jid(chat));
+        let muted = selected.is_some_and(|c| c.muted);
+        let admin = group.is_some_and(|g| g.members.iter().any(|m| m.me && m.admin));
+        let description = group
+            .and_then(|g| g.description.clone())
+            .filter(|s| !s.is_empty());
+        let subtitle = if let Some(g) = group {
+            match g.members.len() {
+                1 => "Group  ·  1 participant".into(),
+                n => format!("Group  ·  {n} participants"),
+            }
+        } else if chat.ends_with("@g.us") {
+            "Group".into()
+        } else {
+            crate::store::display_jid(chat)
+        };
+        let created = group
+            .and_then(|g| g.created)
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("Created %-m/%-d/%Y")
+                    .to_string()
+            });
+        let row = |symbol, label: &'static str| {
+            div()
+                .id(label)
+                .px_4()
+                .h(px(44.))
+                .flex()
+                .items_center()
+                .gap_3()
+                .border_b_1()
+                .border_color(rgb(theme::border()))
+                .text_size(px(13.))
+                .child(
+                    icon(symbol, 18.)
+                        .when(label == "Starred messages", |i| i.text_color(rgb(0xf6aa16))),
+                )
+                .child(div().flex_1().child(label))
+        };
+        div()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px_4()
+                    .pt_4()
+                    .pb_5()
+                    .gap_1()
+                    .child(avatar_size(&name, 94.))
+                    .child(
+                        div()
+                            .flex()
+                            .max_w_full()
+                            .mt_1()
+                            .items_center()
+                            .gap_2()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(div().min_w_0().truncate().child(name))
+                            .when(admin, |d| {
+                                d.child(
+                                    div()
+                                        .id("rename-chat")
+                                        .cursor_pointer()
+                                        .child(icon(Icon::Pencil, 15.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(c) = this.selected_chat() {
+                                                let name = c.name.clone();
+                                                this.ask(
+                                                    prompt::Ask::Rename(c.jid.clone()),
+                                                    &name,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(theme::muted()))
+                            .child(subtitle),
+                    )
+                    .when_some(created, |d, date| {
+                        d.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme::muted()))
+                                .child(date),
+                        )
+                    })
+                    .when_some(description.clone(), |d, text| {
+                        d.child(div().text_sm().child(super::rich_text(-1, &text)))
+                    })
+                    .when(admin, |d| {
+                        d.child(
+                            div()
+                                .id("info-describe")
+                                .mt_1()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme::accent()))
+                                .cursor_pointer()
+                                .child(if description.is_some() {
+                                    "Edit description"
+                                } else {
+                                    "Add description"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(jid) = this.selected.clone() {
+                                        let now = this.group_description().unwrap_or_default();
+                                        this.ask(prompt::Ask::Describe(jid), &now, cx);
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .child(self.gallery(width, window, cx))
+            .child(
+                row(Icon::Star, "Starred messages")
+                    .opacity(0.58)
+                    .child(icon(Icon::ChevronRight, 16.)),
+            )
+            .child(
+                row(Icon::Bell, "Mute notifications")
+                    .when(selected.is_some(), |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::raised())))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.act_on_open_chat(
+                                    |c| ChatAction::Mute(if c.muted { 0 } else { -1 }),
+                                    cx,
+                                )
+                            }))
+                    })
+                    .child(
+                        div()
+                            .w(px(42.))
+                            .h(px(23.))
+                            .p(px(2.))
+                            .rounded_full()
+                            .flex()
+                            .bg(rgb(if muted {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            }))
+                            .when(muted, |d| d.justify_end())
+                            .child(
+                                div()
+                                    .size(px(19.))
+                                    .rounded_full()
+                                    .bg(rgb(0xffffff))
+                                    .shadow_sm(),
+                            ),
+                    ),
+            )
     }
 }

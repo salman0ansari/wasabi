@@ -748,6 +748,37 @@ impl Store {
         before: Option<(i64, i64)>,
         limit: usize,
     ) -> Result<Vec<Message>> {
+        self.read_page(chat, before, limit, false)
+    }
+
+    /// Newest visible shared items, independent of the thread's scroll position.
+    pub fn shared(&self, chat: &str, limit: usize) -> Result<Vec<Message>> {
+        let mut items = Vec::new();
+        let mut before = None;
+        while items.len() < limit {
+            let count = (limit - items.len()).max(6);
+            let page = self.read_page(chat, before, count, true)?;
+            let end = page.len() < count;
+            before = page.last().map(|m| (m.ts, m.row));
+            items.extend(
+                page.into_iter()
+                    .filter(|m| m.kind != Kind::Text || m.details.link.is_some()),
+            );
+            if end {
+                break;
+            }
+        }
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    fn read_page(
+        &self,
+        chat: &str,
+        before: Option<(i64, i64)>,
+        limit: usize,
+        shared: bool,
+    ) -> Result<Vec<Message>> {
         let (ts, row) = before.unwrap_or((i64::MAX, i64::MAX));
         let mut stmt = self.conn.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, m.sender_jid,
@@ -762,11 +793,18 @@ impl Store {
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
              WHERE m.chat_jid = ?1 AND (m.ts, m.row) < (?2, ?3)
+               AND (NOT ?5 OR (
+                   ((m.kind IN ('image','video','document') AND m.raw IS NOT NULL)
+                    OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.'))))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM plugin_shown p WHERE p.chat_jid=m.chat_jid
+                         AND p.sender_jid=m.sender_jid AND p.msg_id=m.msg_id
+                         AND (p.hide OR p.replace IS NOT NULL))))
              ORDER BY m.ts DESC, m.row DESC
              LIMIT ?4",
         )?;
         let mut out = stmt
-            .query_map(params![chat, ts, row, limit as i64], |r| {
+            .query_map(params![chat, ts, row, limit as i64, shared], |r| {
                 let kind = Kind::parse(&r.get::<_, String>(7)?);
                 let body: Option<String> = r.get(8)?;
                 let details =
@@ -793,6 +831,9 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if shared {
+            return Ok(out);
+        }
         out.reverse();
         let mut reactions = self.reactions(chat, ts, row, limit)?;
         if !reactions.is_empty() {
@@ -2695,6 +2736,44 @@ mod tests {
         // Taken once only.
         assert!(s.write(|w| w.take_poll_votes()).unwrap().is_empty());
         assert_eq!(s.write(|w| w.polls_without_options()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_items_exclude_private_and_hidden_content_and_skip_invalid_links() {
+        let mut s = store();
+        s.write(|w| {
+            for (id, kind) in [
+                ("photo", Kind::Image),
+                ("doc", Kind::Document),
+                ("once", Kind::ViewOnce),
+                ("hidden", Kind::Image),
+                ("missing", Kind::Video),
+                ("gone", Kind::Deleted),
+            ] {
+                let mut item = msg(A, A, id, 1, "");
+                item.kind = kind;
+                if id == "missing" {
+                    item.raw = None;
+                }
+                w.insert_message(&item)?;
+            }
+            w.plugin_shown(A, A, "hidden", "Filter", &crate::plugins::Shown::Hide)?;
+            w.insert_message(&msg(A, A, "link", 2, "see https://example.org"))?;
+            for n in 0..10 {
+                w.insert_message(&msg(A, A, &format!("invalid-{n}"), 3, "http is a protocol"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = |n| {
+            s.shared(A, n)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.msg_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(2), ["link", "doc"]);
+        assert_eq!(ids(20), ["link", "doc", "photo"]);
     }
 
     #[test]

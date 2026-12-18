@@ -452,6 +452,7 @@ impl Wasabi {
                 }
                 Update::Wiped => {
                     self.chats.clear();
+                    self.info = Default::default();
                     self.rebuild_inbox();
                     self.selected = None;
                     self.thread = None;
@@ -732,15 +733,16 @@ impl Wasabi {
                 if same == thread.messages.len() && same == fresh.len() {
                     return;
                 }
-                if this
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|viewer| !viewer.still_present(&fresh))
-                {
+                if this.viewer.as_ref().is_some_and(|viewer| {
+                    viewer.still_present(&thread.messages) && !viewer.still_present(&fresh)
+                }) {
                     this.viewer = None;
                     this.focus_composer = true;
                 }
                 let removed = |key: &MediaKey| {
+                    if !thread.messages.iter().any(|m| m.row == key.row) {
+                        return false;
+                    }
                     !fresh.iter().any(|m| {
                         m.row == key.row && m.kind != Kind::Deleted && m.media_key() == *key
                     })
@@ -1120,7 +1122,10 @@ impl Render for Wasabi {
             .child(self.controls(window, cx))
             .children(self.viewer.as_ref().map(|viewer| {
                 viewer.render(
-                    self.thread.as_ref().map_or(&[], |t| t.messages.as_slice()),
+                    self.thread
+                        .as_ref()
+                        .filter(|t| viewer.still_present(&t.messages))
+                        .map_or(self.info.items.as_slice(), |t| t.messages.as_slice()),
                     window.viewport_size(),
                     cx,
                 )
@@ -1791,10 +1796,10 @@ impl Wasabi {
             .child(status)
     }
 
-    fn render_main(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
         let l = layout::Layout::new(width, self.placement.inbox, self.placement.info);
-        let panel = self.panel_layer(&l, cx);
+        let panel = self.panel_layer(&l, window, cx);
         let open = panel.is_some();
         let space = width - 80. - l.inbox - if open && !l.overlay { l.info } else { 0. };
 

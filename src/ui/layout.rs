@@ -105,9 +105,10 @@ impl Wasabi {
     pub(super) fn panel_layer(
         &self,
         l: &Layout,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let content = self.info_panel(cx)?;
+        let content = self.info_panel(l.info, window, cx)?;
         let panel = div()
             .flex_none()
             .h_full()
