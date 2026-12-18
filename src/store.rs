@@ -60,6 +60,9 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_jid, sender_jid, msg_id)
     );
     ",
+    // 2: keep each message's original encoded form, needed to download media
+    // and to read message types wasabi learns to support later.
+    "ALTER TABLE messages ADD COLUMN raw BLOB;",
 ];
 
 /// A message about to be stored, in canonical form.
@@ -75,6 +78,8 @@ pub struct NewMessage {
     pub status: Status,
     /// Live incoming messages bump the unread count; history doesn't.
     pub count_unread: bool,
+    /// The original encoded message. Never set for view-once content.
+    pub raw: Option<Vec<u8>>,
 }
 
 pub struct Store {
@@ -420,14 +425,14 @@ impl Writer<'_> {
             params![chat, sender, m.msg_id],
             |r| r.get(0),
         )?;
-        let (kind, body) = if revoked {
-            (Kind::Deleted, None)
+        let (kind, body, raw) = if revoked {
+            (Kind::Deleted, None, None)
         } else {
-            (m.kind, m.body.clone())
+            (m.kind, m.body.clone(), m.raw.as_deref())
         };
         let inserted = self.tx.execute(
-            "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
             params![
                 chat,
@@ -437,9 +442,22 @@ impl Writer<'_> {
                 m.ts,
                 kind.as_str(),
                 body,
-                m.status as i64
+                m.status as i64,
+                raw
             ],
         )? == 1;
+        if !inserted && !revoked {
+            // Seen again (e.g. history after a live copy): fill in what the
+            // stored copy lacks, and upgrade a type wasabi couldn't read before.
+            self.tx.execute(
+                "UPDATE messages SET
+                     raw = COALESCE(raw, ?4),
+                     kind = CASE WHEN kind = 'unsupported' THEN ?5 ELSE kind END,
+                     body = CASE WHEN kind = 'unsupported' THEN ?6 ELSE body END
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
+                params![chat, sender, m.msg_id, raw, kind.as_str(), body],
+            )?;
+        }
         if inserted {
             self.tx.execute(
                 "INSERT INTO chats (jid, last_ts, unread) VALUES (?1, ?2, ?3)
@@ -465,7 +483,7 @@ impl Writer<'_> {
             params![chat, sender, msg_id],
         )?;
         self.tx.execute(
-            "UPDATE messages SET kind = 'deleted', body = NULL, edited = 0
+            "UPDATE messages SET kind = 'deleted', body = NULL, raw = NULL, edited = 0
              WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, msg_id],
         )?;
@@ -565,6 +583,7 @@ mod tests {
             body: Some(body.into()),
             status: Status::Sent,
             count_unread: true,
+            raw: Some(b"raw".to_vec()),
         }
     }
 
@@ -596,6 +615,40 @@ mod tests {
         let m = &s.messages(A, None, 50).unwrap()[0];
         assert_eq!(m.kind, Kind::Deleted);
         assert_eq!(m.body, None);
+    }
+
+    #[test]
+    fn revoke_drops_the_original_data() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 10, "secret"))?;
+            w.revoke(A, A, false, "1")
+        })
+        .unwrap();
+        let raw: Option<Vec<u8>> = s
+            .conn
+            .query_row("SELECT raw FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, None);
+    }
+
+    #[test]
+    fn a_second_copy_upgrades_an_unsupported_message() {
+        let mut s = store();
+        s.write(|w| {
+            let mut first = msg(A, A, "1", 10, "");
+            first.kind = Kind::Unsupported;
+            first.body = None;
+            first.raw = None;
+            w.insert_message(&first)?;
+            w.insert_message(&msg(A, A, "1", 10, "now readable"))
+        })
+        .unwrap();
+        let m = &s.messages(A, None, 50).unwrap()[0];
+        assert_eq!(
+            (m.kind, m.body.as_deref()),
+            (Kind::Text, Some("now readable"))
+        );
     }
 
     #[test]

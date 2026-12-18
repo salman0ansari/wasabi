@@ -398,6 +398,8 @@ fn apply_content(
                 body,
                 status,
                 count_unread: live,
+                raw: (kind != Kind::ViewOnce)
+                    .then(|| waproto::protobuf::Message::encode_to_vec(message)),
             })?;
         }
         Content::Revoke(target) => {
