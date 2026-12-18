@@ -1,0 +1,13 @@
+/target/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+design-reference.png
+
+# Planning docs keep local, never commit
+/PLAN.md
+/FEATURES.md

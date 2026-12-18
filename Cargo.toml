@@ -1,0 +1,29 @@
+[package]
+name = "wasabi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "7"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+futures = "0.3"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+log = "0.4"
+qrcode = { version = "0.15", default-features = false }
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+wacore = "=0.8.0"
+waproto = "=0.8.0"
+whatsapp-rust = "=0.8.0"
+
+# Keep dev builds small on disk: no debug info and no incremental cache
+# (the two largest consumers of space in target/).
+[profile.dev]
+debug = 0
+incremental = false
