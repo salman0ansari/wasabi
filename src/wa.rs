@@ -27,6 +27,8 @@ pub enum Command {
     SendText { chat: String, text: String },
     /// Send a failed or unknown message again.
     Retry { row: i64 },
+    /// The user has seen this chat: clear its unread count and tell WhatsApp.
+    MarkRead { chat: String },
 }
 
 /// Notifications for the UI.
@@ -173,6 +175,15 @@ async fn session(
                         flush_outbox(&mut store, &sender)?;
                     }
                 }
+                Some(Command::MarkRead { chat }) => {
+                    let unread = store.write(|w| w.take_unread(&chat))?;
+                    if !unread.is_empty() {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            tokio::spawn(send_read(client.clone(), chat, unread));
+                        }
+                    }
+                }
                 Some(Command::Retry { row }) => {
                     if store.write(|w| w.requeue(row))? {
                         let _ = ui.unbounded_send(Update::DataChanged);
@@ -223,6 +234,43 @@ async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
         SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
     client.send(request).await?;
     Ok(())
+}
+
+/// Send read receipts (grouped by sender in groups) and sync the chat's read
+/// state to the other devices. Respects the account's read-receipt setting.
+async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, String)>) {
+    let Ok(chat_jid) = chat.parse::<Jid>() else {
+        return;
+    };
+    let is_group = chat_jid.server == Server::Group;
+    let mut by_sender: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (sender, id) in unread {
+        by_sender.entry(sender).or_default().push(id);
+    }
+    for (sender, ids) in by_sender {
+        let sender_jid = if is_group {
+            match sender.parse::<Jid>() {
+                Ok(j) => Some(j),
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        if let Err(e) = client
+            .mark_as_read(&chat_jid, sender_jid.as_ref(), &ids)
+            .await
+        {
+            log::warn!("could not send read receipts: {e}");
+        }
+    }
+    if let Err(e) = client
+        .chat_actions()
+        .mark_chat_as_read(&chat_jid, true, None)
+        .await
+    {
+        log::warn!("could not sync read state: {e}");
+    }
 }
 
 /// Hand every waiting outbox message to the sender task. Each is marked as
@@ -324,6 +372,12 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
         Event::ArchiveUpdate(a) => {
             store.write(|w| w.upsert_chat(&jid(&a.jid), None, None, None, a.action.archived))?;
             changed();
+        }
+        Event::MarkChatAsReadUpdate(m) => {
+            if let Some(read) = m.action.read {
+                store.write(|w| w.set_read(&jid(&m.jid), read))?;
+                changed();
+            }
         }
         Event::ServerAck(a) if a.class.as_deref() == Some("message") => {
             if let Some(code) = &a.error {

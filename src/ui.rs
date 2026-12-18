@@ -157,6 +157,9 @@ impl Wasabi {
         }
         self.selected = Some(jid.clone());
         self.thread = None;
+        if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
+            let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
+        }
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             let chat = jid.clone();
@@ -288,6 +291,8 @@ impl Wasabi {
 
     fn send(&mut self, text: String) {
         if let Some(chat) = self.selected.clone() {
+            // Replying means the chat has been read.
+            let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             let _ = self.commands.send(Command::SendText { chat, text });
         }
     }
