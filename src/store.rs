@@ -902,6 +902,23 @@ impl Writer<'_> {
             .optional()?)
     }
 
+    /// A chat's newest message, to tell WhatsApp how far an action reaches.
+    pub fn last_message_target(&self, chat: &str) -> Result<Option<MessageTarget>> {
+        let chat = self.resolve(chat)?;
+        let row: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT row FROM messages WHERE chat_jid = ?1 ORDER BY ts DESC, row DESC LIMIT 1",
+                [chat],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match row {
+            Some(row) => self.message_target(row),
+            None => Ok(None),
+        }
+    }
+
     /// Put our reaction back as it was, after a send that failed.
     pub fn restore_reaction(
         &self,
