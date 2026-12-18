@@ -12,6 +12,8 @@ pub struct ChatSummary {
     pub unread: u32,
     pub pinned: bool,
     pub archived: bool,
+    /// Muted now (a mute that has ended doesn't count).
+    pub muted: bool,
     pub is_group: bool,
 }
 

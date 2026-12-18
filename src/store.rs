@@ -181,7 +181,7 @@ impl Store {
             "SELECT c.jid,
                     COALESCE(c.name, ct.full_name, ct.push_name),
                     c.last_ts, c.unread, c.pinned, c.archived,
-                    m.kind, m.body, m.from_me, m.status
+                    m.kind, m.body, m.from_me, m.status, c.muted_until
              FROM chats c
              LEFT JOIN contacts ct ON ct.jid = c.jid
              LEFT JOIN messages m ON m.row = (
@@ -191,7 +191,9 @@ impl Store {
              WHERE c.last_ts > 0
              ORDER BY c.pinned DESC, c.last_ts DESC",
         )?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let rows = stmt.query_map([], |r| {
+            let muted_until: i64 = r.get(10)?;
             let jid: String = r.get(0)?;
             // Mentions are resolved below, once the statement is done.
             let name: Option<String> = r.get(1)?;
@@ -206,6 +208,7 @@ impl Store {
                 unread: r.get(3)?,
                 pinned: r.get(4)?,
                 archived: r.get(5)?,
+                muted: muted_until == -1 || muted_until > now_ms,
                 last_preview: preview,
                 last_from_me: r.get::<_, Option<bool>>(8)?.unwrap_or(false),
                 last_status: r.get::<_, Option<i64>>(9)?.map(Status::from_i64),
