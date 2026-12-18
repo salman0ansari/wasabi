@@ -110,6 +110,18 @@ pub struct Outgoing {
     pub chat_jid: String,
     pub msg_id: String,
     pub body: String,
+    pub quote: Option<OutQuote>,
+}
+
+/// What an outgoing reply quotes.
+#[derive(Clone, Debug)]
+pub struct OutQuote {
+    pub msg_id: String,
+    /// The quoted message's author: a jid, or [`ME`].
+    pub sender: String,
+    pub preview: String,
+    /// The quoted message as WhatsApp sent it, when stored.
+    pub raw: Option<Vec<u8>>,
 }
 
 /// A message about to be stored, in canonical form.
@@ -655,7 +667,33 @@ impl Writer<'_> {
     }
 
     /// Save a text message we're about to send, with its outbox entry.
-    pub fn queue_text(&self, chat: &str, msg_id: &str, body: &str, ts: i64) -> Result<()> {
+    pub fn queue_text(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        body: &str,
+        ts: i64,
+        reply_to: Option<i64>,
+    ) -> Result<()> {
+        let quote = match reply_to {
+            Some(row) => self
+                .tx
+                .query_row(
+                    "SELECT msg_id, sender_jid, kind, body FROM messages WHERE row = ?1",
+                    [row],
+                    |r| {
+                        let kind: String = r.get(2)?;
+                        let body: Option<String> = r.get(3)?;
+                        Ok(NewQuote {
+                            msg_id: r.get(0)?,
+                            sender: Some(r.get(1)?),
+                            preview: preview(Kind::parse(&kind), body.as_deref()),
+                        })
+                    },
+                )
+                .optional()?,
+            None => None,
+        };
         self.insert_message(&NewMessage {
             chat_jid: chat.to_owned(),
             sender_jid: ME.to_owned(),
@@ -667,7 +705,7 @@ impl Writer<'_> {
             status: Status::Queued,
             count_unread: false,
             raw: None,
-            quote: None,
+            quote,
         })?;
         self.tx.execute(
             "INSERT INTO outbox (row) SELECT row FROM messages
@@ -680,16 +718,32 @@ impl Writer<'_> {
     /// Outbox messages not yet handed to WhatsApp, oldest first.
     pub fn outbox_pending(&self) -> Result<Vec<Outgoing>> {
         let mut st = self.tx.prepare_cached(
-            "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, '') FROM outbox o
+            "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, ''),
+                    m.reply_id, m.reply_sender, m.reply_preview, q.raw
+             FROM outbox o
              JOIN messages m ON m.row = o.row
+             LEFT JOIN messages q ON q.chat_jid = m.chat_jid
+                 AND q.sender_jid = m.reply_sender AND q.msg_id = m.reply_id
              WHERE o.attempted = 0 ORDER BY m.row",
         )?;
         let rows = st.query_map([], |r| {
+            let reply_id: Option<String> = r.get(4)?;
+            let reply_sender: Option<String> = r.get(5)?;
+            let quote = match (reply_id, reply_sender) {
+                (Some(msg_id), Some(sender)) => Some(OutQuote {
+                    msg_id,
+                    sender,
+                    preview: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    raw: r.get(7)?,
+                }),
+                _ => None,
+            };
             Ok(Outgoing {
                 row: r.get(0)?,
                 chat_jid: r.get(1)?,
                 msg_id: r.get(2)?,
                 body: r.get(3)?,
+                quote,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1062,8 +1116,9 @@ mod tests {
     #[test]
     fn outbox_sends_once_and_never_resends_after_a_crash() {
         let mut s = store();
-        s.write(|w| w.queue_text(A, "X1", "hi", 10)).unwrap();
-        s.write(|w| w.queue_text(A, "X2", "there", 11)).unwrap();
+        s.write(|w| w.queue_text(A, "X1", "hi", 10, None)).unwrap();
+        s.write(|w| w.queue_text(A, "X2", "there", 11, None))
+            .unwrap();
         let pending = s.write(|w| w.outbox_pending()).unwrap();
         assert_eq!(pending.len(), 2);
         assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Queued);
@@ -1083,7 +1138,7 @@ mod tests {
     #[test]
     fn only_failed_or_unknown_messages_can_be_retried() {
         let mut s = store();
-        s.write(|w| w.queue_text(A, "X1", "hi", 10)).unwrap();
+        s.write(|w| w.queue_text(A, "X1", "hi", 10, None)).unwrap();
         let row = s.messages(A, None, 10).unwrap()[0].row;
         // Still queued: nothing to retry.
         assert!(!s.write(|w| w.requeue(row)).unwrap());
@@ -1205,9 +1260,27 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_replies_carry_the_quoted_message() {
+        let mut s = store();
+        s.write(|w| w.insert_message(&msg(A, A, "Q1", 1, "question?")))
+            .unwrap();
+        let quoted_row = s.messages(A, None, 10).unwrap()[0].row;
+        s.write(|w| w.queue_text(A, "X1", "answer", 2, Some(quoted_row)))
+            .unwrap();
+        let out = s.write(|w| w.outbox_pending()).unwrap();
+        let q = out[0].quote.clone().unwrap();
+        assert_eq!((q.msg_id.as_str(), q.sender.as_str()), ("Q1", A));
+        assert_eq!(q.preview, "question?");
+        assert_eq!(q.raw.as_deref(), Some(&b"raw"[..]));
+        // And the reply shows its quote locally right away.
+        let shown = s.messages(A, None, 10).unwrap()[1].quote.clone().unwrap();
+        assert_eq!(shown.preview, "question?");
+    }
+
+    #[test]
     fn rejected_sends_are_marked_failed() {
         let mut s = store();
-        s.write(|w| w.queue_text(A, "X1", "hi", 10)).unwrap();
+        s.write(|w| w.queue_text(A, "X1", "hi", 10, None)).unwrap();
         s.write(|w| w.server_ack("X1", false)).unwrap();
         assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Failed);
     }

@@ -23,8 +23,12 @@ use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, Store, Writer};
 pub enum Command {
     /// Unlink this device and delete all local data.
     Logout,
-    /// Send a text message to a chat.
-    SendText { chat: String, text: String },
+    /// Send a text message to a chat, optionally as a reply to a stored message.
+    SendText {
+        chat: String,
+        text: String,
+        reply_to: Option<i64>,
+    },
     /// Send a failed or unknown message again.
     Retry { row: i64 },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
@@ -194,10 +198,10 @@ async fn session(
                     stop(running).await;
                     return Ok(End::LoggedOut);
                 }
-                Some(Command::SendText { chat, text }) => {
+                Some(Command::SendText { chat, text, reply_to }) => {
                     let id = new_message_id();
                     let now = chrono::Utc::now().timestamp();
-                    store.write(|w| w.queue_text(&chat, &id, &text, now))?;
+                    store.write(|w| w.queue_text(&chat, &id, &text, now, reply_to))?;
                     let _ = ui.unbounded_send(Update::DataChanged);
                     if online {
                         flush_outbox(&mut store, &sender)?;
@@ -279,8 +283,39 @@ fn start_sender(
 async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
     let to: Jid = m.chat_jid.parse().context("bad chat address")?;
     let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
-    let mut message = wa::Message::default();
-    message.conversation = Some(m.body.clone());
+    let message = match &m.quote {
+        None => {
+            let mut message = wa::Message::default();
+            message.conversation = Some(m.body.clone());
+            message
+        }
+        Some(q) => {
+            use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
+            let mut context = wa::ContextInfo::default();
+            context.stanza_id = Some(q.msg_id.clone());
+            context.participant = Some(if q.sender == ME {
+                // Our own message: name us as its author, by the same kind
+                // of id the chat uses.
+                let own = if to.server == Server::Group {
+                    client.lid().or_else(|| client.pn())
+                } else {
+                    client.pn()
+                };
+                own.map(|j| jid(&j)).context("own id unknown")?
+            } else {
+                q.sender.clone()
+            });
+            // Quote the original as it was sent, or failing that its text.
+            let original = q
+                .raw
+                .as_deref()
+                .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
+                .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
+            context.quoted_message =
+                waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
+            wa::Message::text_with_context(m.body.clone(), context)
+        }
+    };
     let request =
         SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
     client.send(request).await?;

@@ -10,8 +10,8 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     Context, Entity, Focusable, FollowMode, Hsla, IntoElement, ListAlignment, ListState, Render,
-    SharedString, Subscription, Window, canvas, div, fill, list, point, prelude::*, px, rgb, rgba,
-    size, uniform_list,
+    SharedString, Subscription, WeakEntity, Window, canvas, div, fill, list, point, prelude::*, px,
+    rgb, rgba, size, uniform_list,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -64,6 +64,8 @@ pub struct Wasabi {
     has_tray: bool,
     phone: PhoneLink,
     opener: notify::Opener,
+    /// The message the next one sent replies to.
+    replying_to: Option<Message>,
 }
 
 /// Linking by phone number instead of the QR code.
@@ -153,6 +155,7 @@ impl Wasabi {
                 result: None,
             },
             opener,
+            replying_to: None,
         };
         this.reload_chats(cx);
         this
@@ -229,6 +232,7 @@ impl Wasabi {
         }
         self.selected = Some(jid.clone());
         self.thread = None;
+        self.replying_to = None;
         if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
@@ -365,8 +369,19 @@ impl Wasabi {
         if let Some(chat) = self.selected.clone() {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
-            let _ = self.commands.send(Command::SendText { chat, text });
+            let reply_to = self.replying_to.take().map(|m| m.row);
+            let _ = self.commands.send(Command::SendText {
+                chat,
+                text,
+                reply_to,
+            });
         }
+    }
+
+    fn start_reply(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.replying_to = Some(message);
+        self.composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     /// Show notifications for new messages, except in the chat being read.
@@ -611,7 +626,7 @@ impl Wasabi {
             .size_full()
             .flex()
             .child(self.render_sidebar(cx))
-            .child(self.render_thread())
+            .child(self.render_thread(cx))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -725,7 +740,7 @@ impl Wasabi {
             )
     }
 
-    fn render_thread(&self) -> impl IntoElement {
+    fn render_thread(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(thread) = &self.thread else {
             return div()
                 .flex_1()
@@ -740,6 +755,7 @@ impl Wasabi {
         let messages = thread.messages.clone();
         let is_group = thread.jid.ends_with("@g.us");
         let commands = self.commands.clone();
+        let view = cx.entity().downgrade();
         div()
             .flex_1()
             .h_full()
@@ -758,7 +774,7 @@ impl Wasabi {
             .child(
                 list(thread.list.clone(), move |ix, _window, _cx| {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
-                    message_row(&messages[ix], prev, is_group, &commands).into_any_element()
+                    message_row(&messages[ix], prev, is_group, &commands, &view).into_any_element()
                 })
                 .flex_1()
                 .px_5()
@@ -774,6 +790,7 @@ impl Wasabi {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .children(self.replying_to.as_ref().map(|m| reply_bar(m, cx)))
                     .child(
                         div()
                             .px_4()
@@ -958,11 +975,51 @@ fn quote_block(q: &crate::model::Quote) -> impl IntoElement {
         )
 }
 
+/// Above the message box while replying: what's being replied to, and ✕.
+fn reply_bar(m: &Message, cx: &mut Context<Wasabi>) -> impl IntoElement {
+    let author = if m.from_me {
+        "You".to_owned()
+    } else {
+        m.sender_name
+            .clone()
+            .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid))
+    };
+    let preview = crate::store::preview(m.kind, m.body.as_deref());
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(quote_block(&crate::model::Quote {
+                    msg_id: m.msg_id.clone(),
+                    author: Some(format!("Replying to {author}")),
+                    preview,
+                })),
+        )
+        .child(
+            div()
+                .id("cancel-reply")
+                .px_2()
+                .cursor_pointer()
+                .text_color(rgb(theme::MUTED))
+                .hover(|s| s.text_color(rgb(theme::TEXT)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.replying_to = None;
+                    cx.notify();
+                }))
+                .child("✕"),
+        )
+}
+
 fn message_row(
     m: &Message,
     prev: Option<&Message>,
     is_group: bool,
     commands: &UnboundedSender<Command>,
+    view: &WeakEntity<Wasabi>,
 ) -> impl IntoElement {
     let retryable =
         m.from_me && m.kind == Kind::Text && matches!(m.status, Status::Failed | Status::Unknown);
@@ -1026,6 +1083,25 @@ fn message_row(
                     d.child(div().text_color(rgb(theme::ACCENT)).child("· Tap to retry"))
                 }),
         );
+    // Shown beside the bubble on hover.
+    let reply_button = (m.kind != Kind::Deleted).then(|| {
+        let view = view.clone();
+        let message = m.clone();
+        div()
+            .id(("reply", m.row as u64))
+            .px_1()
+            .cursor_pointer()
+            .text_color(rgb(theme::MUTED))
+            .opacity(0.)
+            .group_hover("message", |s| s.opacity(1.))
+            .hover(|s| s.text_color(rgb(theme::ACCENT)))
+            .on_click(move |_, window, cx| {
+                let message = message.clone();
+                view.update(cx, |this, cx| this.start_reply(message, window, cx))
+                    .ok();
+            })
+            .child("↩")
+    });
     let bubble = if retryable {
         let row = m.row;
         let commands = commands.clone();
@@ -1063,8 +1139,18 @@ fn message_row(
             div()
                 .w_full()
                 .flex()
+                .items_center()
+                .gap_2()
+                .group("message")
                 .when(m.from_me, |d| d.justify_end())
-                .child(bubble),
+                // The reply button sits on the inner side of the bubble.
+                .map(|d| {
+                    if m.from_me {
+                        d.children(reply_button).child(bubble)
+                    } else {
+                        d.child(bubble).children(reply_button)
+                    }
+                }),
         )
 }
 
