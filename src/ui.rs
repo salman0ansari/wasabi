@@ -61,6 +61,11 @@ pub struct Wasabi {
     font: SharedString,
     composer: Entity<TextInput>,
     _composer_sub: Subscription,
+    _draft_sub: Subscription,
+    /// Unsent text per chat, as last saved; ahead of the stored copy.
+    drafts: std::collections::HashMap<String, String>,
+    /// Bumped per keystroke, so only the last pause saves a draft.
+    draft_seq: u64,
     settings: Settings,
     has_tray: bool,
     phone: PhoneLink,
@@ -151,8 +156,11 @@ impl Wasabi {
         let phone_sub = cx.subscribe(&phone_input, |this: &mut Self, _, Submitted(text), cx| {
             this.request_pair_code(text, cx);
         });
-        let composer_sub = cx.subscribe(&composer, |this: &mut Self, _, Submitted(text), _| {
-            this.send(text.clone());
+        let composer_sub = cx.subscribe(&composer, |this: &mut Self, _, Submitted(text), cx| {
+            this.send(text.clone(), cx);
+        });
+        let draft_sub = cx.subscribe(&composer, |this: &mut Self, _, Changed(text), cx| {
+            this.composer_changed(text.to_string(), cx);
         });
         let search_input = cx.new(|cx| TextInput::new("Search chats and messages", colors, cx));
         let search_sub = cx.subscribe(&search_input, |this: &mut Self, _, Changed(text), cx| {
@@ -173,6 +181,9 @@ impl Wasabi {
             font: ui_font(cx),
             composer,
             _composer_sub: composer_sub,
+            _draft_sub: draft_sub,
+            drafts: Default::default(),
+            draft_seq: 0,
             settings,
             has_tray,
             phone: PhoneLink {
@@ -278,7 +289,16 @@ impl Wasabi {
     /// Open a chat at its newest message, or around `at` (row, time).
     fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, cx: &mut Context<Self>) {
         self.highlight = at.map(|(row, _)| row);
+        // Keep what was typed in the chat we're leaving.
+        if let Some(previous) = self.selected.clone()
+            && self.editing.is_none()
+        {
+            let text = self.composer.read(cx).text();
+            self.save_draft(&previous, &text);
+        }
         self.selected = Some(jid.clone());
+        self.editing = None;
+        self.restore_draft(&jid, cx);
         self.thread = None;
         self.replying_to = None;
         self.reacting = None;
@@ -431,7 +451,7 @@ impl Wasabi {
         .detach();
     }
 
-    fn send(&mut self, text: String) {
+    fn send(&mut self, text: String, cx: &mut Context<Self>) {
         if let Some(chat) = self.selected.clone() {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
@@ -440,8 +460,10 @@ impl Wasabi {
                 if Some(text.as_str()) != m.body.as_deref() {
                     let _ = self.commands.send(Command::Edit { row: m.row, text });
                 }
+                self.restore_draft(&chat, cx);
                 return;
             }
+            self.save_draft(&chat, "");
             let reply_to = self.replying_to.take().map(|m| m.row);
             let _ = self.commands.send(Command::SendText {
                 chat,
@@ -452,9 +474,7 @@ impl Wasabi {
     }
 
     fn start_reply(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
-            self.composer.update(cx, |c, cx| c.set_text("", window, cx));
-        }
+        self.leave_edit(cx);
         self.menu = None;
         self.replying_to = Some(message);
         self.composer.focus_handle(cx).focus(window, cx);
@@ -498,7 +518,69 @@ impl Wasabi {
             .update(cx, |input, cx| input.set_text("", window, cx));
     }
 
+    /// Save a chat's unsent text, if it changed.
+    fn save_draft(&mut self, chat: &str, text: &str) {
+        let text = text.trim_end();
+        if self.draft_of(chat) == text {
+            return;
+        }
+        self.drafts.insert(chat.to_owned(), text.to_owned());
+        let _ = self.commands.send(Command::SaveDraft {
+            chat: chat.to_owned(),
+            text: text.to_owned(),
+        });
+    }
+
+    fn draft_of(&self, chat: &str) -> &str {
+        match self.drafts.get(chat) {
+            Some(text) => text,
+            None => self
+                .chats
+                .iter()
+                .find(|c| c.jid == chat)
+                .and_then(|c| c.draft.as_deref())
+                .unwrap_or(""),
+        }
+    }
+
+    /// Put a chat's draft (or nothing) in the message box.
+    fn restore_draft(&mut self, chat: &str, cx: &mut Context<Self>) {
+        let text = self.draft_of(chat).to_owned();
+        self.composer.update(cx, |c, cx| c.replace(&text, cx));
+    }
+
+    /// Save the draft once typing pauses, so it survives closing wasabi.
+    fn composer_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        if self.editing.is_some() {
+            return;
+        }
+        self.draft_seq += 1;
+        let seq = self.draft_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            this.update(cx, |this, _| {
+                if this.draft_seq == seq && this.selected.as_deref() == Some(chat.as_str()) {
+                    this.save_draft(&chat, &text);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        // Whatever was being typed comes back after the edit.
+        if self.editing.is_none()
+            && let Some(chat) = self.selected.clone()
+        {
+            let text = self.composer.read(cx).text();
+            self.save_draft(&chat, &text);
+        }
         let text = message.body.clone().unwrap_or_default();
         self.composer
             .update(cx, |c, cx| c.set_text(&text, window, cx));
@@ -509,13 +591,19 @@ impl Wasabi {
         cx.notify();
     }
 
-    /// Leave replying or editing, clearing the message box after an edit.
-    fn cancel_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Leave replying or editing; after an edit the draft comes back.
+    fn cancel_compose(&mut self, cx: &mut Context<Self>) {
         self.replying_to = None;
-        if self.editing.take().is_some() {
-            self.composer.update(cx, |c, cx| c.set_text("", window, cx));
-        }
+        self.leave_edit(cx);
         cx.notify();
+    }
+
+    fn leave_edit(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some()
+            && let Some(chat) = self.selected.clone()
+        {
+            self.restore_draft(&chat, cx);
+        }
     }
 
     /// Show notifications for new messages, except in the chat being read.
@@ -1205,6 +1293,7 @@ fn chat_row(
     let jid = chat.jid.clone();
     let preview = chat.last_preview.clone().unwrap_or_default();
     let last_tick = chat.last_from_me.then(|| tick(chat.last_status)).flatten();
+    let draft = chat.draft.clone().filter(|_| !selected);
     div()
         .id(SharedString::from(chat.jid.clone()))
         .w_full()
@@ -1269,8 +1358,20 @@ fn chat_row(
                                 .flex()
                                 .gap_1()
                                 .text_color(rgb(theme::MUTED))
-                                .children(last_tick)
-                                .child(div().truncate().child(preview)),
+                                .map(|d| match draft {
+                                    // Unsent text matters more than the last message.
+                                    Some(draft) => d
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(rgb(theme::ACCENT))
+                                                .child("Draft:"),
+                                        )
+                                        .child(div().truncate().child(draft)),
+                                    None => {
+                                        d.children(last_tick).child(div().truncate().child(preview))
+                                    }
+                                }),
                         )
                         .child(
                             div()
@@ -1389,7 +1490,7 @@ fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl Int
                 .cursor_pointer()
                 .text_color(rgb(theme::MUTED))
                 .hover(|s| s.text_color(rgb(theme::TEXT)))
-                .on_click(cx.listener(|this, _, window, cx| this.cancel_compose(window, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_compose(cx)))
                 .child("✕"),
         )
 }
