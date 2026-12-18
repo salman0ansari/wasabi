@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::input::{self, Submitted, TextInput};
 use crate::model::{ChatSummary, Kind, Link, Message, Status};
 use crate::paths::Paths;
+use crate::settings::Settings;
 use crate::store::Store;
 use crate::wa::{Command, Update};
 
@@ -53,6 +54,8 @@ pub struct Wasabi {
     font: SharedString,
     composer: Entity<TextInput>,
     _composer_sub: Subscription,
+    settings: Settings,
+    has_tray: bool,
 }
 
 struct Thread {
@@ -70,6 +73,8 @@ impl Wasabi {
         paths: Paths,
         commands: UnboundedSender<Command>,
         mut updates: UnboundedReceiver<Update>,
+        settings: Settings,
+        has_tray: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         // Apply updates from the WhatsApp thread on the UI thread, in order.
@@ -109,6 +114,8 @@ impl Wasabi {
             font: ui_font(cx),
             composer,
             _composer_sub: composer_sub,
+            settings,
+            has_tray,
         };
         this.reload_chats(cx);
         this
@@ -297,6 +304,19 @@ impl Wasabi {
         }
     }
 
+    /// Whether closing the window leaves wasabi running in the tray.
+    pub fn keeps_running_when_closed(&self) -> bool {
+        self.has_tray && self.settings.close_to_tray
+    }
+
+    fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.settings.close_to_tray = !self.settings.close_to_tray;
+        if let Err(e) = self.settings.save() {
+            log::warn!("could not save settings: {e:#}");
+        }
+        cx.notify();
+    }
+
     fn unlink(&mut self, cx: &mut Context<Self>) {
         if !self.unlink_armed {
             self.unlink_armed = true;
@@ -481,12 +501,32 @@ impl Wasabi {
                 )
                 .flex_1(),
             )
+            .when(self.has_tray, |d| {
+                d.child(
+                    div()
+                        .id("close-to-tray")
+                        .px_4()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(rgb(theme::BORDER))
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(rgb(theme::MUTED))
+                        .hover(|s| s.text_color(rgb(theme::TEXT)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx)))
+                        .child(if self.settings.close_to_tray {
+                            "Closing the window: keep running in the tray"
+                        } else {
+                            "Closing the window: quit wasabi"
+                        }),
+                )
+            })
             .child(
                 div()
                     .id("unlink")
                     .px_4()
                     .py_3()
-                    .border_t_1()
+                    .when(!self.has_tray, |d| d.border_t_1())
                     .border_color(rgb(theme::BORDER))
                     .text_xs()
                     .cursor_pointer()
