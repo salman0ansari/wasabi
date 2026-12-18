@@ -94,6 +94,16 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (chat_jid, msg_id, reactor)
     ) WITHOUT ROWID;
     ",
+    // 8: messages deleted for me. Remembered so a later sync can't bring
+    // them back.
+    "
+    CREATE TABLE hidden (
+        chat_jid   TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        msg_id     TEXT NOT NULL,
+        PRIMARY KEY (chat_jid, sender_jid, msg_id)
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// What a reply quotes, as it arrives.
@@ -125,13 +135,14 @@ pub struct Outgoing {
     pub quote: Option<OutQuote>,
 }
 
-/// A message we're reacting to.
+/// A stored message being reacted to, edited or deleted.
 #[derive(Clone, Debug)]
-pub struct ReactionTarget {
+pub struct MessageTarget {
     pub chat_jid: String,
     pub msg_id: String,
     pub sender_jid: String,
     pub from_me: bool,
+    pub ts: i64,
     /// Our reaction before this one: emoji and time.
     pub mine: Option<(String, i64)>,
 }
@@ -630,6 +641,15 @@ impl Writer<'_> {
         } else {
             self.resolve(&m.sender_jid)?
         };
+        let hidden: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM hidden
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3)",
+            params![chat, sender, m.msg_id],
+            |r| r.get(0),
+        )?;
+        if hidden {
+            return Ok(false);
+        }
         let revoked: bool = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM tombstones
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3)",
@@ -711,6 +731,29 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Delete a message for me only: it goes, and stays gone.
+    pub fn hide(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let sender = if from_me {
+            ME.to_owned()
+        } else {
+            self.resolve(sender)?
+        };
+        self.tx.execute(
+            "INSERT OR IGNORE INTO hidden (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
+            params![chat, sender, msg_id],
+        )?;
+        self.tx.execute(
+            "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
+            params![chat, sender, msg_id],
+        )?;
+        self.tx.execute(
+            "DELETE FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat, msg_id],
+        )?;
+        Ok(())
+    }
+
     /// Replace a message's text with its edited version. Deleted messages stay deleted.
     pub fn edit(
         &self,
@@ -736,11 +779,11 @@ impl Writer<'_> {
 
     /// What's needed to address a stored message, and our current reaction
     /// to it (emoji, time), if any.
-    pub fn reaction_target(&self, row: i64) -> Result<Option<ReactionTarget>> {
+    pub fn message_target(&self, row: i64) -> Result<Option<MessageTarget>> {
         Ok(self
             .tx
             .query_row(
-                "SELECT m.chat_jid, m.msg_id, m.sender_jid, m.from_me, r.emoji, r.ts
+                "SELECT m.chat_jid, m.msg_id, m.sender_jid, m.from_me, r.emoji, r.ts, m.ts
                  FROM messages m
                  LEFT JOIN reactions r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
                      AND r.reactor = 'me'
@@ -749,11 +792,12 @@ impl Writer<'_> {
                 |r| {
                     let emoji: Option<String> = r.get(4)?;
                     let ts: Option<i64> = r.get(5)?;
-                    Ok(ReactionTarget {
+                    Ok(MessageTarget {
                         chat_jid: r.get(0)?,
                         msg_id: r.get(1)?,
                         sender_jid: r.get(2)?,
                         from_me: r.get(3)?,
+                        ts: r.get(6)?,
                         mine: emoji.zip(ts),
                     })
                 },
@@ -1458,7 +1502,7 @@ mod tests {
         })
         .unwrap();
         let row = s.messages(A, None, 10).unwrap()[0].row;
-        let target = s.write(|w| w.reaction_target(row)).unwrap().unwrap();
+        let target = s.write(|w| w.message_target(row)).unwrap().unwrap();
         assert_eq!(target.mine, Some(("👍".to_owned(), 10)));
         s.write(|w| {
             w.react(A, "1", ME, true, "❤️", 20)?;
@@ -1468,6 +1512,23 @@ mod tests {
         assert_eq!(s.messages(A, None, 10).unwrap()[0].reactions[0].emoji, "👍");
         s.write(|w| w.restore_reaction(A, "1", None)).unwrap();
         assert!(s.messages(A, None, 10).unwrap()[0].reactions.is_empty());
+    }
+
+    #[test]
+    fn messages_deleted_for_me_stay_gone() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "secret"))?;
+            w.insert_message(&msg(A, A, "2", 2, "kept"))?;
+            w.hide(A, A, false, "1")?;
+            // History sync delivers it again.
+            assert!(!w.insert_message(&msg(A, A, "1", 1, "secret"))?);
+            Ok(())
+        })
+        .unwrap();
+        let m = s.messages(A, None, 10).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].body.as_deref(), Some("kept"));
     }
 
     #[test]

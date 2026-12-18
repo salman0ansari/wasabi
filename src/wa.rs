@@ -16,7 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, ReactionTarget, Store, Writer};
+use crate::store::{ME, NewMessage, NewQuote, Notice, Outgoing, MessageTarget, Store, Writer};
 
 /// Requests from the UI.
 #[derive(Debug)]
@@ -150,7 +150,7 @@ async fn session(
     let mut online = false;
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
     // Reactions WhatsApp didn't take, to put back as they were.
-    let (unreacted_tx, mut unreacted) = unbounded_channel::<ReactionTarget>();
+    let (unreacted_tx, mut unreacted) = unbounded_channel::<MessageTarget>();
     let mut resync_running = false;
 
     loop {
@@ -252,7 +252,7 @@ async fn session(
                         log::info!("not reacting while offline");
                         continue;
                     }
-                    let Some(target) = store.write(|w| w.reaction_target(row))? else {
+                    let Some(target) = store.write(|w| w.message_target(row))? else {
                         continue;
                     };
                     let now = chrono::Utc::now().timestamp_millis();
@@ -433,9 +433,9 @@ async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, Strin
 /// Send our reaction; if WhatsApp doesn't take it, ask for it to be undone.
 async fn send_reaction(
     client: Arc<Client>,
-    target: ReactionTarget,
+    target: MessageTarget,
     emoji: String,
-    undo: UnboundedSender<ReactionTarget>,
+    undo: UnboundedSender<MessageTarget>,
 ) {
     let result = async {
         let chat: Jid = target.chat_jid.parse()?;
