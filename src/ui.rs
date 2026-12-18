@@ -9,6 +9,7 @@ mod files;
 mod info;
 mod media;
 mod mention;
+mod poll;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -85,6 +86,9 @@ pub struct Wasabi {
     chat_menu: Option<String>,
     mentions: mention::Mentions,
     info: info::InfoPanel,
+    poll_form: Option<poll::PollForm>,
+    /// Which poll form field to focus at the next render: 0 question, 1 options.
+    focus_poll: Option<u8>,
     /// The chat's actions show the mute choices instead.
     muting: bool,
     picker: Picker,
@@ -123,6 +127,7 @@ enum PaletteCommand {
     Record,
     Search,
     SearchChat,
+    CreatePoll,
     ToggleArchive,
     ToggleCloseToTray,
     Preview(crate::settings::Preview),
@@ -329,6 +334,8 @@ impl Wasabi {
             chat_menu: None,
             mentions: Default::default(),
             info: Default::default(),
+            poll_form: None,
+            focus_poll: None,
             muting: false,
             picker: Picker {
                 mode: None,
@@ -961,6 +968,7 @@ impl Render for Wasabi {
         } else if std::mem::take(&mut self.focus_composer) {
             self.focus_main(window, cx);
         }
+        self.focus_poll_field(window, cx);
         let body = match &self.link {
             Link::Pairing { qr } => self.render_link(qr.clone(), cx).into_any_element(),
             Link::Starting if self.chats.is_empty() => {
@@ -1013,6 +1021,7 @@ impl Render for Wasabi {
                 )
             }))
             .children(overlay)
+            .children(self.poll_form_view(cx))
     }
 }
 
@@ -1058,7 +1067,9 @@ impl Wasabi {
 
     /// Escape: close the innermost open thing.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.mode.is_some() {
+        if self.poll_form.is_some() {
+            self.close_poll(cx);
+        } else if self.picker.mode.is_some() {
             self.close_picker(window, cx);
         } else if self.viewer.take().is_some() {
             self.focus_main(window, cx);
@@ -1149,6 +1160,10 @@ impl Wasabi {
                 }
                 commands.extend([
                     (format!("Search in {name}"), PaletteCommand::SearchChat),
+                    (
+                        format!("Create a poll in {name}"),
+                        PaletteCommand::CreatePoll,
+                    ),
                     (
                         format!("{} {name}", verb(chat.pinned, "Pin", "Unpin")),
                         PaletteCommand::Chat(ChatAction::Pin(!chat.pinned)),
@@ -1300,6 +1315,10 @@ impl Wasabi {
                 PaletteCommand::Search => {
                     self.focus_composer = false;
                     self.scope_search(None, cx);
+                }
+                PaletteCommand::CreatePoll => {
+                    self.focus_composer = false;
+                    self.start_poll(cx);
                 }
                 PaletteCommand::SearchChat => {
                     self.focus_composer = false;
@@ -2259,6 +2278,99 @@ fn chat_row(
 }
 
 /// The quoted message shown at the top of a reply.
+/// A poll's options under its question: each with a bar and its count,
+/// ours ticked.
+fn poll_block(
+    row: i64,
+    poll: &crate::model::Poll,
+    commands: &UnboundedSender<Command>,
+) -> impl IntoElement {
+    let most = poll
+        .options
+        .iter()
+        .map(|o| o.votes)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mine: Vec<usize> = (0..poll.options.len())
+        .filter(|&ix| poll.options[ix].mine)
+        .collect();
+    div()
+        .min_w(px(240.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_1()
+        .children(poll.options.iter().enumerate().map(|(ix, o)| {
+            let share = o.votes as f32 / most as f32;
+            // Clicking chooses this option, or takes it back if chosen.
+            let choices: Vec<usize> = if o.mine {
+                mine.iter().copied().filter(|&c| c != ix).collect()
+            } else if poll.multiple {
+                mine.iter().copied().chain([ix]).collect()
+            } else {
+                vec![ix]
+            };
+            let commands = commands.clone();
+            div()
+                .id(SharedString::from(format!("poll-{row}-{ix}")))
+                .cursor_pointer()
+                .rounded_md()
+                .hover(|s| s.bg(rgba(0xffffff0a)))
+                .on_click(move |_, _, _| {
+                    let _ = commands.send(Command::Vote {
+                        row,
+                        choices: choices.clone(),
+                    });
+                })
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .text_color(rgb(theme::accent()))
+                                .child(if o.mine { "✓" } else { "" }),
+                        )
+                        .child(div().flex_1().child(o.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::muted()))
+                                .child(o.votes.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .ml(px(22.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(rgb(theme::border()))
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(theme::accent()))
+                                .w(gpui::relative(share)),
+                        ),
+                )
+        }))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::muted()))
+                .child(match poll.voters {
+                    0 => "No votes yet".to_owned(),
+                    1 => "1 person voted".to_owned(),
+                    n => format!("{n} people voted"),
+                }),
+        )
+}
+
 fn quote_block(q: &crate::model::Quote) -> impl IntoElement {
     div()
         .my_0p5()
@@ -2695,6 +2807,7 @@ fn message_row(
                 )
             },
         )
+        .children(m.poll.as_ref().map(|p| poll_block(m.row, p, commands)))
         .when(
             (m.has_original
                 && matches!(
