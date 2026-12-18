@@ -1,7 +1,8 @@
 //! The group info panel beside a group's messages: what the group says
-//! about itself and who is in it. Read-only.
+//! about itself and who is in it, and, for admins, ways to change that.
 use super::*;
 use crate::store::{GroupInfo, MemberReceipt};
+use crate::wa::GroupAct;
 
 #[derive(Default)]
 pub(super) struct InfoPanel {
@@ -10,6 +11,12 @@ pub(super) struct InfoPanel {
     info: Option<(String, Rc<GroupInfo>)>,
     /// Showing who has our message in this row, instead of the group.
     receipts: Option<(i64, Rc<Vec<MemberReceipt>>)>,
+    /// The member whose actions are showing.
+    member: Option<String>,
+    /// The group's invite link, once asked for.
+    invite: Option<(String, String)>,
+    /// Leaving was asked for once: the next click leaves.
+    leave_armed: bool,
 }
 
 impl InfoPanel {
@@ -25,7 +32,47 @@ impl Wasabi {
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.info.open = !self.info.open;
         self.info.receipts = None;
+        self.info.member = None;
+        self.info.leave_armed = false;
         self.load_info(cx);
+        cx.notify();
+    }
+
+    /// Show the panel on the open group.
+    pub(super) fn open_info(&mut self, cx: &mut Context<Self>) {
+        if !self.info.open || self.info.receipts.is_some() {
+            self.toggle_info(cx);
+            if !self.info.open {
+                self.toggle_info(cx);
+            }
+        }
+    }
+
+    pub(super) fn arm_leave(&mut self, cx: &mut Context<Self>) {
+        self.info.leave_armed = true;
+        cx.notify();
+    }
+
+    /// A group's invite link arrived, and is on the clipboard.
+    pub(super) fn show_invite(&mut self, chat: String, link: String, cx: &mut Context<Self>) {
+        self.info.invite = Some((chat, link));
+        self.open_info(cx);
+    }
+
+    /// The open group's description, as last read.
+    pub(super) fn group_description(&self) -> Option<String> {
+        let (chat, info) = self.info.info.as_ref()?;
+        (self.selected.as_deref() == Some(chat.as_str()))
+            .then(|| info.description.clone())
+            .flatten()
+    }
+
+    fn group_command(&mut self, act: GroupAct, cx: &mut Context<Self>) {
+        if let Some(chat) = self.selected.clone() {
+            let _ = self.commands.send(Command::Group { chat, act });
+        }
+        self.info.member = None;
+        self.info.leave_armed = false;
         cx.notify();
     }
 
@@ -182,11 +229,42 @@ impl Wasabi {
                         None => format!("Created {date}"),
                     }
                 });
+                let admin = info.members.iter().any(|m| m.me && m.admin);
+                let small = |id: SharedString, label: &'static str, danger: bool| {
+                    div()
+                        .id(id)
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(if danger {
+                            theme::danger()
+                        } else {
+                            theme::accent()
+                        }))
+                        .hover(|s| s.bg(rgb(theme::raised())))
+                        .child(label)
+                };
                 let members: Vec<_> = info
                     .members
                     .iter()
                     .map(|m| {
-                        div()
+                        let open =
+                            admin && !m.me && self.info.member.as_deref() == Some(m.jid.as_str());
+                        let jid = m.jid.clone();
+                        let row = div()
+                            .id(SharedString::from(format!("member-{}", m.jid)))
+                            .when(admin && !m.me, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(theme::raised())))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.info.member = (this.info.member.as_deref()
+                                            != Some(jid.as_str()))
+                                        .then(|| jid.clone());
+                                        cx.notify();
+                                    }))
+                            })
                             .px_4()
                             .py_1p5()
                             .flex()
@@ -205,9 +283,58 @@ impl Wasabi {
                                         .text_color(rgb(theme::accent()))
                                         .child("Admin"),
                                 )
-                            })
+                            });
+                        let (promote, remove) = (m.jid.clone(), m.jid.clone());
+                        let is_admin = m.admin;
+                        div().child(row).when(open, |d| {
+                            d.child(
+                                div()
+                                    .px_4()
+                                    .pb_2()
+                                    .pl(px(60.))
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        small(
+                                            format!("promote-{promote}").into(),
+                                            if is_admin {
+                                                "Dismiss as admin"
+                                            } else {
+                                                "Make admin"
+                                            },
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let act = if is_admin {
+                                                    GroupAct::Demote(promote.clone())
+                                                } else {
+                                                    GroupAct::Promote(promote.clone())
+                                                };
+                                                this.group_command(act, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        small(format!("remove-{remove}").into(), "Remove", true)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.group_command(
+                                                    GroupAct::Remove(remove.clone()),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            )
+                        })
                     })
                     .collect();
+                let invite = self
+                    .info
+                    .invite
+                    .as_ref()
+                    .filter(|(c, _)| c == chat)
+                    .map(|(_, link)| link.clone());
+                let armed = self.info.leave_armed;
                 div()
                     .when_some(info.description.clone(), |d, text| {
                         d.child(heading("Description".into()))
@@ -223,8 +350,97 @@ impl Wasabi {
                                 .child(text),
                         )
                     })
-                    .child(heading(format!("{} members", info.members.len())))
+                    .child(heading(match info.members.len() {
+                        1 => "1 member".to_owned(),
+                        n => format!("{n} members"),
+                    }))
                     .children(members)
+                    .when(admin, |d| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .pt_2()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(small("info-add".into(), "Add member", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.add_member_later = this.selected.clone();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(small("info-rename".into(), "Rename", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(chat) = this.selected_chat() {
+                                            let (jid, name) = (chat.jid.clone(), chat.name.clone());
+                                            this.ask(prompt::Ask::Rename(jid), &name, cx);
+                                        }
+                                    }),
+                                ))
+                                .child(
+                                    small("info-describe".into(), "Edit description", false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(jid) = this.selected.clone() {
+                                                let now =
+                                                    this.group_description().unwrap_or_default();
+                                                this.ask(prompt::Ask::Describe(jid), &now, cx);
+                                            }
+                                        })),
+                                )
+                                .child(small("info-invite".into(), "Invite link", false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.group_command(GroupAct::Invite(false), cx)
+                                    }),
+                                )),
+                        )
+                    })
+                    .when_some(invite, |d, link| {
+                        d.child(heading("Invite link".into()))
+                            .child(div().px_4().text_sm().child(link))
+                            .child(
+                                div()
+                                    .px_3()
+                                    .pt_1()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .text_xs()
+                                            .text_color(rgb(theme::muted()))
+                                            .child("Copied."),
+                                    )
+                                    .child(
+                                        small("info-reset".into(), "Reset link", true).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.group_command(GroupAct::Invite(true), cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    })
+                    .child(
+                        div().px_3().pt_4().pb_4().child(
+                            small(
+                                "info-leave".into(),
+                                if armed {
+                                    "Click again to leave the group"
+                                } else {
+                                    "Leave group"
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if armed {
+                                        this.group_command(GroupAct::Leave, cx);
+                                    } else {
+                                        this.arm_leave(cx);
+                                    }
+                                },
+                            )),
+                        ),
+                    )
                     .into_any_element()
             }
         };

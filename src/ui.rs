@@ -10,6 +10,7 @@ mod info;
 mod media;
 mod mention;
 mod poll;
+mod prompt;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,6 +88,10 @@ pub struct Wasabi {
     mentions: mention::Mentions,
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
+    prompt: Option<prompt::Prompt>,
+    /// Open the add-member picker for this group at the next render.
+    add_member_later: Option<String>,
+    focus_prompt: bool,
     /// Which poll form field to focus at the next render: 0 question, 1 options.
     focus_poll: Option<u8>,
     /// The chat's actions show the mute choices instead.
@@ -113,6 +118,8 @@ enum PickerMode {
     Palette,
     /// An emoji, for a reaction or the message box.
     Emoji(emoji::EmojiTarget),
+    /// Someone to add to this group.
+    AddMember(String),
 }
 
 /// One choice in the picker.
@@ -128,6 +135,14 @@ enum PaletteCommand {
     Search,
     SearchChat,
     CreatePoll,
+    NewGroup,
+    JoinGroup,
+    GroupInfo,
+    Rename,
+    Describe,
+    AddMember,
+    InviteLink,
+    LeaveGroup,
     ToggleArchive,
     ToggleCloseToTray,
     Preview(crate::settings::Preview),
@@ -335,6 +350,9 @@ impl Wasabi {
             mentions: Default::default(),
             info: Default::default(),
             poll_form: None,
+            prompt: None,
+            add_member_later: None,
+            focus_prompt: false,
             focus_poll: None,
             muting: false,
             picker: Picker {
@@ -366,6 +384,11 @@ impl Wasabi {
                 Update::DataChanged => data_changed = true,
                 Update::Notify(notices) => self.notify(notices, cx),
                 Update::Problem(problem) => self.problem = Some(problem.into()),
+                Update::Invite(chat, link) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
+                    self.show_invite(chat, link, cx);
+                }
+                Update::Open(chat) => self.open_chat(chat, cx),
                 Update::PairCode(result) => {
                     self.phone.waiting = false;
                     self.phone.result = Some(result);
@@ -398,6 +421,13 @@ impl Wasabi {
                 .await;
             this.update(cx, |this, cx| {
                 this.chats = chats.unwrap_or_default();
+                // The open chat may have been renamed, or named at last.
+                if let Some(thread) = this.thread.as_mut()
+                    && let Some(chat) = this.chats.iter().find(|c| c.jid == thread.jid)
+                    && thread.name != chat.name
+                {
+                    thread.name = chat.name.clone().into();
+                }
                 this.rebuild_inbox();
                 cx.notify();
             })
@@ -971,6 +1001,10 @@ impl Render for Wasabi {
             self.focus_main(window, cx);
         }
         self.focus_poll_field(window, cx);
+        self.focus_prompt_input(window, cx);
+        if let Some(chat) = self.add_member_later.take() {
+            self.open_picker(PickerMode::AddMember(chat), window, cx);
+        }
         let body = match &self.link {
             Link::Pairing { qr } => self.render_link(qr.clone(), cx).into_any_element(),
             Link::Starting if self.chats.is_empty() => {
@@ -1024,6 +1058,7 @@ impl Render for Wasabi {
             }))
             .children(overlay)
             .children(self.poll_form_view(cx))
+            .children(self.prompt_view(cx))
     }
 }
 
@@ -1069,7 +1104,9 @@ impl Wasabi {
 
     /// Escape: close the innermost open thing.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.poll_form.is_some() {
+        if self.prompt.is_some() {
+            self.close_prompt(cx);
+        } else if self.poll_form.is_some() {
             self.close_poll(cx);
         } else if self.picker.mode.is_some() {
             self.close_picker(window, cx);
@@ -1101,6 +1138,8 @@ impl Wasabi {
             use crate::wa::ChatAction;
             let mut commands = vec![
                 ("Search messages".to_owned(), PaletteCommand::Search),
+                ("New group".to_owned(), PaletteCommand::NewGroup),
+                ("Join a group by link".to_owned(), PaletteCommand::JoinGroup),
                 (
                     if self.show_archived {
                         "Back to chats"
@@ -1160,6 +1199,26 @@ impl Wasabi {
                         )
                     }));
                 }
+                if chat.jid.ends_with("@g.us") {
+                    commands.extend([
+                        (format!("Group info: {name}"), PaletteCommand::GroupInfo),
+                        (format!("Leave {name}"), PaletteCommand::LeaveGroup),
+                    ]);
+                    if self.admin_here() {
+                        commands.extend([
+                            (format!("Rename {name}"), PaletteCommand::Rename),
+                            (
+                                format!("Edit the description of {name}"),
+                                PaletteCommand::Describe,
+                            ),
+                            (format!("Add someone to {name}"), PaletteCommand::AddMember),
+                            (
+                                format!("Invite link for {name}"),
+                                PaletteCommand::InviteLink,
+                            ),
+                        ]);
+                    }
+                }
                 commands.extend([
                     (format!("Search in {name}"), PaletteCommand::SearchChat),
                     (
@@ -1187,9 +1246,12 @@ impl Wasabi {
                     .map(|(label, command)| Choice::Command(label, command)),
             );
         }
+        // Only people can be added to a group.
+        let people_only = matches!(self.picker.mode, Some(PickerMode::AddMember(_)));
         out.extend(
             self.chats
                 .iter()
+                .filter(|c| !people_only || c.jid.ends_with("@s.whatsapp.net"))
                 .filter(|c| matches(&c.name))
                 .take(50)
                 .map(|c| Choice::Chat {
@@ -1303,6 +1365,12 @@ impl Wasabi {
             (Some(PickerMode::Forward(row)), Choice::Chat { jid, .. }) => {
                 let _ = self.commands.send(Command::Forward { row, chat: jid });
             }
+            (Some(PickerMode::AddMember(chat)), Choice::Chat { jid, .. }) => {
+                let _ = self.commands.send(Command::Group {
+                    chat,
+                    act: crate::wa::GroupAct::Add(jid),
+                });
+            }
             (_, Choice::Chat { jid, .. }) => {
                 if let Some(chat) = self.chats.iter().find(|c| c.jid == jid)
                     && chat.archived != self.show_archived
@@ -1326,6 +1394,38 @@ impl Wasabi {
                     self.focus_composer = false;
                     self.search_open_chat(cx);
                 }
+                PaletteCommand::NewGroup => self.ask(prompt::Ask::NewGroup, "", cx),
+                PaletteCommand::JoinGroup => self.ask(prompt::Ask::Join, "", cx),
+                PaletteCommand::GroupInfo => self.open_info(cx),
+                PaletteCommand::Rename => {
+                    if let Some(chat) = self.selected_chat() {
+                        let (jid, name) = (chat.jid.clone(), chat.name.clone());
+                        self.ask(prompt::Ask::Rename(jid), &name, cx);
+                    }
+                }
+                PaletteCommand::Describe => {
+                    if let Some(jid) = self.selected.clone() {
+                        let now = self.group_description().unwrap_or_default();
+                        self.ask(prompt::Ask::Describe(jid), &now, cx);
+                    }
+                }
+                PaletteCommand::AddMember => {
+                    if let Some(jid) = self.selected.clone() {
+                        self.add_member_later = Some(jid);
+                    }
+                }
+                PaletteCommand::InviteLink => {
+                    if let Some(chat) = self.selected.clone() {
+                        let _ = self.commands.send(Command::Group {
+                            chat,
+                            act: crate::wa::GroupAct::Invite(false),
+                        });
+                    }
+                }
+                PaletteCommand::LeaveGroup => {
+                    self.open_info(cx);
+                    self.arm_leave(cx);
+                }
                 PaletteCommand::ToggleArchive => self.toggle_archive(cx),
                 PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(cx),
                 PaletteCommand::Preview(preview) => {
@@ -1348,6 +1448,7 @@ impl Wasabi {
     fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.picker.mode {
             Some(PickerMode::Forward(_)) => "Forward message",
+            Some(PickerMode::AddMember(_)) => "Add to the group",
             Some(PickerMode::Emoji(_)) => "Choose an emoji",
             _ => "Go to a chat or command",
         };

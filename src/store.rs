@@ -254,6 +254,8 @@ pub struct PollSource {
 /// What a group says about itself, as fetched from WhatsApp.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupFacts {
+    /// The group's name.
+    pub subject: Option<String>,
     /// Each member and whether they're an admin.
     pub members: Vec<(String, bool)>,
     pub description: Option<String>,
@@ -275,6 +277,7 @@ pub struct GroupInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMember {
+    pub jid: String,
     pub name: String,
     pub admin: bool,
     pub me: bool,
@@ -585,6 +588,7 @@ impl Store {
                 let name: Option<String> = r.get(2)?;
                 Ok(GroupMember {
                     me: own.contains(&user(&jid)),
+                    jid: jid.clone(),
                     name: name.unwrap_or_else(|| user(&jid)),
                     admin: r.get(1)?,
                 })
@@ -1870,7 +1874,21 @@ impl Writer<'_> {
                  created = excluded.created, creator = excluded.creator",
             rusqlite::params![chat, facts.description, facts.created, facts.creator],
         )?;
+        if let Some(subject) = &facts.subject {
+            self.upsert_chat(chat, Some(subject), None, None, None)?;
+        }
         self.set_members(chat, &facts.members)
+    }
+
+    /// A group we just made or joined: list it, as of `ts`, before any
+    /// message arrives.
+    pub fn joined(&self, chat: &str, ts: i64) -> Result<()> {
+        self.upsert_chat(chat, None, None, None, None)?;
+        self.tx.execute(
+            "UPDATE chats SET last_ts = MAX(last_ts, ?2) WHERE jid = ?1",
+            rusqlite::params![chat, ts],
+        )?;
+        Ok(())
     }
 
     /// Replace a group's member list: each member and whether they're an
@@ -2636,6 +2654,7 @@ mod tests {
             w.set_group(
                 g,
                 &GroupFacts {
+                    subject: Some("Trip".into()),
                     members: vec![
                         ("22222222@s.whatsapp.net".into(), false),
                         ("99999999@s.whatsapp.net".into(), false),
@@ -2651,6 +2670,15 @@ mod tests {
         let info = s.group_info(g).unwrap().unwrap();
         let names: Vec<&str> = info.members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["Zed", "You", "Asha"]);
+        // The group's name comes along, and joining puts it in the list.
+        assert!(s.chats().unwrap().iter().all(|c| c.jid != g));
+        s.write(|w| w.joined(g, 1_800_000_000)).unwrap();
+        assert!(
+            s.chats()
+                .unwrap()
+                .iter()
+                .any(|c| c.jid == g && c.name == "Trip")
+        );
         assert!(info.members[0].admin && info.members[1].me);
         assert_eq!(info.creator.as_deref(), Some("Zed"));
         assert_eq!(info.description.as_deref(), Some("weekend plans"));

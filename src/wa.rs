@@ -95,6 +95,19 @@ pub enum Command {
         row: i64,
         choices: Vec<usize>,
     },
+    /// Change a group, or our place in it.
+    Group {
+        chat: String,
+        act: GroupAct,
+    },
+    /// Start a group with only us in it, named so.
+    CreateGroup {
+        name: String,
+    },
+    /// Join the group behind an invite link.
+    JoinGroup {
+        link: String,
+    },
     /// Refresh a group's member list, for mentions.
     LoadMembers {
         chat: String,
@@ -134,6 +147,21 @@ pub enum ChatAction {
 }
 
 /// Notifications for the UI.
+/// What can be done to a group. Members are named by their JIDs.
+#[derive(Clone, Debug)]
+pub enum GroupAct {
+    Rename(String),
+    /// An empty description deletes it.
+    Describe(String),
+    Add(String),
+    Remove(String),
+    Promote(String),
+    Demote(String),
+    Leave,
+    /// Get the invite link; `true` replaces the old one first.
+    Invite(bool),
+}
+
 #[derive(Debug)]
 pub enum Update {
     OnceAvailable(std::collections::HashSet<MediaKey>),
@@ -149,6 +177,10 @@ pub enum Update {
     Problem(String),
     /// New incoming messages in chats that aren't muted.
     Notify(Vec<Notice>),
+    /// A group's invite link.
+    Invite(String, String),
+    /// A group we just made or joined: open it.
+    Open(String),
 }
 
 /// A message stored for the first time that arrived live from someone else.
@@ -322,6 +354,10 @@ async fn session(
                 {
                     log::warn!("could not open poll votes: {e:#}");
                 }
+                if online && let Event::GroupUpdate(u) = &*event {
+                    // Someone changed a group: read it again.
+                    tokio::spawn(load_members(client.clone(), jid(&u.group_jid), done_tx.clone()));
+                }
                 if online && matches!(&*event, Event::Connected(_)) {
                     remember_own_ids(&client, &mut store)?;
                     flush_outbox(&mut store, &sender)?;
@@ -350,6 +386,7 @@ async fn session(
                         ChatAction::MarkUnread => w.set_read(chat, false),
                     },
                     Done::Group(chat, facts) => w.set_group(chat, facts),
+                    Done::Joined(chat) => w.joined(chat, chrono::Utc::now().timestamp()),
                     Done::Voted(v, choices) => w.poll_vote(&v.chat_jid, &v.poll_id, &v.voter, v.ts_ms, choices),
                     Done::PollSent(chat, message, id) => apply_content(
                         w,
@@ -532,6 +569,27 @@ async fn session(
                     if let Some((target, poll)) = store.write(|w| w.poll_source(row))? {
                         tokio::spawn(send_vote(client.clone(), target, poll, choices, done_tx.clone()));
                     }
+                }
+                Some(Command::Group { chat, act }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(group_act(client.clone(), chat, act, ui.clone(), done_tx.clone()));
+                }
+                Some(Command::CreateGroup { name }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(create_group(client.clone(), name, ui.clone(), done_tx.clone()));
+                }
+                Some(Command::JoinGroup { link }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(join_group(client.clone(), link, ui.clone(), done_tx.clone()));
                 }
                 Some(Command::LoadMembers { chat }) => {
                     if online {
@@ -773,6 +831,8 @@ enum Done {
     Revoked(MessageTarget),
     ChatChanged(String, ChatAction),
     Group(String, crate::store::GroupFacts),
+    /// We made or joined this group.
+    Joined(String),
     /// A vote opened: the options chosen, by number.
     Voted(PendingVote, Vec<usize>),
     /// Our poll went out: its chat and the message as sent.
@@ -787,6 +847,7 @@ async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<D
         let jid: Jid = chat.parse()?;
         let meta = client.groups().fetch_metadata(&jid).await?;
         anyhow::Ok(crate::store::GroupFacts {
+            subject: meta.subject.clone().filter(|s| !s.trim().is_empty()),
             members: meta
                 .participants
                 .iter()
@@ -803,6 +864,147 @@ async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<D
             let _ = done.send(Done::Group(chat, facts));
         }
         Err(e) => log::warn!("could not load group members: {e:#}"),
+    }
+}
+
+/// Do something to a group, then read it again so what's shown is current.
+async fn group_act(
+    client: Arc<Client>,
+    chat: String,
+    act: GroupAct,
+    ui: UiSender<Update>,
+    done: UnboundedSender<Done>,
+) {
+    use whatsapp_rust::{GroupDescription, GroupSubject};
+    let result = async {
+        let jid: Jid = chat.parse()?;
+        let member = |m: &str| m.parse::<Jid>().map(|j| vec![j]);
+        let groups = client.groups();
+        let refused = |changes: Vec<whatsapp_rust::ParticipantChangeResponse>| match changes
+            .iter()
+            .find(|c| !c.is_ok())
+        {
+            Some(c) => Err(anyhow::anyhow!(
+                "WhatsApp refused ({})",
+                c.error
+                    .as_deref()
+                    .or(c.status.as_deref())
+                    .unwrap_or("no reason")
+            )),
+            None => Ok(()),
+        };
+        match &act {
+            GroupAct::Rename(name) => {
+                groups
+                    .set_subject(jid, GroupSubject::new(name.trim())?)
+                    .await?
+            }
+            GroupAct::Describe(text) => {
+                let text = text.trim();
+                let description = (!text.is_empty())
+                    .then(|| GroupDescription::new(text))
+                    .transpose()?;
+                groups
+                    .set_description(
+                        jid,
+                        description,
+                        whatsapp_rust::PreviousDescription::Resolve,
+                    )
+                    .await?
+            }
+            GroupAct::Add(m) => refused(groups.add_participants(jid, &member(m)?).await?)?,
+            GroupAct::Remove(m) => refused(groups.remove_participants(jid, &member(m)?).await?)?,
+            GroupAct::Promote(m) => refused(groups.promote_participants(jid, &member(m)?).await?)?,
+            GroupAct::Demote(m) => refused(groups.demote_participants(jid, &member(m)?).await?)?,
+            GroupAct::Leave => groups.leave(jid).await?,
+            GroupAct::Invite(reset) => {
+                let link = groups.get_invite_link(jid, *reset).await?;
+                let link = if link.starts_with("https://") {
+                    link
+                } else {
+                    format!("https://chat.whatsapp.com/{link}")
+                };
+                let _ = ui.unbounded_send(Update::Invite(chat.clone(), link));
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) if matches!(act, GroupAct::Leave) => {
+            let _ = done.send(Done::Group(chat, Default::default()));
+        }
+        Ok(()) if matches!(act, GroupAct::Invite(_)) => {}
+        Ok(()) => load_members(client, chat, done).await,
+        Err(e) => {
+            log::warn!("group change failed: {e:#}");
+            let _ = done.send(Done::Failed(format!("Couldn't change the group: {e}")));
+        }
+    }
+}
+
+async fn create_group(
+    client: Arc<Client>,
+    name: String,
+    ui: UiSender<Update>,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let options = whatsapp_rust::GroupCreateOptions::builder()
+            .subject(name.trim())
+            .build();
+        let created = client.groups().create_group(options).await?;
+        anyhow::Ok(self::jid(&created.metadata.id))
+    }
+    .await;
+    match result {
+        Ok(chat) => {
+            let _ = done.send(Done::Joined(chat.clone()));
+            load_members(client, chat.clone(), done).await;
+            let _ = ui.unbounded_send(Update::Open(chat));
+        }
+        Err(e) => {
+            log::warn!("could not create a group: {e:#}");
+            let _ = done.send(Done::Failed(format!("Couldn't create the group: {e}")));
+        }
+    }
+}
+
+/// The code in an invite link, or the code itself.
+fn invite_code(link: &str) -> Option<&str> {
+    let code = link.trim().trim_end_matches('/');
+    let code = code.rsplit('/').next()?;
+    let code = code.split(['?', '#']).next()?;
+    (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric())).then_some(code)
+}
+
+async fn join_group(
+    client: Arc<Client>,
+    link: String,
+    ui: UiSender<Update>,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let code = invite_code(&link).context("that isn't an invite link")?;
+        anyhow::Ok(client.groups().join_with_invite_code(code).await?)
+    }
+    .await;
+    match result {
+        Ok(whatsapp_rust::JoinGroupResult::Joined(jid)) => {
+            let chat = self::jid(&jid);
+            let _ = done.send(Done::Joined(chat.clone()));
+            load_members(client, chat.clone(), done).await;
+            let _ = ui.unbounded_send(Update::Open(chat));
+        }
+        Ok(_) => {
+            let _ = ui.unbounded_send(Update::Problem(
+                "Asked to join: an admin has to approve it.".into(),
+            ));
+        }
+        Err(e) => {
+            log::warn!("could not join a group: {e:#}");
+            let _ = done.send(Done::Failed(format!("Couldn't join the group: {e}")));
+        }
     }
 }
 
@@ -2012,6 +2214,18 @@ mod tests {
         assert!(id.starts_with("3EB0"));
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, new_message_id());
+    }
+
+    #[test]
+    fn invite_codes_come_out_of_links() {
+        assert_eq!(
+            invite_code("https://chat.whatsapp.com/AbC123xyz"),
+            Some("AbC123xyz")
+        );
+        assert_eq!(invite_code(" chat.whatsapp.com/AbC123/ "), Some("AbC123"));
+        assert_eq!(invite_code("AbC123?utm=x"), Some("AbC123"));
+        assert_eq!(invite_code("https://example.com/a b"), None);
+        assert_eq!(invite_code(""), None);
     }
 
     #[test]
