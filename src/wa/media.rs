@@ -131,24 +131,31 @@ fn attachment(message: &wa::Message) -> Option<(&dyn Downloadable, Option<&[u8]>
     Some((sticker, sticker.png_thumbnail.as_deref()))
 }
 
-async fn download(client: &Client, item: &dyn Downloadable) -> Option<Vec<u8>> {
-    // Ordinary chat attachments use encrypted media on WhatsApp's CDN.
-    if !item.is_encrypted()
-        || item.static_url().is_some()
-        || item.file_length().is_some_and(|n| n > MAX_BYTES)
-    {
-        return None;
+trait Downloader {
+    async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>>;
+}
+
+impl Downloader for Option<&Client> {
+    async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>> {
+        let client = self?;
+        // Ordinary chat attachments use encrypted media on WhatsApp's CDN.
+        if !item.is_encrypted()
+            || item.static_url().is_some()
+            || item.file_length().is_some_and(|n| n > MAX_BYTES)
+        {
+            return None;
+        }
+        let limits = DownloadLimits::new(MAX_BYTES + 32, MAX_BYTES);
+        tokio::time::timeout(Duration::from_secs(30), client.download(item, limits))
+            .await
+            .ok()?
+            .ok()
     }
-    let limits = DownloadLimits::new(MAX_BYTES + 32, MAX_BYTES);
-    tokio::time::timeout(Duration::from_secs(30), client.download(item, limits))
-        .await
-        .ok()?
-        .ok()
 }
 
 async fn load(
     source: MediaSource,
-    client: Option<&Client>,
+    client: impl Downloader,
     reply: &mut Reply,
 ) -> Result<(Preview, Option<Vec<u8>>), LoadError> {
     let (bytes, thumbnail, cache) = match source {
@@ -157,12 +164,10 @@ async fn load(
             let message = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
                 .map_err(|_| LoadError::Unavailable)?;
             let (item, thumbnail) = attachment(&message).ok_or(LoadError::Unavailable)?;
-            let bytes = match client {
-                Some(client) => tokio::select! {
-                    _ = reply.closed() => return Err(LoadError::Unavailable),
-                    result = download(client, item) => result,
-                },
-                None => None,
+            let bytes = tokio::select! {
+                biased;
+                _ = reply.closed() => return Err(LoadError::Unavailable),
+                result = client.fetch(item) => result,
             };
             (bytes, thumbnail.map(<[u8]>::to_vec), true)
         }
@@ -196,10 +201,67 @@ mod tests {
         out.into_inner()
     }
 
+    enum Fake {
+        Photo(Vec<u8>),
+        Pending,
+        Forbidden,
+    }
+
+    impl Downloader for Fake {
+        async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>> {
+            match self {
+                Fake::Photo(data) => {
+                    assert_eq!(item.direct_path(), Some("/photo"));
+                    Some(data)
+                }
+                Fake::Pending => std::future::pending().await,
+                Fake::Forbidden => panic!("unexpected download"),
+            }
+        }
+    }
+
+    fn original() -> MediaSource {
+        let mut photo = wa::message::ImageMessage::default();
+        photo.direct_path = Some("/photo".into());
+        photo.jpeg_thumbnail = Some(sample());
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(photo);
+        MediaSource::Original(message.encode_to_vec())
+    }
+
+    #[tokio::test]
+    async fn only_a_decodable_download_goes_into_the_cache() {
+        let (mut tx, _rx) = oneshot::channel();
+        let (preview, bytes) = load(original(), Fake::Photo(sample()), &mut tx)
+            .await
+            .unwrap();
+        assert!(!preview.thumbnail);
+        assert_eq!(bytes, Some(sample()));
+
+        let (preview, bytes) = load(original(), Fake::Photo(vec![0]), &mut tx)
+            .await
+            .unwrap();
+        assert!(preview.thumbnail);
+        assert!(bytes.is_none());
+    }
+
+    #[tokio::test]
+    async fn leaving_the_chat_cancels_an_in_flight_download() {
+        let (mut tx, rx) = oneshot::channel();
+        let job = load(original(), Fake::Pending, &mut tx);
+        tokio::pin!(job);
+        assert!(futures::poll!(&mut job).is_pending());
+        drop(rx);
+        assert!(matches!(
+            futures::poll!(job),
+            std::task::Poll::Ready(Err(LoadError::Unavailable))
+        ));
+    }
+
     #[tokio::test]
     async fn offline_reads_cached_media_or_the_embedded_preview() {
         let (mut tx, _rx) = oneshot::channel();
-        let (preview, download) = load(MediaSource::Cached(sample()), None, &mut tx)
+        let (preview, download) = load(MediaSource::Cached(sample()), Fake::Forbidden, &mut tx)
             .await
             .unwrap();
         assert!(!preview.thumbnail);
@@ -226,7 +288,7 @@ mod tests {
         message.image_message = MessageField::some(photo);
         let source = MediaSource::Original(message.encode_to_vec());
         assert_eq!(
-            load(source, None, &mut tx).await.unwrap_err(),
+            load(source, Fake::Forbidden, &mut tx).await.unwrap_err(),
             LoadError::Unavailable
         );
     }
