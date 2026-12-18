@@ -84,7 +84,12 @@ impl Viewer {
         })
     }
 
-    pub fn render(&self, messages: &[Message], cx: &mut Context<Wasabi>) -> impl IntoElement {
+    pub fn render(
+        &self,
+        messages: &[Message],
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Wasabi>,
+    ) -> impl IntoElement {
         let picture = self.picture.read(cx);
         let image = picture.image.clone();
         let photos: Vec<_> = messages
@@ -131,6 +136,9 @@ impl Viewer {
             .occlude()
             .bg(rgba(0x08090bef))
             .p_8()
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
             .when(image.is_none(), |d| {
@@ -140,7 +148,16 @@ impl Viewer {
                     "Loading…"
                 }))
             })
-            .children(image.map(|image| img(image).size_full()))
+            // Fit the whole photo in the window, keeping its shape.
+            .children(image.map(|image| {
+                let size = image.size(0);
+                let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+                // Room left inside the padding, never enlarged past the original.
+                let room_w = (f32::from(viewport.width) - 64.).max(1.);
+                let room_h = (f32::from(viewport.height) - 64.).max(1.);
+                let scale = (room_w / w).min(room_h / h).min(1.);
+                img(image).w(px(w * scale)).h(px(h * scale))
+            }))
             .when(photos.len() > 1, |d| {
                 d.child(
                     div()

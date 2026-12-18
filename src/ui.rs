@@ -1053,6 +1053,7 @@ impl Render for Wasabi {
             .children(self.viewer.as_ref().map(|viewer| {
                 viewer.render(
                     self.thread.as_ref().map_or(&[], |t| t.messages.as_slice()),
+                    window.viewport_size(),
                     cx,
                 )
             }))
