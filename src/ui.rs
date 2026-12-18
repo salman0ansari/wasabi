@@ -514,6 +514,7 @@ impl Wasabi {
         };
         let messages = thread.messages.clone();
         let is_group = thread.jid.ends_with("@g.us");
+        let commands = self.commands.clone();
         div()
             .flex_1()
             .h_full()
@@ -532,7 +533,7 @@ impl Wasabi {
             .child(
                 list(thread.list.clone(), move |ix, _window, _cx| {
                     let prev = ix.checked_sub(1).map(|p| &messages[p]);
-                    message_row(&messages[ix], prev, is_group).into_any_element()
+                    message_row(&messages[ix], prev, is_group, &commands).into_any_element()
                 })
                 .flex_1()
                 .px_5()
@@ -642,7 +643,14 @@ fn chat_row(
         )
 }
 
-fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl IntoElement {
+fn message_row(
+    m: &Message,
+    prev: Option<&Message>,
+    is_group: bool,
+    commands: &UnboundedSender<Command>,
+) -> impl IntoElement {
+    let retryable =
+        m.from_me && m.kind == Kind::Text && matches!(m.status, Status::Failed | Status::Unknown);
     let new_day = prev.is_none_or(|p| day(p.ts) != day(m.ts));
     let same_sender =
         !new_day && prev.is_some_and(|p| p.from_me == m.from_me && p.sender_jid == m.sender_jid);
@@ -697,8 +705,24 @@ fn message_row(m: &Message, prev: Option<&Message>, is_group: bool) -> impl Into
                 .text_xs()
                 .text_color(rgb(theme::MUTED))
                 .child(meta)
-                .when(m.from_me, |d| d.children(tick(Some(m.status)))),
+                .when(m.from_me, |d| d.children(tick(Some(m.status))))
+                .when(retryable, |d| {
+                    d.child(div().text_color(rgb(theme::ACCENT)).child("· Tap to retry"))
+                }),
         );
+    let bubble = if retryable {
+        let row = m.row;
+        let commands = commands.clone();
+        bubble
+            .id(("msg", row as u64))
+            .cursor_pointer()
+            .on_click(move |_, _, _| {
+                let _ = commands.send(Command::Retry { row });
+            })
+            .into_any_element()
+    } else {
+        bubble.into_any_element()
+    };
 
     div()
         .w_full()

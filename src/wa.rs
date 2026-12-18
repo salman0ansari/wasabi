@@ -25,6 +25,8 @@ pub enum Command {
     Logout,
     /// Send a text message to a chat.
     SendText { chat: String, text: String },
+    /// Send a failed or unknown message again.
+    Retry { row: i64 },
 }
 
 /// Notifications for the UI.
@@ -169,6 +171,14 @@ async fn session(
                     let _ = ui.unbounded_send(Update::DataChanged);
                     if online {
                         flush_outbox(&mut store, &sender)?;
+                    }
+                }
+                Some(Command::Retry { row }) => {
+                    if store.write(|w| w.requeue(row))? {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
                     }
                 }
                 None => {
