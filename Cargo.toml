@@ -27,3 +27,8 @@ whatsapp-rust = "=0.8.0"
 [profile.dev]
 debug = 0
 incremental = false
+
+# Dependencies (GPUI above all) are far too slow unoptimised. Optimise them in
+# dev builds too; wasabi's own code stays quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
