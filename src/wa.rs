@@ -109,7 +109,8 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatAction {
     Pin(bool),
-    Mute(bool),
+    /// Mute until this time (unix ms), -1 for always; 0 unmutes.
+    Mute(i64),
     Archive(bool),
     MarkUnread,
 }
@@ -309,7 +310,7 @@ async fn session(
                     Done::ChatChanged(chat, action) => match *action {
                         ChatAction::Pin(on) => w.upsert_chat(chat, None, None, Some(on), None),
                         ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
-                        ChatAction::Mute(on) => w.set_muted(chat, if on { -1 } else { 0 }),
+                        ChatAction::Mute(until) => w.set_muted(chat, until),
                         ChatAction::MarkUnread => w.set_read(chat, false),
                     },
                     Done::Failed(_) => Ok(()),
@@ -791,8 +792,9 @@ async fn chat_action(
         match action {
             ChatAction::Pin(true) => actions.pin_chat(&jid).await?,
             ChatAction::Pin(false) => actions.unpin_chat(&jid).await?,
-            ChatAction::Mute(true) => actions.mute_chat(&jid).await?,
-            ChatAction::Mute(false) => actions.unmute_chat(&jid).await?,
+            ChatAction::Mute(0) => actions.unmute_chat(&jid).await?,
+            ChatAction::Mute(-1) => actions.mute_chat(&jid).await?,
+            ChatAction::Mute(until) => actions.mute_chat_until(&jid, until).await?,
             ChatAction::Archive(true) => actions.archive_chat(&jid, range).await?,
             ChatAction::Archive(false) => actions.unarchive_chat(&jid, range).await?,
             ChatAction::MarkUnread => actions.mark_chat_as_read(&jid, false, range).await?,

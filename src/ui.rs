@@ -96,6 +96,8 @@ pub struct Wasabi {
     highlight: Option<i64>,
     /// The chat whose actions are showing (opened by right-click).
     chat_menu: Option<String>,
+    /// The chat's actions show the mute choices instead.
+    muting: bool,
     picker: Picker,
     focus: gpui::FocusHandle,
     /// Where focus goes once the picker has done its job.
@@ -291,6 +293,7 @@ impl Wasabi {
             },
             highlight: None,
             chat_menu: None,
+            muting: false,
             picker: Picker {
                 mode: None,
                 filter: picker_filter,
@@ -1056,15 +1059,24 @@ impl Wasabi {
                 }
                 let name = &chat.name;
                 let verb = |on: bool, yes: &str, no: &str| if on { no } else { yes }.to_owned();
+                if chat.muted {
+                    commands.push((
+                        format!("Unmute {name}"),
+                        PaletteCommand::Chat(ChatAction::Mute(0)),
+                    ));
+                } else {
+                    commands.extend(mute_choices().into_iter().map(|(label, until)| {
+                        (
+                            format!("Mute {name}: {}", label.to_lowercase()),
+                            PaletteCommand::Chat(ChatAction::Mute(until)),
+                        )
+                    }));
+                }
                 commands.extend([
                     (format!("Search in {name}"), PaletteCommand::SearchChat),
                     (
                         format!("{} {name}", verb(chat.pinned, "Pin", "Unpin")),
                         PaletteCommand::Chat(ChatAction::Pin(!chat.pinned)),
-                    ),
-                    (
-                        format!("{} {name}", verb(chat.muted, "Mute", "Unmute")),
-                        PaletteCommand::Chat(ChatAction::Mute(!chat.muted)),
                     ),
                     (
                         format!("{} {name}", verb(chat.archived, "Archive", "Unarchive")),
@@ -1543,6 +1555,7 @@ impl Wasabi {
                         count,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             let menu = this.chat_menu.clone();
+                            let muting = this.muting;
                             range
                                 .map(|ix| {
                                     if header && ix == 0 {
@@ -1553,7 +1566,8 @@ impl Wasabi {
                                     let is_selected =
                                         selected.as_deref() == Some(chat.jid.as_str());
                                     if menu.as_deref() == Some(chat.jid.as_str()) {
-                                        return chat_actions_row(chat, cx).into_any_element();
+                                        return chat_actions_row(chat, muting, cx)
+                                            .into_any_element();
                                     }
                                     chat_row(chat, is_selected, cx).into_any_element()
                                 })
@@ -1834,28 +1848,56 @@ fn hit_row(hit: &SearchHit, selected: bool, cx: &mut Context<Wasabi>) -> gpui::S
         )
 }
 
+/// How long a chat can be muted for, as on the phone: the label and the
+/// end time (unix ms, -1 for always).
+fn mute_choices() -> [(&'static str, i64); 3] {
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    let now = chrono::Utc::now().timestamp_millis();
+    [
+        ("8 hours", now + 8 * HOUR_MS),
+        ("1 week", now + 7 * 24 * HOUR_MS),
+        ("Always", -1),
+    ]
+}
+
 /// A chat row turned into its actions, after a right-click.
-fn chat_actions_row(chat: &ChatSummary, cx: &mut Context<Wasabi>) -> gpui::Stateful<gpui::Div> {
+fn chat_actions_row(
+    chat: &ChatSummary,
+    muting: bool,
+    cx: &mut Context<Wasabi>,
+) -> gpui::Stateful<gpui::Div> {
     use crate::wa::ChatAction;
-    let actions = [
-        (
-            if chat.pinned { "Unpin" } else { "Pin" },
-            ChatAction::Pin(!chat.pinned),
-        ),
-        (
-            if chat.muted { "Unmute" } else { "Mute" },
-            ChatAction::Mute(!chat.muted),
-        ),
-        (
-            if chat.archived {
-                "Unarchive"
+    let actions: Vec<(&'static str, Option<ChatAction>)> = if muting {
+        mute_choices()
+            .into_iter()
+            .map(|(label, until)| (label, Some(ChatAction::Mute(until))))
+            .collect()
+    } else {
+        let mut actions = vec![
+            (
+                if chat.pinned { "Unpin" } else { "Pin" },
+                Some(ChatAction::Pin(!chat.pinned)),
+            ),
+            if chat.muted {
+                ("Unmute", Some(ChatAction::Mute(0)))
             } else {
-                "Archive"
+                // Opens the mute choices.
+                ("Mute…", None)
             },
-            ChatAction::Archive(!chat.archived),
-        ),
-    ];
-    let unread = (chat.unread == 0).then_some(("Mark unread", ChatAction::MarkUnread));
+            (
+                if chat.archived {
+                    "Unarchive"
+                } else {
+                    "Archive"
+                },
+                Some(ChatAction::Archive(!chat.archived)),
+            ),
+        ];
+        if chat.unread == 0 {
+            actions.push(("Mark unread", Some(ChatAction::MarkUnread)));
+        }
+        actions
+    };
     let button = |label: &'static str| {
         div()
             .id(label)
@@ -1876,14 +1918,19 @@ fn chat_actions_row(chat: &ChatSummary, cx: &mut Context<Wasabi>) -> gpui::State
         .items_center()
         .gap_1()
         .bg(rgb(theme::RAISED))
-        .children(actions.into_iter().chain(unread).map(|(label, action)| {
+        .children(actions.into_iter().map(|(label, action)| {
             let chat = chat.jid.clone();
             button(label).on_click(cx.listener(move |this, _, _, cx| {
-                let _ = this.commands.send(Command::ChatAction {
-                    chat: chat.clone(),
-                    action,
-                });
-                this.chat_menu = None;
+                match action {
+                    Some(action) => {
+                        let _ = this.commands.send(Command::ChatAction {
+                            chat: chat.clone(),
+                            action,
+                        });
+                        this.chat_menu = None;
+                    }
+                    None => this.muting = true,
+                }
                 cx.notify();
             }))
         }))
@@ -1926,6 +1973,7 @@ fn chat_row(
             let jid = chat.jid.clone();
             cx.listener(move |this, _, _, cx| {
                 this.chat_menu = Some(jid.clone());
+                this.muting = false;
                 cx.notify();
             })
         })
