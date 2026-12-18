@@ -37,6 +37,8 @@ pub enum Command {
     Delete { row: i64, for_everyone: bool },
     /// Pin, mute, archive or mark a chat unread, on every device.
     ChatAction { chat: String, action: ChatAction },
+    /// Keep a chat's unsent text (empty text drops it).
+    SaveDraft { chat: String, text: String },
     /// Send a failed or unknown message again.
     Retry { row: i64 },
     /// The user has seen this chat: clear its unread count and tell WhatsApp.
@@ -332,6 +334,10 @@ async fn session(
                     }
                     let last = store.write(|w| w.last_message_target(&chat))?;
                     tokio::spawn(chat_action(client.clone(), chat, action, last, done_tx.clone()));
+                }
+                Some(Command::SaveDraft { chat, text }) => {
+                    store.write(|w| w.set_draft(&chat, &text))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
                 }
                 Some(Command::Retry { row }) => {
                     if store.write(|w| w.requeue(row))? {
