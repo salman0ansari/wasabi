@@ -3,5 +3,7 @@
 #![allow(dead_code)]
 
 mod model;
+mod paths;
+mod store;
 
 fn main() {}

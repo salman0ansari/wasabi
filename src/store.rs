@@ -1,0 +1,684 @@
+//! wasabi's own database: chats, contacts and messages for one account.
+//!
+//! WhatsApp's protocol state lives in a separate file owned by whatsapp-rust.
+//! One writer (the WhatsApp task) and any number of read-only connections
+//! (the UI). WAL mode lets them run side by side.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+use crate::model::{ChatSummary, Kind, Message, Status};
+
+/// Sender key used for our own messages, so the unique key stays stable no
+/// matter which of our devices or identities sent it.
+pub const ME: &str = "me";
+
+const MIGRATIONS: &[&str] = &[
+    // 1: initial schema
+    "
+    CREATE TABLE chats (
+        jid       TEXT PRIMARY KEY,
+        name      TEXT,
+        last_ts   INTEGER NOT NULL DEFAULT 0,
+        unread    INTEGER NOT NULL DEFAULT 0,
+        pinned    INTEGER NOT NULL DEFAULT 0,
+        archived  INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE contacts (
+        jid        TEXT PRIMARY KEY,
+        full_name  TEXT,
+        push_name  TEXT
+    );
+    -- Two identities (phone number and linked id) can name the same person.
+    -- Only the SDK's mapping evidence creates an alias.
+    CREATE TABLE aliases (
+        alias      TEXT PRIMARY KEY,
+        canonical  TEXT NOT NULL
+    );
+    CREATE TABLE messages (
+        row        INTEGER PRIMARY KEY,
+        chat_jid   TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        msg_id     TEXT NOT NULL,
+        from_me    INTEGER NOT NULL,
+        ts         INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        body       TEXT,
+        edited     INTEGER NOT NULL DEFAULT 0,
+        status     INTEGER NOT NULL DEFAULT 1,
+        UNIQUE (chat_jid, sender_jid, msg_id)
+    );
+    CREATE INDEX messages_by_chat ON messages (chat_jid, ts, row);
+    -- A revoke can arrive before the message it deletes. Remember it so the
+    -- message can never appear with its content later.
+    CREATE TABLE tombstones (
+        chat_jid   TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        msg_id     TEXT NOT NULL,
+        PRIMARY KEY (chat_jid, sender_jid, msg_id)
+    );
+    ",
+];
+
+/// A message about to be stored, in canonical form.
+#[derive(Clone, Debug)]
+pub struct NewMessage {
+    pub chat_jid: String,
+    pub sender_jid: String,
+    pub msg_id: String,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: Kind,
+    pub body: Option<String>,
+    pub status: Status,
+    /// Live incoming messages bump the unread count; history doesn't.
+    pub count_unread: bool,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open the database for writing and bring the schema up to date.
+    pub fn open(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let mut store = Store { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Whether the schema has been created yet.
+    pub fn is_ready(&self) -> Result<bool> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(version > 0)
+    }
+
+    /// Open a read-only connection for the UI.
+    pub fn open_read(path: &Path) -> Result<Store> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open {} read-only", path.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
+        Ok(Store { conn })
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)
+                .with_context(|| format!("migration {}", i + 1))?;
+            tx.pragma_update(None, "user_version", i as i64 + 1)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Run several writes as one transaction.
+    pub fn write<T>(&mut self, f: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        let tx = self.conn.transaction()?;
+        let out = f(&Writer { tx: &tx })?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    // ---- reads ----
+
+    /// Every chat with at least one message or a name, newest first, pinned on top.
+    pub fn chats(&self) -> Result<Vec<ChatSummary>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT c.jid,
+                    COALESCE(c.name, ct.full_name, ct.push_name),
+                    c.last_ts, c.unread, c.pinned, c.archived,
+                    m.kind, m.body, m.from_me, m.status
+             FROM chats c
+             LEFT JOIN contacts ct ON ct.jid = c.jid
+             LEFT JOIN messages m ON m.row = (
+                 SELECT row FROM messages
+                 WHERE chat_jid = c.jid
+                 ORDER BY ts DESC, row DESC LIMIT 1)
+             WHERE c.last_ts > 0
+             ORDER BY c.pinned DESC, c.last_ts DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let jid: String = r.get(0)?;
+            let name: Option<String> = r.get(1)?;
+            let kind: Option<String> = r.get(6)?;
+            let body: Option<String> = r.get(7)?;
+            let preview = kind.map(|k| preview(Kind::parse(&k), body.as_deref()));
+            Ok(ChatSummary {
+                name: name.unwrap_or_else(|| display_jid(&jid)),
+                is_group: jid.ends_with("@g.us"),
+                jid,
+                last_ts: r.get(2)?,
+                unread: r.get(3)?,
+                pinned: r.get(4)?,
+                archived: r.get(5)?,
+                last_preview: preview,
+                last_from_me: r.get::<_, Option<bool>>(8)?.unwrap_or(false),
+                last_status: r.get::<_, Option<i64>>(9)?.map(Status::from_i64),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to `limit` messages of a chat older than `before` (ts, row), oldest
+    /// first. `before = None` gives the newest page.
+    pub fn messages(
+        &self,
+        chat: &str,
+        before: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let (ts, row) = before.unwrap_or((i64::MAX, i64::MAX));
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.row, m.chat_jid, m.msg_id, m.sender_jid,
+                    COALESCE(ct.full_name, ct.push_name),
+                    m.from_me, m.ts, m.kind, m.body, m.edited, m.status
+             FROM messages m
+             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+             WHERE m.chat_jid = ?1 AND (m.ts, m.row) < (?2, ?3)
+             ORDER BY m.ts DESC, m.row DESC
+             LIMIT ?4",
+        )?;
+        let mut out = stmt
+            .query_map(params![chat, ts, row, limit as i64], |r| {
+                Ok(Message {
+                    row: r.get(0)?,
+                    chat_jid: r.get(1)?,
+                    msg_id: r.get(2)?,
+                    sender_jid: r.get(3)?,
+                    sender_name: r.get(4)?,
+                    from_me: r.get(5)?,
+                    ts: r.get(6)?,
+                    kind: Kind::parse(&r.get::<_, String>(7)?),
+                    body: r.get(8)?,
+                    edited: r.get(9)?,
+                    status: Status::from_i64(r.get(10)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Every message of a chat from `from` (inclusive) to the newest, oldest
+    /// first. Used to refresh an open thread without losing its loaded range.
+    pub fn messages_from(&self, chat: &str, from: (i64, i64)) -> Result<Vec<Message>> {
+        let mut out = Vec::new();
+        let mut before = None;
+        loop {
+            let page = self.messages(chat, before, 500)?;
+            let done = page.len() < 500 || page.first().is_some_and(|m| (m.ts, m.row) <= from);
+            before = page.first().map(|m| (m.ts, m.row));
+            out.splice(0..0, page.into_iter().filter(|m| (m.ts, m.row) >= from));
+            if done {
+                return Ok(out);
+            }
+        }
+    }
+
+    pub fn chat_name(&self, jid: &str) -> Result<String> {
+        let name: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(c.name, ct.full_name, ct.push_name)
+                 FROM (SELECT ?1 AS jid) q
+                 LEFT JOIN chats c ON c.jid = q.jid
+                 LEFT JOIN contacts ct ON ct.jid = q.jid",
+                [jid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(name.unwrap_or_else(|| display_jid(jid)))
+    }
+}
+
+/// Writes inside one transaction. Every write is idempotent: replaying the
+/// same event twice leaves the same result.
+pub struct Writer<'a> {
+    tx: &'a rusqlite::Transaction<'a>,
+}
+
+impl Writer<'_> {
+    /// Map a jid to its canonical form if an alias is known.
+    pub fn resolve(&self, jid: &str) -> Result<String> {
+        if jid == ME {
+            return Ok(ME.to_owned());
+        }
+        let canonical: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT canonical FROM aliases WHERE alias = ?1",
+                [jid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(canonical.unwrap_or_else(|| jid.to_owned()))
+    }
+
+    /// Record that `alias` and `canonical` are the same identity, and fold
+    /// anything stored under the alias into the canonical record.
+    pub fn add_alias(&self, alias: &str, canonical: &str) -> Result<()> {
+        let canonical = self.resolve(canonical)?;
+        let alias_now = self.resolve(alias)?;
+        if alias == canonical || alias_now == canonical {
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT INTO aliases (alias, canonical) VALUES (?1, ?2)
+             ON CONFLICT (alias) DO UPDATE SET canonical = excluded.canonical",
+            params![alias, canonical],
+        )?;
+        // Anything that pointed at the alias now points at the canonical id.
+        self.tx.execute(
+            "UPDATE aliases SET canonical = ?2 WHERE canonical = ?1",
+            params![alias, canonical],
+        )?;
+        self.merge_chat(alias, &canonical)?;
+        // Senders in groups: drop duplicates first, then rename the rest.
+        self.tx.execute(
+            "DELETE FROM messages WHERE sender_jid = ?1 AND EXISTS (
+                 SELECT 1 FROM messages o WHERE o.chat_jid = messages.chat_jid
+                   AND o.sender_jid = ?2 AND o.msg_id = messages.msg_id)",
+            params![alias, canonical],
+        )?;
+        self.tx.execute(
+            "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
+            params![alias, canonical],
+        )?;
+        self.tx.execute(
+            "INSERT INTO contacts (jid, full_name, push_name)
+             SELECT ?2, full_name, push_name FROM contacts WHERE jid = ?1
+             ON CONFLICT (jid) DO UPDATE SET
+                 full_name = COALESCE(contacts.full_name, excluded.full_name),
+                 push_name = COALESCE(contacts.push_name, excluded.push_name)",
+            params![alias, canonical],
+        )?;
+        Ok(())
+    }
+
+    fn merge_chat(&self, from: &str, to: &str) -> Result<()> {
+        let exists: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1)",
+            [from],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived)
+             SELECT ?2, name, last_ts, unread, pinned, archived FROM chats WHERE jid = ?1
+             ON CONFLICT (jid) DO UPDATE SET
+                 name = COALESCE(chats.name, excluded.name),
+                 last_ts = MAX(chats.last_ts, excluded.last_ts),
+                 unread = chats.unread + excluded.unread,
+                 pinned = MAX(chats.pinned, excluded.pinned),
+                 archived = MIN(chats.archived, excluded.archived)",
+            params![from, to],
+        )?;
+        self.tx.execute(
+            "DELETE FROM messages WHERE chat_jid = ?1 AND EXISTS (
+                 SELECT 1 FROM messages o WHERE o.chat_jid = ?2
+                   AND o.sender_jid = messages.sender_jid AND o.msg_id = messages.msg_id)",
+            params![from, to],
+        )?;
+        self.tx.execute(
+            "UPDATE messages SET chat_jid = ?2 WHERE chat_jid = ?1",
+            params![from, to],
+        )?;
+        self.tx.execute(
+            "INSERT OR IGNORE INTO tombstones SELECT ?2, sender_jid, msg_id FROM tombstones WHERE chat_jid = ?1",
+            params![from, to],
+        )?;
+        self.tx
+            .execute("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
+        self.tx
+            .execute("DELETE FROM chats WHERE jid = ?1", [from])?;
+        Ok(())
+    }
+
+    /// Create the chat if needed and update the fields that are given.
+    pub fn upsert_chat(
+        &self,
+        jid: &str,
+        name: Option<&str>,
+        unread: Option<u32>,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    ) -> Result<()> {
+        let jid = self.resolve(jid)?;
+        self.tx.execute(
+            "INSERT INTO chats (jid, name, unread, pinned, archived)
+             VALUES (?1, ?2, COALESCE(?3, 0), COALESCE(?4, 0), COALESCE(?5, 0))
+             ON CONFLICT (jid) DO UPDATE SET
+                 name = COALESCE(excluded.name, chats.name),
+                 unread = COALESCE(?3, chats.unread),
+                 pinned = COALESCE(?4, chats.pinned),
+                 archived = COALESCE(?5, chats.archived)",
+            params![
+                jid,
+                name.filter(|n| !n.is_empty()),
+                unread,
+                pinned,
+                archived
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_contact(
+        &self,
+        jid: &str,
+        full_name: Option<&str>,
+        push_name: Option<&str>,
+    ) -> Result<()> {
+        let jid = self.resolve(jid)?;
+        let full = full_name.filter(|n| !n.is_empty());
+        let push = push_name.filter(|n| !n.is_empty());
+        if full.is_none() && push.is_none() {
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT INTO contacts (jid, full_name, push_name) VALUES (?1, ?2, ?3)
+             ON CONFLICT (jid) DO UPDATE SET
+                 full_name = COALESCE(excluded.full_name, contacts.full_name),
+                 push_name = COALESCE(excluded.push_name, contacts.push_name)",
+            params![jid, full, push],
+        )?;
+        Ok(())
+    }
+
+    /// Store a message once. Returns true if it was new.
+    pub fn insert_message(&self, m: &NewMessage) -> Result<bool> {
+        let chat = self.resolve(&m.chat_jid)?;
+        let sender = if m.from_me {
+            ME.to_owned()
+        } else {
+            self.resolve(&m.sender_jid)?
+        };
+        let revoked: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tombstones
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3)",
+            params![chat, sender, m.msg_id],
+            |r| r.get(0),
+        )?;
+        let (kind, body) = if revoked {
+            (Kind::Deleted, None)
+        } else {
+            (m.kind, m.body.clone())
+        };
+        let inserted = self.tx.execute(
+            "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
+            params![
+                chat,
+                sender,
+                m.msg_id,
+                m.from_me,
+                m.ts,
+                kind.as_str(),
+                body,
+                m.status as i64
+            ],
+        )? == 1;
+        if inserted {
+            self.tx.execute(
+                "INSERT INTO chats (jid, last_ts, unread) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (jid) DO UPDATE SET
+                     last_ts = MAX(chats.last_ts, excluded.last_ts),
+                     unread = chats.unread + excluded.unread",
+                params![chat, m.ts, i64::from(m.count_unread && !m.from_me)],
+            )?;
+        }
+        Ok(inserted)
+    }
+
+    /// Delete for everyone. Works whether or not the message has arrived yet.
+    pub fn revoke(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let sender = if from_me {
+            ME.to_owned()
+        } else {
+            self.resolve(sender)?
+        };
+        self.tx.execute(
+            "INSERT OR IGNORE INTO tombstones (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
+            params![chat, sender, msg_id],
+        )?;
+        self.tx.execute(
+            "UPDATE messages SET kind = 'deleted', body = NULL, edited = 0
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
+            params![chat, sender, msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Replace a message's text with its edited version. Deleted messages stay deleted.
+    pub fn edit(
+        &self,
+        chat: &str,
+        sender: &str,
+        from_me: bool,
+        msg_id: &str,
+        body: &str,
+    ) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let sender = if from_me {
+            ME.to_owned()
+        } else {
+            self.resolve(sender)?
+        };
+        self.tx.execute(
+            "UPDATE messages SET body = ?4, edited = 1
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
+            params![chat, sender, msg_id, body],
+        )?;
+        Ok(())
+    }
+
+    /// Apply a delivery or read receipt to our own messages. Never moves a tick back.
+    pub fn apply_receipt(&self, chat: &str, msg_ids: &[String], status: Status) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let mut select = self.tx.prepare_cached(
+            "SELECT status FROM messages WHERE chat_jid = ?1 AND sender_jid = 'me' AND msg_id = ?2",
+        )?;
+        let mut update = self.tx.prepare_cached(
+            "UPDATE messages SET status = ?3 WHERE chat_jid = ?1 AND sender_jid = 'me' AND msg_id = ?2",
+        )?;
+        for id in msg_ids {
+            let current: Option<i64> = select
+                .query_row(params![chat, id], |r| r.get(0))
+                .optional()?;
+            if let Some(current) = current
+                && Status::from_i64(current).can_advance_to(status)
+            {
+                update.execute(params![chat, id, status as i64])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Text shown in the inbox under a chat name.
+pub fn preview(kind: Kind, body: Option<&str>) -> String {
+    match (kind, body) {
+        (Kind::Text, Some(b)) => first_line(b),
+        (Kind::Deleted, _) => kind.label().to_owned(),
+        (_, Some(b)) if !b.is_empty() => format!("{}: {}", kind.label(), first_line(b)),
+        _ => kind.label().to_owned(),
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or("").chars().take(120).collect()
+}
+
+/// Fallback name for a jid with no contact name: the phone number, if it is one.
+pub fn display_jid(jid: &str) -> String {
+    let (user, server) = jid.split_once('@').unwrap_or((jid, ""));
+    match server {
+        "s.whatsapp.net" => format!("+{user}"),
+        "g.us" => "Group".to_owned(),
+        _ => user.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        let mut s = Store {
+            conn: Connection::open_in_memory().unwrap(),
+        };
+        s.migrate().unwrap();
+        s
+    }
+
+    fn msg(chat: &str, sender: &str, id: &str, ts: i64, body: &str) -> NewMessage {
+        NewMessage {
+            chat_jid: chat.into(),
+            sender_jid: sender.into(),
+            msg_id: id.into(),
+            from_me: sender == ME,
+            ts,
+            kind: Kind::Text,
+            body: Some(body.into()),
+            status: Status::Sent,
+            count_unread: true,
+        }
+    }
+
+    const A: &str = "111@s.whatsapp.net";
+    const A_LID: &str = "999@lid";
+
+    #[test]
+    fn duplicate_messages_are_stored_once() {
+        let mut s = store();
+        s.write(|w| {
+            assert!(w.insert_message(&msg(A, A, "1", 10, "hi"))?);
+            assert!(!w.insert_message(&msg(A, A, "1", 10, "hi"))?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.messages(A, None, 50).unwrap().len(), 1);
+        assert_eq!(s.chats().unwrap()[0].unread, 1);
+    }
+
+    #[test]
+    fn revoke_before_message_never_shows_content() {
+        let mut s = store();
+        s.write(|w| {
+            w.revoke(A, A, false, "1")?;
+            w.insert_message(&msg(A, A, "1", 10, "secret"))?;
+            Ok(())
+        })
+        .unwrap();
+        let m = &s.messages(A, None, 50).unwrap()[0];
+        assert_eq!(m.kind, Kind::Deleted);
+        assert_eq!(m.body, None);
+    }
+
+    #[test]
+    fn revoke_only_hits_the_exact_sender() {
+        let mut s = store();
+        let group = "123@g.us";
+        s.write(|w| {
+            w.insert_message(&msg(group, "a@s.whatsapp.net", "X", 1, "from a"))?;
+            w.insert_message(&msg(group, "b@s.whatsapp.net", "X", 2, "from b"))?;
+            w.revoke(group, "a@s.whatsapp.net", false, "X")
+        })
+        .unwrap();
+        let ms = s.messages(group, None, 50).unwrap();
+        assert_eq!(ms[0].kind, Kind::Deleted);
+        assert_eq!(ms[1].body.as_deref(), Some("from b"));
+    }
+
+    #[test]
+    fn edit_after_revoke_stays_deleted() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 10, "v1"))?;
+            w.revoke(A, A, false, "1")?;
+            w.edit(A, A, false, "1", "v2")
+        })
+        .unwrap();
+        assert_eq!(s.messages(A, None, 50).unwrap()[0].kind, Kind::Deleted);
+    }
+
+    #[test]
+    fn receipts_never_move_ticks_back() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, ME, "1", 10, "hi"))?;
+            w.apply_receipt(A, &["1".into()], Status::Read)?;
+            w.apply_receipt(A, &["1".into()], Status::Delivered)
+        })
+        .unwrap();
+        assert_eq!(s.messages(A, None, 50).unwrap()[0].status, Status::Read);
+    }
+
+    #[test]
+    fn alias_merges_two_chats_for_one_person() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 10, "old"))?;
+            w.insert_message(&msg(A_LID, A_LID, "2", 20, "new"))?;
+            w.insert_message(&msg(A_LID, A_LID, "1", 10, "old dup"))?;
+            w.add_alias(A_LID, A)
+        })
+        .unwrap();
+        let chats = s.chats().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].jid, A);
+        assert_eq!(s.messages(A, None, 50).unwrap().len(), 2);
+        // Later messages under the alias land in the same chat.
+        s.write(|w| {
+            w.insert_message(&msg(A_LID, A_LID, "3", 30, "later"))
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(s.messages(A, None, 50).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn pages_go_backwards_without_gaps() {
+        let mut s = store();
+        s.write(|w| {
+            for i in 0..25 {
+                w.insert_message(&msg(A, A, &i.to_string(), i, "m"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let newest = s.messages(A, None, 10).unwrap();
+        assert_eq!(newest.first().unwrap().ts, 15);
+        let older = s
+            .messages(A, Some((newest[0].ts, newest[0].row)), 10)
+            .unwrap();
+        assert_eq!(older.last().unwrap().ts, 14);
+        assert_eq!(older.first().unwrap().ts, 5);
+        let from = s.messages_from(A, (older[0].ts, older[0].row)).unwrap();
+        assert_eq!(from.len(), 20);
+        assert_eq!(from.first().unwrap().ts, 5);
+    }
+}
