@@ -132,3 +132,127 @@ mod tests {
         assert!(system_video(dir.path(), b"not a video").is_err());
     }
 }
+
+const RATE: u32 = 48_000;
+const MAX_SAMPLES: u32 = RATE * 5 * 60;
+
+pub fn record() -> (Control, oneshot::Receiver<Result<crate::media::Attachment>>) {
+    use std::io::Read;
+    let (tx, stop) = mpsc::channel();
+    let (done, result) = oneshot::channel();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let mut child = Command::new("pw-record")
+                .args([
+                    "--raw",
+                    "--rate",
+                    "48000",
+                    "--channels",
+                    "1",
+                    "--format",
+                    "s16",
+                    "--sample-count",
+                    &MAX_SAMPLES.to_string(),
+                    "-",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("Install PipeWire tools for recording")?;
+            let stdout = child.stdout.take().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut pcm = Vec::new();
+                stdout
+                    .take(u64::from(MAX_SAMPLES) * 2)
+                    .read_to_end(&mut pcm)
+                    .map(|_| pcm)
+            });
+            wait(&mut child, stop)?;
+            let pcm = reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("Recorder stopped"))??;
+            ensure!(!done.is_closed(), "Recording discarded");
+            encode(pcm)
+        })();
+        let _ = done.send(result);
+    });
+    (Control(tx), result)
+}
+
+fn encode(pcm: Vec<u8>) -> Result<crate::media::Attachment> {
+    use crate::media::{Attachment, Payload};
+    let samples = pcm.len() / 2;
+    ensure!(samples >= RATE as usize / 3, "Recording too short");
+    let seconds = (samples as u32).div_ceil(RATE);
+    let mut waveform = vec![0u8; 64];
+    for (i, s) in pcm.as_chunks::<2>().0.iter().enumerate() {
+        let height = (i16::from_le_bytes([s[0], s[1]]).unsigned_abs() / 128).min(255) as u8;
+        let slot = &mut waveform[i * 64 / samples];
+        *slot = (*slot).max(height);
+    }
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "24k",
+            "-application",
+            "voip",
+            "-f",
+            "ogg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Install FFmpeg with Opus support")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(&pcm));
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success()
+            && matches!(writer.join(), Ok(Ok(())))
+            && output.stdout.starts_with(b"OggS"),
+        "Unable to encode voice note"
+    );
+    Ok(Attachment {
+        bytes: output.stdout,
+        payload: Payload::Voice { seconds, waveform },
+    })
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    #[test]
+    fn too_short_is_rejected() {
+        assert!(encode(vec![0; 100]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libopus"]
+    fn synthetic_recording_is_ogg_opus_with_waveform() {
+        let mut pcm = vec![0; RATE as usize * 2];
+        pcm[1] = 64;
+        let note = encode(pcm).unwrap();
+        assert!(note.bytes.windows(8).any(|w| w == b"OpusHead"));
+        let crate::media::Payload::Voice { seconds, waveform } = note.payload else {
+            panic!()
+        };
+        assert_eq!(seconds, 1);
+        assert_eq!(waveform.len(), 64);
+        assert!(waveform[0] > 0 && waveform[1..].iter().all(|v| *v == 0));
+    }
+}

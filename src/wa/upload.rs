@@ -109,6 +109,9 @@ pub(super) fn queue(
     files: Vec<Attachment>,
     mut caption: Option<String>,
 ) -> Result<()> {
+    if caption.is_some() {
+        w.set_draft(chat, "")?;
+    }
     let ts = chrono::Utc::now().timestamp();
     let add = |id: String, kind, body, m: wa::Message, bytes: &[u8]| {
         w.queue_media(

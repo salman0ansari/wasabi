@@ -173,3 +173,130 @@ pub enum Payload {
         waveform: Vec<u8>,
     },
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Media,
+    File,
+    Sticker,
+}
+
+/// Snapshot files at selection so sending can't pick up a later change.
+pub fn prepare(paths: Vec<std::path::PathBuf>, pick: Pick) -> anyhow::Result<Vec<Attachment>> {
+    use anyhow::{Context, ensure};
+    use std::io::Read;
+    ensure!(
+        (1..=10).contains(&paths.len()),
+        "Choose between 1 and 10 files"
+    );
+    let mut budget = FILE_LIMIT;
+    let mut files = Vec::new();
+    for path in paths {
+        let name = crate::playback::filename(
+            &path
+                .file_name()
+                .context("Missing file name")?
+                .to_string_lossy(),
+        );
+        let f = std::fs::File::open(&path)?;
+        let meta = f.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= budget,
+            "Choose regular files totalling at most 64 MiB"
+        );
+        let mut bytes = Vec::new();
+        f.take(budget + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() as u64 <= budget,
+            "Empty or oversized file"
+        );
+        let size = bytes.len() as u64;
+        let payload = match pick {
+            Pick::File => Payload::Document(name),
+            Pick::Media
+                if bytes.get(4..8) == Some(b"ftyp")
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) =>
+            {
+                Payload::Video
+            }
+            Pick::Media => {
+                let pixels =
+                    decode(&bytes).context("Choose a JPEG, PNG, WebP or MP4, or send as a file")?;
+                let (width, height) = pixels.dimensions();
+                let img = image::DynamicImage::ImageRgba8(pixels);
+                let mut thumb = Cursor::new(Vec::new());
+                img.thumbnail(160, 160)
+                    .write_to(&mut thumb, ImageFormat::Jpeg)?;
+                bytes.clear();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                    .encode_image(&img)?;
+                Payload::Photo {
+                    width,
+                    height,
+                    thumbnail: thumb.into_inner(),
+                }
+            }
+            Pick::Sticker => {
+                let animated = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
+                    .is_ok_and(|d| d.has_animation());
+                if animated {
+                    let d = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))?;
+                    ensure!(
+                        d.dimensions() == (512, 512) && bytes.len() <= 500 * 1024,
+                        "Animated stickers need 512 × 512 WebP, up to 500 KiB"
+                    );
+                } else {
+                    let pixels = decode(&bytes).context("Choose a JPEG, PNG or WebP sticker")?;
+                    let mut canvas = RgbaImage::new(512, 512);
+                    let img = DynamicImage::ImageRgba8(pixels)
+                        .thumbnail(512, 512)
+                        .into_rgba8();
+                    image::imageops::overlay(
+                        &mut canvas,
+                        &img,
+                        i64::from(512 - img.width()) / 2,
+                        i64::from(512 - img.height()) / 2,
+                    );
+                    let mut buf = Cursor::new(Vec::new());
+                    canvas.write_to(&mut buf, ImageFormat::WebP)?;
+                    bytes = buf.into_inner();
+                    ensure!(
+                        bytes.len() <= 100 * 1024,
+                        "Sticker exceeds 100 KiB. Try a simpler image."
+                    );
+                }
+                Payload::Sticker { animated }
+            }
+        };
+        budget = budget
+            .checked_sub(size.max(bytes.len() as u64))
+            .context("Attachments exceed 64 MiB")?;
+        files.push(Attachment { bytes, payload });
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+    #[test]
+    fn photo_sticker_and_file_have_separate_encodings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("original.png");
+        RgbaImage::new(32, 16).save(&path).unwrap();
+        let as_kind = |pick| prepare(vec![path.clone()], pick).unwrap().pop().unwrap();
+        assert_eq!(as_kind(Pick::File).bytes, std::fs::read(&path).unwrap());
+        assert_eq!(
+            image::guess_format(&as_kind(Pick::Media).bytes).unwrap(),
+            ImageFormat::Jpeg
+        );
+        let sticker = as_kind(Pick::Sticker);
+        assert_eq!(
+            image::guess_format(&sticker.bytes).unwrap(),
+            ImageFormat::WebP
+        );
+        assert_eq!(decode(&sticker.bytes).unwrap().dimensions(), (512, 512));
+    }
+}

@@ -3,6 +3,7 @@
 //! Rendering never touches the database. Reads run on GPUI's background
 //! executor, and results are applied on the UI thread.
 
+mod attach;
 mod files;
 mod media;
 
@@ -61,6 +62,7 @@ pub struct Wasabi {
     thread: Option<Thread>,
     viewer: Option<media::Viewer>,
     active: Option<files::Active>,
+    attachment: Option<attach::Draft>,
     once: Rc<std::collections::HashSet<crate::model::MediaKey>>,
     video: Option<tempfile::NamedTempFile>,
     /// First click on Unlink arms it; the second click unlinks.
@@ -122,6 +124,8 @@ enum Choice {
 
 #[derive(Clone, Copy)]
 enum PaletteCommand {
+    Pick(crate::media::Pick),
+    Record,
     Search,
     ToggleArchive,
     ToggleCloseToTray,
@@ -247,6 +251,7 @@ impl Wasabi {
             thread: None,
             viewer: None,
             active: None,
+            attachment: None,
             once: Default::default(),
             video: None,
             unlink_armed: false,
@@ -617,6 +622,11 @@ impl Wasabi {
 
     fn send(&mut self, text: String, cx: &mut Context<Self>) {
         if let Some(chat) = self.selected.clone() {
+            if matches!(self.attachment, Some(attach::Draft::Ready { .. })) {
+                self.send_attachment(Some(text), cx);
+                return;
+            }
+            self.attachment = None;
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             self.problem = None;
@@ -638,6 +648,9 @@ impl Wasabi {
     }
 
     fn start_reply(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attachment.is_some() {
+            return;
+        }
         self.leave_edit(cx);
         self.menu = None;
         self.replying_to = Some(message);
@@ -738,6 +751,9 @@ impl Wasabi {
     }
 
     fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attachment.is_some() {
+            return;
+        }
         // Whatever was being typed comes back after the edit.
         if self.editing.is_none()
             && let Some(chat) = self.selected.clone()
@@ -958,6 +974,8 @@ impl Wasabi {
             self.menu = None;
             self.reacting = None;
             self.chat_menu = None;
+        } else if self.attachment.take().is_some() {
+            self.focus_main(window, cx);
         } else if self.replying_to.is_some() || self.editing.is_some() {
             self.cancel_compose(cx);
         } else if !self.search.query.is_empty() {
@@ -995,6 +1013,19 @@ impl Wasabi {
                 ),
             ];
             if let Some(chat) = self.selected_chat() {
+                if self.attachment.is_none() && self.editing.is_none() && self.replying_to.is_none()
+                {
+                    use crate::media::Pick;
+                    commands.extend([
+                        (
+                            "Attach photos or video".into(),
+                            PaletteCommand::Pick(Pick::Media),
+                        ),
+                        ("Attach file".into(), PaletteCommand::Pick(Pick::File)),
+                        ("Attach sticker".into(), PaletteCommand::Pick(Pick::Sticker)),
+                        ("Record voice note".into(), PaletteCommand::Record),
+                    ]);
+                }
                 let name = &chat.name;
                 let verb = |on: bool, yes: &str, no: &str| if on { no } else { yes }.to_owned();
                 commands.extend([
@@ -1066,6 +1097,8 @@ impl Wasabi {
                 self.open_chat(jid, cx);
             }
             (_, Choice::Command(_, command)) => match command {
+                PaletteCommand::Pick(pick) => self.pick(pick, cx),
+                PaletteCommand::Record => self.record(cx),
                 PaletteCommand::Search => {
                     self.focus_composer = false;
                     self.focus_search = true;
@@ -1616,14 +1649,7 @@ impl Wasabi {
                     .children(self.problem.clone().map(|p| problem_bar(p, cx)))
                     .children(self.replying_to.as_ref().map(|m| compose_bar(m, false, cx)))
                     .children(self.editing.as_ref().map(|m| compose_bar(m, true, cx)))
-                    .child(
-                        div()
-                            .px_4()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(rgb(theme::RAISED))
-                            .child(self.composer.clone()),
-                    ),
+                    .child(self.composer_bar(cx)),
             )
             .into_any_element()
     }
@@ -2140,17 +2166,20 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
                     .ok();
             }))
         })
-        .when(m.kind != Kind::Deleted && m.kind != Kind::ViewOnce, |d| {
-            let view = row.view.clone();
-            let message = m.clone();
-            d.child(
-                item("forward", "Forward", false).on_click(move |_, window, cx| {
-                    let message = message.clone();
-                    view.update(cx, |this, cx| this.start_forward(message, window, cx))
-                        .ok();
-                }),
-            )
-        })
+        .when(
+            !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album),
+            |d| {
+                let view = row.view.clone();
+                let message = m.clone();
+                d.child(
+                    item("forward", "Forward", false).on_click(move |_, window, cx| {
+                        let message = message.clone();
+                        view.update(cx, |this, cx| this.start_forward(message, window, cx))
+                            .ok();
+                    }),
+                )
+            },
+        )
         .child({
             let (view, commands) = (row.view.clone(), row.commands.clone());
             item("delete-me", "Delete for me", true).on_click(move |_, _, cx| {
@@ -2345,6 +2374,26 @@ fn message_row(
                 .text_xs()
                 .text_color(rgb(theme::MUTED))
                 .child(meta)
+                .when(
+                    m.from_me
+                        && m.has_original
+                        && m.kind != Kind::Text
+                        && matches!(m.status, Status::Failed | Status::Unknown),
+                    |d| {
+                        let commands = commands.clone();
+                        let row = m.row;
+                        d.child(
+                            div()
+                                .id(("retry-media", row as u64))
+                                .cursor_pointer()
+                                .text_color(rgb(theme::ACCENT))
+                                .child("Send again")
+                                .on_click(move |_, _, _| {
+                                    let _ = commands.send(Command::Retry { row });
+                                }),
+                        )
+                    },
+                )
                 .when(m.from_me, |d| d.children(tick(Some(m.status))))
                 .when(retryable, |d| {
                     d.child(div().text_color(rgb(theme::ACCENT)).child("· Tap to retry"))

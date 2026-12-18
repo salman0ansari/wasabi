@@ -12,6 +12,7 @@ pub(super) struct Active {
 
 impl Wasabi {
     pub fn close_media(&mut self) {
+        self.attachment = None;
         self.active = None;
         self.video = None;
         self.viewer = None;
