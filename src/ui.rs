@@ -6,6 +6,7 @@
 mod attach;
 mod files;
 mod media;
+mod mention;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -96,6 +97,7 @@ pub struct Wasabi {
     highlight: Option<i64>,
     /// The chat whose actions are showing (opened by right-click).
     chat_menu: Option<String>,
+    mentions: mention::Mentions,
     /// The chat's actions show the mute choices instead.
     muting: bool,
     picker: Picker,
@@ -221,7 +223,9 @@ impl Wasabi {
             this.request_pair_code(text, cx);
         });
         let composer_sub = cx.subscribe(&composer, |this: &mut Self, _, Submitted(text), cx| {
-            this.send(text.clone(), cx);
+            if !this.pick_on_enter(text, cx) {
+                this.send(text.clone(), cx);
+            }
         });
         let draft_sub = cx.subscribe(&composer, |this: &mut Self, _, Changed(text), cx| {
             this.composer_changed(text.to_string(), cx);
@@ -293,6 +297,7 @@ impl Wasabi {
             },
             highlight: None,
             chat_menu: None,
+            mentions: Default::default(),
             muting: false,
             picker: Picker {
                 mode: None,
@@ -340,6 +345,7 @@ impl Wasabi {
         if data_changed {
             self.reload_chats(cx);
             self.refresh_thread(cx);
+            self.mentions_refresh(cx);
         }
         cx.notify();
     }
@@ -400,6 +406,7 @@ impl Wasabi {
             self.save_draft(&previous, &text);
         }
         self.selected = Some(jid.clone());
+        self.mentions_open(&jid, cx);
         self.editing = None;
         self.restore_draft(&jid, cx);
         self.thread = None;
@@ -643,6 +650,7 @@ impl Wasabi {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             self.problem = None;
+            let text = self.mentions_encode(text);
             if let Some(m) = self.editing.take() {
                 if Some(text.as_str()) != m.body.as_deref() {
                     let _ = self.commands.send(Command::Edit { row: m.row, text });
@@ -759,6 +767,7 @@ impl Wasabi {
 
     /// Save the draft once typing pauses, so it survives closing wasabi.
     fn composer_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.mentions_typed(&text, cx);
         let Some(chat) = self.selected.clone() else {
             return;
         };
@@ -1732,6 +1741,7 @@ impl Wasabi {
                     .children(self.problem.clone().map(|p| problem_bar(p, cx)))
                     .children(self.replying_to.as_ref().map(|m| compose_bar(m, false, cx)))
                     .children(self.editing.as_ref().map(|m| compose_bar(m, true, cx)))
+                    .children(self.mention_list(cx))
                     .child(self.composer_bar(cx)),
             )
             .into_any_element()
