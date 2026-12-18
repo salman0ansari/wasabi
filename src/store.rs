@@ -162,7 +162,45 @@ const MIGRATIONS: &[&str] = &[
     ",
     // 15: which members are admins.
     "ALTER TABLE members ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;",
+    // 16: what a group says about itself, as last fetched.
+    "
+    CREATE TABLE groups (
+        chat_jid TEXT PRIMARY KEY,
+        description TEXT,
+        created INTEGER,
+        creator TEXT
+    ) WITHOUT ROWID;
+    ",
 ];
+
+/// What a group says about itself, as fetched from WhatsApp.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupFacts {
+    /// Each member and whether they're an admin.
+    pub members: Vec<(String, bool)>,
+    pub description: Option<String>,
+    /// Unix seconds.
+    pub created: Option<i64>,
+    pub creator: Option<String>,
+}
+
+/// A group, for its info panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub description: Option<String>,
+    pub created: Option<i64>,
+    /// The creator's name if known, else their number.
+    pub creator: Option<String>,
+    /// Admins first, then by name; ourselves included.
+    pub members: Vec<GroupMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    pub name: String,
+    pub admin: bool,
+    pub me: bool,
+}
 
 /// Someone who can be mentioned in a group.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -430,6 +468,67 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         members.sort_by_key(|m| m.name.to_lowercase());
         Ok(members)
+    }
+
+    /// A group's info, if it has ever been fetched.
+    pub fn group_info(&self, chat: &str) -> Result<Option<GroupInfo>> {
+        let facts = self
+            .conn
+            .prepare_cached("SELECT description, created, creator FROM groups WHERE chat_jid = ?1")?
+            .query_row([chat], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .optional()?;
+        let Some((description, created, creator)) = facts else {
+            return Ok(None);
+        };
+        let user = |jid: &str| jid.split(['@', ':']).next().unwrap_or_default().to_owned();
+        let own: Vec<String> = self
+            .conn
+            .prepare_cached("SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid')")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|j| j.map(|j| user(&j)))
+            .collect::<rusqlite::Result<_>>()?;
+        let mut members: Vec<GroupMember> = self
+            .conn
+            .prepare_cached(
+                "SELECT m.jid, m.admin, COALESCE(ct.full_name, ct.push_name)
+                 FROM members m
+                 LEFT JOIN aliases a ON a.alias = m.jid
+                 LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, m.jid)
+                 WHERE m.chat_jid = ?1",
+            )?
+            .query_map([chat], |r| {
+                let jid: String = r.get(0)?;
+                let name: Option<String> = r.get(2)?;
+                Ok(GroupMember {
+                    me: own.contains(&user(&jid)),
+                    name: name.unwrap_or_else(|| user(&jid)),
+                    admin: r.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for m in members.iter_mut().filter(|m| m.me) {
+            m.name = "You".into();
+        }
+        members.sort_by_key(|m| (!m.admin, !m.me, m.name.to_lowercase()));
+        let creator = match creator {
+            Some(jid) => Some(
+                self.mention_name(&user(&jid))?
+                    .unwrap_or_else(|| user(&jid)),
+            ),
+            None => None,
+        };
+        Ok(Some(GroupInfo {
+            description,
+            created,
+            creator,
+            members,
+        }))
     }
 
     /// Whether we're an admin of a group, as last fetched.
@@ -1448,6 +1547,17 @@ impl Writer<'_> {
             .collect())
     }
 
+    /// Keep what a group says about itself, members included.
+    pub fn set_group(&self, chat: &str, facts: &GroupFacts) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO groups (chat_jid, description, created, creator) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (chat_jid) DO UPDATE SET description = excluded.description,
+                 created = excluded.created, creator = excluded.creator",
+            rusqlite::params![chat, facts.description, facts.created, facts.creator],
+        )?;
+        self.set_members(chat, &facts.members)
+    }
+
     /// Replace a group's member list: each member and whether they're an
     /// admin.
     pub fn set_members(&self, chat: &str, members: &[(String, bool)]) -> Result<()> {
@@ -2057,6 +2167,38 @@ mod tests {
         let chats = s.chats().unwrap();
         assert_eq!(chats.iter().find(|c| c.jid == A).unwrap().unread, 0);
         assert_eq!(chats.iter().find(|c| c.jid == b).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn group_info_lists_admins_first_and_names_us() {
+        let mut s = store();
+        let g = "1203630002@g.us";
+        assert_eq!(s.group_info(g).unwrap(), None);
+        s.write(|w| {
+            w.set_meta("own_pn", "99999999@s.whatsapp.net")?;
+            w.set_contact("11111111@s.whatsapp.net", Some("Zed"), None)?;
+            w.set_contact("22222222@s.whatsapp.net", Some("Asha"), None)?;
+            w.set_group(
+                g,
+                &GroupFacts {
+                    members: vec![
+                        ("22222222@s.whatsapp.net".into(), false),
+                        ("99999999@s.whatsapp.net".into(), false),
+                        ("11111111@s.whatsapp.net".into(), true),
+                    ],
+                    description: Some("weekend plans".into()),
+                    created: Some(1_700_000_000),
+                    creator: Some("11111111@s.whatsapp.net".into()),
+                },
+            )
+        })
+        .unwrap();
+        let info = s.group_info(g).unwrap().unwrap();
+        let names: Vec<&str> = info.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Zed", "You", "Asha"]);
+        assert!(info.members[0].admin && info.members[1].me);
+        assert_eq!(info.creator.as_deref(), Some("Zed"));
+        assert_eq!(info.description.as_deref(), Some("weekend plans"));
     }
 
     #[test]

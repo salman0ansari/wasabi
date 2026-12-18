@@ -317,7 +317,7 @@ async fn session(
                         ChatAction::Mute(until) => w.set_muted(chat, until),
                         ChatAction::MarkUnread => w.set_read(chat, false),
                     },
-                    Done::Members(chat, members) => w.set_members(chat, members),
+                    Done::Group(chat, facts) => w.set_group(chat, facts),
                     Done::Failed(_) => Ok(()),
                 })?;
                 if let Done::Failed(problem) = d {
@@ -711,7 +711,7 @@ enum Done {
     Edited(MessageTarget, String),
     Revoked(MessageTarget),
     ChatChanged(String, ChatAction),
-    Members(String, Vec<(String, bool)>),
+    Group(String, crate::store::GroupFacts),
     /// Something to tell the user.
     Failed(String),
 }
@@ -721,17 +721,21 @@ async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<D
     let result = async {
         let jid: Jid = chat.parse()?;
         let meta = client.groups().fetch_metadata(&jid).await?;
-        anyhow::Ok(
-            meta.participants
+        anyhow::Ok(crate::store::GroupFacts {
+            members: meta
+                .participants
                 .iter()
                 .map(|p| (self::jid(&p.jid), p.participant_type.is_admin()))
                 .collect(),
-        )
+            description: meta.description.clone().filter(|d| !d.trim().is_empty()),
+            created: meta.creation_time.and_then(|t| i64::try_from(t).ok()),
+            creator: meta.creator.as_ref().map(self::jid),
+        })
     }
     .await;
     match result {
-        Ok(members) => {
-            let _ = done.send(Done::Members(chat, members));
+        Ok(facts) => {
+            let _ = done.send(Done::Group(chat, facts));
         }
         Err(e) => log::warn!("could not load group members: {e:#}"),
     }
