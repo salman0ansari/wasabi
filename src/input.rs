@@ -333,6 +333,24 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    pub fn text(&self) -> SharedString {
+        self.content.clone()
+    }
+
+    /// Replace the text without a window at hand (e.g. when switching
+    /// chats); the cursor goes to the end.
+    pub fn replace(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_owned().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.is_selecting = false;
+        cx.emit(Changed(self.content.clone()));
+        cx.notify();
+    }
+
     /// Replace the text, with the cursor at the end.
     pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         self.reset(window, cx);
