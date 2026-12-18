@@ -6,6 +6,7 @@
 mod attach;
 mod emoji;
 mod files;
+mod info;
 mod media;
 mod mention;
 
@@ -83,6 +84,7 @@ pub struct Wasabi {
     /// The chat whose actions are showing (opened by right-click).
     chat_menu: Option<String>,
     mentions: mention::Mentions,
+    info: info::InfoPanel,
     /// The chat's actions show the mute choices instead.
     muting: bool,
     picker: Picker,
@@ -326,6 +328,7 @@ impl Wasabi {
             highlight: None,
             chat_menu: None,
             mentions: Default::default(),
+            info: Default::default(),
             muting: false,
             picker: Picker {
                 mode: None,
@@ -374,6 +377,7 @@ impl Wasabi {
             self.reload_chats(cx);
             self.refresh_thread(cx);
             self.mentions_refresh(cx);
+            self.load_info(cx);
         }
         cx.notify();
     }
@@ -435,6 +439,7 @@ impl Wasabi {
         }
         self.selected = Some(jid.clone());
         self.mentions_open(&jid, cx);
+        self.load_info(cx);
         self.editing = None;
         self.restore_draft(&jid, cx);
         self.thread = None;
@@ -1559,6 +1564,7 @@ impl Wasabi {
             .flex()
             .child(self.render_sidebar(cx))
             .child(self.render_thread(cx))
+            .children(self.info_panel(cx))
     }
 
     /// While searching: chats whose names match, then matching messages.
@@ -1826,7 +1832,18 @@ impl Wasabi {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(thread.name.clone())
+                            .child(
+                                div()
+                                    .id("thread-name")
+                                    .when(thread.jid.ends_with("@g.us"), |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.text_color(rgb(theme::accent())))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.toggle_info(cx)),
+                                            )
+                                    })
+                                    .child(thread.name.clone()),
+                            )
                             .child(
                                 div()
                                     .id("search-in-chat")
