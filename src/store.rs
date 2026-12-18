@@ -71,7 +71,21 @@ const MIGRATIONS: &[&str] = &[
         attempted INTEGER NOT NULL DEFAULT 0
     );
     ",
+    // 4: muted until this time (unix ms); -1 = always, 0 = not muted.
+    "ALTER TABLE chats ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0;",
+    // 5: small facts about the account, like one-time jobs already done.
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
 ];
+
+/// A new incoming message worth telling the user about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub chat_jid: String,
+    pub chat_name: String,
+    /// Who wrote it, in groups.
+    pub sender_name: Option<String>,
+    pub text: String,
+}
 
 /// A message waiting in the outbox.
 #[derive(Clone, Debug)]
@@ -284,6 +298,46 @@ impl Store {
                 return Ok(out);
             }
         }
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// What to show for a new message, or None if its chat is muted.
+    pub fn notice(
+        &self,
+        chat: &str,
+        sender: &str,
+        kind: Kind,
+        body: Option<&str>,
+    ) -> Result<Option<Notice>> {
+        let muted_until: i64 = self
+            .conn
+            .query_row(
+                "SELECT muted_until FROM chats WHERE jid = ?1",
+                [chat],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if muted_until == -1 || muted_until > now_ms {
+            return Ok(None);
+        }
+        let sender_name = chat
+            .ends_with("@g.us")
+            .then(|| self.chat_name(sender))
+            .transpose()?;
+        Ok(Some(Notice {
+            chat_jid: chat.to_owned(),
+            chat_name: self.chat_name(chat)?,
+            sender_name,
+            text: self.with_names(&preview(kind, body)),
+        }))
     }
 
     pub fn chat_name(&self, jid: &str) -> Result<String> {
@@ -695,6 +749,26 @@ impl Writer<'_> {
         Ok(ids)
     }
 
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Mute a chat until `until_ms` (unix ms, -1 = always), or unmute (0).
+    pub fn set_muted(&self, chat: &str, until_ms: i64) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        self.tx.execute(
+            "INSERT INTO chats (jid, muted_until) VALUES (?1, ?2)
+             ON CONFLICT (jid) DO UPDATE SET muted_until = excluded.muted_until",
+            params![chat, until_ms],
+        )?;
+        Ok(())
+    }
+
     /// Read state changed elsewhere (e.g. on the phone).
     pub fn set_read(&self, chat: &str, read: bool) -> Result<()> {
         let chat = self.resolve(chat)?;
@@ -1010,6 +1084,28 @@ mod tests {
         assert_eq!(m[0].body.as_deref(), Some("hey @Asha look"));
         let preview = s.chats().unwrap()[0].last_preview.clone();
         assert_eq!(preview.as_deref(), Some("hey @Asha look"));
+    }
+
+    #[test]
+    fn muted_chats_give_no_notice() {
+        let mut s = store();
+        let g = "g@g.us";
+        s.write(|w| {
+            w.set_contact(A, Some("Asha"), None)?;
+            w.upsert_chat(g, Some("Family"), None, None, None)?;
+            w.insert_message(&msg(g, A, "1", 1, "hi"))
+        })
+        .unwrap();
+        let n = s.notice(g, A, Kind::Text, Some("hi")).unwrap().unwrap();
+        assert_eq!(n.chat_name, "Family");
+        assert_eq!(n.sender_name.as_deref(), Some("Asha"));
+        assert_eq!(n.text, "hi");
+
+        s.write(|w| w.set_muted(g, -1)).unwrap();
+        assert_eq!(s.notice(g, A, Kind::Text, Some("hi")).unwrap(), None);
+        // A mute that has ended doesn't count.
+        s.write(|w| w.set_muted(g, 1_000)).unwrap();
+        assert!(s.notice(g, A, Kind::Text, Some("hi")).unwrap().is_some());
     }
 
     #[test]
