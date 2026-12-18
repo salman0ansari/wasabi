@@ -301,6 +301,11 @@ impl Wasabi {
                     )
                 })
                 .child(
+                    button("emoji", "🙂").on_click(cx.listener(|this, _, window, cx| {
+                        this.open_emoji(super::emoji::EmojiTarget::Composer, window, cx)
+                    })),
+                )
+                .child(
                     div()
                         .flex_1()
                         .min_w_0()

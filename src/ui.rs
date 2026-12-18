@@ -4,6 +4,7 @@
 //! executor, and results are applied on the UI thread.
 
 mod attach;
+mod emoji;
 mod files;
 mod media;
 mod mention;
@@ -104,6 +105,8 @@ enum PickerMode {
     Forward(i64),
     /// Ctrl+K: commands and chats.
     Palette,
+    /// An emoji, for a reaction or the message box.
+    Emoji(emoji::EmojiTarget),
 }
 
 /// One choice in the picker.
@@ -259,6 +262,12 @@ impl Wasabi {
             // The input may have cleared itself first; go by what was entered.
             cx.subscribe(&picker_filter, |this: &mut Self, _, Submitted(text), cx| {
                 this.picker.query = text.trim().to_lowercase();
+                if matches!(this.picker.mode, Some(PickerMode::Emoji(_))) {
+                    if let Some(emoji) = this.first_emoji() {
+                        this.choose_emoji(emoji, cx);
+                    }
+                    return;
+                }
                 if let Some(choice) = this.choices().into_iter().next() {
                     this.choose(choice, cx);
                 }
@@ -1063,6 +1072,9 @@ impl Wasabi {
 
     /// What the picker offers for the current filter.
     fn choices(&self) -> Vec<Choice> {
+        if matches!(self.picker.mode, Some(PickerMode::Emoji(_))) {
+            return Vec::new();
+        }
         let query = self.picker.query.as_str();
         let matches = |text: &str| match_rank(text, query).is_some();
         let mut out = Vec::new();
@@ -1285,8 +1297,10 @@ impl Wasabi {
     fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.picker.mode {
             Some(PickerMode::Forward(_)) => "Forward message",
+            Some(PickerMode::Emoji(_)) => "Choose an emoji",
             _ => "Go to a chat or command",
         };
+        let emoji = matches!(self.picker.mode, Some(PickerMode::Emoji(_)));
         let rows: Vec<_> = self
             .choices()
             .into_iter()
@@ -1378,13 +1392,16 @@ impl Wasabi {
                                 .child(self.picker.filter.clone()),
                         ),
                     )
-                    .child(
-                        div()
-                            .id("picker-choices")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .children(rows),
-                    ),
+                    .when(emoji, |d| d.child(self.emoji_grid(cx)))
+                    .when(!emoji, |d| {
+                        d.child(
+                            div()
+                                .id("picker-choices")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .children(rows),
+                        )
+                    }),
             )
     }
 
@@ -2501,6 +2518,23 @@ fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
                 })
                 .child(*emoji)
         }))
+        .child({
+            let view = row.view.clone();
+            let message = m.clone();
+            div()
+                .id(SharedString::from(format!("pick-more-{}", m.row)))
+                .px_1()
+                .rounded_full()
+                .cursor_pointer()
+                .text_color(rgb(theme::muted()))
+                .hover(|s| s.bg(rgb(theme::border())).text_color(rgb(theme::text())))
+                .on_click(move |_, window, cx| {
+                    let target = emoji::EmojiTarget::React(Box::new(message.clone()));
+                    view.update(cx, |this, cx| this.open_emoji(target, window, cx))
+                        .ok();
+                })
+                .child("＋")
+        })
 }
 
 fn message_row(
