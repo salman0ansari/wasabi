@@ -85,6 +85,15 @@ pub struct Wasabi {
     highlight: Option<i64>,
     /// The chat whose actions are showing (opened by right-click).
     chat_menu: Option<String>,
+    forward: Forwarding,
+}
+
+/// Choosing where to forward a message.
+struct Forwarding {
+    message: Option<Message>,
+    filter: Entity<TextInput>,
+    _sub: Subscription,
+    query: String,
 }
 
 /// The sidebar search: what's typed and what it found.
@@ -163,6 +172,11 @@ impl Wasabi {
             this.composer_changed(text.to_string(), cx);
         });
         let search_input = cx.new(|cx| TextInput::new("Search chats and messages", colors, cx));
+        let forward_filter = cx.new(|cx| TextInput::new("Forward to…", colors, cx));
+        let forward_sub = cx.subscribe(&forward_filter, |this: &mut Self, _, Changed(text), cx| {
+            this.forward.query = text.trim().to_lowercase();
+            cx.notify();
+        });
         let search_sub = cx.subscribe(&search_input, |this: &mut Self, _, Changed(text), cx| {
             this.run_search(text.clone(), cx);
         });
@@ -208,6 +222,12 @@ impl Wasabi {
             },
             highlight: None,
             chat_menu: None,
+            forward: Forwarding {
+                message: None,
+                filter: forward_filter,
+                _sub: forward_sub,
+                query: String::new(),
+            },
         };
         this.reload_chats(cx);
         this
@@ -709,17 +729,132 @@ impl Render for Wasabi {
             }
             _ => self.render_main(cx).into_any_element(),
         };
+        let overlay = self
+            .forward
+            .message
+            .is_some()
+            .then(|| self.render_forward(cx));
         div()
             .size_full()
+            .relative()
             .font_family(self.font.clone())
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
             .text_sm()
             .child(body)
+            .children(overlay)
     }
 }
 
 impl Wasabi {
+    fn start_forward(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.forward.message = Some(message);
+        self.forward.query.clear();
+        self.forward
+            .filter
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.forward.filter.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_forward(&mut self, cx: &mut Context<Self>) {
+        self.forward.message = None;
+        cx.notify();
+    }
+
+    /// The chat picker for a forward, over everything else.
+    fn render_forward(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = &self.forward.query;
+        let rows: Vec<_> = self
+            .chats
+            .iter()
+            .filter(|c| query.is_empty() || c.name.to_lowercase().contains(query.as_str()))
+            .take(50)
+            .map(|c| {
+                let chat = c.jid.clone();
+                div()
+                    .id(SharedString::from(format!("fwd-{}", c.jid)))
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::RAISED)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(m) = this.forward.message.take() {
+                            let _ = this.commands.send(Command::Forward {
+                                row: m.row,
+                                chat: chat.clone(),
+                            });
+                        }
+                        cx.notify();
+                    }))
+                    .child(avatar(&c.name))
+                    .child(div().truncate().child(c.name.clone()))
+            })
+            .collect();
+        div()
+            .id("forward-overlay")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| this.close_forward(cx)))
+            .child(
+                div()
+                    .id("forward-panel")
+                    .w(px(420.))
+                    .h(px(520.))
+                    .rounded_lg()
+                    .bg(rgb(theme::PANEL))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .flex()
+                    .flex_col()
+                    // Clicks inside the panel don't close it.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .flex()
+                            .justify_between()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Forward message")
+                            .child(
+                                div()
+                                    .id("close-forward")
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::MUTED))
+                                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_forward(cx)))
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        div().px_3().pb_2().child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(rgb(theme::RAISED))
+                                .child(self.forward.filter.clone()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("forward-chats")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .children(rows),
+                    ),
+            )
+    }
+
     fn render_link(&self, qr: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let code: gpui::AnyElement = match qr {
             Some(qr) => qr_code(&qr).into_any_element(),
@@ -1620,6 +1755,17 @@ fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
                     .ok();
             }))
         })
+        .when(m.kind != Kind::Deleted && m.kind != Kind::ViewOnce, |d| {
+            let view = row.view.clone();
+            let message = m.clone();
+            d.child(
+                item("forward", "Forward", false).on_click(move |_, window, cx| {
+                    let message = message.clone();
+                    view.update(cx, |this, cx| this.start_forward(message, window, cx))
+                        .ok();
+                }),
+            )
+        })
         .child({
             let (view, commands) = (row.view.clone(), row.commands.clone());
             item("delete-me", "Delete for me", true).on_click(move |_, _, cx| {
@@ -1735,6 +1881,15 @@ fn message_row(m: &Message, prev: Option<&Message>, row: Row<'_>) -> impl IntoEl
                             .clone()
                             .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid)),
                     ),
+            )
+        })
+        .when(m.forwarded, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .italic()
+                    .text_color(rgb(theme::MUTED))
+                    .child("↪ Forwarded"),
             )
         })
         .children(m.quote.as_ref().map(quote_block))
