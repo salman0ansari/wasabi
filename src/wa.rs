@@ -81,6 +81,10 @@ pub enum Command {
         chat: String,
         action: ChatAction,
     },
+    /// Refresh a group's member list, for mentions.
+    LoadMembers {
+        chat: String,
+    },
     /// Send a stored message on to another chat.
     Forward {
         row: i64,
@@ -313,6 +317,7 @@ async fn session(
                         ChatAction::Mute(until) => w.set_muted(chat, until),
                         ChatAction::MarkUnread => w.set_read(chat, false),
                     },
+                    Done::Members(chat, members) => w.set_members(chat, members),
                     Done::Failed(_) => Ok(()),
                 })?;
                 if let Done::Failed(problem) = d {
@@ -465,6 +470,11 @@ async fn session(
                     let last = store.write(|w| w.last_message_target(&chat))?;
                     tokio::spawn(chat_action(client.clone(), chat, action, last, done_tx.clone()));
                 }
+                Some(Command::LoadMembers { chat }) => {
+                    if online {
+                        tokio::spawn(load_members(client.clone(), chat, done_tx.clone()));
+                    }
+                }
                 Some(Command::Forward { row, chat }) => {
                     let id = new_message_id();
                     let now = chrono::Utc::now().timestamp();
@@ -556,14 +566,21 @@ async fn send_one(
                 context.forwarding_score = Some(1);
                 wa::Message::text_with_context(m.body.clone(), context)
             }
-            (None, None) => {
+            (None, None) if m.mentions.is_empty() => {
                 let mut message = wa::Message::default();
                 message.conversation = Some(m.body.clone());
                 message
             }
+            (None, None) => {
+                use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+                let mut context = wa::ContextInfo::default();
+                context.mentioned_jid = m.mentions.clone();
+                wa::Message::text_with_context(m.body.clone(), context)
+            }
             (None, Some(q)) => {
                 use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
                 let mut context = wa::ContextInfo::default();
+                context.mentioned_jid = m.mentions.clone();
                 context.stanza_id = Some(q.msg_id.clone());
                 context.participant = Some(if q.sender == ME {
                     // Our own message: name us as its author, by the same kind
@@ -692,8 +709,30 @@ enum Done {
     Edited(MessageTarget, String),
     Revoked(MessageTarget),
     ChatChanged(String, ChatAction),
+    Members(String, Vec<String>),
     /// Something to tell the user.
     Failed(String),
+}
+
+/// Fetch a group's members. Failures only mean mentions offer fewer names.
+async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<Done>) {
+    let result = async {
+        let jid: Jid = chat.parse()?;
+        let meta = client.groups().fetch_metadata(&jid).await?;
+        anyhow::Ok(
+            meta.participants
+                .iter()
+                .map(|p| self::jid(&p.jid))
+                .collect(),
+        )
+    }
+    .await;
+    match result {
+        Ok(members) => {
+            let _ = done.send(Done::Members(chat, members));
+        }
+        Err(e) => log::warn!("could not load group members: {e:#}"),
+    }
 }
 
 /// The chat and sender of a stored message, as WhatsApp addresses them.

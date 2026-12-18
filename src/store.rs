@@ -152,7 +152,23 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM outbox WHERE row=old.row;
     END;
     ",
+    // 14: group members, as last fetched, for mentions.
+    "
+    CREATE TABLE members (
+        chat_jid TEXT NOT NULL,
+        jid TEXT NOT NULL,
+        PRIMARY KEY (chat_jid, jid)
+    ) WITHOUT ROWID;
+    ",
 ];
+
+/// Someone who can be mentioned in a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub jid: String,
+    /// Their name if known, else their number.
+    pub name: String,
+}
 
 /// Only fetched for media in view. Ordinary thread reads stay small.
 #[derive(Debug, PartialEq, Eq)]
@@ -218,6 +234,8 @@ pub struct Outgoing {
     /// A forward: the original as WhatsApp sent it, if stored.
     pub forward: Option<ForwardBody>,
     pub media: Option<Vec<u8>>,
+    /// Group members the text mentions, by the id the group uses.
+    pub mentions: Vec<String>,
 }
 
 /// What a forward sends.
@@ -385,6 +403,31 @@ impl Store {
     /// Replace "@<number>" mentions with "@<name>" where the person is known.
     fn with_names(&self, text: &str) -> String {
         replace_mentions(text, |user| self.mention_name(user).ok().flatten())
+    }
+
+    /// Who can be mentioned in a group, by name, leaving out ourselves.
+    pub fn members(&self, chat: &str) -> Result<Vec<Member>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.jid, COALESCE(ct.full_name, ct.push_name)
+             FROM members m
+             LEFT JOIN aliases a ON a.alias = m.jid
+             LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, m.jid)
+             WHERE m.chat_jid = ?1
+               AND m.jid NOT IN (SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid'))",
+        )?;
+        let mut members = stmt
+            .query_map([chat], |r| {
+                let jid: String = r.get(0)?;
+                let name: Option<String> = r.get(1)?;
+                let number = jid.split(['@', ':']).next().unwrap_or_default().to_owned();
+                Ok(Member {
+                    name: name.unwrap_or(number),
+                    jid,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        members.sort_by_key(|m| m.name.to_lowercase());
+        Ok(members)
     }
 
     fn mention_name(&self, user: &str) -> Result<Option<String>> {
@@ -1354,9 +1397,49 @@ impl Writer<'_> {
                 quote,
                 forward,
                 media,
+                mentions: Vec::new(),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut out: Vec<Outgoing> = rows.collect::<rusqlite::Result<_>>()?;
+        drop(st);
+        for m in &mut out {
+            m.mentions = self.mentioned_members(&m.chat_jid, &m.body)?;
+        }
+        Ok(out)
+    }
+
+    /// The members of a group that `text` mentions as "@<number>".
+    fn mentioned_members(&self, chat: &str, text: &str) -> Result<Vec<String>> {
+        let users = mentioned_users(text);
+        if users.is_empty() || !chat.ends_with("@g.us") {
+            return Ok(Vec::new());
+        }
+        let mut st = self
+            .tx
+            .prepare_cached("SELECT jid FROM members WHERE chat_jid = ?1")?;
+        let members = st
+            .query_map([chat], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(members
+            .into_iter()
+            .filter(|jid| {
+                let user = jid.split(['@', ':']).next().unwrap_or_default();
+                users.contains(&user)
+            })
+            .collect())
+    }
+
+    /// Replace a group's member list.
+    pub fn set_members(&self, chat: &str, members: &[String]) -> Result<()> {
+        self.tx
+            .execute("DELETE FROM members WHERE chat_jid = ?1", [chat])?;
+        let mut st = self
+            .tx
+            .prepare_cached("INSERT OR IGNORE INTO members (chat_jid, jid) VALUES (?1, ?2)")?;
+        for jid in members {
+            st.execute([chat, jid])?;
+        }
+        Ok(())
     }
 
     /// Record that a send is being handed to WhatsApp. From here on a crash
@@ -1547,6 +1630,25 @@ fn quote_from_row(
         author,
         preview: preview.unwrap_or_default(),
     })
+}
+
+/// The user numbers `text` mentions as "@<number>".
+pub fn mentioned_users(text: &str) -> Vec<&str> {
+    let mut users = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let starts_word = !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let digits = text[at + 1..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if starts_word && (5..=20).contains(&digits) {
+            users.push(&text[at + 1..at + 1 + digits]);
+        }
+    }
+    users
 }
 
 /// Replace each "@" followed by a WhatsApp user number with "@" and the name
@@ -1935,6 +2037,32 @@ mod tests {
         let chats = s.chats().unwrap();
         assert_eq!(chats.iter().find(|c| c.jid == A).unwrap().unread, 0);
         assert_eq!(chats.iter().find(|c| c.jid == b).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn sends_carry_the_members_they_mention() {
+        let mut s = store();
+        let g = "1203630001@g.us";
+        s.write(|w| {
+            w.set_members(g, &["11111111@lid".into(), "22222222@lid".into()])?;
+            w.set_contact("11111111@lid", Some("Asha"), None)?;
+            w.queue_text(
+                g,
+                "M1",
+                "hi @11111111 and @33333333, mail a@22222222",
+                5,
+                None,
+            )
+        })
+        .unwrap();
+        let out = s.write(|w| w.outbox_pending()).unwrap();
+        assert_eq!(out[0].mentions, ["11111111@lid"]);
+        let names: Vec<String> = s.members(g).unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["22222222", "Asha"]);
+        assert_eq!(
+            mentioned_users("@12345 x@67890 (@11111"),
+            ["12345", "11111"]
+        );
     }
 
     #[test]
