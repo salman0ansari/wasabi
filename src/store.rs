@@ -613,6 +613,29 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Put a failed or unknown message of ours back in the outbox. It keeps
+    /// its id, so if the first send did arrive, recipients see it only once.
+    pub fn requeue(&self, row: i64) -> Result<bool> {
+        let changed = self.tx.execute(
+            "UPDATE messages SET status = ?2
+             WHERE row = ?1 AND sender_jid = 'me' AND kind = 'text' AND status IN (?3, ?4)",
+            params![
+                row,
+                Status::Queued as i64,
+                Status::Failed as i64,
+                Status::Unknown as i64
+            ],
+        )? == 1;
+        if changed {
+            self.tx.execute(
+                "INSERT INTO outbox (row) VALUES (?1)
+                 ON CONFLICT (row) DO UPDATE SET attempted = 0",
+                [row],
+            )?;
+        }
+        Ok(changed)
+    }
+
     /// After a restart: sends that were handed over but never confirmed
     /// may or may not have gone out. Mark them unknown instead of resending.
     pub fn recover_outbox(&self) -> Result<()> {
@@ -811,6 +834,24 @@ mod tests {
         let m = s.messages(A, None, 10).unwrap();
         assert_eq!(m[0].status, Status::Sent);
         assert_eq!(m[1].status, Status::Unknown);
+    }
+
+    #[test]
+    fn only_failed_or_unknown_messages_can_be_retried() {
+        let mut s = store();
+        s.write(|w| w.queue_text(A, "X1", "hi", 10)).unwrap();
+        let row = s.messages(A, None, 10).unwrap()[0].row;
+        // Still queued: nothing to retry.
+        assert!(!s.write(|w| w.requeue(row)).unwrap());
+        s.write(|w| w.server_ack("X1", false)).unwrap();
+        assert!(s.write(|w| w.requeue(row)).unwrap());
+        let pending = s.write(|w| w.outbox_pending()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].msg_id, "X1");
+        assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Queued);
+        // Sent messages can't be retried.
+        s.write(|w| w.server_ack("X1", true)).unwrap();
+        assert!(!s.write(|w| w.requeue(row)).unwrap());
     }
 
     #[test]
