@@ -1,0 +1,198 @@
+//! Plain data types shared by every module. No GPUI, SQL or SDK types here.
+
+/// A chat as shown in the inbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatSummary {
+    pub jid: String,
+    pub name: String,
+    pub last_ts: i64,
+    pub last_preview: Option<String>,
+    pub last_from_me: bool,
+    pub last_status: Option<Status>,
+    pub unread: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    pub is_group: bool,
+}
+
+/// One message row in a thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    /// Stable local row id: the UI keys list rows on this.
+    pub row: i64,
+    pub chat_jid: String,
+    pub msg_id: String,
+    pub sender_jid: String,
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: Kind,
+    pub body: Option<String>,
+    pub edited: bool,
+    pub status: Status,
+}
+
+/// What a message is, for rendering. Media kinds are placeholders until M3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Image,
+    Video,
+    Audio,
+    Voice,
+    Document,
+    Sticker,
+    Contact,
+    Location,
+    Poll,
+    /// View-once media: never stored, opened on the phone for now.
+    ViewOnce,
+    /// Deleted for everyone: the content is gone, only a placeholder stays.
+    Deleted,
+    /// Anything wasabi can't render yet.
+    Unsupported,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Text => "text",
+            Kind::Image => "image",
+            Kind::Video => "video",
+            Kind::Audio => "audio",
+            Kind::Voice => "voice",
+            Kind::Document => "document",
+            Kind::Sticker => "sticker",
+            Kind::Contact => "contact",
+            Kind::Location => "location",
+            Kind::Poll => "poll",
+            Kind::ViewOnce => "view_once",
+            Kind::Deleted => "deleted",
+            Kind::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn parse(s: &str) -> Kind {
+        match s {
+            "text" => Kind::Text,
+            "image" => Kind::Image,
+            "video" => Kind::Video,
+            "audio" => Kind::Audio,
+            "voice" => Kind::Voice,
+            "document" => Kind::Document,
+            "sticker" => Kind::Sticker,
+            "contact" => Kind::Contact,
+            "location" => Kind::Location,
+            "poll" => Kind::Poll,
+            "view_once" => Kind::ViewOnce,
+            "deleted" => Kind::Deleted,
+            _ => Kind::Unsupported,
+        }
+    }
+
+    /// Short label used for previews and placeholders.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Text => "",
+            Kind::Image => "Photo",
+            Kind::Video => "Video",
+            Kind::Audio => "Audio",
+            Kind::Voice => "Voice message",
+            Kind::Document => "Document",
+            Kind::Sticker => "Sticker",
+            Kind::Contact => "Contact",
+            Kind::Location => "Location",
+            Kind::Poll => "Poll",
+            Kind::ViewOnce => "View once message: open it on your phone",
+            Kind::Deleted => "This message was deleted",
+            Kind::Unsupported => "Message not supported yet",
+        }
+    }
+}
+
+/// Delivery state of an outgoing message. Ticks only move forward, and only
+/// on real evidence from WhatsApp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    /// Saved locally, not handed to WhatsApp yet.
+    Queued = 0,
+    /// WhatsApp's server accepted it.
+    Sent = 1,
+    Delivered = 2,
+    Read = 3,
+    Played = 4,
+    /// WhatsApp clearly rejected it.
+    Failed = 10,
+    /// Handed off but no outcome came back: never retried silently.
+    Unknown = 11,
+}
+
+impl Status {
+    pub fn from_i64(v: i64) -> Status {
+        match v {
+            0 => Status::Queued,
+            1 => Status::Sent,
+            2 => Status::Delivered,
+            3 => Status::Read,
+            4 => Status::Played,
+            10 => Status::Failed,
+            _ => Status::Unknown,
+        }
+    }
+
+    /// Whether moving from `self` to `next` is allowed. Receipts can arrive
+    /// out of order, so an older receipt must never move a tick backwards.
+    pub fn can_advance_to(self, next: Status) -> bool {
+        match (self, next) {
+            (a, b) if a == b => false,
+            // A real receipt resolves a failed or uncertain send.
+            (Status::Failed | Status::Unknown, b) => b >= Status::Sent && b <= Status::Played,
+            (_, Status::Failed | Status::Unknown) => self == Status::Queued,
+            (a, b) => b > a,
+        }
+    }
+}
+
+/// Connection state shown in the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// Starting up, nothing known yet.
+    Starting,
+    /// Not linked: show the QR code (and the phone-code option).
+    Pairing {
+        qr: Option<String>,
+        code: Option<String>,
+    },
+    /// Linked and talking to WhatsApp.
+    Online,
+    /// Linked, but the connection is down. Cached chats stay usable.
+    Offline,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_only_move_forward() {
+        assert!(Status::Sent.can_advance_to(Status::Delivered));
+        assert!(Status::Delivered.can_advance_to(Status::Read));
+        assert!(!Status::Read.can_advance_to(Status::Delivered));
+        assert!(!Status::Read.can_advance_to(Status::Read));
+    }
+
+    #[test]
+    fn uncertain_sends_resolve_only_on_evidence() {
+        assert!(Status::Unknown.can_advance_to(Status::Delivered));
+        assert!(!Status::Unknown.can_advance_to(Status::Queued));
+        assert!(!Status::Delivered.can_advance_to(Status::Unknown));
+        assert!(Status::Queued.can_advance_to(Status::Unknown));
+    }
+
+    #[test]
+    fn kind_round_trips() {
+        for k in [Kind::Text, Kind::Voice, Kind::Deleted, Kind::Unsupported] {
+            assert_eq!(Kind::parse(k.as_str()), k);
+        }
+    }
+}
