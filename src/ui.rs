@@ -28,7 +28,7 @@ use crate::notify;
 use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::store::{SearchHit, Store};
-use crate::wa::{Command, Update};
+use crate::wa::{ChatAction, Command, Update};
 
 /// Messages loaded per page when opening a chat or scrolling up.
 const PAGE: usize = 60;
@@ -139,14 +139,51 @@ enum PaletteCommand {
     Chat(crate::wa::ChatAction),
 }
 
-gpui::actions!(wasabi, [OpenPalette, Cancel]);
+gpui::actions!(
+    wasabi,
+    [
+        OpenPalette,
+        Cancel,
+        FocusSearch,
+        NextChat,
+        PreviousChat,
+        ArchiveChat,
+        MuteChat,
+        MarkUnread,
+        PinChat,
+    ]
+);
 
-/// App-wide shortcuts. Call once at startup.
+/// App-wide shortcuts, from the keymap file over the defaults. Call once
+/// at startup.
 pub fn bind_keys(cx: &mut gpui::App) {
-    cx.bind_keys([
-        gpui::KeyBinding::new("ctrl-k", OpenPalette, None),
-        gpui::KeyBinding::new("escape", Cancel, None),
-    ]);
+    let (bindings, problems) = crate::keymap::resolve(crate::keymap::read().as_deref());
+    for problem in problems {
+        log::warn!("keymap: {problem}");
+    }
+    let mut keys = Vec::new();
+    for (action, key) in bindings {
+        let action: Box<dyn gpui::Action> = match action {
+            "palette" => Box::new(OpenPalette),
+            "cancel" => Box::new(Cancel),
+            "search" => Box::new(FocusSearch),
+            "next_chat" => Box::new(NextChat),
+            "previous_chat" => Box::new(PreviousChat),
+            "archive_chat" => Box::new(ArchiveChat),
+            "mute_chat" => Box::new(MuteChat),
+            "mark_unread" => Box::new(MarkUnread),
+            "pin_chat" => Box::new(PinChat),
+            other => {
+                log::warn!("keymap: no action \"{other}\"");
+                continue;
+            }
+        };
+        match gpui::KeyBinding::load(&key, action, None, false, None, cx) {
+            Ok(binding) => keys.push(binding),
+            Err(e) => log::warn!("keymap: bad key \"{key}\": {e}"),
+        }
+    }
+    cx.bind_keys(keys);
 }
 
 /// The sidebar search: what's typed and what it found.
@@ -949,6 +986,25 @@ impl Render for Wasabi {
                 this.open_picker(PickerMode::Palette, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search.input.focus_handle(cx).focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ArchiveChat, _, cx| {
+                this.act_on_open_chat(|c| ChatAction::Archive(!c.archived), cx)
+            }))
+            .on_action(cx.listener(|this, _: &MuteChat, _, cx| {
+                this.act_on_open_chat(|c| ChatAction::Mute(if c.muted { 0 } else { -1 }), cx)
+            }))
+            .on_action(cx.listener(|this, _: &MarkUnread, _, cx| {
+                this.act_on_open_chat(|_| ChatAction::MarkUnread, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PinChat, _, cx| {
+                this.act_on_open_chat(|c| ChatAction::Pin(!c.pinned), cx)
+            }))
             .font_family(self.font.clone())
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
@@ -1124,6 +1180,40 @@ impl Wasabi {
             match_rank(label, query)
         });
         out
+    }
+
+    /// Open the chat `by` places down (or up) the list from the open one.
+    fn step_chat(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self
+            .selected
+            .as_deref()
+            .and_then(|jid| self.inbox.iter().position(|c| c.jid == jid));
+        let next = match here {
+            Some(ix) => ix
+                .checked_add_signed(by)
+                .filter(|&ix| ix < self.inbox.len()),
+            None => (!self.inbox.is_empty()).then_some(0),
+        };
+        if let Some(chat) = next.map(|ix| self.inbox[ix].jid.clone()) {
+            self.open_chat(chat, cx);
+            self.composer.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// Pin, mute, archive or mark unread the open chat.
+    fn act_on_open_chat(
+        &mut self,
+        action: impl FnOnce(&ChatSummary) -> crate::wa::ChatAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.selected_chat() {
+            let command = Command::ChatAction {
+                chat: chat.jid.clone(),
+                action: action(chat),
+            };
+            let _ = self.commands.send(command);
+            cx.notify();
+        }
     }
 
     fn selected_chat(&self) -> Option<&ChatSummary> {

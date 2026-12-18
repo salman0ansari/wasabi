@@ -2,6 +2,7 @@
 
 mod format;
 mod input;
+mod keymap;
 mod media;
 mod model;
 mod notify;
