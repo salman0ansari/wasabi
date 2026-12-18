@@ -179,6 +179,7 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| {
             let jid: String = r.get(0)?;
+            // Mentions are resolved below, once the statement is done.
             let name: Option<String> = r.get(1)?;
             let kind: Option<String> = r.get(6)?;
             let body: Option<String> = r.get(7)?;
@@ -196,7 +197,30 @@ impl Store {
                 last_status: r.get::<_, Option<i64>>(9)?.map(Status::from_i64),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut chats: Vec<ChatSummary> = rows.collect::<rusqlite::Result<_>>()?;
+        for c in &mut chats {
+            if let Some(p) = &c.last_preview {
+                c.last_preview = Some(self.with_names(p));
+            }
+        }
+        Ok(chats)
+    }
+
+    /// Replace "@<number>" mentions with "@<name>" where the person is known.
+    fn with_names(&self, text: &str) -> String {
+        replace_mentions(text, |user| self.mention_name(user).ok().flatten())
+    }
+
+    fn mention_name(&self, user: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(ct.full_name, ct.push_name)
+             FROM (SELECT ?1 || '@s.whatsapp.net' AS j UNION ALL SELECT ?1 || '@lid') q
+             LEFT JOIN aliases a ON a.alias = q.j
+             LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, q.j)
+             WHERE COALESCE(ct.full_name, ct.push_name) IS NOT NULL
+             LIMIT 1",
+        )?;
+        Ok(stmt.query_row([user], |r| r.get(0)).optional()?)
     }
 
     /// Up to `limit` messages of a chat older than `before` (ts, row), oldest
@@ -236,6 +260,13 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         out.reverse();
+        for m in &mut out {
+            if let Some(b) = &m.body
+                && b.contains('@')
+            {
+                m.body = Some(self.with_names(b));
+            }
+        }
         Ok(out)
     }
 
@@ -713,6 +744,37 @@ impl Writer<'_> {
     }
 }
 
+/// Replace each "@" followed by a WhatsApp user number with "@" and the name
+/// `name_of` gives, leaving unknown ones as they are.
+pub fn replace_mentions(text: &str, mut name_of: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let (before, from_at) = rest.split_at(at);
+        out.push_str(before);
+        let digits = from_at[1..].bytes().take_while(u8::is_ascii_digit).count();
+        // A mention starts a word: "a@123" is an address, not a mention.
+        let starts_word = !out.chars().last().is_some_and(char::is_alphanumeric);
+        let user = &from_at[1..1 + digits];
+        match (starts_word && (5..=20).contains(&digits))
+            .then(|| name_of(user))
+            .flatten()
+        {
+            Some(name) => {
+                out.push('@');
+                out.push_str(&name);
+                rest = &from_at[1 + digits..];
+            }
+            None => {
+                out.push('@');
+                rest = &from_at[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Text shown in the inbox under a chat name.
 pub fn preview(kind: Kind, body: Option<&str>) -> String {
     match (kind, body) {
@@ -914,6 +976,40 @@ mod tests {
         let chats = s.chats().unwrap();
         assert_eq!(chats.iter().find(|c| c.jid == A).unwrap().unread, 0);
         assert_eq!(chats.iter().find(|c| c.jid == b).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn mentions_show_names_when_known() {
+        let names = |u: &str| (u == "12345678").then(|| "Asha".to_owned());
+        assert_eq!(replace_mentions("hi @12345678!", names), "hi @Asha!");
+        assert_eq!(
+            replace_mentions("@12345678 and @99999999", names),
+            "@Asha and @99999999"
+        );
+        assert_eq!(
+            replace_mentions("mail a@12345678", names),
+            "mail a@12345678"
+        );
+        assert_eq!(
+            replace_mentions("@ 12345678 @1234", names),
+            "@ 12345678 @1234"
+        );
+        assert_eq!(replace_mentions("नमस्ते @12345678", names), "नमस्ते @Asha");
+    }
+
+    #[test]
+    fn mentions_resolve_through_aliases() {
+        let mut s = store();
+        s.write(|w| {
+            w.add_alias("123456789@lid", A)?;
+            w.set_contact(A, Some("Asha"), None)?;
+            w.insert_message(&msg("g@g.us", A, "1", 1, "hey @123456789 look"))
+        })
+        .unwrap();
+        let m = s.messages("g@g.us", None, 10).unwrap();
+        assert_eq!(m[0].body.as_deref(), Some("hey @Asha look"));
+        let preview = s.chats().unwrap()[0].last_preview.clone();
+        assert_eq!(preview.as_deref(), Some("hey @Asha look"));
     }
 
     #[test]
