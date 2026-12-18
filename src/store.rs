@@ -63,7 +63,24 @@ const MIGRATIONS: &[&str] = &[
     // 2: keep each message's original encoded form, needed to download media
     // and to read message types wasabi learns to support later.
     "ALTER TABLE messages ADD COLUMN raw BLOB;",
+    // 3: messages written here and not yet confirmed by the server.
+    // attempted = 1 once a send has been handed to WhatsApp.
+    "
+    CREATE TABLE outbox (
+        row       INTEGER PRIMARY KEY REFERENCES messages(row) ON DELETE CASCADE,
+        attempted INTEGER NOT NULL DEFAULT 0
+    );
+    ",
 ];
+
+/// A message waiting in the outbox.
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    pub row: i64,
+    pub chat_jid: String,
+    pub msg_id: String,
+    pub body: String,
+}
 
 /// A message about to be stored, in canonical form.
 #[derive(Clone, Debug)]
@@ -513,6 +530,103 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Save a text message we're about to send, with its outbox entry.
+    pub fn queue_text(&self, chat: &str, msg_id: &str, body: &str, ts: i64) -> Result<()> {
+        self.insert_message(&NewMessage {
+            chat_jid: chat.to_owned(),
+            sender_jid: ME.to_owned(),
+            msg_id: msg_id.to_owned(),
+            from_me: true,
+            ts,
+            kind: Kind::Text,
+            body: Some(body.to_owned()),
+            status: Status::Queued,
+            count_unread: false,
+            raw: None,
+        })?;
+        self.tx.execute(
+            "INSERT INTO outbox (row) SELECT row FROM messages
+             WHERE sender_jid = 'me' AND msg_id = ?1",
+            [msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Outbox messages not yet handed to WhatsApp, oldest first.
+    pub fn outbox_pending(&self) -> Result<Vec<Outgoing>> {
+        let mut st = self.tx.prepare_cached(
+            "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, '') FROM outbox o
+             JOIN messages m ON m.row = o.row
+             WHERE o.attempted = 0 ORDER BY m.row",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(Outgoing {
+                row: r.get(0)?,
+                chat_jid: r.get(1)?,
+                msg_id: r.get(2)?,
+                body: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record that a send is being handed to WhatsApp. From here on a crash
+    /// leaves its fate unknown, so it's never resent automatically.
+    pub fn mark_attempted(&self, row: i64) -> Result<()> {
+        self.tx
+            .execute("UPDATE outbox SET attempted = 1 WHERE row = ?1", [row])?;
+        Ok(())
+    }
+
+    /// The server accepted (`ok`) or rejected one of our messages.
+    pub fn server_ack(&self, msg_id: &str, ok: bool) -> Result<()> {
+        let row: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT o.row FROM outbox o JOIN messages m ON m.row = o.row
+                 WHERE m.sender_jid = 'me' AND m.msg_id = ?1",
+                [msg_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(row) = row {
+            self.finish(row, if ok { Status::Sent } else { Status::Failed })?;
+        }
+        Ok(())
+    }
+
+    /// Take a message out of the outbox with its final status.
+    pub fn finish(&self, row: i64, status: Status) -> Result<()> {
+        let current: i64 =
+            self.tx
+                .query_row("SELECT status FROM messages WHERE row = ?1", [row], |r| {
+                    r.get(0)
+                })?;
+        if Status::from_i64(current).can_advance_to(status) {
+            self.tx.execute(
+                "UPDATE messages SET status = ?2 WHERE row = ?1",
+                params![row, status as i64],
+            )?;
+        }
+        self.tx
+            .execute("DELETE FROM outbox WHERE row = ?1", [row])?;
+        Ok(())
+    }
+
+    /// After a restart: sends that were handed over but never confirmed
+    /// may or may not have gone out. Mark them unknown instead of resending.
+    pub fn recover_outbox(&self) -> Result<()> {
+        let rows: Vec<i64> = self
+            .tx
+            .prepare("SELECT row FROM outbox WHERE attempted = 1")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for row in rows {
+            self.finish(row, Status::Unknown)?;
+        }
+        Ok(())
+    }
+
     /// Apply a delivery or read receipt to our own messages. Never moves a tick back.
     pub fn apply_receipt(&self, chat: &str, msg_ids: &[String], status: Status) -> Result<()> {
         let chat = self.resolve(chat)?;
@@ -676,6 +790,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.messages(A, None, 50).unwrap()[0].kind, Kind::Deleted);
+    }
+
+    #[test]
+    fn outbox_sends_once_and_never_resends_after_a_crash() {
+        let mut s = store();
+        s.write(|w| w.queue_text(A, "X1", "hi", 10)).unwrap();
+        s.write(|w| w.queue_text(A, "X2", "there", 11)).unwrap();
+        let pending = s.write(|w| w.outbox_pending()).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Queued);
+
+        // X1 is acked; X2 was handed over, then the app crashed.
+        s.write(|w| w.mark_attempted(pending[0].row)).unwrap();
+        s.write(|w| w.mark_attempted(pending[1].row)).unwrap();
+        s.write(|w| w.server_ack("X1", true)).unwrap();
+        s.write(|w| w.recover_outbox()).unwrap();
+
+        assert!(s.write(|w| w.outbox_pending()).unwrap().is_empty());
+        let m = s.messages(A, None, 10).unwrap();
+        assert_eq!(m[0].status, Status::Sent);
+        assert_eq!(m[1].status, Status::Unknown);
+    }
+
+    #[test]
+    fn rejected_sends_are_marked_failed() {
+        let mut s = store();
+        s.write(|w| w.queue_text(A, "X1", "hi", 10)).unwrap();
+        s.write(|w| w.server_ack("X1", false)).unwrap();
+        assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Failed);
     }
 
     #[test]
