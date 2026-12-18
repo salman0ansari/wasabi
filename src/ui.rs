@@ -129,6 +129,7 @@ enum PaletteCommand {
     Pick(crate::media::Pick),
     Record,
     Search,
+    SearchChat,
     ToggleArchive,
     ToggleCloseToTray,
     Chat(crate::wa::ChatAction),
@@ -150,6 +151,8 @@ struct Search {
     _sub: Subscription,
     query: SharedString,
     hits: Rc<Vec<SearchHit>>,
+    /// Search only this chat: its jid and name.
+    scope: Option<(String, SharedString)>,
     /// Bumped per query, so a slow, stale search can't replace newer results.
     seq: u64,
 }
@@ -283,6 +286,7 @@ impl Wasabi {
                 _sub: search_sub,
                 query: SharedString::default(),
                 hits: Rc::default(),
+                scope: None,
                 seq: 0,
             },
             highlight: None,
@@ -674,10 +678,11 @@ impl Wasabi {
             return;
         }
         let paths = self.paths.clone();
+        let scope = self.search.scope.as_ref().map(|(jid, _)| jid.clone());
         cx.spawn(async move |this, cx| {
             let hits = cx
                 .background_executor()
-                .spawn(async move { read(&paths, |s| s.search(&query, None, 100)) })
+                .spawn(async move { read(&paths, |s| s.search(&query, scope.as_deref(), 100)) })
                 .await;
             this.update(cx, |this, cx| {
                 if this.search.seq != seq {
@@ -696,9 +701,26 @@ impl Wasabi {
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.scope = None;
         self.search
             .input
             .update(cx, |input, cx| input.set_text("", window, cx));
+        cx.notify();
+    }
+
+    /// Search only the open chat (or with `None`, every chat again).
+    fn scope_search(&mut self, chat: Option<(String, SharedString)>, cx: &mut Context<Self>) {
+        self.search.scope = chat;
+        self.focus_search = true;
+        let query = self.search.query.clone();
+        self.run_search(query, cx);
+    }
+
+    fn search_open_chat(&mut self, cx: &mut Context<Self>) {
+        let chat = self
+            .selected_chat()
+            .map(|c| (c.jid.clone(), SharedString::from(c.name.clone())));
+        self.scope_search(chat, cx);
     }
 
     /// Save a chat's unsent text, if it changed.
@@ -984,7 +1006,7 @@ impl Wasabi {
             self.focus_main(window, cx);
         } else if self.replying_to.is_some() || self.editing.is_some() {
             self.cancel_compose(cx);
-        } else if !self.search.query.is_empty() {
+        } else if !self.search.query.is_empty() || self.search.scope.is_some() {
             self.clear_search(window, cx);
         }
         cx.notify();
@@ -1035,6 +1057,7 @@ impl Wasabi {
                 let name = &chat.name;
                 let verb = |on: bool, yes: &str, no: &str| if on { no } else { yes }.to_owned();
                 commands.extend([
+                    (format!("Search in {name}"), PaletteCommand::SearchChat),
                     (
                         format!("{} {name}", verb(chat.pinned, "Pin", "Unpin")),
                         PaletteCommand::Chat(ChatAction::Pin(!chat.pinned)),
@@ -1107,7 +1130,11 @@ impl Wasabi {
                 PaletteCommand::Record => self.record(cx),
                 PaletteCommand::Search => {
                     self.focus_composer = false;
-                    self.focus_search = true;
+                    self.scope_search(None, cx);
+                }
+                PaletteCommand::SearchChat => {
+                    self.focus_composer = false;
+                    self.search_open_chat(cx);
                 }
                 PaletteCommand::ToggleArchive => self.toggle_archive(cx),
                 PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(cx),
@@ -1365,7 +1392,7 @@ impl Wasabi {
         let chats: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| c.name.to_lowercase().contains(&needle))
+            .filter(|c| self.search.scope.is_none() && c.name.to_lowercase().contains(&needle))
             .take(20)
             .collect();
         let hits = self.search.hits.clone();
@@ -1472,20 +1499,38 @@ impl Wasabi {
                         .gap_2()
                         .text_sm()
                         .child(div().text_color(rgb(theme::MUTED)).child("🔍"))
+                        .children(self.search.scope.as_ref().map(|(_, name)| {
+                            div()
+                                .id("search-scope")
+                                .flex_none()
+                                .max_w(px(120.))
+                                .px_2()
+                                .rounded_md()
+                                .bg(rgb(theme::BG))
+                                .text_xs()
+                                .text_color(rgb(theme::ACCENT))
+                                .cursor_pointer()
+                                .truncate()
+                                .on_click(cx.listener(|this, _, _, cx| this.scope_search(None, cx)))
+                                .child(format!("in {name} ✕"))
+                        }))
                         .child(div().flex_1().min_w_0().child(self.search.input.clone()))
-                        .when(!self.search.query.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id("clear-search")
-                                    .cursor_pointer()
-                                    .text_color(rgb(theme::MUTED))
-                                    .hover(|s| s.text_color(rgb(theme::TEXT)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.clear_search(window, cx)
-                                    }))
-                                    .child("✕"),
-                            )
-                        }),
+                        .when(
+                            !self.search.query.is_empty() || self.search.scope.is_some(),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .id("clear-search")
+                                        .cursor_pointer()
+                                        .text_color(rgb(theme::MUTED))
+                                        .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clear_search(window, cx)
+                                        }))
+                                        .child("✕"),
+                                )
+                            },
+                        ),
                 ),
             )
             .when(!self.search.query.trim().is_empty(), |d| {
@@ -1598,7 +1643,25 @@ impl Wasabi {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .flex()
                     .justify_between()
-                    .child(thread.name.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(thread.name.clone())
+                            .child(
+                                div()
+                                    .id("search-in-chat")
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(rgb(theme::MUTED))
+                                    .hover(|s| s.text_color(rgb(theme::TEXT)))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.search_open_chat(cx)),
+                                    )
+                                    .child("🔍"),
+                            ),
+                    )
                     .when(
                         thread.reached_start
                             && !thread.messages.is_empty()
