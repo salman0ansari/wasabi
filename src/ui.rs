@@ -123,6 +123,7 @@ enum PaletteCommand {
     SearchChat,
     ToggleArchive,
     ToggleCloseToTray,
+    Preview(crate::settings::Preview),
     Chat(crate::wa::ChatAction),
 }
 
@@ -1101,6 +1102,17 @@ impl Wasabi {
                     PaletteCommand::ToggleCloseToTray,
                 ),
             ];
+            use crate::settings::Preview;
+            commands.extend(
+                [
+                    (Preview::Full, "Notifications: show message text"),
+                    (Preview::SenderOnly, "Notifications: show only who wrote"),
+                    (Preview::Hidden, "Notifications: show only \"New message\""),
+                ]
+                .into_iter()
+                .filter(|(p, _)| *p != self.settings.notification_preview)
+                .map(|(p, label)| (label.to_owned(), PaletteCommand::Preview(p))),
+            );
             if let Some(chat) = self.selected_chat() {
                 if self.attachment.is_none() && self.editing.is_none() && self.replying_to.is_none()
                 {
@@ -1290,6 +1302,12 @@ impl Wasabi {
                 }
                 PaletteCommand::ToggleArchive => self.toggle_archive(cx),
                 PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(cx),
+                PaletteCommand::Preview(preview) => {
+                    self.settings.notification_preview = preview;
+                    if let Err(e) = self.settings.save() {
+                        log::warn!("could not save settings: {e:#}");
+                    }
+                }
                 PaletteCommand::Chat(action) => {
                     if let Some(chat) = self.selected.clone() {
                         let _ = self.commands.send(Command::ChatAction { chat, action });
