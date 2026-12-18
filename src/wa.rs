@@ -16,13 +16,15 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::model::{Kind, Link, Status};
 use crate::paths::Paths;
-use crate::store::{ME, NewMessage, Store, Writer};
+use crate::store::{ME, NewMessage, Outgoing, Store, Writer};
 
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
     /// Unlink this device and delete all local data.
     Logout,
+    /// Send a text message to a chat.
+    SendText { chat: String, text: String },
 }
 
 /// Notifications for the UI.
@@ -118,10 +120,20 @@ async fn session(
     let mut running = bot.spawn();
     let _ = ui.unbounded_send(Update::Link(Link::Starting));
 
+    // Sends that were in flight when wasabi last stopped.
+    store.write(|w| w.recover_outbox())?;
+    let (sender, mut sent) = start_sender(client.clone());
+    let mut online = false;
+
     loop {
         tokio::select! {
             event = events.recv() => {
                 let Some(event) = event else { continue };
+                match &*event {
+                    Event::Connected(_) => online = true,
+                    Event::Disconnected(_) => online = false,
+                    _ => {}
+                }
                 match on_event(&event, &mut store, ui) {
                     Ok(Some(End::LoggedOut)) => {
                         stop(running).await;
@@ -130,6 +142,18 @@ async fn session(
                     Ok(_) => {}
                     Err(e) => log::error!("could not store a WhatsApp event: {e:#}"),
                 }
+                if online && matches!(&*event, Event::Connected(_)) {
+                    flush_outbox(&mut store, &sender)?;
+                }
+            }
+            result = sent.recv() => {
+                // The sender task only fails a send it couldn't hand over.
+                let Some((row, result)) = result else { continue };
+                if let Err(e) = result {
+                    log::warn!("send failed: {e}");
+                    store.write(|w| w.finish(row, Status::Failed))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                }
             }
             command = commands.recv() => match command {
                 Some(Command::Logout) => {
@@ -137,6 +161,15 @@ async fn session(
                     log::info!("logout: {report:?}");
                     stop(running).await;
                     return Ok(End::LoggedOut);
+                }
+                Some(Command::SendText { chat, text }) => {
+                    let id = new_message_id();
+                    let now = chrono::Utc::now().timestamp();
+                    store.write(|w| w.queue_text(&chat, &id, &text, now))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    if online {
+                        flush_outbox(&mut store, &sender)?;
+                    }
                 }
                 None => {
                     stop(running).await;
@@ -149,6 +182,55 @@ async fn session(
             }
         }
     }
+}
+
+type SendOutcome = (i64, std::result::Result<(), String>);
+
+/// A task that sends outbox messages one at a time, in order, so a slow send
+/// never holds up incoming events.
+fn start_sender(
+    client: Arc<Client>,
+) -> (UnboundedSender<Outgoing>, UnboundedReceiver<SendOutcome>) {
+    let (queue_tx, mut queue) = unbounded_channel::<Outgoing>();
+    let (done_tx, done) = unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(m) = queue.recv().await {
+            let result = send_one(&client, &m).await.map_err(|e| format!("{e:#}"));
+            if done_tx.send((m.row, result)).is_err() {
+                break;
+            }
+        }
+    });
+    (queue_tx, done)
+}
+
+async fn send_one(client: &Client, m: &Outgoing) -> Result<()> {
+    let to: Jid = m.chat_jid.parse().context("bad chat address")?;
+    let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
+    let mut message = wa::Message::default();
+    message.conversation = Some(m.body.clone());
+    let request =
+        SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
+    client.send(request).await?;
+    Ok(())
+}
+
+/// Hand every waiting outbox message to the sender task. Each is marked as
+/// attempted first, so a crash can never send it twice.
+fn flush_outbox(store: &mut Store, sender: &UnboundedSender<Outgoing>) -> Result<()> {
+    for m in store.write(|w| w.outbox_pending())? {
+        store.write(|w| w.mark_attempted(m.row))?;
+        let _ = sender.send(m);
+    }
+    Ok(())
+}
+
+/// A fresh message id in the same form WhatsApp's own clients use.
+fn new_message_id() -> String {
+    let mut bytes = [0u8; 9];
+    getrandom::fill(&mut bytes).expect("system random source");
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("3EB0{hex}")
 }
 
 /// Stop the client and report whether its state was saved cleanly.
@@ -231,6 +313,13 @@ fn on_event(event: &Event, store: &mut Store, ui: &UiSender<Update>) -> Result<O
         }
         Event::ArchiveUpdate(a) => {
             store.write(|w| w.upsert_chat(&jid(&a.jid), None, None, None, a.action.archived))?;
+            changed();
+        }
+        Event::ServerAck(a) if a.class.as_deref() == Some("message") => {
+            if let Some(code) = &a.error {
+                log::warn!("server rejected a message (code {code})");
+            }
+            store.write(|w| w.server_ack(&a.id, a.error.is_none()))?;
             changed();
         }
         _ => {}
@@ -703,6 +792,15 @@ mod tests {
         e.name = Some("Dinner".into());
         event.event_message = MessageField::some(e);
         assert!(matches!(classify(&event), Content::Show(Kind::Event, Some(n)) if n == "Dinner"));
+    }
+
+    #[test]
+    fn message_ids_look_like_whatsapp_ones() {
+        let id = new_message_id();
+        assert_eq!(id.len(), 22);
+        assert!(id.starts_with("3EB0"));
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(id, new_message_id());
     }
 
     #[test]

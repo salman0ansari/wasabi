@@ -6273,6 +6273,7 @@ dependencies = [
  "dirs 7.0.0",
  "env_logger",
  "futures",
+ "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
  "log",
