@@ -149,7 +149,7 @@ impl Wasabi {
             cursor: rgb(theme::ACCENT),
             selection: rgba(0x9bd35a44),
         };
-        let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx));
+        let composer = cx.new(|cx| TextInput::new("Type a message", colors, cx).multiline());
         let phone_input = cx.new(|cx| {
             TextInput::new("Phone number with country code", colors, cx).keep_text_on_submit()
         });
