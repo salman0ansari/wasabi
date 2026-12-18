@@ -500,6 +500,10 @@ fn classify(message: &wa::Message) -> Content {
     if let Some(m) = base.video_message.as_option() {
         return Content::Show(Kind::Video, owned(m.caption.as_deref()));
     }
+    // Round video notes.
+    if let Some(m) = base.ptv_message.as_option() {
+        return Content::Show(Kind::Video, owned(m.caption.as_deref()));
+    }
     if let Some(m) = base.audio_message.as_option() {
         let kind = if m.ptt.unwrap_or(false) {
             Kind::Voice
@@ -514,7 +518,7 @@ fn classify(message: &wa::Message) -> Content {
             owned(m.caption.as_deref()).or_else(|| owned(m.file_name.as_deref())),
         );
     }
-    if base.sticker_message.is_set() {
+    if base.sticker_message.is_set() || base.lottie_sticker_message.is_set() {
         return Content::Show(Kind::Sticker, None);
     }
     if let Some(m) = base.contact_message.as_option() {
@@ -538,8 +542,37 @@ fn classify(message: &wa::Message) -> Content {
             return Content::Show(Kind::Poll, owned(p.name.as_deref()));
         }
     }
-    // Reactions arrive in M2; key distribution and context carry no content.
-    if base.reaction_message.is_set() || is_only_noise(base) {
+    if let Some(m) = base.event_message.as_option() {
+        return Content::Show(Kind::Event, owned(m.name.as_deref()));
+    }
+    if base.call_log_messsage.is_set() {
+        return Content::Show(Kind::Call, None);
+    }
+    if let Some(m) = base.group_invite_message.as_option() {
+        let name = m.group_name.as_deref().unwrap_or("a group");
+        return Content::Show(Kind::Text, Some(format!("Invitation to join {name}")));
+    }
+    // Messages from businesses and bots: show their text.
+    if let Some(text) = business_text(base) {
+        return Content::Show(Kind::Text, Some(text));
+    }
+    // Bookkeeping that isn't a message of its own: reactions (M2), poll votes,
+    // pins, keep-in-chat, album headers, encrypted edits and key material.
+    if base.reaction_message.is_set()
+        || base.enc_reaction_message.is_set()
+        || base.poll_update_message.is_set()
+        || base.pin_in_chat_message.is_set()
+        || base.keep_in_chat_message.is_set()
+        || base.album_message.is_set()
+        || base.secret_encrypted_message.is_set()
+        || base.enc_event_response_message.is_set()
+        || base.enc_comment_message.is_set()
+        || base.message_history_notice.is_set()
+        || base.group_root_key_share.is_set()
+        || base.root_secret_distribute_message.is_set()
+        || base.sticker_sync_rmr_message.is_set()
+        || is_only_noise(base)
+    {
         return Content::Skip;
     }
     log::info!(
@@ -583,6 +616,40 @@ fn top_level_fields(mut bytes: &[u8]) -> Vec<u64> {
     fields
 }
 
+/// The visible text of a business or bot message (buttons, lists, templates
+/// and the replies to them).
+fn business_text(m: &wa::Message) -> Option<String> {
+    let pick = |s: Option<&str>| s.filter(|s| !s.trim().is_empty()).map(str::to_owned);
+    let interactive = m.interactive_message.as_option();
+    let buttons = m.buttons_message.as_option();
+    let list = m.list_message.as_option();
+    let template = m
+        .template_message
+        .as_option()
+        .and_then(|t| t.hydrated_template.as_option());
+    let button_reply = m.template_button_reply_message.as_option();
+    let list_reply = m.list_response_message.as_option();
+    let interactive_reply = m.interactive_response_message.as_option();
+    pick(
+        interactive
+            .and_then(|i| i.body.as_option())
+            .and_then(|b| b.text.as_deref()),
+    )
+    .or_else(|| pick(buttons.and_then(|b| b.content_text.as_deref())))
+    .or_else(|| pick(list.and_then(|l| l.description.as_deref())))
+    .or_else(|| pick(list.and_then(|l| l.title.as_deref())))
+    .or_else(|| pick(template.and_then(|h| h.hydrated_content_text.as_deref())))
+    .or_else(|| pick(button_reply.and_then(|r| r.selected_display_text.as_deref())))
+    .or_else(|| pick(list_reply.and_then(|r| r.title.as_deref())))
+    .or_else(|| {
+        pick(
+            interactive_reply
+                .and_then(|r| r.body.as_option())
+                .and_then(|b| b.text.as_deref()),
+        )
+    })
+}
+
 fn text_of(m: &wa::Message) -> Option<String> {
     m.text_content()
         .or_else(|| m.get_caption())
@@ -612,6 +679,30 @@ mod tests {
         // field 1 (string "hi"), field 35 (varint 1)
         let bytes = [0x0a, 2, b'h', b'i', 0x98, 0x02, 1];
         assert_eq!(top_level_fields(&bytes), vec![1, 35]);
+    }
+
+    #[test]
+    fn bookkeeping_messages_are_skipped() {
+        use waproto::protobuf::MessageField;
+        let mut vote = wa::Message::default();
+        vote.poll_update_message = MessageField::some(Default::default());
+        assert!(matches!(classify(&vote), Content::Skip));
+        let mut pin = wa::Message::default();
+        pin.pin_in_chat_message = MessageField::some(Default::default());
+        assert!(matches!(classify(&pin), Content::Skip));
+    }
+
+    #[test]
+    fn round_videos_and_events_are_shown() {
+        use waproto::protobuf::MessageField;
+        let mut ptv = wa::Message::default();
+        ptv.ptv_message = MessageField::some(Default::default());
+        assert!(matches!(classify(&ptv), Content::Show(Kind::Video, None)));
+        let mut event = wa::Message::default();
+        let mut e = wa::message::EventMessage::default();
+        e.name = Some("Dinner".into());
+        event.event_message = MessageField::some(e);
+        assert!(matches!(classify(&event), Content::Show(Kind::Event, Some(n)) if n == "Dinner"));
     }
 
     #[test]

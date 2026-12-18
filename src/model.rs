@@ -45,6 +45,9 @@ pub enum Kind {
     Contact,
     Location,
     Poll,
+    Event,
+    /// A call record shown in the chat.
+    Call,
     /// View-once media: never stored, opened on the phone for now.
     ViewOnce,
     /// Deleted for everyone: the content is gone, only a placeholder stays.
@@ -66,6 +69,8 @@ impl Kind {
             Kind::Contact => "contact",
             Kind::Location => "location",
             Kind::Poll => "poll",
+            Kind::Event => "event",
+            Kind::Call => "call",
             Kind::ViewOnce => "view_once",
             Kind::Deleted => "deleted",
             Kind::Unsupported => "unsupported",
@@ -84,6 +89,8 @@ impl Kind {
             "contact" => Kind::Contact,
             "location" => Kind::Location,
             "poll" => Kind::Poll,
+            "event" => Kind::Event,
+            "call" => Kind::Call,
             "view_once" => Kind::ViewOnce,
             "deleted" => Kind::Deleted,
             _ => Kind::Unsupported,
@@ -103,6 +110,8 @@ impl Kind {
             Kind::Contact => "Contact",
             Kind::Location => "Location",
             Kind::Poll => "Poll",
+            Kind::Event => "Event",
+            Kind::Call => "Call",
             Kind::ViewOnce => "View once message: open it on your phone",
             Kind::Deleted => "This message was deleted",
             Kind::Unsupported => "Message not supported yet",
@@ -191,7 +200,14 @@ mod tests {
 
     #[test]
     fn kind_round_trips() {
-        for k in [Kind::Text, Kind::Voice, Kind::Deleted, Kind::Unsupported] {
+        for k in [
+            Kind::Text,
+            Kind::Voice,
+            Kind::Event,
+            Kind::Call,
+            Kind::Deleted,
+            Kind::Unsupported,
+        ] {
             assert_eq!(Kind::parse(k.as_str()), k);
         }
     }
