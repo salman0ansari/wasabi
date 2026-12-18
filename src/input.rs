@@ -56,7 +56,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Sent when Enter is pressed with non-blank text. The field is cleared.
+/// Sent when Enter is pressed with non-blank text.
 pub struct Submitted(pub String);
 
 pub struct TextInput {
@@ -70,6 +70,7 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    clear_on_submit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +96,14 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            clear_on_submit: true,
         }
+    }
+
+    /// Keep the text after Enter (for forms, where it may need fixing).
+    pub fn keep_text_on_submit(mut self) -> Self {
+        self.clear_on_submit = false;
+        self
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
@@ -107,7 +115,9 @@ impl TextInput {
         if text.is_empty() {
             return;
         }
-        self.reset(window, cx);
+        if self.clear_on_submit {
+            self.reset(window, cx);
+        }
         cx.emit(Submitted(text));
     }
 
