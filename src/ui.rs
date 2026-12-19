@@ -2726,6 +2726,17 @@ fn toggle_reaction(m: &Message, emoji: &str, commands: &UnboundedSender<Command>
     });
 }
 
+// Some Linux font stacks supply a monochrome heart even with the
+// emoji presentation selector. Keep the red heart distinct from black.
+fn reaction_glyph(emoji: &str) -> gpui::Div {
+    div()
+        .text_base()
+        .when(matches!(emoji, "❤️" | "❤"), |d| {
+            d.text_color(rgb(0xe3404b))
+        })
+        .child(emoji.to_owned())
+}
+
 /// The reactions under a bubble: one pill per emoji, ours outlined.
 fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<impl IntoElement> {
     if m.reactions.is_empty() {
@@ -2735,7 +2746,8 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
         div()
             .flex()
             .gap_1()
-            .mt(px(-4.))
+            .flex_wrap()
+            .mt(px(-2.))
             .px_2()
             .children(m.reactions.iter().enumerate().map(|(i, r)| {
                 let commands = commands.clone();
@@ -2745,8 +2757,10 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
                     .id(("reaction", (m.row as u64) << 8 | i as u64))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .px_1p5()
+                    .gap_1p5()
+                    .px_2()
+                    .h(px(28.))
+                    .shadow_sm()
                     .rounded_full()
                     .border_1()
                     .border_color(rgb(if r.mine {
@@ -2758,7 +2772,7 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
                     .text_xs()
                     .cursor_pointer()
                     .on_click(move |_, _, _| toggle_reaction(&message, &emoji, &commands))
-                    .child(r.emoji.clone())
+                    .child(reaction_glyph(&r.emoji))
                     .when(r.count > 1, |d| {
                         d.child(
                             div()
@@ -2918,7 +2932,7 @@ fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
                     })
                     .ok();
                 })
-                .child(*emoji)
+                .child(reaction_glyph(emoji))
         }))
         .child({
             let view = row.view.clone();
@@ -2982,7 +2996,7 @@ fn message_row(
     }
 
     let grouped = !row.album.is_empty();
-    let compact = m.kind == Kind::Text
+    let compact = (m.kind == Kind::Text || (grouped && m.body.is_some()))
         && m.details.link.is_none()
         && !m.forwarded
         && m.quote.is_none()
@@ -3010,7 +3024,7 @@ fn message_row(
             d.border_2().border_color(rgb(theme::accent()))
         })
         .px_3()
-        .py_2()
+        .py(px(10.))
         .rounded(px(13.))
         .shadow_sm()
         .bg(rgb(if m.from_me {
@@ -3054,6 +3068,7 @@ fn message_row(
                 div()
                     .flex()
                     .items_end()
+                    .justify_between()
                     .gap_3()
                     .child(div().min_w_0().child(rich_text(m.row, &text)))
                     .child(
@@ -3477,12 +3492,11 @@ fn short_clock(ts: i64) -> String {
 fn short_time(ts: i64) -> String {
     let today = chrono::Local::now().date_naive();
     let d = day(ts);
-    if d == today {
-        short_clock(ts)
-    } else if today.signed_duration_since(d).num_days() < 7 {
-        local(ts).format("%a").to_string()
-    } else {
-        local(ts).format("%d/%m/%y").to_string()
+    match today.signed_duration_since(d).num_days() {
+        0 => short_clock(ts),
+        1 => "Yesterday".into(),
+        2..=6 => local(ts).format("%A").to_string(),
+        _ => local(ts).format("%d/%m/%y").to_string(),
     }
 }
 
