@@ -108,13 +108,65 @@ pub(super) struct Motion {
     pub emoji: Transition,
     pub send: Transition,
     pub jump: Transition,
+    pub messages: MessageMotion,
     pub scrolling: Option<(Instant, gpui::Pixels)>,
+}
+
+/// Track message IDs independently of virtual row lifetimes. Scrolling an
+/// existing bubble back into view must not replay its entrance.
+#[derive(Default, Clone, Copy)]
+pub(super) struct MessageMotion {
+    arrival: Option<(i64, Instant)>,
+    highlight: Option<(i64, Instant)>,
+}
+
+impl MessageMotion {
+    pub fn arrive(&mut self, row: i64) {
+        self.arrival = Some((row, Instant::now()));
+    }
+
+    pub fn highlight(&mut self, row: i64) {
+        self.highlight = Some((row, Instant::now()));
+    }
+
+    fn advance(&mut self, now: Instant, reduced: bool) -> bool {
+        self.arrival = self
+            .arrival
+            .filter(|(_, t)| !reduced && now.saturating_duration_since(*t).as_millis() < 150);
+        self.highlight = self
+            .highlight
+            .filter(|(_, t)| now.saturating_duration_since(*t).as_millis() < 1250);
+        self.arrival.is_some() || self.highlight.is_some()
+    }
+
+    pub fn entrance(&self, row: i64) -> f32 {
+        self.arrival
+            .filter(|(id, _)| *id == row)
+            .map_or(1., |(_, start)| {
+                BUTTON.ease(start.elapsed().as_secs_f32() * 1000. / BUTTON.ms)
+            })
+    }
+
+    pub fn emphasis(&self, row: i64, reduced: bool) -> f32 {
+        self.highlight
+            .filter(|(id, _)| *id == row)
+            .map_or(0., |(_, start)| {
+                if reduced {
+                    1.
+                } else {
+                    1. - PANEL.ease((start.elapsed().as_secs_f32() - 0.85) / 0.4)
+                }
+            })
+    }
 }
 
 impl Wasabi {
     pub(super) fn advance_motion(&mut self, window: &Window, cx: &gpui::App) {
         let now = Instant::now();
         let reduced = cx.reduce_motion();
+        if self.motion.messages.advance(now, reduced) {
+            window.request_animation_frame();
+        }
         let info = &mut self.motion.info;
         let leaving = !self.info.open && (info.target || info.value > 0.);
         info.panel(self.info.open, window, cx);
@@ -297,6 +349,23 @@ pub(super) fn button(id: &'static str, cx: &Context<Wasabi>) -> gpui::Stateful<g
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn new_message_motion_expires_and_never_applies_to_history() {
+        let mut m = MessageMotion::default();
+        m.arrive(42);
+        assert_eq!(m.entrance(41), 1.);
+        let start = m.arrival.unwrap().1;
+        assert!(m.advance(start, false));
+        assert!(!m.advance(start + Duration::from_millis(150), false));
+        assert_eq!(m.entrance(42), 1.);
+        m.arrive(43);
+        assert!(!m.advance(Instant::now(), true));
+        m.highlight(40);
+        assert_eq!(m.emphasis(40, true), 1.);
+        assert_eq!(m.emphasis(42, true), 0.);
+        assert!(!m.advance(Instant::now() + Duration::from_secs(2), false));
+    }
 
     #[test]
     fn curves_match_css_time_and_stop_at_endpoints() {

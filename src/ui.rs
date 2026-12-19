@@ -543,6 +543,7 @@ impl Wasabi {
         self.thread = None;
         self.motion.scrolling = None;
         self.motion.jump = Default::default();
+        self.motion.messages = Default::default();
         self.popup = None;
         self.mentions = Default::default();
         self.info = Default::default();
@@ -599,7 +600,11 @@ impl Wasabi {
                 if let Some((row, _)) = at
                     && let Some(ix) = messages.iter().position(|m| m.row == row)
                 {
-                    list.scroll_to_reveal_item(ix);
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: ix,
+                        offset_in_item: px(0.),
+                    });
+                    this.motion.messages.highlight(row);
                 }
                 let weak = cx.entity().downgrade();
                 list.set_scroll_handler(move |event, _window, cx| {
@@ -784,6 +789,19 @@ impl Wasabi {
                     this.video = None;
                 }
                 let old_len = thread.messages.len();
+                // Only animate a genuinely new tail. Older pages, delivery
+                // receipts and edits also refresh the message list.
+                if thread.list.is_following_tail()
+                    && let Some(last) = fresh.last()
+                    && thread
+                        .messages
+                        .last()
+                        .is_none_or(|m| (last.ts, last.row) > (m.ts, m.row))
+                    && !thread.messages.iter().any(|m| m.row == last.row)
+                    && fresh.len() <= old_len + 8
+                {
+                    this.motion.messages.arrive(last.row);
+                }
                 thread.messages = Rc::new(fresh);
                 thread
                     .list
@@ -2155,7 +2173,7 @@ impl Wasabi {
         let is_group = thread.jid.ends_with("@g.us");
         let commands = self.commands.clone();
         let view = cx.entity().downgrade();
-        let highlight = self.highlight;
+        let effects = self.motion.messages;
         let portraits = self.portraits.clone();
         let revealed = self.revealed.clone();
         let once = self.once.clone();
@@ -2209,7 +2227,8 @@ impl Wasabi {
                         once: messages[ix].kind == Kind::ViewOnce
                             && once.contains(&messages[ix].media_key()),
                         busy: active == Some(messages[ix].row),
-                        highlighted: highlight == Some(messages[ix].row),
+                        emphasis: effects.emphasis(messages[ix].row, cx.reduce_motion()),
+                        entrance: effects.entrance(messages[ix].row),
                         revealed: revealed.contains(&messages[ix].row),
                         commands: &commands,
                         view: &view,
@@ -2661,7 +2680,8 @@ struct Row<'a> {
     once: bool,
     is_group: bool,
     /// Jumped to from search.
-    highlighted: bool,
+    emphasis: f32,
+    entrance: f32,
     /// Hidden by a plugin, but the user asked to see it.
     revealed: bool,
     commands: &'a UnboundedSender<Command>,
@@ -2834,9 +2854,6 @@ fn message_row(
     let bubble = div()
         .max_w_full()
         .min_w_0()
-        .when(row.highlighted, |d| {
-            d.border_2().border_color(rgb(theme::accent()))
-        })
         .px_3()
         .py(px(10.))
         .rounded(px(13.))
@@ -3067,6 +3084,11 @@ fn message_row(
         })
         .min_w_0()
         .max_w(gpui::relative(if grouped { 0.91 } else { 0.76 }))
+        .when(row.entrance < 1., |d| {
+            d.relative()
+                .top(px(9. * (1. - row.entrance)))
+                .opacity(0.4 + 0.6 * row.entrance)
+        })
         .flex()
         .flex_col()
         .when(m.from_me, |d| d.items_end())
@@ -3101,6 +3123,10 @@ fn message_row(
                 .items_center()
                 .gap_2()
                 .group("message")
+                .when(row.emphasis > 0., |d| {
+                    d.rounded_lg()
+                        .bg(rgba((theme::accent() << 8) | (50. * row.emphasis) as u32))
+                })
                 .when(is_group && !m.from_me, |d| {
                     d.child(
                         div()
