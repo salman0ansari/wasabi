@@ -45,6 +45,8 @@ pub enum Permission {
     Signals,
     /// Read chats and contacts; pin, mute, archive or mark chats unread.
     Chats,
+    /// Read photos and files; attach files to what it sends.
+    Media,
 }
 
 impl Permission {
@@ -55,6 +57,7 @@ impl Permission {
             Permission::Ui => "Add commands and fill in the message box",
             Permission::Signals => "Stop read receipts, typing or online status from being sent",
             Permission::Chats => "See your chats and contacts, and pin, mute or archive chats",
+            Permission::Media => "Open photos and files, and attach files to what it sends",
         }
     }
 }
@@ -260,6 +263,10 @@ const TICK: Duration = Duration::from_millis(10);
 const MEMORY_LIMIT: usize = 64 << 20;
 /// Sends one plugin may make in a minute.
 const SENDS_PER_MINUTE: usize = 5;
+/// The largest file a plugin may read.
+const MEDIA_LIMIT: usize = 16 << 20;
+/// How long a plugin waits for a download.
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(60);
 /// Chat actions (pin, mute, ...) one plugin may take in a minute.
 const ACTIONS_PER_MINUTE: usize = 20;
 
@@ -482,6 +489,95 @@ impl wit_host::Host for State {
         };
         self.wa
             .send(Command::ChatAction { chat, action })
+            .map_err(|_| "wasabi is shutting down".to_owned())
+    }
+
+    fn read_media(&mut self, chat: String, id: String) -> Result<wit_types::Media, String> {
+        use crate::model::Kind;
+        self.may(Permission::Media)?;
+        if !self.may_see(&chat) {
+            return Err("that chat is outside this plugin's chats".into());
+        }
+        let (key, kind) = self
+            .store()?
+            .media_key_of(&chat, &id)
+            .map_err(|e| e.to_string())?
+            .ok_or("no such message")?;
+        match kind {
+            Kind::ViewOnce => return Err("view-once media stays private".into()),
+            Kind::Image
+            | Kind::Video
+            | Kind::Voice
+            | Kind::Audio
+            | Kind::Sticker
+            | Kind::Document => {}
+            _ => return Err("that message has no media".into()),
+        }
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        self.wa
+            .send(Command::GetFile { key, kind, reply })
+            .map_err(|_| "wasabi is shutting down".to_owned())?;
+        // The plugin waits; nothing else runs in it meanwhile.
+        let started = Instant::now();
+        let file = loop {
+            match answer.try_recv() {
+                Ok(result) => break result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    if started.elapsed() < DOWNLOAD_WAIT =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return Err("the download didn't finish".into()),
+            }
+        };
+        let file = file.map_err(|e| match e {
+            crate::media::LoadError::Unavailable => "that media is no longer available",
+            crate::media::LoadError::Retry => "busy downloading; try again",
+        })?;
+        if file.bytes.len() > MEDIA_LIMIT {
+            return Err(format!("larger than {} MiB", MEDIA_LIMIT >> 20));
+        }
+        Ok(wit_types::Media {
+            kind: file.kind.as_str().to_owned(),
+            bytes: file.bytes,
+        })
+    }
+
+    fn send_file(
+        &mut self,
+        chat: String,
+        name: String,
+        bytes: Vec<u8>,
+        kind: wit_types::AttachKind,
+        caption: Option<String>,
+    ) -> Result<(), String> {
+        use crate::media::Pick;
+        self.may(Permission::Media)?;
+        self.may(Permission::Send)?;
+        if !self.may_see(&chat) {
+            return Err("that chat is outside this plugin's chats".into());
+        }
+        if bytes.is_empty() {
+            return Err("the file is empty".into());
+        }
+        let name = crate::playback::filename(&name);
+        let pick = match kind {
+            wit_types::AttachKind::Photo => Pick::Media,
+            wit_types::AttachKind::File => Pick::File,
+            wit_types::AttachKind::Sticker => Pick::Sticker,
+        };
+        let mp4 = name.to_lowercase().ends_with(".mp4");
+        let file =
+            crate::media::prepare_bytes(name, mp4, bytes, pick).map_err(|e| e.to_string())?;
+        if !rate_ok(&mut self.sent, Instant::now(), SENDS_PER_MINUTE) {
+            return Err(format!("at most {SENDS_PER_MINUTE} messages a minute"));
+        }
+        self.wa
+            .send(Command::SendFiles {
+                chat,
+                files: vec![file],
+                caption: caption.filter(|c| !c.trim().is_empty()),
+            })
             .map_err(|_| "wasabi is shutting down".to_owned())
     }
 

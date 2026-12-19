@@ -6,6 +6,9 @@
 //! - "Echo: say hello" in the palette fills the message box.
 //! - "Echo: count chats" fills it with how many chats and contacts it sees.
 //! - "Echo: pin or unpin this chat" does that to the open chat.
+//! - "Echo: size of the last media" opens the newest photo, voice note or
+//!   file it has seen and says how big it is.
+//! - "Echo: send a test file" sends a small text file to the open chat.
 //! - A message containing "plugin stall" never returns, to show that
 //!   wasabi turns off a plugin that runs too long.
 //! - "plugin ghost" holds back read receipts, typing and online status
@@ -20,10 +23,13 @@ wit_bindgen::generate!({ path: "../../wit/wasabi.wit", world: "plugin" });
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasabi::plugin::host;
-use wasabi::plugin::types::ChatAction;
+use wasabi::plugin::types::{AttachKind, ChatAction};
 
 /// Whether signals are held back. A plugin keeps its state while it runs.
 static GHOST: AtomicBool = AtomicBool::new(false);
+
+/// The newest message with media it has seen: chat and id.
+static LAST_MEDIA: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 
 struct Echo;
 
@@ -41,6 +47,14 @@ impl Guest for Echo {
             Command {
                 id: "pin".into(),
                 title: "Echo: pin or unpin this chat".into(),
+            },
+            Command {
+                id: "media".into(),
+                title: "Echo: size of the last media".into(),
+            },
+            Command {
+                id: "file".into(),
+                title: "Echo: send a test file".into(),
             },
         ]
     }
@@ -63,6 +77,29 @@ impl Guest for Echo {
                 };
                 let _ = host::set_draft(&text);
             }
+            "media" => {
+                let last = LAST_MEDIA.lock().unwrap().clone();
+                let text = match last {
+                    None => "echo hasn't seen any media yet".to_owned(),
+                    Some((chat, id)) => match host::read_media(&chat, &id) {
+                        Ok(m) => format!("echo opened a {} of {} bytes", m.kind, m.bytes.len()),
+                        Err(e) => format!("echo couldn't open it: {e}"),
+                    },
+                };
+                let _ = host::set_draft(&text);
+            }
+            "file" => {
+                let Some(chat) = chat else { return };
+                if let Err(e) = host::send_file(
+                    &chat,
+                    "echo.txt",
+                    b"A test file from the echo plugin.\n",
+                    AttachKind::File,
+                    Some("echo test file"),
+                ) {
+                    host::log(&format!("couldn't send: {e}"));
+                }
+            }
             "pin" => {
                 let Some(chat) = chat else { return };
                 let pinned = host::list_chats()
@@ -83,6 +120,12 @@ impl Guest for Echo {
     }
 
     fn on_message(message: Message) -> Display {
+        if matches!(
+            message.kind.as_str(),
+            "image" | "video" | "voice" | "audio" | "sticker" | "document"
+        ) {
+            *LAST_MEDIA.lock().unwrap() = Some((message.chat.clone(), message.id.clone()));
+        }
         let text = message.text.unwrap_or_default();
         let lower = text.to_lowercase();
         if lower.contains("plugin stall") {

@@ -78,6 +78,23 @@ interface types {
         mark-unread,
     }
 
+    /// A message's photo, video, voice note, sticker or document.
+    record media {
+        /// image, video, voice, audio, sticker, document, ...
+        kind: string,
+        bytes: list<u8>,
+    }
+
+    /// How to send a file.
+    enum attach-kind {
+        /// A photo: JPEG, PNG or WebP, re-encoded to JPEG.
+        photo,
+        /// A document, sent exactly as it is.
+        file,
+        /// A sticker: an image fitted to 512 × 512 WebP.
+        sticker,
+    }
+
     /// An entry the plugin adds to the Ctrl+K palette.
     record command {
         id: string,
@@ -86,7 +103,7 @@ interface types {
 }
 
 interface host {
-    use types.{chat, contact, chat-action};
+    use types.{chat, contact, chat-action, media, attach-kind};
 
     /// Write a line to wasabi's log, prefixed with the plugin's id.
     log: func(text: string);
@@ -106,6 +123,15 @@ interface host {
     /// permission and a chat in the plugin's scope; rate-limited. Muting is
     /// until unmuted.
     act-on-chat: func(chat: string, action: chat-action) -> result<_, string>;
+
+    /// A message's media, downloaded if needed; may take a while. Needs the
+    /// `media` permission and a chat in the plugin's scope. View-once media
+    /// is never given out; at most 16 MiB.
+    read-media: func(chat: string, id: string) -> result<media, string>;
+
+    /// Send a file. Needs the `media` and `send` permissions and a chat in
+    /// the plugin's scope; counts towards the sending limit.
+    send-file: func(chat: string, name: string, bytes: list<u8>, kind: attach-kind, caption: option<string>) -> result<_, string>;
 
     /// Put text in the message box of the open chat, for the user to send.
     /// Needs the `ui` permission.

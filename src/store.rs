@@ -1140,6 +1140,31 @@ impl Store {
         Ok(found)
     }
 
+    /// The message with this id in a chat: where to find its media.
+    pub fn media_key_of(&self, chat: &str, msg_id: &str) -> Result<Option<(MediaKey, Kind)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT row, sender_jid, kind FROM messages
+                 WHERE chat_jid = ?1 AND msg_id = ?2
+                 ORDER BY row DESC LIMIT 1",
+                params![chat, msg_id],
+                |r| {
+                    let kind: String = r.get(2)?;
+                    Ok((
+                        MediaKey {
+                            row: r.get(0)?,
+                            chat: chat.to_owned(),
+                            sender: r.get(1)?,
+                            id: msg_id.to_owned(),
+                        },
+                        Kind::parse(&kind),
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
     /// One of our own messages, as plugins see it.
     pub fn sent_message(&self, row: i64) -> Result<Option<SentMessage>> {
         Ok(self
