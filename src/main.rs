@@ -13,6 +13,7 @@ mod settings;
 mod store;
 mod tray;
 mod ui;
+mod voice;
 mod wa;
 mod watch;
 
