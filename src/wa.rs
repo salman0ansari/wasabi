@@ -3,6 +3,7 @@
 //!
 //! This is the only module that sees whatsapp-rust types.
 
+mod channels;
 mod details;
 mod files;
 mod media;
@@ -128,6 +129,17 @@ pub enum Command {
         msg_id: String,
         plugin: String,
         shown: crate::plugins::Shown,
+    },
+    /// Read the Channels followed and their latest posts.
+    Channels,
+    /// Fetch a channel's latest posts.
+    OpenChannel {
+        chat: String,
+    },
+    /// Status posts up to `ts` from this sender were viewed.
+    StatusSeen {
+        sender: String,
+        ts: i64,
     },
     /// Refresh a group's member list, for mentions.
     LoadMembers {
@@ -450,6 +462,21 @@ async fn session(
                         false,
                     )
                     .map(|_| ()),
+                    Done::Followed(list) => w.followed_channels(list),
+                    Done::Posts(chat, posts) => posts.iter().try_for_each(|p| {
+                        apply_content(
+                            w,
+                            chat,
+                            if p.from_me { ME } else { chat },
+                            p.from_me,
+                            &p.id,
+                            p.ts,
+                            &p.message,
+                            Status::Read,
+                            false,
+                        )
+                        .map(|_| ())
+                    }),
                     Done::Failed(_) => Ok(()),
                 })?;
                 if let Done::Failed(problem) = d {
@@ -536,7 +563,8 @@ async fn session(
                     let unread = store.write(|w| w.take_unread(&chat))?;
                     if !unread.is_empty() {
                         let _ = ui.unbounded_send(Update::DataChanged);
-                        if online {
+                        // Channels are read without telling anyone.
+                        if online && !crate::store::is_update(&chat) {
                             tokio::spawn(send_read(client.clone(), chat, unread));
                         }
                     }
@@ -661,6 +689,20 @@ async fn session(
                 }
                 Some(Command::PluginShown { chat, sender, msg_id, plugin, shown }) => {
                     store.write(|w| w.plugin_shown(&chat, &sender, &msg_id, &plugin, &shown))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                }
+                Some(Command::Channels) => {
+                    if online {
+                        tokio::spawn(channels::refresh(client.clone(), done_tx.clone()));
+                    }
+                }
+                Some(Command::OpenChannel { chat }) => {
+                    if online {
+                        tokio::spawn(channels::open(client.clone(), chat, done_tx.clone()));
+                    }
+                }
+                Some(Command::StatusSeen { sender, ts }) => {
+                    store.write(|w| w.status_seen(&sender, ts))?;
                     let _ = ui.unbounded_send(Update::DataChanged);
                 }
                 Some(Command::LoadMembers { chat }) => {
@@ -950,6 +992,10 @@ enum Done {
     Voted(PendingVote, Vec<usize>),
     /// Our poll went out: its chat and the message as sent.
     PollSent(String, Arc<wa::Message>, String),
+    /// The Channels followed now, with their names.
+    Followed(Vec<(String, String)>),
+    /// A channel's latest posts.
+    Posts(String, Vec<channels::Post>),
     /// Something to tell the user.
     Failed(String),
 }
@@ -1510,6 +1556,9 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
     }
     let sender = if src.is_from_me {
         ME.to_owned()
+    } else if chat.ends_with("@newsletter") {
+        // Posts come from the channel itself, as when fetched.
+        chat.clone()
     } else {
         jid(&src.sender)
     };

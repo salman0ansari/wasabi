@@ -1,5 +1,17 @@
 //! Plain data types shared by every module. No GPUI, SQL or SDK types here.
 
+/// Someone with Status posts from the last day.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusPoster {
+    pub jid: String,
+    pub name: String,
+    /// Their newest post.
+    pub last_ts: i64,
+    pub count: usize,
+    /// Posts not opened here yet.
+    pub unseen: usize,
+}
+
 /// A chat as shown in the inbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatSummary {
@@ -353,6 +365,8 @@ pub struct Details {
     pub seconds: Option<u32>,
     pub waveform: Vec<u8>,
     pub link: Option<LinkCard>,
+    /// A text Status post's background, as 0xAARRGGBB.
+    pub background: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status};
+use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
 
 /// Sender key used for our own messages, so the unique key stays stable no
 /// matter which of our devices or identities sent it.
@@ -595,6 +595,45 @@ impl Store {
 
     /// Every chat with at least one message or a name, newest first, pinned on top.
     pub fn chats(&self) -> Result<Vec<ChatSummary>> {
+        self.summaries(false)
+    }
+
+    /// The Channels followed, newest post first.
+    pub fn channels(&self) -> Result<Vec<ChatSummary>> {
+        self.summaries(true)
+    }
+
+    /// Everyone with Status posts newer than `since`, unseen first.
+    pub fn status_posters(&self, since: i64) -> Result<Vec<StatusPoster>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.sender_jid, COALESCE(ct.full_name, ct.push_name),
+                    MAX(m.ts), COUNT(*), SUM(m.status < ?3)
+             FROM messages m
+             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+             WHERE m.chat_jid = ?1 AND m.ts > ?2
+               AND m.kind NOT IN ('deleted', 'unsupported')
+             GROUP BY m.sender_jid
+             ORDER BY m.sender_jid = 'me' DESC, SUM(m.status < ?3) > 0 DESC, MAX(m.ts) DESC",
+        )?;
+        let rows = stmt.query_map(params![STATUS, since, Status::Read as i64], |r| {
+            let jid: String = r.get(0)?;
+            let name: Option<String> = r.get(1)?;
+            Ok(StatusPoster {
+                name: if jid == ME {
+                    "My status".to_owned()
+                } else {
+                    name.unwrap_or_else(|| display_jid(&jid))
+                },
+                jid,
+                last_ts: r.get(2)?,
+                count: r.get::<_, i64>(3)? as usize,
+                unseen: r.get::<_, i64>(4)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn summaries(&self, channels: bool) -> Result<Vec<ChatSummary>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT c.jid,
                     COALESCE(c.name, ct.full_name, ct.push_name),
@@ -606,12 +645,13 @@ impl Store {
                  SELECT row FROM messages
                  WHERE chat_jid = c.jid
                  ORDER BY ts DESC, row DESC LIMIT 1)
-             WHERE c.last_ts > 0
-               AND c.jid != 'status@broadcast' AND c.jid NOT LIKE '%@newsletter'
+             -- A channel is listed once followed, posts or not.
+             WHERE (c.last_ts > 0 OR ?1)
+               AND c.jid != 'status@broadcast' AND (c.jid LIKE '%@newsletter') = ?1
              ORDER BY c.pinned DESC, c.last_ts DESC",
         )?;
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([channels], |r| {
             let muted_until: i64 = r.get(10)?;
             let jid: String = r.get(0)?;
             // Mentions are resolved below, once the statement is done.
@@ -906,6 +946,7 @@ impl Store {
                     COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL,
                     CASE WHEN m.kind IN ('image','video','audio','voice','document')
                          OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.')))
+                         OR m.chat_jid = 'status@broadcast'
                          THEN m.raw END
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
@@ -2404,6 +2445,38 @@ impl Writer<'_> {
     }
 
     /// Read state changed elsewhere (e.g. on the phone).
+    /// Name the Channels followed, and forget any no longer followed.
+    pub fn followed_channels(&self, followed: &[(String, String)]) -> Result<()> {
+        for (jid, name) in followed {
+            self.upsert_chat(jid, Some(name), None, None, None)?;
+        }
+        let known: Vec<String> = self
+            .tx
+            .prepare("SELECT jid FROM chats WHERE jid LIKE '%@newsletter'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for gone in known
+            .iter()
+            .filter(|j| !followed.iter().any(|(f, _)| f == *j))
+        {
+            self.tx
+                .execute("DELETE FROM messages WHERE chat_jid = ?1", [gone])?;
+            self.tx
+                .execute("DELETE FROM chats WHERE jid = ?1", [gone])?;
+        }
+        Ok(())
+    }
+
+    /// Mark someone's Status posts up to `ts` as seen here.
+    pub fn status_seen(&self, sender: &str, ts: i64) -> Result<()> {
+        self.tx.execute(
+            "UPDATE messages SET status = ?4
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND ts <= ?3 AND NOT from_me AND status < ?4",
+            params![STATUS, sender, ts, Status::Read as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn set_read(&self, chat: &str, read: bool) -> Result<()> {
         let chat = self.resolve(chat)?;
         let sql = if read {
@@ -2652,6 +2725,15 @@ mod tests {
             chats.iter().map(|c| c.jid.as_str()).collect::<Vec<_>>(),
             [A]
         );
+        assert_eq!(s.channels().unwrap()[0].jid, channel);
+        let posters = s.status_posters(0).unwrap();
+        assert_eq!(
+            (posters[0].jid.as_str(), posters[0].count, posters[0].unseen),
+            (B, 1, 1)
+        );
+        s.write(|w| w.status_seen(B, 2)).unwrap();
+        assert_eq!(s.status_posters(0).unwrap()[0].unseen, 0);
+        assert!(s.status_posters(2).unwrap().is_empty());
         // Kept for the Updates page, and searchable only from there.
         assert_eq!(s.search("hello", None, 10).unwrap().len(), 1);
         assert_eq!(s.search("hello", Some(channel), 10).unwrap().len(), 1);

@@ -5,14 +5,15 @@ use crate::model::{Details, LinkCard};
 pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
     let mut out = Details::default();
     let link = if kind == Kind::Text {
-        let Some(text) = body.filter(|s| s.contains("http") || s.contains("www.")) else {
+        let link = body
+            .filter(|s| s.contains("http") || s.contains("www."))
+            .and_then(|text| crate::format::parse(text).links.into_iter().next())
+            .map(|(_, url)| url);
+        // Plain text needs decoding only for a Status post's colours.
+        if link.is_none() && raw.is_none() {
             return out;
-        };
-        crate::format::parse(text)
-            .links
-            .into_iter()
-            .next()
-            .map(|(_, url)| url)
+        }
+        link
     } else {
         None
     };
@@ -57,6 +58,12 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
         });
     }
     let Some(base) = base else { return out };
+    if kind == Kind::Text {
+        out.background = base
+            .extended_text_message
+            .as_option()
+            .and_then(|t| t.background_argb);
+    }
     if matches!(kind, Kind::Image | Kind::Video) {
         out.album = message
             .as_ref()
