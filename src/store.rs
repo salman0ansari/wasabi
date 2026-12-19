@@ -383,6 +383,14 @@ pub enum ForwardBody {
 
 /// A stored message being reacted to, edited or deleted.
 #[derive(Clone, Debug)]
+pub struct SentMessage {
+    pub chat: String,
+    pub id: String,
+    pub ts: i64,
+    pub kind: Kind,
+    pub text: Option<String>,
+}
+
 pub struct MessageTarget {
     pub chat_jid: String,
     pub msg_id: String,
@@ -1113,11 +1121,8 @@ impl Store {
         Ok(found)
     }
 
-    /// One of our messages as plugins see it: chat, id, time, kind, text.
-    pub fn sent_message(
-        &self,
-        row: i64,
-    ) -> Result<Option<(String, String, i64, Kind, Option<String>)>> {
+    /// One of our own messages, as plugins see it.
+    pub fn sent_message(&self, row: i64) -> Result<Option<SentMessage>> {
         Ok(self
             .conn
             .query_row(
@@ -1126,13 +1131,13 @@ impl Store {
                 [row],
                 |r| {
                     let kind: String = r.get(3)?;
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        Kind::parse(&kind),
-                        r.get(4)?,
-                    ))
+                    Ok(SentMessage {
+                        chat: r.get(0)?,
+                        id: r.get(1)?,
+                        ts: r.get(2)?,
+                        kind: Kind::parse(&kind),
+                        text: r.get(4)?,
+                    })
                 },
             )
             .optional()?)

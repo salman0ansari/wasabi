@@ -1255,7 +1255,13 @@ fn flush_outbox(store: &mut Store, sender: &UnboundedSender<Outgoing>) -> Result
         let row = m.row;
         let _ = sender.send(m);
         // Plugins see what we send as well as what comes in.
-        if let Some((chat, id, ts, kind, text)) = store.sent_message(row)?
+        if let Some(crate::store::SentMessage {
+            chat,
+            id,
+            ts,
+            kind,
+            text,
+        }) = store.sent_message(row)?
             && kind != Kind::ViewOnce
         {
             crate::plugins::request(crate::plugins::Request::Message(
