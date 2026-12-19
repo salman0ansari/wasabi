@@ -145,6 +145,13 @@ pub enum Command {
     PostStatus {
         text: String,
     },
+    /// Follow the channel behind an invite link.
+    FollowChannel {
+        link: String,
+    },
+    UnfollowChannel {
+        chat: String,
+    },
     /// Status posts up to `ts` from this sender were viewed.
     StatusSeen {
         sender: String,
@@ -486,6 +493,8 @@ async fn session(
                         )
                         .map(|_| ())
                     }),
+                    Done::Channel(chat, name) => w.upsert_chat(chat, Some(name), None, None, None),
+                    Done::Unfollowed(chat) => w.forget_channel(chat),
                     Done::Posted(message, id) => apply_content(
                         w,
                         crate::store::STATUS,
@@ -740,6 +749,20 @@ async fn session(
                             let _ = ui.unbounded_send(Update::Problem(problem));
                         }
                     }
+                }
+                Some(Command::FollowChannel { link }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(channels::follow(client.clone(), link, done_tx.clone()));
+                }
+                Some(Command::UnfollowChannel { chat }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(channels::unfollow(client.clone(), chat, done_tx.clone()));
                 }
                 Some(Command::StatusSeen { sender, ts }) => {
                     let ids = store.write(|w| w.status_seen(&sender, ts))?;
@@ -1042,6 +1065,9 @@ enum Done {
     Followed(Vec<(String, String)>),
     /// A channel's latest posts.
     Posts(String, Vec<channels::Post>),
+    /// We followed this channel, by name.
+    Channel(String, String),
+    Unfollowed(String),
     /// Our Status post went out: the message as sent, and its id.
     Posted(Arc<wa::Message>, String),
     /// Something to tell the user.

@@ -2484,11 +2484,21 @@ impl Writer<'_> {
             .iter()
             .filter(|j| !followed.iter().any(|(f, _)| f == *j))
         {
-            self.tx
-                .execute("DELETE FROM messages WHERE chat_jid = ?1", [gone])?;
-            self.tx
-                .execute("DELETE FROM chats WHERE jid = ?1", [gone])?;
+            self.forget_channel(gone)?;
         }
+        Ok(())
+    }
+
+    /// Drop a channel and its posts: they're public, and fetched again if
+    /// it's followed again.
+    pub fn forget_channel(&self, chat: &str) -> Result<()> {
+        if !chat.ends_with("@newsletter") {
+            return Ok(());
+        }
+        self.tx
+            .execute("DELETE FROM messages WHERE chat_jid = ?1", [chat])?;
+        self.tx
+            .execute("DELETE FROM chats WHERE jid = ?1", [chat])?;
         Ok(())
     }
 
