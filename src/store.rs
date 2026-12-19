@@ -603,6 +603,31 @@ impl Store {
         self.summaries(true)
     }
 
+    /// Everyone in the address book, by phone number.
+    pub fn address_book(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT jid FROM contacts
+             WHERE full_name IS NOT NULL AND jid LIKE '%@s.whatsapp.net' ORDER BY jid",
+        )?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The identity a jid is stored under: a linked id becomes its phone
+    /// number once WhatsApp has told us they're the same person.
+    pub fn canonical(&self, jid: &str) -> Result<String> {
+        let canonical: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT canonical FROM aliases WHERE alias = ?1",
+                [jid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(canonical.unwrap_or_else(|| jid.to_owned()))
+    }
+
     /// Everyone with Status posts newer than `since`, unseen first.
     pub fn status_posters(&self, since: i64) -> Result<Vec<StatusPoster>> {
         let mut stmt = self.conn.prepare_cached(

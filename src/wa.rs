@@ -8,6 +8,7 @@ mod details;
 mod files;
 mod media;
 mod portrait;
+mod status;
 mod upload;
 pub use details::details;
 
@@ -135,6 +136,14 @@ pub enum Command {
     /// Fetch a channel's latest posts.
     OpenChannel {
         chat: String,
+    },
+    /// Who a Status post would reach, described for the post form.
+    StatusAudience {
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+    /// Post text to Status, to the audience set on the phone.
+    PostStatus {
+        text: String,
     },
     /// Status posts up to `ts` from this sender were viewed.
     StatusSeen {
@@ -477,6 +486,18 @@ async fn session(
                         )
                         .map(|_| ())
                     }),
+                    Done::Posted(message, id) => apply_content(
+                        w,
+                        crate::store::STATUS,
+                        ME,
+                        true,
+                        id,
+                        chrono::Utc::now().timestamp(),
+                        message,
+                        Status::Sent,
+                        false,
+                    )
+                    .map(|_| ()),
                     Done::Failed(_) => Ok(()),
                 })?;
                 if let Done::Failed(problem) = d {
@@ -699,6 +720,25 @@ async fn session(
                 Some(Command::OpenChannel { chat }) => {
                     if online {
                         tokio::spawn(channels::open(client.clone(), chat, done_tx.clone()));
+                    }
+                }
+                Some(Command::StatusAudience { reply }) => {
+                    let audience = status_audience(&store, &client).map(|a| a.describe());
+                    let _ = reply.send(audience);
+                }
+                Some(Command::PostStatus { text }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    // Worked out again at send time, never taken from the form.
+                    match status_audience(&store, &client) {
+                        Ok(audience) => {
+                            tokio::spawn(post_status(client.clone(), text, audience, done_tx.clone()));
+                        }
+                        Err(problem) => {
+                            let _ = ui.unbounded_send(Update::Problem(problem));
+                        }
                     }
                 }
                 Some(Command::StatusSeen { sender, ts }) => {
@@ -1002,8 +1042,44 @@ enum Done {
     Followed(Vec<(String, String)>),
     /// A channel's latest posts.
     Posts(String, Vec<channels::Post>),
+    /// Our Status post went out: the message as sent, and its id.
+    Posted(Arc<wa::Message>, String),
     /// Something to tell the user.
     Failed(String),
+}
+
+fn status_audience(store: &Store, client: &Client) -> Result<status::Audience, String> {
+    let book = store.address_book().map_err(|e| e.to_string())?;
+    let privacy = client.status().audience();
+    status::audience(privacy.as_deref(), &book, |j| {
+        store.canonical(&norm(j)).unwrap_or_else(|_| norm(j))
+    })
+}
+
+async fn post_status(
+    client: Arc<Client>,
+    text: String,
+    audience: status::Audience,
+    done: UnboundedSender<Done>,
+) {
+    let recipients: Vec<Jid> = audience
+        .recipients
+        .iter()
+        .filter_map(|j| j.parse().ok())
+        .collect();
+    let message = status::text_post(&text);
+    let options = whatsapp_rust::StatusSendOptions::default().with_privacy(audience.privacy());
+    let result = client
+        .status()
+        .send_raw(message.clone(), &recipients, options)
+        .await;
+    let _ = done.send(match result {
+        Ok(sent) => Done::Posted(Arc::new(message), sent.message_id.to_string()),
+        Err(e) => {
+            log::warn!("could not post to Status: {e}");
+            Done::Failed("Couldn't post your Status. Try again.".into())
+        }
+    });
 }
 
 /// Fetch a group's members. Failures only mean mentions offer fewer names.
