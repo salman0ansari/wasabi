@@ -61,6 +61,35 @@ pub(super) struct Viewer {
     picture: Entity<Picture>,
 }
 
+/// A thread includes rows retained as placeholders by plugins. Do not
+/// expose their originals through the previous and next photo controls.
+fn album_photos<'a>(
+    messages: &'a [Message],
+    album: Option<&str>,
+    key: &MediaKey,
+) -> Vec<&'a Message> {
+    let Some(album) = album else {
+        return Vec::new();
+    };
+    let mut photos: Vec<_> = messages
+        .iter()
+        .filter(|m| {
+            m.details.album.as_deref() == Some(album)
+                && m.sender_jid == key.sender
+                && m.chat_jid == key.chat
+                && m.kind == Kind::Image
+                && m.has_original
+                && !m
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|p| p.hidden_by.is_some() || p.replaced.is_some())
+        })
+        .collect();
+    // The gallery reads newest first, the conversation oldest first.
+    photos.sort_unstable_by_key(|m| (m.ts, m.row));
+    photos
+}
+
 impl Viewer {
     pub fn once(key: MediaKey, preview: crate::media::Preview, cx: &mut Context<Wasabi>) -> Self {
         let picture = cx.new(|cx| {
@@ -92,20 +121,8 @@ impl Viewer {
     ) -> impl IntoElement {
         let picture = self.picture.read(cx);
         let image = picture.image.clone();
-        let photos: Vec<_> = messages
-            .iter()
-            .filter(|m| {
-                self.album.is_some()
-                    && m.details.album == self.album
-                    && m.sender_jid == self.key.sender
-                    && m.kind == Kind::Image
-                    && m.has_original
-            })
-            .collect();
-        let index = photos
-            .iter()
-            .position(|m| m.row == self.key.row)
-            .unwrap_or(0);
+        let photos = album_photos(messages, self.album.as_deref(), &self.key);
+        let index = photos.iter().position(|m| m.row == self.key.row);
         let step = |label: &'static str, next: &Message| {
             let key = next.media_key();
             div()
@@ -159,7 +176,7 @@ impl Viewer {
                 let scale = (room_w / w).min(room_h / h).min(1.);
                 img(image).w(px(w * scale)).h(px(h * scale))
             }))
-            .when(photos.len() > 1, |d| {
+            .when_some(index.filter(|_| photos.len() > 1), |d, index| {
                 d.child(
                     div()
                         .absolute()
@@ -542,4 +559,77 @@ pub(super) fn link_card(
                     .child(link.host.clone()),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Details, PluginView, Reaction, Status};
+
+    fn photo(row: i64) -> Message {
+        Message {
+            row,
+            chat_jid: "group".into(),
+            sender_jid: "sender".into(),
+            sender_name: None,
+            from_me: false,
+            msg_id: row.to_string(),
+            ts: 10,
+            kind: Kind::Image,
+            has_original: true,
+            details: Details {
+                album: Some("trip".into()),
+                ..Default::default()
+            },
+            body: None,
+            edited: false,
+            status: Status::Delivered,
+            quote: None,
+            reactions: vec![],
+            forwarded: false,
+            poll: None,
+            plugin: None,
+        }
+    }
+
+    #[test]
+    fn album_navigation_respects_visibility_and_orders_both_sources_the_same_way() {
+        let mut messages: Vec<_> = (1..=7).map(photo).collect();
+        messages[1].plugin = Some(PluginView {
+            hidden_by: Some("Hide".into()),
+            ..Default::default()
+        });
+        messages[2].plugin = Some(PluginView {
+            replaced: Some(("Other".into(), "Filter".into())),
+            ..Default::default()
+        });
+        messages[3].kind = Kind::ViewOnce;
+        messages[4].sender_jid = "other".into();
+        messages[5].has_original = false;
+        let key = messages[0].media_key();
+        for _ in 0..2 {
+            let visible = album_photos(&messages, Some("trip"), &key);
+            assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 7]);
+            messages.reverse();
+        }
+    }
+
+    #[test]
+    fn collages_keep_captions_reactions_and_retry_controls_accessible() {
+        let mut messages: Vec<_> = (1..=6).map(photo).collect();
+        messages[0].body = Some("Check out these views!".into());
+        messages[2].reactions.push(Reaction {
+            emoji: "❤️".into(),
+            count: 3,
+            mine: false,
+        });
+        messages[4].status = Status::Failed;
+        messages[5].body = Some("Next stop".into());
+        assert_eq!(album_run(&messages, 0), Some(&messages[..2]));
+        assert_eq!(album_run(&messages, 1), None);
+        assert_eq!(album_run(&messages, 2), Some(&messages[2..4]));
+        assert_eq!(album_run(&messages, 3), None);
+        assert!(album_run(&messages, 4).unwrap().is_empty());
+        assert!(album_run(&messages, 5).unwrap().is_empty());
+    }
 }
