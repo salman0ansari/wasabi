@@ -1,5 +1,7 @@
-//! Linux media helpers. Audio and one-time video use pipes only.
-//! The child is stopped if the owning UI task goes away.
+//! Playing and recording sound. Voice notes play and record in-process
+//! through cpal; other audio and view-once video go to ffplay over a pipe,
+//! so they never touch the disk. Playback stops if the owning UI task goes
+//! away.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -40,9 +42,17 @@ fn wait(child: &mut Child, stop: mpsc::Receiver<()>) -> Result<bool> {
     }
 }
 
+/// Play `bytes`; the result says whether it played to the end (rather
+/// than being stopped).
 pub fn play(bytes: Vec<u8>, video: bool) -> (Control, oneshot::Receiver<Result<bool>>) {
     let (tx, stop) = mpsc::channel();
     let (done, result) = oneshot::channel();
+    if !video && crate::voice::is_ogg_opus(&bytes) {
+        std::thread::spawn(move || {
+            let _ = done.send(play_opus(&bytes, &stop));
+        });
+        return (Control(tx), result);
+    }
     std::thread::spawn(move || {
         let _ = done.send((|| {
             let mut player = Command::new("ffplay");
@@ -72,6 +82,110 @@ pub fn play(bytes: Vec<u8>, video: bool) -> (Control, oneshot::Receiver<Result<b
         })());
     });
     (Control(tx), result)
+}
+
+/// Play an Ogg Opus file on the default sound output.
+fn play_opus(bytes: &[u8], stop: &mpsc::Receiver<()>) -> Result<bool> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let audio = crate::voice::decode(bytes)?;
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("No sound output found")?;
+    let supported = device.default_output_config()?;
+    let config = supported.config();
+    let from = usize::from(audio.channels);
+    let to = usize::from(config.channels);
+    let samples =
+        crate::voice::resample(&audio.samples, from, crate::voice::RATE, config.sample_rate);
+    // Lay the file's channels over the device's: mono goes to every
+    // speaker, stereo to the first two.
+    let frames = samples.len() / from;
+    let mut out = Vec::with_capacity(frames * to);
+    for frame in samples.chunks_exact(from) {
+        for c in 0..to {
+            out.push(if from == 1 {
+                frame[0]
+            } else {
+                frame.get(c).copied().unwrap_or(0.0)
+            });
+        }
+    }
+    let shared = Shared::new(out);
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => output::<f32>(&device, config, shared.clone()),
+        cpal::SampleFormat::I16 => output::<i16>(&device, config, shared.clone()),
+        cpal::SampleFormat::I32 => output::<i32>(&device, config, shared.clone()),
+        cpal::SampleFormat::U16 => output::<u16>(&device, config, shared.clone()),
+        other => anyhow::bail!("Sound output format {other} isn't supported"),
+    }?;
+    stream.play()?;
+    loop {
+        ensure!(!shared.failed(), "Sound output stopped working");
+        if shared.finished() {
+            // Let the device play what it has buffered.
+            std::thread::sleep(Duration::from_millis(250));
+            return Ok(true);
+        }
+        if !matches!(
+            stop.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Audio handed to the device's thread, and how far it has got.
+#[derive(Clone)]
+struct Shared(std::sync::Arc<SharedInner>);
+
+struct SharedInner {
+    samples: Vec<f32>,
+    at: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Shared {
+    fn new(samples: Vec<f32>) -> Self {
+        Self(std::sync::Arc::new(SharedInner {
+            samples,
+            at: Default::default(),
+            failed: Default::default(),
+        }))
+    }
+
+    fn finished(&self) -> bool {
+        self.0.at.load(std::sync::atomic::Ordering::Relaxed) >= self.0.samples.len()
+    }
+
+    fn failed(&self) -> bool {
+        self.0.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    shared: Shared,
+) -> Result<cpal::Stream> {
+    use cpal::traits::DeviceTrait;
+    use std::sync::atomic::Ordering;
+    let failed = shared.clone();
+    Ok(device.build_output_stream(
+        config,
+        move |out: &mut [T], _| {
+            let at = shared.0.at.fetch_add(out.len(), Ordering::Relaxed);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let sample = shared.0.samples.get(at + i).copied().unwrap_or(0.0);
+                *slot = T::from_sample(sample);
+            }
+        },
+        move |e| {
+            log::warn!("sound output: {e}");
+            failed.0.failed.store(true, Ordering::Relaxed);
+        },
+        None,
+    )?)
 }
 
 /// Save atomically beside the destination. An existing file is never replaced.
@@ -133,102 +247,124 @@ mod tests {
     }
 }
 
-const RATE: u32 = 48_000;
-const MAX_SAMPLES: u32 = RATE * 5 * 60;
+/// The longest voice note: five minutes.
+const MAX_SECONDS: usize = 5 * 60;
 
+/// Record from the default microphone until stopped (or five minutes),
+/// then make a voice note of it. Dropping the result discards it.
 pub fn record() -> (Control, oneshot::Receiver<Result<crate::media::Attachment>>) {
-    use std::io::Read;
     let (tx, stop) = mpsc::channel();
     let (done, result) = oneshot::channel();
     std::thread::spawn(move || {
-        let result = (|| {
-            let mut child = Command::new("pw-record")
-                .args([
-                    "--raw",
-                    "--rate",
-                    "48000",
-                    "--channels",
-                    "1",
-                    "--format",
-                    "s16",
-                    "--sample-count",
-                    &MAX_SAMPLES.to_string(),
-                    "-",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("Install PipeWire tools for recording")?;
-            let stdout = child.stdout.take().unwrap();
-            let reader = std::thread::spawn(move || {
-                let mut pcm = Vec::new();
-                stdout
-                    .take(u64::from(MAX_SAMPLES) * 2)
-                    .read_to_end(&mut pcm)
-                    .map(|_| pcm)
-            });
-            wait(&mut child, stop)?;
-            let pcm = reader
-                .join()
-                .map_err(|_| anyhow::anyhow!("Recorder stopped"))??;
+        let result = capture(&stop).and_then(|(samples, rate)| {
             ensure!(!done.is_closed(), "Recording discarded");
-            encode(pcm)
-        })();
+            encode(&crate::voice::resample(
+                &samples,
+                1,
+                rate,
+                crate::voice::RATE,
+            ))
+        });
         let _ = done.send(result);
     });
     (Control(tx), result)
 }
 
-fn encode(pcm: Vec<u8>) -> Result<crate::media::Attachment> {
+/// Mono samples from the microphone, at its own rate, until told to stop.
+fn capture(stop: &mpsc::Receiver<()>) -> Result<(Vec<f32>, u32)> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let device = cpal::default_host()
+        .default_input_device()
+        .context("No microphone found")?;
+    let supported = device.default_input_config()?;
+    let config = supported.config();
+    let rate = config.sample_rate;
+    let limit = MAX_SECONDS * rate as usize;
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::with_capacity(
+        rate as usize * 30,
+    )));
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => input::<f32>(&device, config, &heard, &failed, limit),
+        cpal::SampleFormat::I16 => input::<i16>(&device, config, &heard, &failed, limit),
+        cpal::SampleFormat::I32 => input::<i32>(&device, config, &heard, &failed, limit),
+        cpal::SampleFormat::U16 => input::<u16>(&device, config, &heard, &failed, limit),
+        other => anyhow::bail!("Microphone format {other} isn't supported"),
+    }?;
+    stream.play()?;
+    loop {
+        ensure!(
+            !failed.load(std::sync::atomic::Ordering::Relaxed),
+            "The microphone stopped working"
+        );
+        let full = heard.lock().map(|h| h.len() >= limit).unwrap_or(true);
+        if full
+            || !matches!(
+                stop.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        {
+            break;
+        }
+    }
+    drop(stream);
+    let samples = std::mem::take(
+        &mut *heard
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Recorder failed"))?,
+    );
+    Ok((samples, rate))
+}
+
+fn input<T: cpal::SizedSample>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    heard: &std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    failed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    limit: usize,
+) -> Result<cpal::Stream>
+where
+    f32: cpal::FromSample<T>,
+{
+    use cpal::traits::DeviceTrait;
+    let channels = usize::from(config.channels).max(1);
+    let (heard, failed) = (heard.clone(), failed.clone());
+    Ok(device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            let Ok(mut heard) = heard.lock() else { return };
+            // Every channel mixed into one.
+            for frame in data.chunks_exact(channels) {
+                if heard.len() >= limit {
+                    break;
+                }
+                let sum: f32 = frame.iter().map(|s| s.to_sample::<f32>()).sum();
+                heard.push(sum / channels as f32);
+            }
+        },
+        move |e| {
+            log::warn!("microphone: {e}");
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        },
+        None,
+    )?)
+}
+
+/// A voice note from mono samples at 48 kHz, with its length and the
+/// waveform WhatsApp shows.
+fn encode(samples: &[f32]) -> Result<crate::media::Attachment> {
     use crate::media::{Attachment, Payload};
-    let samples = pcm.len() / 2;
-    ensure!(samples >= RATE as usize / 3, "Recording too short");
-    let seconds = (samples as u32).div_ceil(RATE);
+    let rate = crate::voice::RATE as usize;
+    ensure!(samples.len() >= rate / 3, "Recording too short");
+    let seconds = samples.len().div_ceil(rate) as u32;
     let mut waveform = vec![0u8; 64];
-    for (i, s) in pcm.as_chunks::<2>().0.iter().enumerate() {
-        let height = (i16::from_le_bytes([s[0], s[1]]).unsigned_abs() / 128).min(255) as u8;
-        let slot = &mut waveform[i * 64 / samples];
+    for (i, s) in samples.iter().enumerate() {
+        let height = (s.abs() * 256.0).min(255.0) as u8;
+        let slot = &mut waveform[i * 64 / samples.len()];
         *slot = (*slot).max(height);
     }
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-loglevel",
-            "error",
-            "-f",
-            "s16le",
-            "-ar",
-            "48000",
-            "-ac",
-            "1",
-            "-i",
-            "pipe:0",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "24k",
-            "-application",
-            "voip",
-            "-f",
-            "ogg",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Install FFmpeg with Opus support")?;
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(&pcm));
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success()
-            && matches!(writer.join(), Ok(Ok(())))
-            && output.stdout.starts_with(b"OggS"),
-        "Unable to encode voice note"
-    );
     Ok(Attachment {
-        bytes: output.stdout,
+        bytes: crate::voice::encode(samples)?,
         payload: Payload::Voice { seconds, waveform },
     })
 }
@@ -238,16 +374,15 @@ mod voice_tests {
     use super::*;
     #[test]
     fn too_short_is_rejected() {
-        assert!(encode(vec![0; 100]).is_err());
+        assert!(encode(&[0.0; 100]).is_err());
     }
 
     #[test]
-    #[ignore = "requires FFmpeg with libopus"]
-    fn synthetic_recording_is_ogg_opus_with_waveform() {
-        let mut pcm = vec![0; RATE as usize * 2];
-        pcm[1] = 64;
-        let note = encode(pcm).unwrap();
-        assert!(note.bytes.windows(8).any(|w| w == b"OpusHead"));
+    fn a_recording_becomes_a_voice_note_with_its_waveform() {
+        let mut samples = vec![0.0; crate::voice::RATE as usize];
+        samples[0] = 0.25;
+        let note = encode(&samples).unwrap();
+        assert!(crate::voice::is_ogg_opus(&note.bytes));
         let crate::media::Payload::Voice { seconds, waveform } = note.payload else {
             panic!()
         };

@@ -16,7 +16,12 @@ const MAX_FRAME: usize = RATE as usize * 120 / 1000;
 /// Whether these bytes are an Ogg Opus file we can play ourselves.
 pub fn is_ogg_opus(bytes: &[u8]) -> bool {
     // The OpusHead packet is the first thing on the first page.
-    bytes.starts_with(b"OggS") && bytes.get(..200).unwrap_or(bytes).windows(8).any(|w| w == b"OpusHead")
+    bytes.starts_with(b"OggS")
+        && bytes
+            .get(..200)
+            .unwrap_or(bytes)
+            .windows(8)
+            .any(|w| w == b"OpusHead")
 }
 
 /// Mono samples (-1.0 to 1.0, at [`RATE`]) as an Ogg Opus voice note.
@@ -49,7 +54,9 @@ pub fn encode(samples: &[f32]) -> Result<Vec<u8>> {
 
     // The encoder runs `pre_skip` samples behind, so keep feeding silence
     // until the last real sample has come out.
-    let frames = (samples.len() + usize::from(pre_skip)).div_ceil(FRAME).max(1);
+    let frames = (samples.len() + usize::from(pre_skip))
+        .div_ceil(FRAME)
+        .max(1);
     let mut frame = [0f32; FRAME];
     let mut packet = [0u8; 4000];
     for i in 0..frames {
