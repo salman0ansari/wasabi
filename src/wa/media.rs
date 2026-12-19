@@ -18,6 +18,10 @@ use crate::store::{MediaSource, Store};
 
 type Reply = oneshot::Sender<Result<Preview, LoadError>>;
 
+/// Photos and stickers loading at once. Opening a chat shows several;
+/// decoding happens off this thread, at bubble size.
+const PARALLEL: usize = 4;
+
 pub(super) struct Loader {
     cap: i64,
     pending: VecDeque<(MediaKey, Fit, Reply)>,
@@ -47,7 +51,7 @@ impl Loader {
     }
 
     pub fn start(&mut self, store: &mut Store, client: &Arc<Client>, online: bool) {
-        while self.running.len() < 2 {
+        while self.running.len() < PARALLEL {
             let Some((key, fit, mut reply)) = self.pending.pop_front() else {
                 break;
             };
