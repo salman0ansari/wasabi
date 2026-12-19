@@ -58,6 +58,12 @@ pub(super) struct Transition {
 }
 
 impl Transition {
+    pub(super) fn panel(&mut self, open: bool, window: &Window, cx: &gpui::App) {
+        if self.sample(open, Instant::now(), PANEL, cx.reduce_motion()) {
+            window.request_animation_frame();
+        }
+    }
+
     pub(super) fn menu(&mut self, open: bool, window: &Window, cx: &gpui::App) {
         let timing = Timing {
             ms: if open { 300. } else { 150. },
@@ -154,6 +160,9 @@ impl Wasabi {
             if self.motion.jump.sample(show, now, BUTTON, reduced) {
                 window.request_animation_frame();
             }
+        }
+        if let Some(viewer) = &mut self.viewer {
+            viewer.advance(window, cx);
         }
         self.motion.frame(window, cx);
     }

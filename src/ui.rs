@@ -1140,6 +1140,15 @@ impl Render for Wasabi {
             )
             .track_focus(&self.focus)
             .key_context("Wasabi")
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.viewer.is_some() && this.picker.mode.is_none() {
+                    let key = event.keystroke.key.as_str();
+                    if matches!(key, "left" | "right") {
+                        cx.stop_propagation();
+                        this.step_photo(key == "right", cx);
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.open_picker(PickerMode::Palette, window, cx)
             }))
@@ -1174,14 +1183,7 @@ impl Render for Wasabi {
             .child(self.controls(window, cx))
             .children(self.popup_layer(window, cx))
             .children(self.viewer.as_ref().map(|viewer| {
-                viewer.render(
-                    self.thread
-                        .as_ref()
-                        .filter(|t| viewer.still_present(&t.messages))
-                        .map_or(self.info.items.as_slice(), |t| t.messages.as_slice()),
-                    window.viewport_size(),
-                    cx,
-                )
+                viewer.render(self.viewer_messages(viewer), window.viewport_size(), cx)
             }))
             .children(overlay)
             .children(self.poll_form_view(cx))

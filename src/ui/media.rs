@@ -59,6 +59,67 @@ pub(super) struct Viewer {
     album: Option<String>,
     key: MediaKey,
     picture: Entity<Picture>,
+    zoom: Zoom,
+}
+
+#[derive(Default)]
+struct Zoom {
+    active: bool,
+    // Focal point in photo coordinates, relative to the centre.
+    focus: (f32, f32),
+    progress: super::motion::Transition,
+}
+
+impl Wasabi {
+    pub(super) fn viewer_messages(&self, viewer: &Viewer) -> &[Message] {
+        self.thread
+            .as_ref()
+            .filter(|t| viewer.still_present(&t.messages))
+            .map_or(self.info.items.as_slice(), |t| t.messages.as_slice())
+    }
+
+    pub(super) fn step_photo(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return;
+        };
+        let photos = album_photos(
+            self.viewer_messages(viewer),
+            viewer.album.as_deref(),
+            &viewer.key,
+        );
+        let Some(index) = photos.iter().position(|m| m.row == viewer.key.row) else {
+            return;
+        };
+        let n = photos.len();
+        if n < 2 {
+            return;
+        }
+        let next = if forward {
+            (index + 1) % n
+        } else {
+            (index + n - 1) % n
+        };
+        let key = photos[next].media_key();
+        let album = viewer.album.clone();
+        self.open_photo(key, album, cx);
+    }
+
+    fn open_photo(&mut self, key: MediaKey, album: Option<String>, cx: &mut Context<Self>) {
+        let picture = cx.new(|cx| {
+            cx.on_release(Picture::release_image).detach();
+            let mut p = Picture::default();
+            p.load(key.clone(), &self.commands, cx);
+            p
+        });
+        cx.observe(&picture, |_, _, cx| cx.notify()).detach();
+        self.viewer = Some(Viewer {
+            key,
+            album,
+            picture,
+            zoom: Zoom::default(),
+        });
+        cx.notify();
+    }
 }
 
 /// A thread includes rows retained as placeholders by plugins. Do not
@@ -91,6 +152,10 @@ fn album_photos<'a>(
 }
 
 impl Viewer {
+    pub(super) fn advance(&mut self, window: &Window, cx: &App) {
+        self.zoom.progress.panel(self.zoom.active, window, cx);
+    }
+
     pub fn once(key: MediaKey, preview: crate::media::Preview, cx: &mut Context<Wasabi>) -> Self {
         let picture = cx.new(|cx| {
             cx.on_release(Picture::release_image).detach();
@@ -101,6 +166,7 @@ impl Viewer {
         });
         Self {
             album: None,
+            zoom: Zoom::default(),
             key,
             picture,
         }
@@ -119,31 +185,22 @@ impl Viewer {
         viewport: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Wasabi>,
     ) -> impl IntoElement {
+        use gpui::AnimationExt;
         let picture = self.picture.read(cx);
         let image = picture.image.clone();
         let photos = album_photos(messages, self.album.as_deref(), &self.key);
         let index = photos.iter().position(|m| m.row == self.key.row);
-        let step = |label: &'static str, next: &Message| {
-            let key = next.media_key();
+        let step = |label: &'static str, forward| {
             div()
                 .id(label)
                 .cursor_pointer()
                 .px_3()
+                .rounded_lg()
+                .hover(|s| s.bg(rgba(0xffffff23)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    let Some(viewer) = this.viewer.as_mut() else {
-                        return;
-                    };
-                    viewer.key = key.clone();
-                    viewer.picture = cx.new(|cx| {
-                        cx.on_release(Picture::release_image).detach();
-                        let mut p = Picture::default();
-                        p.load(key.clone(), &this.commands, cx);
-                        p
-                    });
-                    cx.observe(&viewer.picture, |_, _, cx| cx.notify()).detach();
-                    cx.notify();
+                    this.step_photo(forward, cx);
                 }))
         };
         div()
@@ -174,7 +231,43 @@ impl Viewer {
                 let room_w = (f32::from(viewport.width) - 64.).max(1.);
                 let room_h = (f32::from(viewport.height) - 64.).max(1.);
                 let scale = (room_w / w).min(room_h / h).min(1.);
-                img(image).w(px(w * scale)).h(px(h * scale))
+                let (w, h) = (w * scale, h * scale);
+                let t = self.zoom.progress.value;
+                let (x, y) = self.zoom.focus;
+                let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+                let row = self.key.row;
+                div()
+                    .id("zoom-photo")
+                    .absolute()
+                    .left(px((vw - w * (1. + t)) * 0.5 - x * t * w))
+                    .top(px((vh - h * (1. + t)) * 0.5 - y * t * h))
+                    .w(px(w * (1. + t)))
+                    .h(px(h * (1. + t)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(viewer) = this.viewer.as_mut() {
+                            if !viewer.zoom.active {
+                                let p = event.position();
+                                viewer.zoom.focus = (
+                                    ((f32::from(p.x) - vw * 0.5) / w).clamp(-0.5, 0.5),
+                                    ((f32::from(p.y) - vh * 0.5) / h).clamp(-0.5, 0.5),
+                                );
+                            }
+                            viewer.zoom.active = !viewer.zoom.active;
+                            cx.notify();
+                        }
+                    }))
+                    .child(img(image).with_animation(
+                        ("show-photo", row as u64),
+                        super::motion::BUTTON.animation(),
+                        move |d, p| {
+                            let factor = (1. + t) * (0.92 + 0.08 * p);
+                            d.w(px(w * factor)).h(px(h * factor)).opacity(p)
+                        },
+                    ))
             }))
             .when_some(index.filter(|_| photos.len() > 1), |d, index| {
                 d.child(
@@ -186,12 +279,9 @@ impl Viewer {
                         .flex()
                         .justify_center()
                         .gap_3()
-                        .child(step(
-                            "‹ Previous",
-                            photos[(index + photos.len() - 1) % photos.len()],
-                        ))
+                        .child(step("‹ Previous", false))
                         .child(format!("{} / {}", index + 1, photos.len()))
-                        .child(step("Next ›", photos[(index + 1) % photos.len()])),
+                        .child(step("Next ›", true)),
                 )
             })
             .when_some(
@@ -215,6 +305,9 @@ impl Viewer {
                 },
             )
             .child(div().absolute().right_4().top_2().child("Close  ×"))
+            .with_animation("viewer-in", super::motion::BUTTON.animation(), |d, t| {
+                d.opacity(t)
+            })
     }
 }
 
@@ -330,18 +423,7 @@ pub(super) fn collage(
                                 .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     view.update(cx, |this, cx| {
-                                        let picture = cx.new(|cx| {
-                                            cx.on_release(Picture::release_image).detach();
-                                            let mut p = Picture::default();
-                                            p.load(key.clone(), &this.commands, cx);
-                                            p
-                                        });
-                                        cx.observe(&picture, |_, _, cx| cx.notify()).detach();
-                                        this.viewer = Some(Viewer {
-                                            key: key.clone(),
-                                            album: album.clone(),
-                                            picture,
-                                        });
+                                        this.open_photo(key.clone(), album.clone(), cx);
                                         this.focus.focus(w, cx);
                                         cx.notify();
                                     })
@@ -444,6 +526,7 @@ pub(super) fn tile(
                     album: album.clone(),
                     key: key.clone(),
                     picture: state.clone(),
+                    zoom: Zoom::default(),
                 });
                 this.focus.focus(window, cx);
                 cx.notify();
