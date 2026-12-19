@@ -115,6 +115,9 @@ interface types {
     record command {
         id: string,
         title: string,
+        /// A suggested shortcut, written as "ctrl-alt-h". Used unless it's
+        /// taken or the user's keymap.toml binds `plugin.<id>.<command>`.
+        shortcut: option<string>,
     }
 }
 

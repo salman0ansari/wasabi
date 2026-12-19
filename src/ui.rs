@@ -209,12 +209,62 @@ gpui::actions!(
 
 /// App-wide shortcuts, from the keymap file over the defaults. Call once
 /// at startup.
-pub fn bind_keys(cx: &mut gpui::App) {
+/// Run a plugin's command from its shortcut.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = wasabi, no_json)]
+pub struct RunPluginCommand {
+    plugin: String,
+    id: String,
+}
+
+/// Bind every shortcut again: text fields, the app's, and the running
+/// plugins' commands. A plugin's suggested key never takes one already in
+/// use; keymap.toml can give any command a key.
+fn bind_all_keys(commands: &[crate::plugins::PluginCommand], cx: &mut gpui::App) {
+    cx.clear_key_bindings();
+    crate::input::bind_keys(cx);
+    let taken = bind_keys(cx);
+    let file = crate::keymap::read();
+    let chosen = crate::keymap::plugin_keys(file.as_deref());
+    let mut taken: std::collections::HashSet<String> = taken.into_iter().collect();
+    let mut keys = Vec::new();
+    for c in commands {
+        let name = format!("plugin.{}.{}", c.plugin, c.id);
+        let wanted = match chosen.get(&name) {
+            Some(keys) => keys.clone(),
+            None => c
+                .shortcut
+                .iter()
+                .filter(|k| !taken.contains(k.trim()))
+                .cloned()
+                .collect(),
+        };
+        for key in wanted {
+            let key = key.trim().to_owned();
+            let action = RunPluginCommand {
+                plugin: c.plugin.clone(),
+                id: c.id.clone(),
+            };
+            match gpui::KeyBinding::load(&key, Box::new(action), None, false, None, cx) {
+                Ok(binding) => {
+                    taken.insert(key);
+                    keys.push(binding);
+                }
+                Err(e) => log::warn!("keymap: bad key \"{key}\" for {name}: {e}"),
+            }
+        }
+    }
+    cx.bind_keys(keys);
+}
+
+/// Bind the app's own shortcuts; returns the keys used.
+pub fn bind_keys(cx: &mut gpui::App) -> Vec<String> {
     let (bindings, problems) = crate::keymap::resolve(crate::keymap::read().as_deref());
     for problem in problems {
         log::warn!("keymap: {problem}");
     }
     let mut keys = Vec::new();
+    let mut used = Vec::new();
     for (action, key) in bindings {
         let action: Box<dyn gpui::Action> = match action {
             "palette" => Box::new(OpenPalette),
@@ -232,11 +282,15 @@ pub fn bind_keys(cx: &mut gpui::App) {
             }
         };
         match gpui::KeyBinding::load(&key, action, None, false, None, cx) {
-            Ok(binding) => keys.push(binding),
+            Ok(binding) => {
+                keys.push(binding);
+                used.push(key);
+            }
             Err(e) => log::warn!("keymap: bad key \"{key}\": {e}"),
         }
     }
     cx.bind_keys(keys);
+    used
 }
 
 /// The sidebar search: what's typed and what it found.
@@ -456,7 +510,10 @@ impl Wasabi {
                     self.show_invite(chat, link, cx);
                 }
                 Update::Open(chat) => self.open_chat(chat, cx),
-                Update::PluginCommands(commands) => self.plugins.commands = commands,
+                Update::PluginCommands(commands) => {
+                    bind_all_keys(&commands, cx);
+                    self.plugins.commands = commands;
+                }
                 Update::PluginDraft(text) => {
                     if self.selected.is_some() && self.editing.is_none() {
                         self.set_by_us = Some(text.clone());
@@ -1344,6 +1401,13 @@ impl Render for Wasabi {
             }))
             .on_action(cx.listener(|this, _: &MarkUnread, _, cx| {
                 this.act_on_open_chat(|_| ChatAction::MarkUnread, cx)
+            }))
+            .on_action(cx.listener(|this, a: &RunPluginCommand, _, _| {
+                crate::plugins::request(crate::plugins::Request::Run {
+                    plugin: a.plugin.clone(),
+                    id: a.id.clone(),
+                    chat: this.selected.clone(),
+                });
             }))
             .on_action(cx.listener(|this, _: &PinChat, _, cx| {
                 this.act_on_open_chat(|c| ChatAction::Pin(!c.pinned), cx)

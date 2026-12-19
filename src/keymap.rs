@@ -9,6 +9,12 @@
 //!
 //! Keys are written as GPUI writes them: modifiers joined by "-", such as
 //! "ctrl-shift-m". Text editing keys inside fields can't be changed.
+//!
+//! Plugin commands are named `plugin.<plugin id>.<command id>`:
+//!
+//! ```toml
+//! "plugin.echo.hello" = "ctrl-alt-h"
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +33,25 @@ pub const DEFAULTS: &[(&str, &[&str])] = &[
     ("mark_unread", &["ctrl-shift-u"]),
     ("pin_chat", &["ctrl-shift-p"]),
 ];
+
+const PLUGIN: &str = "plugin.";
+
+/// The keys the file gives plugin commands, by `plugin.<id>.<command>`.
+pub fn plugin_keys(file: Option<&str>) -> BTreeMap<String, Vec<String>> {
+    let Some(Ok(all)) = file.map(toml::from_str::<BTreeMap<String, Keys>>) else {
+        return BTreeMap::new();
+    };
+    all.into_iter()
+        .filter(|(action, _)| action.starts_with(PLUGIN))
+        .map(|(action, keys)| {
+            let keys = match keys {
+                Keys::One(key) => vec![key],
+                Keys::Many(keys) => keys,
+            };
+            (action, keys)
+        })
+        .collect()
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -60,6 +85,9 @@ pub fn resolve(file: Option<&str>) -> (Vec<(&'static str, String)>, Vec<String>)
         match toml::from_str::<BTreeMap<String, Keys>>(text) {
             Ok(changes) => {
                 for (action, keys) in changes {
+                    if action.starts_with(PLUGIN) {
+                        continue;
+                    }
                     match DEFAULTS.iter().find(|(name, _)| *name == action) {
                         Some((name, _)) => {
                             let keys = match keys {
@@ -123,6 +151,21 @@ mod tests {
         // Untouched actions keep their defaults.
         assert_eq!(keys_of(&bindings, "search"), ["ctrl-f"]);
         assert_eq!(problems, ["unknown action \"fly\""]);
+    }
+
+    #[test]
+    fn plugin_commands_get_their_own_keys() {
+        let file = r#"
+            palette = "ctrl-p"
+            "plugin.echo.hello" = "ctrl-alt-h"
+            "plugin.echo.count" = []
+        "#;
+        let (_, problems) = resolve(Some(file));
+        assert!(problems.is_empty());
+        let keys = plugin_keys(Some(file));
+        assert_eq!(keys["plugin.echo.hello"], ["ctrl-alt-h"]);
+        assert!(keys["plugin.echo.count"].is_empty());
+        assert_eq!(keys.len(), 2);
     }
 
     #[test]

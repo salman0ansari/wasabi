@@ -212,6 +212,7 @@ pub struct PluginCommand {
     pub plugin: String,
     pub id: String,
     pub title: String,
+    pub shortcut: Option<String>,
 }
 
 /// How a plugin asked for a message to be shown.
@@ -846,6 +847,7 @@ impl Host {
                     plugin: r.id.clone(),
                     id: c.id,
                     title: c.title.chars().take(80).collect(),
+                    shortcut: c.shortcut.filter(|k| !k.trim().is_empty() && k.len() < 40),
                 })),
                 Err(e) => failed.push((ix, e)),
             }

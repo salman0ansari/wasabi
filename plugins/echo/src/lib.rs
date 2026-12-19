@@ -3,7 +3,7 @@
 //! - A message containing "plugin note" gets a note under it.
 //! - A message containing "plugin hide" is hidden.
 //! - A message containing "plugin shout" is shown in capitals.
-//! - "Echo: say hello" in the palette fills the message box.
+//! - "Echo: say hello" in the palette (or Ctrl+Alt+H) fills the message box.
 //! - "Echo: count chats" fills it with how many chats and contacts it sees.
 //! - "Echo: pin or unpin this chat" does that to the open chat.
 //! - "Echo: size of the last media" opens the newest photo, voice note or
@@ -41,26 +41,32 @@ impl Guest for Echo {
             Command {
                 id: "hello".into(),
                 title: "Echo: say hello".into(),
+                shortcut: Some("ctrl-alt-h".into()),
             },
             Command {
                 id: "count".into(),
                 title: "Echo: count chats".into(),
+                shortcut: None,
             },
             Command {
                 id: "pin".into(),
                 title: "Echo: pin or unpin this chat".into(),
+                shortcut: None,
             },
             Command {
                 id: "media".into(),
                 title: "Echo: size of the last media".into(),
+                shortcut: None,
             },
             Command {
                 id: "file".into(),
                 title: "Echo: send a test file".into(),
+                shortcut: None,
             },
             Command {
                 id: "net".into(),
                 title: "Echo: check the network".into(),
+                shortcut: None,
             },
         ]
     }
