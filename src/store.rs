@@ -1005,6 +1005,24 @@ impl Store {
             .collect())
     }
 
+    /// Resolve a quote in its own chat. If an older reply lacks a sender,
+    /// only a unique match is safe to navigate to.
+    pub fn quoted_location(&self, chat: &str, reply: i64) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT min(m.row), min(m.ts)
+             FROM messages r JOIN messages m
+             ON m.chat_jid=r.chat_jid AND m.msg_id=r.reply_id
+             AND (r.reply_sender IS NULL OR r.reply_sender=m.sender_jid)
+             WHERE r.row=?1 AND r.chat_jid=?2 AND m.row<>r.row
+             HAVING count(*)=1",
+                params![reply, chat],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Every message of a chat from `from` (inclusive) to the newest, oldest
     /// first. Used to refresh an open thread without losing its loaded range.
     pub fn messages_from(&self, chat: &str, from: (i64, i64)) -> Result<Vec<Message>> {
@@ -3052,6 +3070,34 @@ mod tests {
         assert_eq!(q.preview, "the original");
         // Quoted by linked id, shown by name through the alias.
         assert_eq!(m[1].quote.clone().unwrap().author.as_deref(), Some("Asha"));
+    }
+
+    #[test]
+    fn quoted_locations_require_the_right_chat_and_an_unambiguous_sender() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "same", 1, "another conversation"))?;
+            w.insert_message(&msg(G, A, "same", 2, "first"))?;
+            w.insert_message(&msg(G, B, "same", 3, "second"))?;
+            let mut m = msg(G, ME, "reply", 4, "answer");
+            m.quote = Some(NewQuote {
+                msg_id: "same".into(),
+                sender: Some(B.into()),
+                preview: "second".into(),
+            });
+            w.insert_message(&m)?;
+            m.msg_id = "unknown".into();
+            m.quote.as_mut().unwrap().sender = None;
+            w.insert_message(&m)
+        })
+        .unwrap();
+        let messages = s.messages(G, None, 10).unwrap();
+        assert_eq!(
+            s.quoted_location(G, messages[2].row).unwrap(),
+            Some((messages[1].row, 3))
+        );
+        assert_eq!(s.quoted_location(A, messages[2].row).unwrap(), None);
+        assert_eq!(s.quoted_location(G, messages[3].row).unwrap(), None);
     }
 
     #[test]

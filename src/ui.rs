@@ -111,7 +111,7 @@ pub struct Wasabi {
     /// Something that went wrong, shown above the message box.
     problem: Option<SharedString>,
     search: Search,
-    /// The message to outline after jumping to it from search.
+    /// Selected result in the search sidebar.
     highlight: Option<i64>,
     popup: Option<popup::Popup>,
     mentions: mention::Mentions,
@@ -262,6 +262,7 @@ struct Thread {
     /// Shared with the list renderer; cloning the Rc is free.
     messages: Rc<Vec<Message>>,
     list: ListState,
+    quote_jump: Option<gpui::Task<()>>,
     loading_older: bool,
     reached_start: bool,
     phone: Option<gpui::Task<()>>,
@@ -560,6 +561,21 @@ impl Wasabi {
 
     /// Open a chat at its newest message, or around `at` (row, time).
     fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, cx: &mut Context<Self>) {
+        if let Some((row, _)) = at
+            && let Some(thread) = self.thread.as_mut().filter(|t| t.jid == jid)
+            && let Some(ix) = media::visible_row(&thread.messages, row)
+        {
+            thread.quote_jump = None;
+            self.highlight = Some(row);
+            self.motion.scrolling = None;
+            thread.list.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            self.motion.messages.highlight(thread.messages[ix].row);
+            cx.notify();
+            return;
+        }
         self.close_chat(cx);
         self.focus_window = false;
         self.highlight = at.map(|(row, _)| row);
@@ -598,13 +614,13 @@ impl Wasabi {
                 let list = ListState::new(messages.len(), ListAlignment::Bottom, px(800.));
                 list.set_follow_mode(FollowMode::Tail);
                 if let Some((row, _)) = at
-                    && let Some(ix) = messages.iter().position(|m| m.row == row)
+                    && let Some(ix) = media::visible_row(&messages, row)
                 {
                     list.scroll_to(gpui::ListOffset {
                         item_ix: ix,
                         offset_in_item: px(0.),
                     });
-                    this.motion.messages.highlight(row);
+                    this.motion.messages.highlight(messages[ix].row);
                 }
                 let weak = cx.entity().downgrade();
                 list.set_scroll_handler(move |event, _window, cx| {
@@ -623,6 +639,7 @@ impl Wasabi {
                     name: name.into(),
                     messages: Rc::new(messages),
                     list,
+                    quote_jump: None,
                     loading_older: false,
                     phone: None,
                     asked: false,
@@ -632,6 +649,76 @@ impl Wasabi {
             .ok();
         })
         .detach();
+    }
+
+    fn jump_to_quote(&mut self, reply: i64, cx: &mut Context<Self>) {
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        let Some(first) = thread.messages.first() else {
+            return;
+        };
+        let mut before = (first.ts, first.row);
+        let jid = thread.jid.clone();
+        let paths = self.paths.clone();
+        // A new jump or a chat switch drops this task. Keep the current
+        // thread, including unsent text, attachments and the info panel.
+        thread.quote_jump = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    read(&paths, |s| {
+                        let Some((row, ts)) = s.quoted_location(&jid, reply)? else {
+                            return Ok(None);
+                        };
+                        let mut pages = Vec::new();
+                        while (ts, row) < before {
+                            let page = s.messages(&jid, Some(before), PAGE)?;
+                            let Some(first) = page.first() else { break };
+                            before = (first.ts, first.row);
+                            pages.push(page);
+                        }
+                        Ok(Some((row, pages)))
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(thread) = &mut this.thread else {
+                    return;
+                };
+                cx.notify();
+                let Ok(Some((row, pages))) = result else {
+                    this.problem = Some("Original message unavailable".into());
+                    return;
+                };
+                if let Some(first) = thread.messages.first() {
+                    // Scrolling may have loaded part of this range meanwhile.
+                    let boundary = (first.ts, first.row);
+                    let older: Vec<_> = pages
+                        .into_iter()
+                        .rev()
+                        .flatten()
+                        .take_while(|m| (m.ts, m.row) < boundary)
+                        .collect();
+                    if !older.is_empty() {
+                        let count = older.len();
+                        Rc::make_mut(&mut thread.messages).splice(0..0, older);
+                        thread.list.splice(0..0, count);
+                    }
+                }
+                if let Some(ix) = media::visible_row(&thread.messages, row) {
+                    this.motion.scrolling = None;
+                    thread.list.scroll_to(gpui::ListOffset {
+                        item_ix: ix,
+                        offset_in_item: px(0.),
+                    });
+                    this.motion.messages.highlight(thread.messages[ix].row);
+                } else {
+                    this.problem = Some("Original message unavailable".into());
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Load the page before the oldest loaded message and insert it above,
@@ -2884,7 +2971,19 @@ fn message_row(
                     .child("↪ Forwarded"),
             )
         })
-        .children(m.quote.as_ref().map(quote_block))
+        .children(m.quote.as_ref().map(|quote| {
+            let view = view.clone();
+            let reply = m.row;
+            div()
+                .id(("jump-to-quote", reply as u64))
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    view.update(cx, |this, cx| this.jump_to_quote(reply, cx))
+                        .ok();
+                })
+                .child(quote_block(quote))
+        }))
         .children(
             m.details
                 .link

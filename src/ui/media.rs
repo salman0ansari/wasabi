@@ -311,6 +311,18 @@ impl Viewer {
     }
 }
 
+/// Find the visible tile for an album header or a collapsed photo.
+pub(super) fn visible_row(messages: &[Message], row: i64) -> Option<usize> {
+    let mut ix = messages.iter().position(|m| m.row == row)?;
+    while album_run(messages, ix).is_none() {
+        if messages[ix].kind == Kind::Album {
+            return Some(ix + 1);
+        }
+        ix = ix.checked_sub(1)?;
+    }
+    Some(ix)
+}
+
 /// Only collapse uncomplicated consecutive photos. Keep failed sends,
 /// additional captions, reactions and plugin decisions individually reachable.
 pub(super) fn album_run(messages: &[Message], at: usize) -> Option<&[Message]> {
@@ -695,6 +707,18 @@ mod tests {
             assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 7]);
             messages.reverse();
         }
+    }
+
+    #[test]
+    fn jumps_to_album_headers_and_children_land_on_the_visible_tile() {
+        let mut messages: Vec<_> = (1..=4).map(photo).collect();
+        messages[0].kind = Kind::Album;
+        messages[0].msg_id = "trip".into();
+        assert_eq!(visible_row(&messages, 1), Some(1));
+        assert_eq!(visible_row(&messages, 4), Some(1));
+        messages[2].body = Some("Another caption".into());
+        assert_eq!(visible_row(&messages, 4), Some(2));
+        assert_eq!(visible_row(&messages, 5), None);
     }
 
     #[test]
