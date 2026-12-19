@@ -64,6 +64,7 @@ pub enum Command {
     /// Dropping the receiver cancels a load when the message leaves view.
     LoadMedia {
         key: MediaKey,
+        fit: crate::media::Fit,
         reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
     },
     /// Unlink this device and delete all local data.
@@ -502,7 +503,7 @@ async fn session(
                         portraits.request(&client, online, address, reply);
                     }
                 }
-                Some(Command::LoadMedia { key, reply }) => media.request(key, reply),
+                Some(Command::LoadMedia { key, fit, reply }) => media.request(key, fit, reply),
                 Some(Command::Presence(now)) => {
                     if now != looking {
                         looking = now;

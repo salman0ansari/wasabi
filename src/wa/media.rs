@@ -12,7 +12,7 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::Downloadable;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::media::{LoadError, MAX_BYTES, Preview, decode};
+use crate::media::{Fit, LoadError, MAX_BYTES, Preview, decode};
 use crate::model::MediaKey;
 use crate::store::{MediaSource, Store};
 
@@ -20,7 +20,7 @@ type Reply = oneshot::Sender<Result<Preview, LoadError>>;
 
 pub(super) struct Loader {
     cap: i64,
-    pending: VecDeque<(MediaKey, Reply)>,
+    pending: VecDeque<(MediaKey, Fit, Reply)>,
     running: JoinSet<Option<Loaded>>,
 }
 
@@ -41,14 +41,14 @@ impl Loader {
         }
     }
 
-    pub fn request(&mut self, key: MediaKey, reply: Reply) {
-        self.pending.retain(|(_, tx)| !tx.is_closed());
-        self.pending.push_back((key, reply));
+    pub fn request(&mut self, key: MediaKey, fit: Fit, reply: Reply) {
+        self.pending.retain(|(_, _, tx)| !tx.is_closed());
+        self.pending.push_back((key, fit, reply));
     }
 
     pub fn start(&mut self, store: &mut Store, client: &Arc<Client>, online: bool) {
         while self.running.len() < 2 {
-            let Some((key, mut reply)) = self.pending.pop_front() else {
+            let Some((key, fit, mut reply)) = self.pending.pop_front() else {
                 break;
             };
             if reply.is_closed() {
@@ -68,7 +68,7 @@ impl Loader {
             };
             let client = online.then(|| client.clone());
             self.running.spawn(async move {
-                let result = load(source, client.as_deref(), &mut reply).await;
+                let result = load(source, fit, client.as_deref(), &mut reply).await;
                 match result {
                     Ok((preview, download)) => Some(Loaded {
                         key,
@@ -162,6 +162,7 @@ pub(super) async fn download(
 
 async fn load(
     source: MediaSource,
+    fit: Fit,
     client: impl Downloader,
     reply: &mut Reply,
 ) -> Result<(Preview, Option<Vec<u8>>), LoadError> {
@@ -180,7 +181,7 @@ async fn load(
         }
     };
     tokio::task::spawn_blocking(move || {
-        if let Some(preview) = bytes.as_deref().and_then(Preview::decode) {
+        if let Some(preview) = bytes.as_deref().and_then(|b| Preview::decode_fit(b, fit)) {
             return Ok((preview, if cache { bytes } else { None }));
         }
         let pixels = thumbnail
@@ -238,13 +239,13 @@ mod tests {
     #[tokio::test]
     async fn only_a_decodable_download_goes_into_the_cache() {
         let (mut tx, _rx) = oneshot::channel();
-        let (preview, bytes) = load(original(), Fake::Photo(sample()), &mut tx)
+        let (preview, bytes) = load(original(), Fit::Full, Fake::Photo(sample()), &mut tx)
             .await
             .unwrap();
         assert!(!preview.thumbnail);
         assert_eq!(bytes, Some(sample()));
 
-        let (preview, bytes) = load(original(), Fake::Photo(vec![0]), &mut tx)
+        let (preview, bytes) = load(original(), Fit::Full, Fake::Photo(vec![0]), &mut tx)
             .await
             .unwrap();
         assert!(preview.thumbnail);
@@ -254,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn leaving_the_chat_cancels_an_in_flight_download() {
         let (mut tx, rx) = oneshot::channel();
-        let job = load(original(), Fake::Pending, &mut tx);
+        let job = load(original(), Fit::Full, Fake::Pending, &mut tx);
         tokio::pin!(job);
         assert!(futures::poll!(&mut job).is_pending());
         drop(rx);
@@ -267,9 +268,14 @@ mod tests {
     #[tokio::test]
     async fn offline_reads_cached_media_or_the_embedded_preview() {
         let (mut tx, _rx) = oneshot::channel();
-        let (preview, download) = load(MediaSource::Cached(sample()), Fake::Forbidden, &mut tx)
-            .await
-            .unwrap();
+        let (preview, download) = load(
+            MediaSource::Cached(sample()),
+            Fit::Full,
+            Fake::Forbidden,
+            &mut tx,
+        )
+        .await
+        .unwrap();
         assert!(!preview.thumbnail);
         assert_eq!(preview.frames[0].buffer().as_raw(), &[3, 2, 1, 255]);
         assert!(download.is_none());
@@ -279,7 +285,7 @@ mod tests {
         let mut message = wa::Message::default();
         message.sticker_message = MessageField::some(sticker);
         let source = MediaSource::Original(message.encode_to_vec());
-        let (preview, download) = load(source, None, &mut tx).await.unwrap();
+        let (preview, download) = load(source, Fit::Full, None, &mut tx).await.unwrap();
         assert!(preview.thumbnail);
         assert!(download.is_none());
     }
@@ -294,7 +300,9 @@ mod tests {
         message.image_message = MessageField::some(photo);
         let source = MediaSource::Original(message.encode_to_vec());
         assert_eq!(
-            load(source, Fake::Forbidden, &mut tx).await.unwrap_err(),
+            load(source, Fit::Full, Fake::Forbidden, &mut tx)
+                .await
+                .unwrap_err(),
             LoadError::Unavailable
         );
     }

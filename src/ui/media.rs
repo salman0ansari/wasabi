@@ -9,7 +9,7 @@ use gpui::{
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::{Wasabi, theme};
-use crate::media::LoadError;
+use crate::media::{Fit, LoadError};
 use crate::model::{Kind, MediaKey, Message};
 use crate::wa::Command;
 
@@ -28,7 +28,13 @@ impl Picture {
         }
     }
 
-    fn load(&mut self, key: MediaKey, commands: &UnboundedSender<Command>, cx: &mut Context<Self>) {
+    fn load(
+        &mut self,
+        key: MediaKey,
+        fit: Fit,
+        commands: &UnboundedSender<Command>,
+        cx: &mut Context<Self>,
+    ) {
         if self.request.is_some() {
             return;
         }
@@ -36,7 +42,7 @@ impl Picture {
         self.error = None;
         self.thumbnail = false;
         let (reply, result) = oneshot::channel();
-        let _ = commands.send(Command::LoadMedia { key, reply });
+        let _ = commands.send(Command::LoadMedia { key, fit, reply });
         self.request = Some(cx.spawn(async move |this, cx| {
             let result = result.await.unwrap_or(Err(LoadError::Retry));
             this.update(cx, |this, cx| {
@@ -59,6 +65,9 @@ pub(super) struct Viewer {
     album: Option<String>,
     key: MediaKey,
     picture: Entity<Picture>,
+    /// The smaller copy from the chat, shown until the full one is ready.
+    /// Owned by the bubble, so the viewer never frees it.
+    placeholder: Option<Arc<RenderImage>>,
     zoom: Zoom,
 }
 
@@ -105,10 +114,22 @@ impl Wasabi {
     }
 
     fn open_photo(&mut self, key: MediaKey, album: Option<String>, cx: &mut Context<Self>) {
+        self.open_photo_over(key, album, None, cx);
+    }
+
+    /// Open the viewer on a photo at full size, showing `placeholder` while
+    /// it loads.
+    fn open_photo_over(
+        &mut self,
+        key: MediaKey,
+        album: Option<String>,
+        placeholder: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
         let picture = cx.new(|cx| {
             cx.on_release(Picture::release_image).detach();
             let mut p = Picture::default();
-            p.load(key.clone(), &self.commands, cx);
+            p.load(key.clone(), Fit::Full, &self.commands, cx);
             p
         });
         cx.observe(&picture, |_, _, cx| cx.notify()).detach();
@@ -116,6 +137,7 @@ impl Wasabi {
             key,
             album,
             picture,
+            placeholder,
             zoom: Zoom::default(),
         });
         cx.notify();
@@ -169,6 +191,7 @@ impl Viewer {
             zoom: Zoom::default(),
             key,
             picture,
+            placeholder: None,
         }
     }
     pub fn still_present(&self, messages: &[Message]) -> bool {
@@ -187,7 +210,7 @@ impl Viewer {
     ) -> impl IntoElement {
         use gpui::AnimationExt;
         let picture = self.picture.read(cx);
-        let image = picture.image.clone();
+        let image = picture.image.clone().or_else(|| self.placeholder.clone());
         let photos = album_photos(messages, self.album.as_deref(), &self.key);
         let index = photos.iter().position(|m| m.row == self.key.row);
         let step = |label: &'static str, forward| {
@@ -524,7 +547,7 @@ pub(super) fn tile(
             )
             .on_click(move |_, _, cx| {
                 state.update(cx, |picture, cx| {
-                    picture.load(key.clone(), &commands, cx);
+                    picture.load(key.clone(), Fit::Bubble, &commands, cx);
                     cx.notify();
                 });
             });
@@ -533,15 +556,10 @@ pub(super) fn tile(
         let view = view.clone();
         let album = message.details.album.clone();
         return frame.cursor_pointer().on_click(move |_, window, cx| {
+            let placeholder = state.read(cx).image.clone();
             view.update(cx, |this, cx| {
-                this.viewer = Some(Viewer {
-                    album: album.clone(),
-                    key: key.clone(),
-                    picture: state.clone(),
-                    zoom: Zoom::default(),
-                });
+                this.open_photo_over(key.clone(), album.clone(), placeholder, cx);
                 this.focus.focus(window, cx);
-                cx.notify();
             })
             .ok();
         });
@@ -553,7 +571,9 @@ pub(super) fn tile(
         canvas(
             move |bounds, window, cx| {
                 if bounds.intersects(&window.content_mask().bounds) {
-                    state.update(cx, |picture, cx| picture.load(key, &commands, cx));
+                    state.update(cx, |picture, cx| {
+                        picture.load(key, Fit::Bubble, &commands, cx)
+                    });
                 }
             },
             |_, _, _, _| {},

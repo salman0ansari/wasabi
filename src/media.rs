@@ -31,8 +31,32 @@ impl std::fmt::Debug for Preview {
     }
 }
 
+/// How large a photo is decoded, by its longer side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// In a message bubble (288 px wide), sharp on 2x screens too.
+    Bubble,
+    /// In the photo viewer.
+    Full,
+}
+
+impl Fit {
+    pub fn longest(self) -> u32 {
+        match self {
+            Fit::Bubble => 640,
+            Fit::Full => FULL,
+        }
+    }
+}
+
+const FULL: u32 = 1280;
+
 impl Preview {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Self::decode_fit(bytes, Fit::Full)
+    }
+
+    pub fn decode_fit(bytes: &[u8], fit: Fit) -> Option<Self> {
         if bytes.len() as u64 > MAX_BYTES {
             return None;
         }
@@ -70,7 +94,7 @@ impl Preview {
                 });
             }
         }
-        decode(bytes).map(|pixels| Self::new(pixels, false))
+        decode_within(bytes, fit.longest()).map(|pixels| Self::new(pixels, false))
     }
 
     pub fn new(mut pixels: RgbaImage, thumbnail: bool) -> Self {
@@ -93,6 +117,11 @@ pub enum LoadError {
 /// Only accept the image formats used for photos, stickers and thumbnails.
 /// Bound dimensions and decoded bytes independently of the network limit.
 pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
+    decode_within(bytes, FULL)
+}
+
+/// Decode, then shrink so the longer side is at most `longest`.
+pub fn decode_within(bytes: &[u8], longest: u32) -> Option<RgbaImage> {
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
@@ -117,8 +146,8 @@ pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
-    if image.width().max(image.height()) > 1280 {
-        image = image.thumbnail(1280, 1280);
+    if image.width().max(image.height()) > longest {
+        image = image.thumbnail(longest, longest);
     }
     Some(image.into_rgba8())
 }
@@ -198,6 +227,12 @@ mod tests {
     fn rejects_broken_or_oversized_images() {
         assert!(decode(b"broken").is_none());
         assert!(decode(&encoded(8193, 1, ImageFormat::Png)).is_none());
+        // A photo in a chat bubble is decoded smaller than in the viewer.
+        let wide = encoded(2560, 1280, ImageFormat::Jpeg);
+        let bubble = Preview::decode_fit(&wide, Fit::Bubble).unwrap();
+        assert_eq!(bubble.frames[0].buffer().dimensions(), (640, 320));
+        let full = Preview::decode_fit(&wide, Fit::Full).unwrap();
+        assert_eq!(full.frames[0].buffer().dimensions(), (1280, 640));
     }
 }
 
