@@ -494,7 +494,7 @@ impl Wasabi {
             match update {
                 Update::Link(link) => {
                     self.portraits
-                        .update(cx, |p, _| p.online = link == Link::Online);
+                        .update(cx, |p, cx| p.set_online(link == Link::Online, cx));
                     self.link = link;
                 }
                 Update::OnceAvailable(keys) => self.once = Rc::new(keys),
