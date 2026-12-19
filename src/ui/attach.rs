@@ -347,8 +347,7 @@ impl Wasabi {
             self.editing.is_none() && self.replying_to.is_none() && self.attachment.is_none();
         let text = !self.composer.read(cx).text().trim().is_empty();
         let control = |id: &'static str| {
-            div()
-                .id(id)
+            motion::button(id, cx)
                 .size(px(34.))
                 .rounded_full()
                 .flex_none()
@@ -371,7 +370,7 @@ impl Wasabi {
             .gap_1()
             .child(
                 control("emoji")
-                    .child(icon(Icon::FaceSlightlySmiling, 21.))
+                    .child(self.motion.icon("emoji", Icon::FaceSlightlySmiling, 21.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if open {
                             this.attachment = None;
@@ -382,7 +381,7 @@ impl Wasabi {
             .when(normal || open, |d| {
                 d.child(
                     control("attach")
-                        .child(icon(Icon::Paperclip, 21.))
+                        .child(self.motion.icon("attach", Icon::Paperclip, 21.))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.attachment = (!open).then_some(Draft::Menu);
                             cx.notify();
@@ -404,7 +403,7 @@ impl Wasabi {
             .when(normal && !text, |d| {
                 d.child(
                     control("record")
-                        .child(icon(Icon::Mic, 21.))
+                        .child(self.motion.icon("record", Icon::Mic, 21.))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.focus.focus(window, cx);
                             this.record(cx);
@@ -415,7 +414,11 @@ impl Wasabi {
                 d.child(
                     control("send")
                         .bg(rgb(theme::accent()))
-                        .child(icon(Icon::SendHorizontal, 18.).text_color(rgb(0xffffff)))
+                        .child(
+                            self.motion
+                                .icon("send", Icon::SendHorizontal, 18.)
+                                .text_color(rgb(0xffffff)),
+                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.composer
                                 .update(cx, |input, cx| input.submit_text(window, cx))

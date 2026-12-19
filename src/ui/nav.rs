@@ -37,8 +37,7 @@ impl Wasabi {
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let standard = !self.plugins.open && self.page == Page::Chats;
         let item = |id: &'static str, name: Icon, selected: bool| {
-            div()
-                .id(id)
+            motion::button(id, cx)
                 .size(px(46.))
                 .flex_none()
                 .rounded(px(13.))
@@ -53,7 +52,7 @@ impl Wasabi {
                 .when(!selected, |d| {
                     d.hover(|s| s.bg(rgb(theme::raised())).text_color(rgb(theme::text())))
                 })
-                .child(icon(name, 23.).text_color(rgb(if selected {
+                .child(self.motion.icon(id, name, 23.).text_color(rgb(if selected {
                     theme::accent()
                 } else {
                     theme::muted()
@@ -240,32 +239,36 @@ impl Wasabi {
         use Filter::*;
         let chip = |label: &'static str, filter: Option<Filter>| {
             let selected = filter == Some(self.chat_filter);
-            div()
-                .id(label)
-                .h(px(32.))
-                .px_3()
-                .flex()
-                .items_center()
-                .rounded_full()
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .bg(rgb(if selected {
-                    theme::bubble_out()
-                } else {
-                    theme::raised()
-                }))
-                .when(filter.is_none(), |d| d.opacity(0.53))
-                .when_some(filter, |d, f| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme::selected())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.chat_filter = f;
-                            this.more_filters = false;
-                            this.rebuild_inbox();
-                            cx.notify();
-                        }))
-                })
-                .child(label)
+            let pressure = self.motion.pressure(label);
+            if filter.is_some() {
+                motion::button(label, cx)
+            } else {
+                div().id(label)
+            }
+            .h(px(32.))
+            .px(px(12. + label.len() as f32 * pressure * 0.25))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .text_size(px(13. - pressure))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .bg(rgb(if selected {
+                theme::bubble_out()
+            } else {
+                theme::raised()
+            }))
+            .when(filter.is_none(), |d| d.opacity(0.53))
+            .when_some(filter, |d, f| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::selected())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chat_filter = f;
+                        this.more_filters = false;
+                        this.rebuild_inbox();
+                        cx.notify();
+                    }))
+            })
+            .child(label)
         };
         let extra = matches!(self.chat_filter, Pinned | Muted | Direct);
         div()
@@ -286,15 +289,14 @@ impl Wasabi {
                     .child(chip("Favorites", None))
                     .child(chip("Groups", Some(Groups)))
                     .child(
-                        div()
-                            .id("more-filters")
+                        motion::button("more-filters", cx)
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
                             .when(extra || self.more_filters, |d| {
                                 d.bg(rgb(theme::bubble_out()))
                             })
-                            .child(icon(Icon::ListFilter, 18.))
+                            .child(self.motion.icon("more-filters", Icon::ListFilter, 18.))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.more_filters = !this.more_filters;
                                 cx.notify();

@@ -179,8 +179,7 @@ impl Wasabi {
 
     pub(super) fn controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = |id: &'static str, name| {
-            div()
-                .id(id)
+            motion::button(id, cx)
                 .size(px(29.))
                 .rounded_full()
                 .cursor_pointer()
@@ -194,7 +193,7 @@ impl Wasabi {
                         d.bg(rgb(theme::raised()))
                     }
                 })
-                .child(icon(name, 15.))
+                .child(self.motion.icon(id, name, 15.))
         };
         div()
             .absolute()

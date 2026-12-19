@@ -155,8 +155,7 @@ impl Wasabi {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let action = |id: &'static str, name| {
-            div()
-                .id(id)
+            motion::button(id, cx)
                 .size(px(34.))
                 .flex_none()
                 .rounded_full()
@@ -165,7 +164,11 @@ impl Wasabi {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(theme::raised())))
-                .child(icon(name, 19.).text_color(rgb(theme::text())))
+                .child(
+                    self.motion
+                        .icon(id, name, 19.)
+                        .text_color(rgb(theme::text())),
+                )
         };
         let names = self.member_line();
         div()

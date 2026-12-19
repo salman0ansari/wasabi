@@ -12,6 +12,7 @@ mod info;
 mod layout;
 mod media;
 mod mention;
+mod motion;
 mod nav;
 mod plugins;
 mod poll;
@@ -63,6 +64,7 @@ fn icon(name: Icon, size: f32) -> gpui::Svg {
 }
 
 pub struct Wasabi {
+    motion: motion::Motion,
     portraits: Entity<portrait::Portraits>,
     own_jid: Option<String>,
     pub(crate) placement: frame::Placement,
@@ -347,6 +349,7 @@ impl Wasabi {
         let portraits = cx.new(|_| portrait::Portraits::default());
         cx.observe(&portraits, |_, _, cx| cx.notify()).detach();
         let mut this = Wasabi {
+            motion: Default::default(),
             portraits,
             own_jid: None,
             placement: frame::Placement::load(),
@@ -1083,6 +1086,7 @@ fn read<T: Default>(
 
 impl Render for Wasabi {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.motion.frame(window, cx);
         // Focus moves asked for where no window was at hand.
         if std::mem::take(&mut self.focus_search) {
             self.search.input.focus_handle(cx).focus(window, cx);
@@ -1119,6 +1123,14 @@ impl Render for Wasabi {
                     .border_1()
                     .border_color(rgb(theme::border()))
             })
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.motion.release(cx)),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.motion.release(cx)),
+            )
             .track_focus(&self.focus)
             .key_context("Wasabi")
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
