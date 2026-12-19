@@ -15,6 +15,7 @@ pub(super) struct Popup {
     target: Target,
     anchor: Point<Pixels>,
     muted_choices: bool,
+    cursor: Option<usize>,
     closing: bool,
     progress: motion::Transition,
 }
@@ -173,6 +174,7 @@ impl Wasabi {
             target,
             anchor,
             muted_choices: false,
+            cursor: None,
             closing: false,
             progress: Default::default(),
         });
@@ -188,12 +190,70 @@ impl Wasabi {
         }
     }
 
+    pub(super) fn popup_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popup) = self.popup.as_ref().filter(|p| p.active()) else {
+            return;
+        };
+        let quick = matches!(popup.target, Target::Reactions(_));
+        let options = popup.options(self);
+        let count = if quick {
+            QUICK_REACTIONS.len() + 1
+        } else {
+            options.len()
+        };
+        if count == 0 {
+            self.dismiss_popup(window, cx);
+            return;
+        }
+        let cursor = popup.cursor.filter(|&ix| ix < count);
+        if key == "enter" {
+            cx.stop_propagation();
+            if let Some(ix) = cursor {
+                if quick {
+                    self.pick_reaction(ix, window, cx);
+                } else {
+                    self.popup_action(options[ix].2, window, cx);
+                }
+            }
+            return;
+        }
+        if let Some(next) = move_cursor(cursor, key, count) {
+            cx.stop_propagation();
+            if let Some(popup) = &mut self.popup {
+                popup.cursor = Some(next);
+            }
+            cx.notify();
+        }
+    }
+
+    fn pick_reaction(&mut self, ix: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Popup {
+            target: Target::Reactions(row),
+            closing: false,
+            ..
+        }) = self.popup.as_ref()
+        else {
+            return;
+        };
+        let row = *row;
+        self.dismiss_popup(w, cx);
+        let Some(m) = self.popup_message(row) else {
+            return;
+        };
+        if let Some(emoji) = QUICK_REACTIONS.get(ix) {
+            toggle_reaction(m, emoji, &self.commands);
+        } else {
+            self.open_emoji(emoji::EmojiTarget::React(Box::new(m.clone())), w, cx);
+        }
+    }
+
     fn popup_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let Some(popup) = self.popup.as_mut().filter(|p| p.active()) else {
             return;
         };
         if matches!(action, Action::MuteChoices) {
             popup.muted_choices = true;
+            popup.cursor = None;
             cx.notify();
             return;
         }
@@ -273,7 +333,6 @@ impl Wasabi {
         let left = fit(f32::from(popup.anchor.x) - width / 2., width, view.width);
         let y = f32::from(popup.anchor.y);
         let top = fit(if y > 78. { y - 72. } else { y + 18. }, 54., view.height);
-        let row = m.row;
         div()
             .absolute()
             .left(px(left))
@@ -307,27 +366,13 @@ impl Wasabi {
                             .justify_center()
                             .cursor_pointer()
                             .when(mine, |d| d.bg(rgb(theme::selected())))
+                            .when(popup.cursor == Some(ix), |d| d.bg(rgb(theme::raised())))
                             .hover(|s| s.bg(rgb(theme::raised())).text_size(px(29.)))
                             .text_size(px(size))
                             .when(emoji == "❤️", |d| d.text_color(rgb(0xe3404b)))
                             .child(emoji)
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                if !this.popup.as_ref().is_some_and(Popup::active) {
-                                    return;
-                                }
-                                this.dismiss_popup(w, cx);
-                                let Some(m) = this.popup_message(row) else {
-                                    return;
-                                };
-                                if ix == QUICK_REACTIONS.len() {
-                                    this.open_emoji(
-                                        emoji::EmojiTarget::React(Box::new(m.clone())),
-                                        w,
-                                        cx,
-                                    );
-                                } else {
-                                    toggle_reaction(m, emoji, &this.commands);
-                                }
+                                this.pick_reaction(ix, w, cx);
                             }))
                     }),
             )
@@ -365,47 +410,52 @@ impl Wasabi {
             Target::Reactions(_) => return None,
             Target::Attach => (x - width * 0.5, y - 32. - height + offset),
         };
-        let card =
-            div()
-                .absolute()
-                .left(px(fit(left, width, view.width)))
-                .top(px(fit(top, height, view.height)))
-                .w(px(width))
-                .opacity(progress)
-                .occlude()
-                .rounded(px(16.))
-                .p(px(8. * scale))
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .shadow_md()
-                .bg(rgb(theme::panel()))
-                .children(options.into_iter().map(|(name, label, action)| {
-                    div()
-                        .id(label)
-                        .h(px(36. * scale))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .rounded_lg()
-                        .text_size(px(14. * scale))
-                        .when(matches!(action, Action::Delete(_)), |d| {
-                            d.text_color(rgb(theme::danger()))
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme::raised())))
-                        .child(icon(name, 18. * scale).text_color(rgb(
-                            if matches!(popup.target, Target::Attach) {
-                                theme::accent()
-                            } else {
-                                theme::muted()
-                            },
-                        )))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.popup_action(action, window, cx)
-                        }))
-                }));
+        let card = div()
+            .absolute()
+            .left(px(fit(left, width, view.width)))
+            .top(px(fit(top, height, view.height)))
+            .w(px(width))
+            .opacity(progress)
+            .occlude()
+            .rounded(px(16.))
+            .p(px(8. * scale))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .shadow_md()
+            .bg(rgb(theme::panel()))
+            .children(
+                options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (name, label, action))| {
+                        div()
+                            .id(label)
+                            .when(popup.cursor == Some(ix), |d| d.bg(rgb(theme::raised())))
+                            .h(px(36. * scale))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .rounded_lg()
+                            .text_size(px(14. * scale))
+                            .when(matches!(action, Action::Delete(_)), |d| {
+                                d.text_color(rgb(theme::danger()))
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::raised())))
+                            .child(icon(name, 18. * scale).text_color(rgb(
+                                if matches!(popup.target, Target::Attach) {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                },
+                            )))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.popup_action(action, window, cx)
+                            }))
+                    }),
+            );
         Some(card)
     }
 
@@ -445,6 +495,19 @@ impl Wasabi {
     }
 }
 
+fn move_cursor(cursor: Option<usize>, key: &str, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        "down" | "right" => Some(cursor.map_or(0, |i| (i + 1) % count)),
+        "up" | "left" => Some(cursor.map_or(count - 1, |i| (i + count - 1) % count)),
+        "home" => Some(0),
+        "end" => Some(count - 1),
+        _ => None,
+    }
+}
+
 fn fit(position: f32, size: f32, available: Pixels) -> f32 {
     position.clamp(8., (f32::from(available) - size - 8.).max(8.))
 }
@@ -452,6 +515,16 @@ fn fit(position: f32, size: f32, available: Pixels) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_navigation_wraps_without_an_implicit_selection() {
+        assert_eq!(move_cursor(None, "enter", 4), None);
+        assert_eq!(move_cursor(None, "up", 4), Some(3));
+        assert_eq!(move_cursor(Some(3), "down", 4), Some(0));
+        assert_eq!(move_cursor(Some(0), "left", 7), Some(6));
+        assert_eq!(move_cursor(Some(6), "right", 7), Some(0));
+        assert_eq!(move_cursor(None, "up", 0), None);
+    }
 
     #[test]
     fn menus_stay_on_screen_at_edges() {

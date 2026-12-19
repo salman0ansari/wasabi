@@ -1140,8 +1140,10 @@ impl Render for Wasabi {
             )
             .track_focus(&self.focus)
             .key_context("Wasabi")
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if this.viewer.is_some() && this.picker.mode.is_none() {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+                if this.popup.as_ref().is_some_and(popup::Popup::active) {
+                    this.popup_key(&event.keystroke.key, w, cx);
+                } else if this.viewer.is_some() && this.picker.mode.is_none() {
                     let key = event.keystroke.key.as_str();
                     if matches!(key, "left" | "right") {
                         cx.stop_propagation();
@@ -1154,6 +1156,7 @@ impl Render for Wasabi {
             }))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.popup = None;
                 this.plugins.open = false;
                 this.page = nav::Page::Chats;
                 this.search.input.focus_handle(cx).focus(window, cx);
