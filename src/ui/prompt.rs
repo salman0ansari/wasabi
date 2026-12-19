@@ -2,6 +2,7 @@
 //! description, or an invite link to join.
 use super::*;
 use crate::wa::GroupAct;
+use gpui::AnimationExt;
 
 #[derive(Clone)]
 pub(super) enum Ask {
@@ -122,6 +123,7 @@ impl Wasabi {
         Some(
             div()
                 .id("prompt-overlay")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000099))
@@ -134,7 +136,8 @@ impl Wasabi {
                         .id("prompt")
                         .w(px(420.))
                         .p_4()
-                        .rounded_lg()
+                        .rounded(px(16.))
+                        .shadow_lg()
                         .bg(rgb(theme::panel()))
                         .border_1()
                         .border_color(rgb(theme::border()))
@@ -169,8 +172,12 @@ impl Wasabi {
                                     button("prompt-ok", prompt.ask.action(), true)
                                         .on_click(cx.listener(|this, _, _, cx| this.answer(cx))),
                                 ),
-                        ),
+                        )
+                        .with_animation("prompt-enter", motion::BUTTON.animation(), motion::rise),
                 )
+                .with_animation("prompt-fade", motion::BUTTON.animation(), |d, t| {
+                    d.opacity(t)
+                })
                 .into_any_element(),
         )
     }

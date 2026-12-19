@@ -325,6 +325,14 @@ impl Motion {
     }
 }
 
+/// Brief entrance shared by dialogs and composer suggestions.
+pub(super) fn rise<T: Styled>(element: T, progress: f32) -> T {
+    element
+        .relative()
+        .top(px(8. * (1. - progress)))
+        .opacity(progress)
+}
+
 /// Scale the contents only. The hit area stays fixed during the press.
 pub(super) fn button(id: &'static str, cx: &Context<Wasabi>) -> gpui::Stateful<gpui::Div> {
     div().id(id).on_mouse_down(

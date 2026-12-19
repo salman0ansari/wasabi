@@ -1836,9 +1836,7 @@ impl Wasabi {
                             .overflow_y_scroll()
                             .children(rows),
                     )
-                    .with_animation("picker-appear", motion::BUTTON.animation(), |d, t| {
-                        d.relative().top(px(8. * (1. - t))).opacity(t)
-                    }),
+                    .with_animation("picker-appear", motion::BUTTON.animation(), motion::rise),
             )
     }
 
@@ -2014,6 +2012,7 @@ impl Wasabi {
 
     /// While searching: chats whose names match, then matching messages.
     fn render_search_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::AnimationExt;
         let needle = self.search.query.trim().to_lowercase();
         let chats: Vec<&ChatSummary> = self
             .chats
@@ -2086,6 +2085,7 @@ impl Wasabi {
                         .child("Nothing found"),
                 )
             })
+            .with_animation("results-in", motion::QUICK.animation(), motion::rise)
     }
 
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2751,7 +2751,7 @@ fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl Int
         .with_animation(
             ("quote-appear", m.row as u64),
             motion::BUTTON.animation(),
-            |d, t| d.relative().top(px(8. * (1. - t))).opacity(t),
+            motion::rise,
         )
 }
 

@@ -1,5 +1,6 @@
 //! Asking a question as a poll: a form over the chat, from the palette.
 use super::*;
+use gpui::AnimationExt;
 
 /// WhatsApp's limits on a poll's options.
 const MIN_OPTIONS: usize = 2;
@@ -120,6 +121,7 @@ impl Wasabi {
         Some(
             div()
                 .id("poll-overlay")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(rgba(0x00000099))
@@ -132,7 +134,8 @@ impl Wasabi {
                         .id("poll-form")
                         .w(px(420.))
                         .p_4()
-                        .rounded_lg()
+                        .rounded(px(16.))
+                        .shadow_lg()
                         .bg(rgb(theme::panel()))
                         .border_1()
                         .border_color(rgb(theme::border()))
@@ -186,8 +189,10 @@ impl Wasabi {
                                     button("poll-send", "Send poll", true)
                                         .on_click(cx.listener(|this, _, _, cx| this.send_poll(cx))),
                                 ),
-                        ),
+                        )
+                        .with_animation("poll-enter", motion::BUTTON.animation(), motion::rise),
                 )
+                .with_animation("poll-fade", motion::BUTTON.animation(), |d, t| d.opacity(t))
                 .into_any_element(),
         )
     }

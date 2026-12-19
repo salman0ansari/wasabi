@@ -160,6 +160,7 @@ impl Wasabi {
 
     /// Names to pick from, above the composer, while "@…" is typed.
     pub(super) fn mention_list(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use gpui::AnimationExt;
         let query = self.mentions.query.as_deref()?;
         let found = self.matching(query);
         if found.is_empty() {
@@ -198,6 +199,7 @@ impl Wasabi {
                 .border_color(rgb(theme::border()))
                 .bg(rgb(theme::bg()))
                 .children(rows)
+                .with_animation("mention-in", motion::BUTTON.animation(), motion::rise)
                 .into_any_element(),
         )
     }

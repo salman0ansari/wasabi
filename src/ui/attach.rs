@@ -254,6 +254,7 @@ impl Wasabi {
     }
 
     pub(super) fn composer_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use gpui::AnimationExt;
         let mut area = div().flex().flex_col().gap_2();
         let discard = button("discard-file", "Cancel").on_click(cx.listener(|this, _, _, cx| {
             this.attachment = None;
@@ -266,8 +267,21 @@ impl Wasabi {
                 Draft::Picking { .. } => row.child("Preparing attachment…"),
                 Draft::Recording { started, .. } => {
                     let elapsed = started.elapsed().as_secs();
-                    row.child(div().text_color(rgb(theme::danger())).child(format!(
-                        "● Recording  {}:{:02} / 5:00",
+                    row.child(
+                        div()
+                            .size(px(9.))
+                            .rounded_full()
+                            .bg(rgb(theme::danger()))
+                            .with_animation(
+                                "recording-pulse",
+                                gpui::Animation::new(Duration::from_millis(1200))
+                                    .repeat()
+                                    .with_max_fps(20.),
+                                |d, t| d.opacity(0.65 + 0.35 * (t * std::f32::consts::TAU).cos()),
+                            ),
+                    )
+                    .child(div().text_color(rgb(theme::danger())).child(format!(
+                        "Recording  {}:{:02} / 5:00",
                         elapsed / 60,
                         elapsed % 60
                     )))
@@ -330,7 +344,11 @@ impl Wasabi {
                     )
                 }
             };
-            area = area.child(controls.child(discard));
+            area = area.child(controls.child(discard).with_animation(
+                "attachment-preview",
+                motion::BUTTON.animation(),
+                motion::rise,
+            ));
             if !draft.caption() {
                 return area.into_any_element();
             }
