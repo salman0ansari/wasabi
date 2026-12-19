@@ -180,6 +180,8 @@ impl Wasabi {
                 )
         };
         let names = self.member_line();
+        // Channels: no calls, info or chat menu here.
+        let channel = super::updates::is_channel(&thread.jid);
         div()
             .h(px(64.))
             .flex_none()
@@ -198,8 +200,10 @@ impl Wasabi {
                     .items_center()
                     .gap_3()
                     .min_w_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
+                    .when(!channel, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
+                    })
                     .child(self.portrait(&thread.jid, &thread.name, 43., cx))
                     .child(
                         div()
@@ -225,7 +229,7 @@ impl Wasabi {
                     ),
             )
             .child(frame::drag().flex_1().min_w(px(15.)).h_full())
-            .when(!compact, |d| {
+            .when(!compact && !channel, |d| {
                 d.children([Icon::Video, Icon::Phone].map(|name| {
                     div()
                         .size(px(36.))
@@ -241,13 +245,15 @@ impl Wasabi {
                 action("search-in-chat", Icon::Search)
                     .on_click(cx.listener(|this, _, _, cx| this.search_open_chat(cx))),
             )
-            .child(
-                action("chat-options", Icon::EllipsisVertical).on_click(cx.listener(
-                    |this, e: &gpui::ClickEvent, w, cx| {
-                        this.show_popup(popup::Target::Header, e.position(), w, cx)
-                    },
-                )),
-            )
+            .when(!channel, |d| {
+                d.child(
+                    action("chat-options", Icon::EllipsisVertical).on_click(cx.listener(
+                        |this, e: &gpui::ClickEvent, w, cx| {
+                            this.show_popup(popup::Target::Header, e.position(), w, cx)
+                        },
+                    )),
+                )
+            })
     }
 }
 

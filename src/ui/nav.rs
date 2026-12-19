@@ -7,6 +7,7 @@ pub(super) enum Page {
     Chats,
     Settings,
     Profile,
+    Updates,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -87,7 +88,14 @@ impl Wasabi {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Chats, false, cx))),
             )
-            .child(disabled(Icon::CircleDashed))
+            .child(
+                item(
+                    "updates-rail",
+                    Icon::CircleDashed,
+                    !self.plugins.open && self.page == Page::Updates,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Updates, false, cx))),
+            )
             .child(disabled(Icon::Phone))
             .child(disabled(Icon::Users))
             .child(disabled(Icon::Star))
@@ -123,6 +131,9 @@ impl Wasabi {
     }
 
     pub(super) fn navigate(&mut self, page: Page, archive: bool, cx: &mut Context<Self>) {
+        if page == Page::Updates {
+            self.refresh_updates();
+        }
         self.page = page;
         self.plugins.open = false;
         self.show_archived = archive;

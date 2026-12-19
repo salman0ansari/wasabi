@@ -61,6 +61,48 @@ impl Picture {
     }
 }
 
+/// A photo shown on its own, fitted to the space it's given.
+pub(super) struct Photo(Entity<Picture>);
+
+impl Photo {
+    pub fn load(key: MediaKey, commands: &UnboundedSender<Command>, cx: &mut App) -> Self {
+        Self(cx.new(|cx| {
+            cx.on_release(Picture::release_image).detach();
+            let mut p = Picture::default();
+            p.load(key, Fit::Full, commands, cx);
+            p
+        }))
+    }
+
+    /// Redraw `view` when the photo arrives.
+    pub fn observe(&self, cx: &mut Context<Wasabi>) {
+        cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
+    }
+
+    /// Fitted inside `room` (width, height), never enlarged.
+    pub fn render(&self, room: (f32, f32), cx: &App) -> gpui::AnyElement {
+        let picture = self.0.read(cx);
+        match picture.image.clone() {
+            Some(image) => {
+                let size = image.size(0);
+                let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+                let scale = (room.0 / w).min(room.1 / h).min(1.);
+                img(image)
+                    .w(px(w * scale))
+                    .h(px(h * scale))
+                    .rounded_lg()
+                    .into_any_element()
+            }
+            None => super::centered(if picture.error.is_some() {
+                "Photo unavailable"
+            } else {
+                "Loading…"
+            })
+            .into_any_element(),
+        }
+    }
+}
+
 pub(super) struct Viewer {
     album: Option<String>,
     key: MediaKey,

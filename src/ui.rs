@@ -46,6 +46,7 @@ use crate::wa::{ChatAction, Command, Update};
 const PAGE: usize = 60;
 
 mod theme;
+mod updates;
 
 use gpui_kit_assets::IconName as Icon;
 gpui_kit_assets::icon_assets!(pub(crate) Icons, [
@@ -85,6 +86,10 @@ pub struct Wasabi {
     selected: Option<String>,
     thread: Option<Thread>,
     viewer: Option<media::Viewer>,
+    /// The Channels followed, listed on the Updates page.
+    channels: Vec<ChatSummary>,
+    updates: updates::Updates,
+    status: Option<updates::StatusView>,
     active: Option<files::Active>,
     attachment: Option<attach::Draft>,
     once: Rc<std::collections::HashSet<crate::model::MediaKey>>,
@@ -427,6 +432,9 @@ impl Wasabi {
             selected: None,
             thread: None,
             viewer: None,
+            channels: Vec::new(),
+            updates: Default::default(),
+            status: None,
             active: None,
             attachment: None,
             once: Default::default(),
@@ -563,15 +571,25 @@ impl Wasabi {
                 .background_executor()
                 .spawn(async move {
                     read(&paths, |s| {
-                        Ok((s.chats()?, s.meta("own_pn")?.or(s.meta("own_lid")?)))
+                        Ok((
+                            (s.chats()?, s.meta("own_pn")?.or(s.meta("own_lid")?)),
+                            (s.channels()?, s.status_posters(updates::since())?),
+                        ))
                     })
                 })
                 .await;
             this.update(cx, |this, cx| {
-                (this.chats, this.own_jid) = chats.unwrap_or_default();
+                let ((chats, own), (channels, posters)) = chats.unwrap_or_default();
+                (this.chats, this.own_jid) = (chats, own);
+                this.channels = channels;
+                this.updates.posters = posters;
                 // The open chat may have been renamed, or named at last.
                 if let Some(thread) = this.thread.as_mut()
-                    && let Some(chat) = this.chats.iter().find(|c| c.jid == thread.jid)
+                    && let Some(chat) = this
+                        .chats
+                        .iter()
+                        .chain(&this.channels)
+                        .find(|c| c.jid == thread.jid)
                     && thread.name != chat.name
                 {
                     thread.name = chat.name.clone().into();
@@ -585,6 +603,10 @@ impl Wasabi {
     }
 
     fn rebuild_inbox(&mut self) {
+        if self.page == nav::Page::Updates {
+            self.inbox = Rc::new(self.channels.clone());
+            return;
+        }
         let archived = self.show_archived;
         self.inbox = Rc::new(
             self.chats
@@ -602,6 +624,11 @@ impl Wasabi {
     pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(jid.as_str()) {
             return;
+        }
+        if updates::is_channel(&jid) {
+            let _ = self
+                .commands
+                .send(Command::OpenChannel { chat: jid.clone() });
         }
         self.open_chat_at(jid, None, cx);
     }
@@ -1415,6 +1442,12 @@ impl Render for Wasabi {
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
                 if this.popup.as_ref().is_some_and(popup::Popup::active) {
                     this.popup_key(&event.keystroke.key, w, cx);
+                } else if this.status.is_some() && this.picker.mode.is_none() {
+                    let key = event.keystroke.key.as_str();
+                    if matches!(key, "left" | "right") {
+                        cx.stop_propagation();
+                        this.step_status(key == "right", cx);
+                    }
                 } else if this.viewer.is_some() && this.picker.mode.is_none() {
                     let key = event.keystroke.key.as_str();
                     if matches!(key, "left" | "right") {
@@ -1467,6 +1500,7 @@ impl Render for Wasabi {
             .children(self.viewer.as_ref().map(|viewer| {
                 viewer.render(self.viewer_messages(viewer), window.viewport_size(), cx)
             }))
+            .children(self.render_status(window.viewport_size(), cx))
             .children(overlay)
             .children(self.poll_form_view(cx))
             .children(self.prompt_view(cx))
@@ -1522,7 +1556,7 @@ impl Wasabi {
             self.close_poll(cx);
         } else if self.picker.mode.is_some() {
             self.close_picker(window, cx);
-        } else if self.viewer.take().is_some() {
+        } else if self.status.take().is_some() || self.viewer.take().is_some() {
             self.focus_main(window, cx);
         } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
             self.dismiss_popup(window, cx);
@@ -2309,6 +2343,43 @@ impl Wasabi {
                     enter,
                 ));
         }
+        let list = move |cx: &mut Context<Self>| {
+            uniform_list(
+                "chats",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|ix| {
+                            let chat = &inbox[ix];
+                            let is_selected = selected.as_deref() == Some(chat.jid.as_str());
+                            chat_row(chat, is_selected, this, cx).into_any_element()
+                        })
+                        .collect()
+                }),
+            )
+            .flex_1()
+        };
+        if self.page == nav::Page::Updates {
+            return panel
+                .overflow_hidden()
+                .child(
+                    frame::drag()
+                        .px_5()
+                        .pt_4()
+                        .pb_3()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Updates"),
+                )
+                .child(self.status_strip(cx))
+                .child(updates::heading("Channels"))
+                .when(count == 0, |d| {
+                    d.child(centered(muted(
+                        "Channels you follow on your phone show here",
+                    )))
+                })
+                .child(list(cx));
+        }
         if self.page != nav::Page::Chats {
             return panel.overflow_hidden().child(
                 div()
@@ -2395,25 +2466,7 @@ impl Wasabi {
             .when(self.search.query.trim().is_empty(), |d| {
                 d.child(self.filters(cx))
                     .when(count == 0, |d| d.child(centered(muted("No chats here"))))
-                    .child(
-                        uniform_list(
-                            "chats",
-                            count,
-                            cx.processor(
-                                move |this, range: std::ops::Range<usize>, _window, cx| {
-                                    range
-                                        .map(|ix| {
-                                            let chat = &inbox[ix];
-                                            let is_selected =
-                                                selected.as_deref() == Some(chat.jid.as_str());
-                                            chat_row(chat, is_selected, this, cx).into_any_element()
-                                        })
-                                        .collect()
-                                },
-                            ),
-                        )
-                        .flex_1(),
-                    )
+                    .child(list(cx))
             })
     }
 
@@ -2470,7 +2523,10 @@ impl Wasabi {
             .flex_col()
             .child(self.thread_header(thread, width < 400. + self.header_padding(), cx))
             .child(div().flex().justify_center().when(
-                thread.reached_start && !thread.messages.is_empty() && self.link == Link::Online,
+                thread.reached_start
+                    && !thread.messages.is_empty()
+                    && self.link == Link::Online
+                    && !updates::is_channel(&thread.jid),
                 |d| {
                     let action = div().id("older").text_xs().text_color(rgb(theme::accent()));
                     if thread.phone.is_some() {
@@ -2539,7 +2595,12 @@ impl Wasabi {
                     .children(self.replying_to.as_ref().map(|m| compose_bar(m, false, cx)))
                     .children(self.editing.as_ref().map(|m| compose_bar(m, true, cx)))
                     .children(self.mention_list(cx))
-                    .child(self.composer_bar(cx))
+                    .when(updates::is_channel(&thread.jid), |d| {
+                        d.child(updates::read_only())
+                    })
+                    .when(!updates::is_channel(&thread.jid), |d| {
+                        d.child(self.composer_bar(cx))
+                    })
                     .when(self.motion.jump.value > 0., |d| {
                         d.child(self.latest_button(cx))
                     }),
@@ -2682,7 +2743,10 @@ fn chat_row(
                                         } else {
                                             theme::muted()
                                         }))
-                                        .child(short_time(chat.last_ts)),
+                                        // A followed channel may have no posts yet.
+                                        .when(chat.last_ts > 0, |d| {
+                                            d.child(short_time(chat.last_ts))
+                                        }),
                                 ),
                         )
                         .child(
