@@ -198,12 +198,12 @@ fn get(location: &str, limit: u64) -> Result<Vec<u8>> {
         .get(location)
         .call()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(response
+    response
         .body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
-        .map_err(|e| anyhow::anyhow!("{e}"))?)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[cfg(test)]
