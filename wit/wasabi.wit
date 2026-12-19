@@ -95,6 +95,22 @@ interface types {
         sticker,
     }
 
+    /// A web request. Only https, to a domain the user approved.
+    record http-request {
+        /// GET, POST, PUT, PATCH, DELETE or HEAD.
+        method: string,
+        url: string,
+        headers: list<tuple<string, string>>,
+        body: option<list<u8>>,
+    }
+
+    /// The answer. Redirects are returned, not followed.
+    record http-response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
     /// An entry the plugin adds to the Ctrl+K palette.
     record command {
         id: string,
@@ -103,7 +119,7 @@ interface types {
 }
 
 interface host {
-    use types.{chat, contact, chat-action, media, attach-kind};
+    use types.{chat, contact, chat-action, media, attach-kind, http-request, http-response};
 
     /// Write a line to wasabi's log, prefixed with the plugin's id.
     log: func(text: string);
@@ -132,6 +148,11 @@ interface host {
     /// Send a file. Needs the `media` and `send` permissions and a chat in
     /// the plugin's scope; counts towards the sending limit.
     send-file: func(chat: string, name: string, bytes: list<u8>, kind: attach-kind, caption: option<string>) -> result<_, string>;
+
+    /// Make a web request. Needs the `network` permission, and the host
+    /// must be one of the domains the plugin's manifest lists and the user
+    /// approved. At most 4 MiB up, 8 MiB down, 20 s and 60 a minute.
+    fetch: func(request: http-request) -> result<http-response, string>;
 
     /// Put text in the message box of the open chat, for the user to send.
     /// Needs the `ui` permission.

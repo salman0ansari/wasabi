@@ -9,6 +9,8 @@
 //! - "Echo: size of the last media" opens the newest photo, voice note or
 //!   file it has seen and says how big it is.
 //! - "Echo: send a test file" sends a small text file to the open chat.
+//! - "Echo: check the network" fetches example.com (its one approved site)
+//!   and tries example.org (not approved).
 //! - A message containing "plugin stall" never returns, to show that
 //!   wasabi turns off a plugin that runs too long.
 //! - "plugin ghost" holds back read receipts, typing and online status
@@ -23,7 +25,7 @@ wit_bindgen::generate!({ path: "../../wit/wasabi.wit", world: "plugin" });
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasabi::plugin::host;
-use wasabi::plugin::types::{AttachKind, ChatAction};
+use wasabi::plugin::types::{AttachKind, ChatAction, HttpRequest};
 
 /// Whether signals are held back. A plugin keeps its state while it runs.
 static GHOST: AtomicBool = AtomicBool::new(false);
@@ -55,6 +57,10 @@ impl Guest for Echo {
             Command {
                 id: "file".into(),
                 title: "Echo: send a test file".into(),
+            },
+            Command {
+                id: "net".into(),
+                title: "Echo: check the network".into(),
             },
         ]
     }
@@ -99,6 +105,25 @@ impl Guest for Echo {
                 ) {
                     host::log(&format!("couldn't send: {e}"));
                 }
+            }
+            "net" => {
+                let get = |url: &str| {
+                    host::fetch(&HttpRequest {
+                        method: "GET".into(),
+                        url: url.into(),
+                        headers: Vec::new(),
+                        body: None,
+                    })
+                };
+                let allowed = match get("https://example.com/") {
+                    Ok(r) => format!("example.com {} ({} bytes)", r.status, r.body.len()),
+                    Err(e) => format!("example.com failed: {e}"),
+                };
+                let blocked = match get("https://example.org/") {
+                    Ok(r) => format!("example.org got through ({})", r.status),
+                    Err(e) => format!("example.org refused: {e}"),
+                };
+                let _ = host::set_draft(&format!("{allowed}; {blocked}"));
             }
             "pin" => {
                 let Some(chat) = chat else { return };

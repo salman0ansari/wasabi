@@ -47,6 +47,8 @@ pub enum Permission {
     Chats,
     /// Read photos and files; attach files to what it sends.
     Media,
+    /// Reach the web, only at the domains its manifest lists.
+    Network,
 }
 
 impl Permission {
@@ -58,6 +60,7 @@ impl Permission {
             Permission::Signals => "Stop read receipts, typing or online status from being sent",
             Permission::Chats => "See your chats and contacts, and pin, mute or archive chats",
             Permission::Media => "Open photos and files, and attach files to what it sends",
+            Permission::Network => "Reach these websites:",
         }
     }
 }
@@ -73,6 +76,10 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    /// The only hosts it may reach, such as `api.example.com`, or
+    /// `*.example.com` for its subdomains.
+    #[serde(default)]
+    pub network: Vec<String>,
 }
 
 impl Manifest {
@@ -86,6 +93,22 @@ impl Manifest {
         {
             bail!("a plugin id is lowercase letters, digits and dashes");
         }
+        for domain in &m.network {
+            let name = domain.strip_prefix("*.").unwrap_or(domain);
+            if name.split('.').count() < 2
+                || !name.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
+            {
+                bail!("{domain:?} isn't a domain like api.example.com or *.example.com");
+            }
+        }
+        if m.network.is_empty() == m.permissions.contains(&Permission::Network) {
+            bail!("the network permission and the network list go together");
+        }
         Ok(m)
     }
 }
@@ -98,6 +121,8 @@ pub struct Grant {
     pub permissions: Vec<Permission>,
     /// The chats it may see and send to; empty for all.
     pub chats: Vec<String>,
+    /// The domains it may reach, as approved.
+    pub domains: Vec<String>,
 }
 
 /// `~/.config/wasabi/plugins.toml`: each plugin's grant, by id.
@@ -267,6 +292,10 @@ const SENDS_PER_MINUTE: usize = 5;
 const MEDIA_LIMIT: usize = 16 << 20;
 /// How long a plugin waits for a download.
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(60);
+/// Web requests one plugin may make in a minute.
+const FETCHES_PER_MINUTE: usize = 60;
+const FETCH_UP: usize = 4 << 20;
+const FETCH_DOWN: u64 = 8 << 20;
 /// Chat actions (pin, mute, ...) one plugin may take in a minute.
 const ACTIONS_PER_MINUTE: usize = 20;
 
@@ -360,9 +389,12 @@ struct State {
     limits: StoreLimits,
     sent: VecDeque<Instant>,
     acted: VecDeque<Instant>,
+    fetched: VecDeque<Instant>,
     /// Time spent waiting in wasabi (downloads, web requests) since the
     /// time limit was last checked: it doesn't count against the plugin.
     waited: Duration,
+    domains: Vec<String>,
+    agent: Option<ureq::Agent>,
     /// wasabi's database, opened read-only when first needed.
     db: PathBuf,
     store: Option<crate::store::Store>,
@@ -590,12 +622,99 @@ impl wit_host::Host for State {
             .map_err(|_| "wasabi is shutting down".to_owned())
     }
 
+    fn fetch(
+        &mut self,
+        request: wit_types::HttpRequest,
+    ) -> Result<wit_types::HttpResponse, String> {
+        self.may(Permission::Network)?;
+        let url = url::Url::parse(&request.url).map_err(|e| format!("bad url: {e}"))?;
+        if url.scheme() != "https" {
+            return Err("only https".into());
+        }
+        let host = url.host_str().unwrap_or_default().to_lowercase();
+        if !self.domains.iter().any(|d| domain_matches(d, &host)) {
+            return Err(format!("{host} isn't one of this plugin's approved sites"));
+        }
+        let method = request.method.to_uppercase();
+        if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&method.as_str()) {
+            return Err(format!("method {method} isn't allowed"));
+        }
+        let body = request.body.unwrap_or_default();
+        if body.len() > FETCH_UP {
+            return Err(format!("requests are at most {} MiB", FETCH_UP >> 20));
+        }
+        if !rate_ok(&mut self.fetched, Instant::now(), FETCHES_PER_MINUTE) {
+            return Err(format!("at most {FETCHES_PER_MINUTE} requests a minute"));
+        }
+        let mut builder = ureq::http::Request::builder()
+            .method(method.as_str())
+            .uri(url.as_str());
+        for (name, value) in request.headers {
+            if !name.eq_ignore_ascii_case("host") {
+                builder = builder.header(name, value);
+            }
+        }
+        let http = builder
+            .body(body)
+            .map_err(|e| format!("bad request: {e}"))?;
+        let agent = self.agent.get_or_insert_with(|| {
+            ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .https_only(true)
+                    // A redirect could lead anywhere; the plugin decides.
+                    .max_redirects(0)
+                    .http_status_as_error(false)
+                    .timeout_global(Some(Duration::from_secs(20)))
+                    .user_agent("wasabi-plugin")
+                    .build(),
+            )
+        });
+        let started = Instant::now();
+        let response = agent.run(http);
+        let mut response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                self.waited += started.elapsed();
+                return Err(e.to_string());
+            }
+        };
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(FETCH_DOWN)
+            .read_to_vec();
+        self.waited += started.elapsed();
+        let body = body.map_err(|e| e.to_string())?;
+        log::debug!("plugin {}: {method} {host} -> {status}", self.id);
+        Ok(wit_types::HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
     fn set_draft(&mut self, text: String) -> Result<(), String> {
         if !self.granted.contains(&Permission::Ui) {
             return Err("this plugin may not use the message box".into());
         }
         let _ = self.ui.unbounded_send(Update::PluginDraft(text));
         Ok(())
+    }
+}
+
+/// Whether `host` is the approved `domain`, or under it for `*.domain`.
+fn domain_matches(domain: &str, host: &str) -> bool {
+    match domain.strip_prefix("*.") {
+        Some(base) => host
+            .strip_suffix(base)
+            .is_some_and(|sub| sub.ends_with('.')),
+        None => host == domain,
     }
 }
 
@@ -675,7 +794,17 @@ impl Host {
                 .build(),
             sent: VecDeque::new(),
             acted: VecDeque::new(),
+            fetched: VecDeque::new(),
             waited: Duration::ZERO,
+            // Only what it both lists now and was approved for.
+            domains: found
+                .manifest
+                .network
+                .iter()
+                .filter(|d| grant.domains.contains(d))
+                .cloned()
+                .collect(),
+            agent: None,
             db: self.db.clone(),
             store: None,
             ui: self.ui.clone(),
@@ -854,6 +983,21 @@ mod tests {
     }
 
     #[test]
+    fn domains_must_be_declared_and_match_exactly() {
+        let parse = |extra: &str| Manifest::parse(&format!("id = \"x\"\nname = \"x\"\n{extra}"));
+        assert!(parse("permissions = [\"network\"]\nnetwork = [\"api.example.com\"]").is_ok());
+        assert!(parse("permissions = [\"network\"]").is_err());
+        assert!(parse("network = [\"api.example.com\"]").is_err());
+        assert!(parse("permissions = [\"network\"]\nnetwork = [\"localhost\"]").is_err());
+        assert!(parse("permissions = [\"network\"]\nnetwork = [\"*\"]").is_err());
+        assert!(domain_matches("api.example.com", "api.example.com"));
+        assert!(!domain_matches("api.example.com", "evil.api.example.com"));
+        assert!(domain_matches("*.example.com", "a.b.example.com"));
+        assert!(!domain_matches("*.example.com", "example.com"));
+        assert!(!domain_matches("*.example.com", "badexample.com"));
+    }
+
+    #[test]
     fn grants_round_trip() {
         let mut g = Grants::default();
         g.0.insert(
@@ -862,6 +1006,7 @@ mod tests {
                 enabled: true,
                 permissions: vec![Permission::Ui],
                 chats: vec![],
+                domains: vec![],
             },
         );
         let text = toml::to_string_pretty(&g).unwrap();
@@ -929,6 +1074,7 @@ mod tests {
                 Permission::Chats,
             ],
             chats: vec![],
+            domains: vec![],
         };
         let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
         host.running.push(running);
@@ -1033,6 +1179,7 @@ mod tests {
             enabled: true,
             permissions: vec![Permission::Messages],
             chats: vec![],
+            domains: vec![],
         };
         let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
         host.running.push(running);

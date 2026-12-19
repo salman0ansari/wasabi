@@ -49,6 +49,7 @@ impl Wasabi {
                 enabled: true,
                 permissions: found.manifest.permissions.clone(),
                 chats: std::mem::take(&mut grant.chats),
+                domains: found.manifest.network.clone(),
             };
         }
         self.save_plugin_grants();
@@ -200,10 +201,13 @@ impl Wasabi {
                                 d.child(div().text_sm().child(m.description.clone()))
                             })
                             .children(m.permissions.iter().map(|p| {
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::muted()))
-                                    .child(format!("• {}", p.describe()))
+                                div().text_xs().text_color(rgb(theme::muted())).child(
+                                    if *p == crate::plugins::Permission::Network {
+                                        format!("• {} {}", p.describe(), m.network.join(", "))
+                                    } else {
+                                        format!("• {}", p.describe())
+                                    },
+                                )
                             }))
                             .children(scope),
                     )
