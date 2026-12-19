@@ -53,6 +53,16 @@ pub(super) struct Transition {
 }
 
 impl Transition {
+    pub(super) fn menu(&mut self, open: bool, window: &Window, cx: &gpui::App) {
+        let timing = Timing {
+            ms: if open { 300. } else { 150. },
+            curve: [0.17, 0.17, 0., 1.],
+        };
+        if self.sample(open, Instant::now(), timing, cx.reduce_motion()) {
+            window.request_animation_frame();
+        }
+    }
+
     /// Reverse an interrupted transition from its current position.
     fn sample(&mut self, target: bool, now: Instant, timing: Timing, reduced: bool) -> bool {
         if target != self.target {
@@ -104,6 +114,9 @@ impl Wasabi {
             .sample(extra || self.more_filters, now, PANEL, reduced)
         {
             window.request_animation_frame();
+        }
+        if self.popup.as_mut().is_some_and(|p| !p.advance(window, cx)) {
+            self.popup = None;
         }
         self.motion.frame(window, cx);
     }

@@ -242,8 +242,11 @@ impl Wasabi {
                     .on_click(cx.listener(|this, _, _, cx| this.search_open_chat(cx))),
             )
             .child(
-                action("chat-info", Icon::EllipsisVertical)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx))),
+                action("chat-options", Icon::EllipsisVertical).on_click(cx.listener(
+                    |this, e: &gpui::ClickEvent, w, cx| {
+                        this.show_popup(popup::Target::Header, e.position(), w, cx)
+                    },
+                )),
             )
     }
 }

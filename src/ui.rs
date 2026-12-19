@@ -16,6 +16,7 @@ mod motion;
 mod nav;
 mod plugins;
 mod poll;
+mod popup;
 mod portrait;
 mod prompt;
 
@@ -48,7 +49,7 @@ mod theme;
 
 use gpui_kit_assets::IconName as Icon;
 gpui_kit_assets::icon_assets!(pub(crate) Icons, [
-    MessageCircleMore, CircleDashed, Phone, Users, Star, Archive, Puzzle, Settings,
+    ChevronDown, MessageCircleMore, CircleDashed, Phone, Users, Star, Archive, Puzzle, Settings,
     CircleUserRound, Search, ListFilter, Video, EllipsisVertical, FaceSlightlySmiling,
     Mic, Paperclip, SendHorizontal, X, Minus, Square, Copy, ChevronRight, ArrowLeft,
     Bell, Pencil, Pin, Moon, Sun, Check, CheckCheck, Image, FileText, Sticker,
@@ -116,8 +117,7 @@ pub struct Wasabi {
     search: Search,
     /// The message to outline after jumping to it from search.
     highlight: Option<i64>,
-    /// The chat whose actions are showing (opened by right-click).
-    chat_menu: Option<String>,
+    popup: Option<popup::Popup>,
     mentions: mention::Mentions,
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
@@ -130,8 +130,6 @@ pub struct Wasabi {
     focus_prompt: bool,
     /// Which poll form field to focus at the next render: 0 question, 1 options.
     focus_poll: Option<u8>,
-    /// The chat's actions show the mute choices instead.
-    muting: bool,
     picker: Picker,
     focus: gpui::FocusHandle,
     /// Where focus goes once the picker has done its job.
@@ -404,7 +402,7 @@ impl Wasabi {
                 seq: 0,
             },
             highlight: None,
-            chat_menu: None,
+            popup: None,
             mentions: Default::default(),
             info: Default::default(),
             poll_form: None,
@@ -414,7 +412,6 @@ impl Wasabi {
             add_member_later: None,
             focus_prompt: false,
             focus_poll: None,
-            muting: false,
             picker: Picker {
                 mode: None,
                 filter: picker_filter,
@@ -474,6 +471,7 @@ impl Wasabi {
                     self.motion.info = Default::default();
                     self.rebuild_inbox();
                     self.selected = None;
+                    self.popup = None;
                     self.thread = None;
                     self.close_media();
                     self.unlink_armed = false;
@@ -539,9 +537,7 @@ impl Wasabi {
         self.open_chat_at(jid, None, cx);
     }
 
-    /// Open a chat at its newest message, or around `at` (row, time).
-    fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, cx: &mut Context<Self>) {
-        self.highlight = at.map(|(row, _)| row);
+    fn close_chat(&mut self, cx: &mut Context<Self>) {
         // Keep what was typed in the chat we're leaving.
         if let Some(previous) = self.selected.clone()
             && self.editing.is_none()
@@ -549,21 +545,32 @@ impl Wasabi {
             let text = self.composer.read(cx).text();
             self.save_draft(&previous, &text);
         }
-        self.selected = Some(jid.clone());
-        self.mentions_open(&jid, cx);
-        // Receipts belong to a message in the chat we're leaving.
+        self.selected = None;
+        self.thread = None;
+        self.popup = None;
+        self.mentions = Default::default();
         self.info = Default::default();
         self.motion.info = Default::default();
-        self.load_info(cx);
-        self.editing = None;
-        self.restore_draft(&jid, cx);
-        self.thread = None;
         self.close_media();
         self.replying_to = None;
         self.reacting = None;
         self.menu = None;
         self.editing = None;
         self.problem = None;
+        self.highlight = None;
+        self.draft_seq += 1;
+        self.focus_window = true;
+        cx.notify();
+    }
+
+    /// Open a chat at its newest message, or around `at` (row, time).
+    fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, cx: &mut Context<Self>) {
+        self.close_chat(cx);
+        self.focus_window = false;
+        self.highlight = at.map(|(row, _)| row);
+        self.selected = Some(jid.clone());
+        self.mentions_open(&jid, cx);
+        self.restore_draft(&jid, cx);
         if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
@@ -1167,6 +1174,7 @@ impl Render for Wasabi {
             .text_sm()
             .child(body)
             .child(self.controls(window, cx))
+            .children(self.popup_layer(window, cx))
             .children(self.viewer.as_ref().map(|viewer| {
                 viewer.render(
                     self.thread
@@ -1199,6 +1207,7 @@ impl Wasabi {
             return;
         }
         self.viewer = None;
+        self.popup = None;
         self.picker.mode = Some(mode);
         self.picker.query.clear();
         self.picker
@@ -1234,10 +1243,11 @@ impl Wasabi {
             self.close_picker(window, cx);
         } else if self.viewer.take().is_some() {
             self.focus_main(window, cx);
-        } else if self.menu.is_some() || self.reacting.is_some() || self.chat_menu.is_some() {
+        } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
+            self.dismiss_popup(window, cx);
+        } else if self.menu.is_some() || self.reacting.is_some() {
             self.menu = None;
             self.reacting = None;
-            self.chat_menu = None;
         } else if self.info.open {
             self.toggle_info(cx);
         } else if self.plugins.open {
@@ -1250,6 +1260,10 @@ impl Wasabi {
             self.cancel_compose(cx);
         } else if !self.search.query.is_empty() || self.search.scope.is_some() {
             self.clear_search(window, cx);
+        } else if self.more_filters {
+            self.more_filters = false;
+        } else if self.selected.is_some() {
+            self.close_chat(cx);
         }
         cx.notify();
     }
@@ -2065,17 +2079,11 @@ impl Wasabi {
                             count,
                             cx.processor(
                                 move |this, range: std::ops::Range<usize>, _window, cx| {
-                                    let menu = this.chat_menu.clone();
-                                    let muting = this.muting;
                                     range
                                         .map(|ix| {
                                             let chat = &inbox[ix];
                                             let is_selected =
                                                 selected.as_deref() == Some(chat.jid.as_str());
-                                            if menu.as_deref() == Some(chat.jid.as_str()) {
-                                                return chat_actions_row(chat, muting, cx)
-                                                    .into_any_element();
-                                            }
                                             chat_row(chat, is_selected, this, cx).into_any_element()
                                         })
                                         .collect()
@@ -2287,91 +2295,6 @@ fn mute_choices() -> [(&'static str, i64); 3] {
     ]
 }
 
-/// A chat row turned into its actions, after a right-click.
-fn chat_actions_row(
-    chat: &ChatSummary,
-    muting: bool,
-    cx: &mut Context<Wasabi>,
-) -> gpui::Stateful<gpui::Div> {
-    use crate::wa::ChatAction;
-    let actions: Vec<(&'static str, Option<ChatAction>)> = if muting {
-        mute_choices()
-            .into_iter()
-            .map(|(label, until)| (label, Some(ChatAction::Mute(until))))
-            .collect()
-    } else {
-        let mut actions = vec![
-            (
-                if chat.pinned { "Unpin" } else { "Pin" },
-                Some(ChatAction::Pin(!chat.pinned)),
-            ),
-            if chat.muted {
-                ("Unmute", Some(ChatAction::Mute(0)))
-            } else {
-                // Opens the mute choices.
-                ("Mute…", None)
-            },
-            (
-                if chat.archived {
-                    "Unarchive"
-                } else {
-                    "Archive"
-                },
-                Some(ChatAction::Archive(!chat.archived)),
-            ),
-        ];
-        if chat.unread == 0 {
-            actions.push(("Mark unread", Some(ChatAction::MarkUnread)));
-        }
-        actions
-    };
-    let button = |label: &'static str| {
-        div()
-            .id(label)
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_xs()
-            .hover(|s| s.bg(rgb(theme::border())))
-            .child(label)
-    };
-    div()
-        .id(SharedString::from(format!("actions-{}", chat.jid)))
-        .w_full()
-        .h(px(86.))
-        .px_3()
-        .flex()
-        .items_center()
-        .gap_1()
-        .bg(rgb(theme::raised()))
-        .children(actions.into_iter().map(|(label, action)| {
-            let chat = chat.jid.clone();
-            button(label).on_click(cx.listener(move |this, _, _, cx| {
-                match action {
-                    Some(action) => {
-                        let _ = this.commands.send(Command::ChatAction {
-                            chat: chat.clone(),
-                            action,
-                        });
-                        this.chat_menu = None;
-                    }
-                    None => this.muting = true,
-                }
-                cx.notify();
-            }))
-        }))
-        .child(div().flex_1())
-        .child(
-            button("✕")
-                .text_color(rgb(theme::muted()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.chat_menu = None;
-                    cx.notify();
-                })),
-        )
-}
-
 fn chat_row(
     chat: &ChatSummary,
     selected: bool,
@@ -2390,6 +2313,7 @@ fn chat_row(
         .child(
             div()
                 .id("chat-row")
+                .group("inbox-row")
                 .size_full()
                 .rounded(px(11.))
                 .px_4()
@@ -2405,10 +2329,8 @@ fn chat_row(
                 }))
                 .on_mouse_down(gpui::MouseButton::Right, {
                     let jid = chat.jid.clone();
-                    cx.listener(move |this, _, _, cx| {
-                        this.chat_menu = Some(jid.clone());
-                        this.muting = false;
-                        cx.notify();
+                    cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
+                        this.show_popup(popup::Target::Chat(jid.clone()), e.position, window, cx);
                     })
                 })
                 .child(view.portrait(&chat.jid, &chat.name, 56., cx))
@@ -2477,6 +2399,25 @@ fn chat_row(
                                         .gap_1()
                                         .text_xs()
                                         .text_color(rgb(theme::muted()))
+                                        .child({
+                                            let jid = chat.jid.clone();
+                                            div()
+                                                .id("chat-options")
+                                                .opacity(0.)
+                                                .group_hover("inbox-row", |s| s.opacity(1.))
+                                                .child(icon(Icon::ChevronDown, 16.))
+                                                .on_click(cx.listener(
+                                                    move |this, e: &gpui::ClickEvent, w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.show_popup(
+                                                            popup::Target::Chat(jid.clone()),
+                                                            e.position(),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                        })
                                         .when(chat.muted, |d| d.child(icon(Icon::BellOff, 15.)))
                                         .when(chat.pinned, |d| d.child(icon(Icon::Pin, 15.)))
                                         .when(chat.unread > 0, |d| {

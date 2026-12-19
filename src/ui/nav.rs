@@ -129,7 +129,7 @@ impl Wasabi {
         self.chat_filter = Filter::All;
         self.more_filters = false;
         self.unlink_armed = false;
-        self.chat_menu = None;
+        self.popup = None;
         self.rebuild_inbox();
         self.focus_window = true;
         cx.notify();
