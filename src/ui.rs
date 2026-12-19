@@ -330,6 +330,8 @@ struct Thread {
     reached_start: bool,
     phone: Option<gpui::Task<()>>,
     asked: bool,
+    /// The chat's version when its messages were last read; None reloads.
+    version: Option<(i64, i64)>,
 }
 
 impl Wasabi {
@@ -667,6 +669,9 @@ impl Wasabi {
                 .background_executor()
                 .spawn(async move {
                     read(&paths, |s| {
+                        // Read before the messages, so a change in between
+                        // only means one more reload.
+                        let version = s.thread_version(&chat).ok();
                         let messages = match at {
                             None => s.messages(&chat, None, PAGE)?,
                             // Some context above the target, then on to the newest.
@@ -676,7 +681,7 @@ impl Wasabi {
                                 m
                             }
                         };
-                        Ok((s.chat_name(&chat)?, messages))
+                        Ok((s.chat_name(&chat)?, messages, version))
                     })
                 })
                 .await;
@@ -685,7 +690,7 @@ impl Wasabi {
                 if this.selected.as_deref() != Some(jid.as_str()) {
                     return;
                 }
-                let (name, messages) = loaded.unwrap_or_default();
+                let (name, messages, version) = loaded.unwrap_or_default();
                 let list = ListState::new(messages.len(), ListAlignment::Bottom, px(800.));
                 list.set_follow_mode(FollowMode::Tail);
                 if let Some((row, _)) = at
@@ -718,6 +723,7 @@ impl Wasabi {
                     loading_older: false,
                     phone: None,
                     asked: false,
+                    version,
                 });
                 cx.notify();
             })
@@ -900,19 +906,30 @@ impl Wasabi {
         };
         let jid = thread.jid.clone();
         let from = thread.messages.first().map(|m| (m.ts, m.row));
+        let known = thread.version;
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             let chat = jid.clone();
             let fresh = cx
                 .background_executor()
                 .spawn(async move {
-                    read(&paths, |s| match from {
-                        Some(from) => s.messages_from(&chat, from),
-                        None => s.messages(&chat, None, PAGE),
+                    read(&paths, |s| {
+                        // Most changes are to other chats: skip the reload.
+                        let version = s.thread_version(&chat).ok();
+                        if version.is_some() && version == known {
+                            return Ok(None);
+                        }
+                        let messages = match from {
+                            Some(from) => s.messages_from(&chat, from)?,
+                            None => s.messages(&chat, None, PAGE)?,
+                        };
+                        Ok(Some((messages, version)))
                     })
                 })
                 .await;
-            let Ok(fresh) = fresh else { return };
+            let Ok(Some((fresh, version))) = fresh else {
+                return;
+            };
             this.update(cx, |this, cx| {
                 let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
                     return;
@@ -921,6 +938,7 @@ impl Wasabi {
                     this.refresh_thread(cx);
                     return;
                 }
+                thread.version = version;
                 let same = thread
                     .messages
                     .iter()

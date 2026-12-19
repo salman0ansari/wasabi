@@ -232,6 +232,98 @@ const MIGRATIONS: &[&str] = &[
         note TEXT,
         PRIMARY KEY (chat_jid, sender_jid, msg_id, plugin)
     ) WITHOUT ROWID;
+    ",    // 21: a counter per chat that moves whenever anything shown in its
+    // messages changes, so an open chat only reloads when it has to. "*"
+    // moves when contact names change, which show in every chat.
+    "
+    CREATE TABLE thread_versions (
+        chat_jid TEXT PRIMARY KEY,
+        v INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TRIGGER messages_ins_version AFTER INSERT ON messages BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER messages_upd_version AFTER UPDATE ON messages BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+        INSERT INTO thread_versions SELECT OLD.chat_jid, 1 WHERE OLD.chat_jid IS NOT NEW.chat_jid
+            ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER messages_del_version AFTER DELETE ON messages BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER reactions_ins_version AFTER INSERT ON reactions BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER reactions_upd_version AFTER UPDATE ON reactions BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+        INSERT INTO thread_versions SELECT OLD.chat_jid, 1 WHERE OLD.chat_jid IS NOT NEW.chat_jid
+            ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER reactions_del_version AFTER DELETE ON reactions BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER polls_ins_version AFTER INSERT ON polls BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER polls_upd_version AFTER UPDATE ON polls BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+        INSERT INTO thread_versions SELECT OLD.chat_jid, 1 WHERE OLD.chat_jid IS NOT NEW.chat_jid
+            ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER polls_del_version AFTER DELETE ON polls BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER poll_options_ins_version AFTER INSERT ON poll_options BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER poll_options_upd_version AFTER UPDATE ON poll_options BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+        INSERT INTO thread_versions SELECT OLD.chat_jid, 1 WHERE OLD.chat_jid IS NOT NEW.chat_jid
+            ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER poll_options_del_version AFTER DELETE ON poll_options BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER poll_votes_ins_version AFTER INSERT ON poll_votes BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER poll_votes_upd_version AFTER UPDATE ON poll_votes BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+        INSERT INTO thread_versions SELECT OLD.chat_jid, 1 WHERE OLD.chat_jid IS NOT NEW.chat_jid
+            ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER poll_votes_del_version AFTER DELETE ON poll_votes BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER plugin_shown_ins_version AFTER INSERT ON plugin_shown BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER plugin_shown_upd_version AFTER UPDATE ON plugin_shown BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+        INSERT INTO thread_versions SELECT OLD.chat_jid, 1 WHERE OLD.chat_jid IS NOT NEW.chat_jid
+            ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER plugin_shown_del_version AFTER DELETE ON plugin_shown BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER contacts_ins_version AFTER INSERT ON contacts BEGIN
+        INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER contacts_upd_version AFTER UPDATE ON contacts BEGIN
+        INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER contacts_del_version AFTER DELETE ON contacts BEGIN
+        INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER aliases_ins_version AFTER INSERT ON aliases BEGIN
+        INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER aliases_upd_version AFTER UPDATE ON aliases BEGIN
+        INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER aliases_del_version AFTER DELETE ON aliases BEGIN
+        INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
     ",
 ];
 
@@ -1045,6 +1137,18 @@ impl Store {
                 return Ok(out);
             }
         }
+    }
+
+    /// Where a chat's messages stand: it changes whenever anything shown in
+    /// them does, including contact names. Equal versions mean an open chat
+    /// has nothing new to load.
+    pub fn thread_version(&self, chat: &str) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((SELECT v FROM thread_versions WHERE chat_jid = ?1), 0),
+                    COALESCE((SELECT v FROM thread_versions WHERE chat_jid = '*'), 0)",
+            [chat],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -3354,6 +3458,29 @@ mod tests {
         s.write(|w| w.queue_text(A, "X1", "hi", 10, None)).unwrap();
         s.write(|w| w.server_ack("X1", false)).unwrap();
         assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Failed);
+    }
+
+    #[test]
+    fn a_chat_version_moves_only_with_its_own_changes() {
+        let mut db = store();
+        let start = db.thread_version(A).unwrap();
+        db.write(|w| w.insert_message(&msg(A, A, "1", 1, "hi")))
+            .unwrap();
+        let after_message = db.thread_version(A).unwrap();
+        assert_ne!(after_message, start);
+
+        // Another chat's message leaves it alone.
+        db.write(|w| w.insert_message(&msg(B, B, "2", 2, "hello")))
+            .unwrap();
+        assert_eq!(db.thread_version(A).unwrap(), after_message);
+
+        db.write(|w| w.react(A, "1", B, false, "👍", 3)).unwrap();
+        let after_reaction = db.thread_version(A).unwrap();
+        assert_ne!(after_reaction, after_message);
+
+        // Names show in every chat.
+        db.write(|w| w.set_contact(B, Some("Bea"), None)).unwrap();
+        assert_ne!(db.thread_version(A).unwrap().1, after_reaction.1);
     }
 
     #[test]
