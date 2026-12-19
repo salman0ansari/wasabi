@@ -1242,7 +1242,26 @@ async fn sync_delete_for_me(client: Arc<Client>, target: MessageTarget) {
 fn flush_outbox(store: &mut Store, sender: &UnboundedSender<Outgoing>) -> Result<()> {
     for m in store.write(|w| w.outbox_pending())? {
         store.write(|w| w.mark_attempted(m.row))?;
+        let row = m.row;
         let _ = sender.send(m);
+        // Plugins see what we send as well as what comes in.
+        if let Some((chat, id, ts, kind, text)) = store.sent_message(row)?
+            && kind != Kind::ViewOnce
+        {
+            crate::plugins::request(crate::plugins::Request::Message(
+                crate::plugins::NewMessage {
+                    chat_name: store.chat_name(&chat)?,
+                    sender_name: "You".to_owned(),
+                    sender: ME.to_owned(),
+                    chat,
+                    from_me: true,
+                    id,
+                    ts,
+                    kind: kind.as_str().to_owned(),
+                    text,
+                },
+            ));
+        }
     }
     Ok(())
 }

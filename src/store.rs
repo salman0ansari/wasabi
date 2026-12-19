@@ -1113,6 +1113,31 @@ impl Store {
         Ok(found)
     }
 
+    /// One of our messages as plugins see it: chat, id, time, kind, text.
+    pub fn sent_message(
+        &self,
+        row: i64,
+    ) -> Result<Option<(String, String, i64, Kind, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT chat_jid, msg_id, ts, kind, body FROM messages
+                 WHERE row = ?1 AND from_me = 1",
+                [row],
+                |r| {
+                    let kind: String = r.get(3)?;
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        Kind::parse(&kind),
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
     pub fn chat_name(&self, jid: &str) -> Result<String> {
         let name: Option<String> = self
             .conn
