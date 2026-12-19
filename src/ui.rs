@@ -633,7 +633,7 @@ impl Wasabi {
         self.open_chat_at(jid, None, cx);
     }
 
-    fn close_chat(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_chat(&mut self, cx: &mut Context<Self>) {
         // Keep what was typed in the chat we're leaving.
         if let Some(previous) = self.selected.clone()
             && self.editing.is_none()
@@ -2372,7 +2372,7 @@ impl Wasabi {
                         .child("Updates"),
                 )
                 .child(self.status_strip(cx))
-                .child(updates::heading("Channels"))
+                .child(self.channels_heading(cx))
                 .when(count == 0, |d| {
                     d.child(centered(muted(
                         "Channels you follow on your phone show here",
@@ -2708,10 +2708,18 @@ fn chat_row(
                     this.open_chat(jid.clone(), cx);
                     this.composer.focus_handle(cx).focus(window, cx);
                 }))
+                // Pin, archive, mute and the rest are for chats, not channels.
                 .on_mouse_down(gpui::MouseButton::Right, {
                     let jid = chat.jid.clone();
                     cx.listener(move |this, e: &gpui::MouseDownEvent, window, cx| {
-                        this.show_popup(popup::Target::Chat(jid.clone()), e.position, window, cx);
+                        if !updates::is_channel(&jid) {
+                            this.show_popup(
+                                popup::Target::Chat(jid.clone()),
+                                e.position,
+                                window,
+                                cx,
+                            );
+                        }
                     })
                 })
                 .child(view.portrait(&chat.jid, &chat.name, 56., cx))

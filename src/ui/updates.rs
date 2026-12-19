@@ -28,6 +28,8 @@ pub(super) fn is_channel(chat: &str) -> bool {
 pub(super) struct Updates {
     pub posters: Vec<StatusPoster>,
     refreshed: Option<Instant>,
+    /// First click on Unfollow arms it for this channel; the second unfollows.
+    pub unfollow_armed: Option<String>,
 }
 
 /// Someone's Status posts, shown one at a time over the window.
@@ -365,6 +367,64 @@ impl Wasabi {
                 )
                 .children(caption.map(|c| div().max_w(px(w)).text_center().text_sm().child(c))),
         )
+    }
+}
+
+impl Wasabi {
+    /// The Channels heading, with a way to follow one by its link.
+    pub(super) fn channels_heading(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .pr_4()
+            .child(heading("Channels"))
+            .child(
+                div()
+                    .id("follow-channel")
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(theme::accent()))
+                    .hover(|s| s.bg(rgb(theme::raised())))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ask(super::prompt::Ask::FollowChannel, "", cx)
+                    }))
+                    .child("+ Follow"),
+            )
+    }
+
+    /// In an open channel's header: two clicks, so a slip doesn't unfollow.
+    pub(super) fn unfollow_button(&self, chat: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let armed = self.updates.unfollow_armed.as_deref() == Some(chat);
+        let chat = chat.to_owned();
+        div()
+            .id("unfollow")
+            .px_3()
+            .py_1()
+            .rounded_lg()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(rgb(if armed {
+                theme::danger()
+            } else {
+                theme::muted()
+            }))
+            .hover(|s| s.bg(rgb(theme::raised())))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.updates.unfollow_armed.as_deref() == Some(chat.as_str()) {
+                    this.updates.unfollow_armed = None;
+                    let _ = this
+                        .commands
+                        .send(Command::UnfollowChannel { chat: chat.clone() });
+                    this.close_chat(cx);
+                } else {
+                    this.updates.unfollow_armed = Some(chat.clone());
+                }
+                cx.notify();
+            }))
+            .child(if armed { "Unfollow?" } else { "Unfollow" })
     }
 }
 

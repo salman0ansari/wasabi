@@ -163,6 +163,8 @@ impl Wasabi {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let unfollow = super::updates::is_channel(&thread.jid)
+            .then(|| self.unfollow_button(&thread.jid, cx).into_any_element());
         let action = |id: &'static str, name| {
             motion::button(id, cx)
                 .size(px(34.))
@@ -245,6 +247,7 @@ impl Wasabi {
                 action("search-in-chat", Icon::Search)
                     .on_click(cx.listener(|this, _, _, cx| this.search_open_chat(cx))),
             )
+            .children(unfollow)
             .when(!channel, |d| {
                 d.child(
                     action("chat-options", Icon::EllipsisVertical).on_click(cx.listener(

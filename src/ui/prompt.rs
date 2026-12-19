@@ -11,6 +11,7 @@ pub(super) enum Ask {
     Rename(String),
     Describe(String),
     Status,
+    FollowChannel,
 }
 
 pub(super) struct Prompt {
@@ -29,6 +30,7 @@ impl Ask {
             Ask::Rename(_) => "Rename group",
             Ask::Describe(_) => "Group description",
             Ask::Status => "New status",
+            Ask::FollowChannel => "Follow a channel",
         }
     }
 
@@ -38,6 +40,7 @@ impl Ask {
             Ask::Join => "Invite link, like https://chat.whatsapp.com/…",
             Ask::Describe(_) => "Description (empty removes it)",
             Ask::Status => "Type a status",
+            Ask::FollowChannel => "Channel link, like https://whatsapp.com/channel/…",
         }
     }
 
@@ -47,6 +50,7 @@ impl Ask {
             Ask::Join => "Join",
             Ask::Rename(_) | Ask::Describe(_) => "Save",
             Ask::Status => "Post",
+            Ask::FollowChannel => "Follow",
         }
     }
 }
@@ -130,6 +134,7 @@ impl Wasabi {
             // Only once it's clear who it reaches.
             Ask::Status if !matches!(prompt.audience, Some(Ok(_))) => return,
             Ask::Status => Command::PostStatus { text },
+            Ask::FollowChannel => Command::FollowChannel { link: text },
         };
         let _ = self.commands.send(command);
         self.close_prompt(cx);
