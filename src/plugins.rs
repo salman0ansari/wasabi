@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -435,18 +436,7 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
                     return;
                 }
             };
-            // The clock: calls run until it passes their deadline.
-            let clock = engine.weak();
-            std::thread::Builder::new()
-                .name("wasabi-plugin-clock".into())
-                .spawn(move || {
-                    while let Some(engine) = clock.upgrade() {
-                        engine.increment_epoch();
-                        drop(engine);
-                        std::thread::sleep(TICK);
-                    }
-                })
-                .ok();
+            start_clock(&engine);
             let mut host = Host {
                 engine,
                 ui,
@@ -935,7 +925,7 @@ impl Host {
                 wasmtime::UpdateDeadline::Continue(ticks(waited) + 1)
             })
         });
-        deadline(&mut store);
+        let _clock = deadline(&mut store);
         let plugin = Plugin::instantiate(&mut store, &component, &linker).map_err(why)?;
         Ok(Running {
             id: found.manifest.id.clone(),
@@ -954,7 +944,7 @@ impl Host {
             if !r.store.data().granted.contains(&Permission::Ui) {
                 continue;
             }
-            deadline(&mut r.store);
+            let _clock = deadline(&mut r.store);
             match r.plugin.call_commands(&mut r.store) {
                 Ok(commands) => all.extend(commands.into_iter().take(20).map(|c| PluginCommand {
                     plugin: r.id.clone(),
@@ -998,7 +988,7 @@ impl Host {
             if !state.granted.contains(&Permission::Messages) || !state.may_see(&m.chat) {
                 continue;
             }
-            deadline(&mut r.store);
+            let _clock = deadline(&mut r.store);
             let shown = match r.plugin.call_on_message(&mut r.store, &message) {
                 Ok(Display::Keep) => None,
                 Ok(Display::Hide) => Some(Shown::Hide),
@@ -1038,7 +1028,7 @@ impl Host {
             {
                 continue;
             }
-            deadline(&mut r.store);
+            let _clock = deadline(&mut r.store);
             match r.plugin.call_filter_signal(&mut r.store, &wit) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1063,7 +1053,7 @@ impl Host {
             return;
         }
         let chat = chat.filter(|c| r.store.data().may_see(c));
-        deadline(&mut r.store);
+        let _clock = deadline(&mut r.store);
         let result = match event {
             None => r.plugin.call_panel(&mut r.store, chat),
             Some(event) => {
@@ -1098,7 +1088,7 @@ impl Host {
         let r = &mut self.running[ix];
         // The open chat is only passed on if the plugin may see it.
         let chat = chat.filter(|c| r.store.data().may_see(c));
-        deadline(&mut r.store);
+        let _clock = deadline(&mut r.store);
         if let Err(e) = r.plugin.call_run_command(&mut r.store, id, chat) {
             self.turn_off(vec![(ix, e)]);
         }
@@ -1121,10 +1111,66 @@ impl Host {
     }
 }
 
-/// Give the next call its time limit.
-fn deadline(store: &mut Store<State>) {
+/// Calls into plugins under way; the clock only ticks while there are any.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+static CLOCK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+static CLOCKED: std::sync::Mutex<Vec<wasmtime::EngineWeak>> = std::sync::Mutex::new(Vec::new());
+
+/// The clock calls run against: it passes their deadline. One thread for
+/// the whole process, asleep while no call runs.
+fn start_clock(engine: &Engine) {
+    CLOCKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(engine.weak());
+    CLOCK.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("wasabi-plugin-clock".into())
+            .spawn(|| {
+                loop {
+                    if CALLS.load(Ordering::Acquire) == 0 {
+                        std::thread::park();
+                        continue;
+                    }
+                    CLOCKED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|weak| match weak.upgrade() {
+                            Some(engine) => {
+                                engine.increment_epoch();
+                                true
+                            }
+                            None => false,
+                        });
+                    std::thread::sleep(TICK);
+                }
+            })
+            .expect("spawn the plugin clock")
+            .thread()
+            .clone()
+    });
+}
+
+/// Keeps the clock ticking while a call runs.
+struct Ticking;
+
+impl Drop for Ticking {
+    fn drop(&mut self) {
+        CALLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Give the next call its time limit, and keep the clock ticking until the
+/// returned guard is dropped.
+#[must_use]
+fn deadline(store: &mut Store<State>) -> Ticking {
     store.data_mut().waited = Duration::ZERO;
     store.set_epoch_deadline(ticks(CALL_LIMIT));
+    CALLS.fetch_add(1, Ordering::AcqRel);
+    if let Some(clock) = CLOCK.get() {
+        clock.unpark();
+    }
+    Ticking
 }
 
 /// Clock ticks in this long.
@@ -1341,15 +1387,8 @@ mod tests {
         let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, _wa_rx) = tokio::sync::mpsc::unbounded_channel();
         let engine = engine().unwrap();
-        let clock = engine.clone();
-        let ticking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let tick = ticking.clone();
-        let ticker = std::thread::spawn(move || {
-            while tick.load(std::sync::atomic::Ordering::Relaxed) {
-                clock.increment_epoch();
-                std::thread::sleep(TICK);
-            }
-        });
+        // The real clock, which only ticks while a call runs.
+        start_clock(&engine);
         let mut host = Host {
             engine,
             ui,
@@ -1377,8 +1416,6 @@ mod tests {
             kind: "text".into(),
             text: Some("plugin stall".into()),
         });
-        ticking.store(false, std::sync::atomic::Ordering::Relaxed);
-        ticker.join().unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "the call was not cut off"
