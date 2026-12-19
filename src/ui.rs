@@ -106,10 +106,6 @@ pub struct Wasabi {
     opener: notify::Opener,
     /// The message the next one sent replies to.
     replying_to: Option<Message>,
-    /// The message whose reaction picker is open.
-    reacting: Option<i64>,
-    /// The message whose menu is open.
-    menu: Option<i64>,
     /// Our message being edited in the message box.
     editing: Option<Message>,
     /// Something that went wrong, shown above the message box.
@@ -388,8 +384,6 @@ impl Wasabi {
             },
             opener,
             replying_to: None,
-            reacting: None,
-            menu: None,
             editing: None,
             problem: None,
             search: Search {
@@ -553,8 +547,6 @@ impl Wasabi {
         self.motion.info = Default::default();
         self.close_media();
         self.replying_to = None;
-        self.reacting = None;
-        self.menu = None;
         self.editing = None;
         self.problem = None;
         self.highlight = None;
@@ -829,7 +821,6 @@ impl Wasabi {
             return;
         }
         self.leave_edit(cx);
-        self.menu = None;
         self.replying_to = Some(message);
         self.composer.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -977,7 +968,6 @@ impl Wasabi {
         self.composer
             .update(cx, |c, cx| c.set_text(&text, window, cx));
         self.replying_to = None;
-        self.menu = None;
         self.editing = Some(message);
         self.composer.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -1195,7 +1185,6 @@ impl Render for Wasabi {
 
 impl Wasabi {
     fn start_forward(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
         self.open_picker(PickerMode::Forward(message.row), window, cx);
     }
 
@@ -1246,9 +1235,6 @@ impl Wasabi {
             self.focus_main(window, cx);
         } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
             self.dismiss_popup(window, cx);
-        } else if self.menu.is_some() || self.reacting.is_some() {
-            self.menu = None;
-            self.reacting = None;
         } else if self.info.open {
             self.toggle_info(cx);
         } else if self.plugins.open {
@@ -2135,11 +2121,8 @@ impl Wasabi {
         };
         let messages = thread.messages.clone();
         let is_group = thread.jid.ends_with("@g.us");
-        let admin = self.admin_here();
         let commands = self.commands.clone();
         let view = cx.entity().downgrade();
-        let reacting = self.reacting;
-        let menu = self.menu;
         let highlight = self.highlight;
         let portraits = self.portraits.clone();
         let revealed = self.revealed.clone();
@@ -2191,12 +2174,9 @@ impl Wasabi {
                         album,
                         width,
                         is_group,
-                        admin,
                         once: messages[ix].kind == Kind::ViewOnce
                             && once.contains(&messages[ix].media_key()),
                         busy: active == Some(messages[ix].row),
-                        picking: reacting == Some(messages[ix].row),
-                        menu_open: menu == Some(messages[ix].row),
                         highlighted: highlight == Some(messages[ix].row),
                         revealed: revealed.contains(&messages[ix].row),
                         commands: &commands,
@@ -2642,15 +2622,9 @@ struct Row<'a> {
     portraits: &'a Entity<portrait::Portraits>,
     album: &'a [Message],
     width: f32,
-    /// We're an admin of this group.
-    admin: bool,
     busy: bool,
     once: bool,
     is_group: bool,
-    /// The reaction picker is open on this message.
-    picking: bool,
-    /// The message menu is open on this message.
-    menu_open: bool,
     /// Jumped to from search.
     highlighted: bool,
     /// Hidden by a plugin, but the user asked to see it.
@@ -2757,171 +2731,6 @@ fn reaction_pills(m: &Message, commands: &UnboundedSender<Command>) -> Option<im
 /// How long WhatsApp lets a message be edited, and deleted for everyone.
 const EDIT_WINDOW_SECS: i64 = 15 * 60;
 const REVOKE_WINDOW_SECS: i64 = 48 * 3600;
-
-/// The open message menu beside a bubble: what can be done with it.
-fn message_menu(m: &Message, row: &Row<'_>) -> impl IntoElement {
-    let age = chrono::Utc::now().timestamp() - m.ts;
-    let sent = !matches!(m.status, Status::Queued | Status::Failed | Status::Unknown);
-    let text = m.body.clone().filter(|_| m.kind == Kind::Text);
-    let can_edit = m.from_me && sent && text.is_some() && age < EDIT_WINDOW_SECS;
-    // Admins may delete anyone's message; the server decides how late.
-    let can_revoke = (m.from_me && sent && age < REVOKE_WINDOW_SECS)
-        || (row.admin && !m.from_me && m.kind != Kind::Deleted);
-
-    let item = |id: &'static str, label: &'static str, danger: bool| {
-        div()
-            .id((id, m.row as u64))
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .cursor_pointer()
-            .text_xs()
-            .text_color(rgb(if danger {
-                theme::danger()
-            } else {
-                theme::text()
-            }))
-            .hover(|s| s.bg(rgb(theme::border())))
-            .child(label)
-    };
-    let close = |view: &WeakEntity<Wasabi>, cx: &mut gpui::App| {
-        view.update(cx, |this, cx| {
-            this.menu = None;
-            cx.notify();
-        })
-        .ok();
-    };
-    let row_id = m.row;
-    div()
-        .flex()
-        .flex_wrap()
-        .gap_0p5()
-        .p_0p5()
-        .rounded_lg()
-        .bg(rgb(theme::raised()))
-        .border_1()
-        .border_color(rgb(theme::border()))
-        .children(text.map(|text| {
-            let view = row.view.clone();
-            item("copy", "Copy", false).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                close(&view, cx);
-            })
-        }))
-        .when(can_edit, |d| {
-            let view = row.view.clone();
-            let message = m.clone();
-            d.child(item("edit", "Edit", false).on_click(move |_, window, cx| {
-                let message = message.clone();
-                view.update(cx, |this, cx| this.start_edit(message, window, cx))
-                    .ok();
-            }))
-        })
-        .when(
-            !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album),
-            |d| {
-                let view = row.view.clone();
-                let message = m.clone();
-                d.child(
-                    item("forward", "Forward", false).on_click(move |_, window, cx| {
-                        let message = message.clone();
-                        view.update(cx, |this, cx| this.start_forward(message, window, cx))
-                            .ok();
-                    }),
-                )
-            },
-        )
-        .when(row.is_group && m.from_me && sent, |d| {
-            let view = row.view.clone();
-            d.child(item("info", "Info", false).on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.menu = None;
-                    this.show_receipts(row_id, cx);
-                })
-                .ok();
-            }))
-        })
-        .child({
-            let (view, commands) = (row.view.clone(), row.commands.clone());
-            item("delete-me", "Delete for me", true).on_click(move |_, _, cx| {
-                let _ = commands.send(Command::Delete {
-                    row: row_id,
-                    for_everyone: false,
-                });
-                close(&view, cx);
-            })
-        })
-        .when(can_revoke, |d| {
-            let (view, commands) = (row.view.clone(), row.commands.clone());
-            d.child(
-                item("delete-all", "Delete for everyone", true).on_click(move |_, _, cx| {
-                    let _ = commands.send(Command::Delete {
-                        row: row_id,
-                        for_everyone: true,
-                    });
-                    close(&view, cx);
-                }),
-            )
-        })
-        .child({
-            let view = row.view.clone();
-            item("menu-close", "✕", false)
-                .text_color(rgb(theme::muted()))
-                .on_click(move |_, _, cx| close(&view, cx))
-        })
-}
-
-/// The open reaction picker beside a bubble.
-fn reaction_picker(m: &Message, row: &Row<'_>) -> impl IntoElement {
-    div()
-        .flex()
-        .gap_0p5()
-        .px_1()
-        .py_0p5()
-        .rounded_full()
-        .bg(rgb(theme::raised()))
-        .border_1()
-        .border_color(rgb(theme::border()))
-        .children(QUICK_REACTIONS.iter().map(|emoji| {
-            let commands = row.commands.clone();
-            let view = row.view.clone();
-            let message = m.clone();
-            let mine = m.reactions.iter().any(|r| r.mine && r.emoji == *emoji);
-            div()
-                .id(SharedString::from(format!("pick-{}-{emoji}", m.row)))
-                .px_1()
-                .rounded_full()
-                .cursor_pointer()
-                .when(mine, |d| d.bg(rgb(theme::border())))
-                .hover(|s| s.bg(rgb(theme::border())))
-                .on_click(move |_, _, cx| {
-                    toggle_reaction(&message, emoji, &commands);
-                    view.update(cx, |this, cx| {
-                        this.reacting = None;
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .child(reaction_glyph(emoji))
-        }))
-        .child({
-            let view = row.view.clone();
-            let message = m.clone();
-            div()
-                .id(SharedString::from(format!("pick-more-{}", m.row)))
-                .px_1()
-                .rounded_full()
-                .cursor_pointer()
-                .text_color(rgb(theme::muted()))
-                .hover(|s| s.bg(rgb(theme::border())).text_color(rgb(theme::text())))
-                .on_click(move |_, window, cx| {
-                    let target = emoji::EmojiTarget::React(Box::new(message.clone()));
-                    view.update(cx, |this, cx| this.open_emoji(target, window, cx))
-                        .ok();
-                })
-                .child("＋")
-        })
-}
 
 fn message_row(
     m: &Message,
@@ -3144,15 +2953,8 @@ fn message_row(
                 cx,
             )))
         });
-    // Beside the bubble: the reaction picker when open, otherwise the
-    // react and reply buttons, shown on hover.
-    let mut actions = Some(()).map(|()| {
-        if row.menu_open {
-            return message_menu(m, &row).into_any_element();
-        }
-        if row.picking {
-            return reaction_picker(m, &row).into_any_element();
-        }
+    // Floating menus must not disturb the scroll anchor or bubble width.
+    let actions = {
         let deleted = m.kind == Kind::Deleted;
         let button = |id: &'static str, label: Icon| {
             div()
@@ -3174,12 +2976,15 @@ fn message_row(
             .group_hover("message", |s| s.opacity(1.))
             .when(!deleted, |d| {
                 d.child(
-                    button("react", Icon::FaceSlightlySmiling).on_click(move |_, _, cx| {
+                    button("react", Icon::FaceSlightlySmiling).on_click(move |event, w, cx| {
                         react_view
                             .update(cx, |this, cx| {
-                                this.reacting = Some(row_id);
-                                this.menu = None;
-                                cx.notify();
+                                this.show_popup(
+                                    popup::Target::Reactions(row_id),
+                                    event.position(),
+                                    w,
+                                    cx,
+                                )
                             })
                             .ok();
                     }),
@@ -3192,22 +2997,14 @@ fn message_row(
                 }))
             })
             .child(
-                button("menu", Icon::EllipsisVertical).on_click(move |_, _, cx| {
+                button("menu", Icon::ChevronDown).on_click(move |event, w, cx| {
                     menu_view
                         .update(cx, |this, cx| {
-                            this.menu = Some(row_id);
-                            this.reacting = None;
-                            cx.notify();
+                            this.show_popup(popup::Target::Message(row_id), event.position(), w, cx)
                         })
                         .ok();
                 }),
             )
-            .into_any_element()
-    });
-    let below = if row.menu_open || row.picking {
-        actions.take()
-    } else {
-        None
     };
     let bubble = if retryable {
         let row = m.row;
@@ -3226,12 +3023,10 @@ fn message_row(
     let menu_view = view.clone();
     let id = m.row;
     let bubble = div()
-        .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
+        .on_mouse_down(gpui::MouseButton::Right, move |event, w, cx| {
             menu_view
                 .update(cx, |this, cx| {
-                    this.menu = Some(id);
-                    this.reacting = None;
-                    cx.notify();
+                    this.show_popup(popup::Target::Message(id), event.position, w, cx)
                 })
                 .ok();
         })
@@ -3293,13 +3088,12 @@ fn message_row(
                 // The actions sit on the inner side of the bubble.
                 .map(|d| {
                     if m.from_me {
-                        d.children(actions).child(bubble)
+                        d.child(actions).child(bubble)
                     } else {
-                        d.child(bubble).children(actions)
+                        d.child(bubble).child(actions)
                     }
                 }),
         )
-        .children(below)
         .into_any_element()
 }
 

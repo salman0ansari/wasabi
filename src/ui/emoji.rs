@@ -84,8 +84,6 @@ impl Wasabi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reacting = None;
-        self.menu = None;
         self.open_picker(PickerMode::Emoji(target), window, cx);
     }
 

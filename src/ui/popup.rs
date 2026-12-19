@@ -7,6 +7,8 @@ pub(super) enum Target {
     Header,
     Chat(String),
     Attach,
+    Message(i64),
+    Reactions(i64),
 }
 
 pub(super) struct Popup {
@@ -26,6 +28,13 @@ enum Action {
     MuteChoices,
     Pick(Pick),
     Poll,
+    Reply,
+    React,
+    Copy,
+    Forward,
+    Edit,
+    Receipts,
+    Delete(bool),
 }
 
 impl Popup {
@@ -53,6 +62,8 @@ impl Popup {
                     (Icon::ChartColumn, "Poll", Poll),
                 ];
             }
+            Target::Message(row) => return app.message_options(*row),
+            Target::Reactions(_) => return vec![],
             Target::Header => app.selected_chat(),
             Target::Chat(jid) => app.chats.iter().find(|c| &c.jid == jid),
         };
@@ -109,6 +120,48 @@ impl Popup {
 }
 
 impl Wasabi {
+    fn popup_message(&self, row: i64) -> Option<&Message> {
+        self.thread.as_ref()?.messages.iter().find(|m| {
+            m.row == row
+                && (self.revealed.contains(&row)
+                    || !m.plugin.as_ref().is_some_and(|p| p.hidden_by.is_some()))
+        })
+    }
+
+    fn message_options(&self, row: i64) -> Vec<(Icon, &'static str, Action)> {
+        let Some(m) = self.popup_message(row) else {
+            return vec![];
+        };
+        let age = chrono::Utc::now().timestamp() - m.ts;
+        let sent = !matches!(m.status, Status::Queued | Status::Failed | Status::Unknown);
+        let mut rows = vec![];
+        if m.kind != Kind::Deleted {
+            if self.attachment.is_none() {
+                rows.push((Icon::Reply, "Reply", Action::Reply));
+            }
+            rows.push((Icon::FaceSlightlySmiling, "React", Action::React));
+        }
+        if m.kind == Kind::Text && m.body.is_some() {
+            rows.push((Icon::Copy, "Copy", Action::Copy));
+            if m.from_me && sent && age < EDIT_WINDOW_SECS && self.attachment.is_none() {
+                rows.push((Icon::Pencil, "Edit", Action::Edit));
+            }
+        }
+        if !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album) {
+            rows.push((Icon::Forward, "Forward", Action::Forward));
+        }
+        if m.from_me && sent && m.chat_jid.ends_with("@g.us") {
+            rows.push((Icon::Info, "Message info", Action::Receipts));
+        }
+        rows.push((Icon::Trash, "Delete for me", Action::Delete(false)));
+        if (m.from_me && sent && age < REVOKE_WINDOW_SECS)
+            || (self.admin_here() && !m.from_me && m.kind != Kind::Deleted)
+        {
+            rows.push((Icon::Trash, "Delete for everyone", Action::Delete(true)));
+        }
+        rows
+    }
+
     pub(super) fn show_popup(
         &mut self,
         target: Target,
@@ -116,8 +169,6 @@ impl Wasabi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menu = None;
-        self.reacting = None;
         self.popup = Some(Popup {
             target,
             anchor,
@@ -150,7 +201,34 @@ impl Wasabi {
             Target::Chat(jid) => Some(jid.clone()),
             _ => self.selected.clone(),
         };
+        let row = match popup.target {
+            Target::Message(row) => Some(row),
+            _ => None,
+        };
+        let anchor = popup.anchor;
         self.dismiss_popup(window, cx);
+        if let Some(row) = row {
+            let Some(m) = self.popup_message(row).cloned() else {
+                return;
+            };
+            match action {
+                Action::Reply => self.start_reply(m, window, cx),
+                Action::React => self.show_popup(Target::Reactions(row), anchor, window, cx),
+                Action::Forward => self.start_forward(m, window, cx),
+                Action::Edit => self.start_edit(m, window, cx),
+                Action::Copy => {
+                    if let Some(body) = m.body {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(body));
+                    }
+                }
+                Action::Receipts => self.show_receipts(row, cx),
+                Action::Delete(for_everyone) => {
+                    let _ = self.commands.send(Command::Delete { row, for_everyone });
+                }
+                _ => {}
+            }
+            return;
+        }
         match action {
             Action::Info => self.open_info(cx),
             Action::Search => self.search_open_chat(cx),
@@ -162,7 +240,7 @@ impl Wasabi {
                     let _ = self.commands.send(Command::ChatAction { chat, action });
                 }
             }
-            Action::MuteChoices => unreachable!(),
+            _ => {}
         }
     }
 
@@ -172,6 +250,95 @@ impl Wasabi {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let popup = self.popup.as_ref()?;
+        let card = if let Target::Reactions(row) = popup.target {
+            let m = self.popup_message(row)?;
+            self.quick_reactions(popup, m, window, cx)
+        } else {
+            self.menu_card(popup, window, cx)?
+        };
+        Some(self.popup_backdrop(popup, card, cx))
+    }
+
+    fn quick_reactions(
+        &self,
+        popup: &Popup,
+        m: &Message,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let t = popup.progress.value;
+        let scale = if popup.closing { 1. } else { 0.75 + 0.25 * t };
+        let width = 298. * scale;
+        let view = window.viewport_size();
+        let left = fit(f32::from(popup.anchor.x) - width / 2., width, view.width);
+        let y = f32::from(popup.anchor.y);
+        let top = fit(if y > 78. { y - 72. } else { y + 18. }, 54., view.height);
+        let row = m.row;
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(top + 8. * (1. - t)))
+            .occlude()
+            .w(px(width))
+            .h(px(54. * scale))
+            .rounded_full()
+            .bg(rgb(theme::panel()))
+            .shadow_md()
+            .opacity(t)
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(
+                QUICK_REACTIONS
+                    .into_iter()
+                    .chain(["＋"])
+                    .enumerate()
+                    .map(|(ix, emoji)| {
+                        let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+                        let size = 24.
+                            * scale
+                            * (0.6 + 0.4 * ((t - ix as f32 * 0.04) * 1.35).clamp(0., 1.));
+                        div()
+                            .id(("quick", ix))
+                            .size(px(40. * scale))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(mine, |d| d.bg(rgb(theme::selected())))
+                            .hover(|s| s.bg(rgb(theme::raised())).text_size(px(29.)))
+                            .text_size(px(size))
+                            .when(emoji == "❤️", |d| d.text_color(rgb(0xe3404b)))
+                            .child(emoji)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if !this.popup.as_ref().is_some_and(Popup::active) {
+                                    return;
+                                }
+                                this.dismiss_popup(w, cx);
+                                let Some(m) = this.popup_message(row) else {
+                                    return;
+                                };
+                                if ix == QUICK_REACTIONS.len() {
+                                    this.open_emoji(
+                                        emoji::EmojiTarget::React(Box::new(m.clone())),
+                                        w,
+                                        cx,
+                                    );
+                                } else {
+                                    toggle_reaction(m, emoji, &this.commands);
+                                }
+                            }))
+                    }),
+            )
+    }
+
+    fn menu_card(
+        &self,
+        popup: &Popup,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
         let options = popup.options(self);
         if options.is_empty() {
             return None;
@@ -194,7 +361,8 @@ impl Wasabi {
         let y = f32::from(popup.anchor.y);
         let (left, top) = match popup.target {
             Target::Header => (x + 16. - width, 54. - offset),
-            Target::Chat(_) => (x, y - offset),
+            Target::Chat(_) | Target::Message(_) => (x, y - offset),
+            Target::Reactions(_) => return None,
             Target::Attach => (x - width * 0.5, y - 32. - height + offset),
         };
         let card =
@@ -221,6 +389,9 @@ impl Wasabi {
                         .gap_3()
                         .rounded_lg()
                         .text_size(px(14. * scale))
+                        .when(matches!(action, Action::Delete(_)), |d| {
+                            d.text_color(rgb(theme::danger()))
+                        })
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(theme::raised())))
                         .child(icon(name, 18. * scale).text_color(rgb(
@@ -235,35 +406,42 @@ impl Wasabi {
                             this.popup_action(action, window, cx)
                         }))
                 }));
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .when(popup.active(), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    this.dismiss_popup(w, cx);
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    this.dismiss_popup(w, cx);
-                                }),
-                            ),
-                    )
-                })
-                .child(card)
-                .into_any_element(),
-        )
+        Some(card)
+    }
+
+    fn popup_backdrop(
+        &self,
+        popup: &Popup,
+        card: gpui::Div,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .absolute()
+            .inset_0()
+            .when(popup.active(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_popup(w, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_popup(w, cx);
+                            }),
+                        ),
+                )
+            })
+            .child(card)
+            .into_any_element()
     }
 }
 
