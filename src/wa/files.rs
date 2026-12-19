@@ -119,7 +119,7 @@ impl Files {
                 }) {
                 let bytes = tokio::select! {
                     _ = reply.closed() => None,
-                    bytes = media::download(&client,item,FILE_LIMIT) => bytes,
+                    bytes = media::download(&client,item,FILE_LIMIT,media::Plain::allowed_in(&key.chat)) => bytes,
                 };
                 (actual, bytes)
             } else {

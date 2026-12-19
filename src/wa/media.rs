@@ -71,8 +71,9 @@ impl Loader {
                 }
             };
             let client = online.then(|| client.clone());
+            let plain = Plain::allowed_in(&key.chat);
             self.running.spawn(async move {
-                let result = load(source, fit, client.as_deref(), &mut reply).await;
+                let result = load(source, fit, (client.as_deref(), plain), &mut reply).await;
                 match result {
                     Ok((preview, download)) => Some(Loaded {
                         key,
@@ -139,9 +140,27 @@ trait Downloader {
     async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>>;
 }
 
-impl Downloader for Option<&Client> {
+/// A client, if online, and whether the media may be unencrypted.
+impl Downloader for (Option<&Client>, Plain) {
     async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>> {
-        download(self?, item, MAX_BYTES).await
+        download(self.0?, item, MAX_BYTES, self.1).await
+    }
+}
+
+/// Whether media may come unencrypted, as Channel posts' media does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Plain {
+    Refused,
+    Allowed,
+}
+
+impl Plain {
+    pub fn allowed_in(chat: &str) -> Self {
+        if chat.ends_with("@newsletter") {
+            Plain::Allowed
+        } else {
+            Plain::Refused
+        }
     }
 }
 
@@ -149,9 +168,12 @@ pub(super) async fn download(
     client: &Client,
     item: &dyn Downloadable,
     limit: u64,
+    plain: Plain,
 ) -> Option<Vec<u8>> {
-    // Ordinary chat attachments use encrypted media on WhatsApp's CDN.
-    if !item.is_encrypted()
+    // Chat attachments are encrypted on WhatsApp's CDN. Channel media is
+    // public: unencrypted, but still from the CDN and checked by its hash.
+    let unencrypted_ok = plain == Plain::Allowed && item.file_sha256().is_some();
+    if (!item.is_encrypted() && !unencrypted_ok)
         || item.static_url().is_some()
         || item.file_length().is_some_and(|n| n > limit)
     {
@@ -240,6 +262,13 @@ mod tests {
         MediaSource::Original(message.encode_to_vec())
     }
 
+    #[test]
+    fn only_channels_take_unencrypted_media() {
+        assert_eq!(Plain::allowed_in("1203@newsletter"), Plain::Allowed);
+        assert_eq!(Plain::allowed_in("111@s.whatsapp.net"), Plain::Refused);
+        assert_eq!(Plain::allowed_in("123-456@g.us"), Plain::Refused);
+    }
+
     #[tokio::test]
     async fn only_a_decodable_download_goes_into_the_cache() {
         let (mut tx, _rx) = oneshot::channel();
@@ -289,7 +318,9 @@ mod tests {
         let mut message = wa::Message::default();
         message.sticker_message = MessageField::some(sticker);
         let source = MediaSource::Original(message.encode_to_vec());
-        let (preview, download) = load(source, Fit::Full, None, &mut tx).await.unwrap();
+        let (preview, download) = load(source, Fit::Full, (None, Plain::Refused), &mut tx)
+            .await
+            .unwrap();
         assert!(preview.thumbnail);
         assert!(download.is_none());
     }
