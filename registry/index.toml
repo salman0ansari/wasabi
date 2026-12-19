@@ -1,0 +1,19 @@
+# wasabi's plugin registry. wasabi reads this file to offer plugins under
+# Plugins → Browse plugins.
+#
+# To list a plugin, add a [[plugin]] entry by pull request: the fields of
+# its plugin.toml, plus where its component is and the component's
+# SHA-256 (`sha256sum plugin.wasm`). `wasm` is an https URL, or a path
+# beside this file. wasabi refuses a download whose checksum differs.
+
+[[plugin]]
+id = "echo"
+name = "Echo"
+version = "0.1.0"
+author = "wasabi"
+description = "An example plugin: notes and hides test messages, and fills the message box."
+permissions = ["messages", "ui", "signals", "chats", "media", "send", "network"]
+network = ["example.com"]
+panel = "Echo notes"
+wasm = "echo.wasm"
+sha256 = "7ae8630ef6938a1579dce647fb4173ad158195b16850e24f0402b904b0c48434"
