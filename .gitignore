@@ -11,3 +11,4 @@ design-reference.png
 # Planning docs keep local, never commit
 /PLAN.md
 /FEATURES.md
+/BENCHMARK.md

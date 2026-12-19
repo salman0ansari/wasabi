@@ -56,3 +56,10 @@ incremental = false
 # dev builds too; wasabi's own code stays quick to rebuild.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The shipped build: as fast and small as the compiler can make it.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
