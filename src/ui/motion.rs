@@ -17,6 +17,11 @@ pub(super) const QUICK: Timing = Timing {
     curve: [0.2, 0., 0., 1.],
 };
 
+const PANEL: Timing = Timing {
+    ms: 200.,
+    curve: [0.25, 0.1, 0.25, 1.],
+};
+
 impl Timing {
     // CSS cubic-bezier defines x as elapsed time. Solve for the parameter
     // first, then read y. All the curves here are monotonic in x.
@@ -75,6 +80,33 @@ pub(super) struct Motion {
     pressed: Option<&'static str>,
     held: bool,
     pressure: Transition,
+    pub info: Transition,
+    pub filters: Transition,
+}
+
+impl Wasabi {
+    pub(super) fn advance_motion(&mut self, window: &Window, cx: &gpui::App) {
+        let now = Instant::now();
+        let reduced = cx.reduce_motion();
+        let info = &mut self.motion.info;
+        if info.sample(self.info.open, now, PANEL, reduced) {
+            window.request_animation_frame();
+        } else if !self.info.open {
+            self.info.clear_details();
+        }
+        let extra = matches!(
+            self.chat_filter,
+            nav::Filter::Pinned | nav::Filter::Muted | nav::Filter::Direct
+        );
+        if self
+            .motion
+            .filters
+            .sample(extra || self.more_filters, now, PANEL, reduced)
+        {
+            window.request_animation_frame();
+        }
+        self.motion.frame(window, cx);
+    }
 }
 
 impl Motion {
@@ -87,7 +119,7 @@ impl Motion {
         }
     }
 
-    pub fn frame(&mut self, window: &Window, cx: &gpui::App) {
+    fn frame(&mut self, window: &Window, cx: &gpui::App) {
         let now = Instant::now();
         let reduced = cx.reduce_motion();
         if !window.is_window_active() || reduced {
@@ -144,7 +176,7 @@ mod tests {
 
     #[test]
     fn curves_match_css_time_and_stop_at_endpoints() {
-        for curve in [BUTTON, QUICK] {
+        for curve in [BUTTON, QUICK, PANEL] {
             assert_eq!(curve.ease(0.), 0.);
             assert_eq!(curve.ease(1.), 1.);
             let [x1, y1, x2, y2] = curve.curve;

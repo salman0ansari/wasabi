@@ -471,6 +471,7 @@ impl Wasabi {
                     self.own_jid = None;
                     self.chats.clear();
                     self.info = Default::default();
+                    self.motion.info = Default::default();
                     self.rebuild_inbox();
                     self.selected = None;
                     self.thread = None;
@@ -552,6 +553,7 @@ impl Wasabi {
         self.mentions_open(&jid, cx);
         // Receipts belong to a message in the chat we're leaving.
         self.info = Default::default();
+        self.motion.info = Default::default();
         self.load_info(cx);
         self.editing = None;
         self.restore_draft(&jid, cx);
@@ -1086,7 +1088,7 @@ fn read<T: Default>(
 
 impl Render for Wasabi {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.motion.frame(window, cx);
+        self.advance_motion(window, cx);
         // Focus moves asked for where no window was at hand.
         if std::mem::take(&mut self.focus_search) {
             self.search.input.focus_handle(cx).focus(window, cx);
@@ -1846,7 +1848,14 @@ impl Wasabi {
         let l = layout::Layout::new(width, self.placement.inbox, self.placement.info);
         let panel = self.panel_layer(&l, window, cx);
         let open = panel.is_some();
-        let space = width - 80. - l.inbox - if open && !l.overlay { l.info } else { 0. };
+        let space = width
+            - 80.
+            - l.inbox
+            - if open && !l.overlay {
+                l.info * self.motion.info.value
+            } else {
+                0.
+            };
 
         div()
             .size_full()
@@ -1875,7 +1884,7 @@ impl Wasabi {
             )
             .child(self.divider(layout::Divider::Inbox, 80. + l.inbox, cx))
             .children(panel)
-            .when(open, |d| {
+            .when(open && self.motion.info.value == 1., |d| {
                 d.child(self.divider(layout::Divider::Info, l.info, cx))
             })
             .when_some(self.resizing, |d, s| d.child(self.resizing_layer(s, cx)))
@@ -2132,7 +2141,7 @@ impl Wasabi {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.thread_header(thread, width < if self.info.open { 420. } else { 500. }, cx))
+            .child(self.thread_header(thread, width < 400. + self.header_padding(), cx))
             .child(div().flex().justify_center().when(
                 thread.reached_start && !thread.messages.is_empty() && self.link == Link::Online,
                 |d| {

@@ -1,8 +1,7 @@
 //! Keep enough space for the composer. On narrow windows chat info floats
 //! above the right edge instead of squeezing the thread.
 use super::*;
-use gpui::{Animation, AnimationExt, MouseButton};
-use std::time::Duration;
+use gpui::MouseButton;
 
 #[derive(Clone, Copy)]
 pub(super) enum Divider {
@@ -109,17 +108,20 @@ impl Wasabi {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let content = self.info_panel(l.info, window, cx)?;
+        // Clip a full-width page. Only the portion already on screen
+        // takes space away from the conversation.
+        let progress = self.motion.info.value;
         let panel = div()
+            .relative()
             .flex_none()
             .h_full()
-            .w(px(l.info))
+            .w(px(l.info * progress))
+            .overflow_hidden()
             .occlude()
-            .child(content)
-            .with_animation(
-                "slide-info",
-                Animation::new(Duration::from_millis(155)).with_easing(gpui::ease_out_quint()),
-                |d, t| d.relative().left(px((1. - t) * 32.)).opacity(0.6 + 0.4 * t),
-            );
+            .child(div().h_full().w(px(l.info)).child(content))
+            .when(!self.info.open, |d| {
+                d.child(div().absolute().inset_0().occlude())
+            });
         if !l.overlay {
             return Some(panel.into_any_element());
         }
@@ -134,18 +136,25 @@ impl Wasabi {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(rgba(0x00000016))
+                        .bg(rgba((22. * progress) as u32))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.toggle_info(cx);
+                                if this.info.open {
+                                    this.toggle_info(cx);
+                                }
                             }),
                         ),
                 )
                 .child(panel)
                 .into_any_element(),
         )
+    }
+
+    pub(super) fn header_padding(&self) -> f32 {
+        // Leave room for the window controls until the panel covers them.
+        (106. - 300. * self.motion.info.value).max(14.)
     }
 
     pub(super) fn thread_header(
@@ -180,7 +189,7 @@ impl Wasabi {
             .bg(rgb(theme::panel()))
             .flex()
             .pl_4()
-            .pr(px(if self.info.open { 14. } else { 106. }))
+            .pr(px(self.header_padding()))
             .gap_1()
             .child(
                 div()

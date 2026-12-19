@@ -25,18 +25,30 @@ pub(super) struct InfoPanel {
     leave_armed: bool,
 }
 
+impl InfoPanel {
+    pub(super) fn clear_details(&mut self) {
+        self.gallery = false;
+        self.cursors.clear();
+        self.loading = None;
+        if !self.items.is_empty() {
+            self.items = Rc::default();
+        }
+        self.receipts = None;
+        self.member = None;
+        self.leave_armed = false;
+    }
+}
+
 impl Wasabi {
-    /// Show or hide the panel for the open group.
     pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
         self.info.open = !self.info.open;
-        self.info.gallery = false;
-        self.info.cursors.clear();
-        self.info.loading = None;
-        self.info.items = Rc::default();
-        self.info.receipts = None;
-        self.info.member = None;
-        self.info.leave_armed = false;
-        self.load_info(cx);
+        if self.info.open {
+            self.info.clear_details();
+            self.load_info(cx);
+        } else {
+            // Keep the visible page until the panel slides out.
+            self.info.loading = None;
+        }
         cx.notify();
     }
 
@@ -88,7 +100,9 @@ impl Wasabi {
 
     /// Re-read the open group's info, if the panel is showing.
     pub(super) fn load_info(&mut self, cx: &mut Context<Self>) {
-        if let Some((row, _)) = self.info.receipts {
+        if self.info.open
+            && let Some((row, _)) = self.info.receipts
+        {
             let paths = self.paths.clone();
             cx.spawn(async move |this, cx| {
                 let receipts = cx
@@ -147,7 +161,7 @@ impl Wasabi {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let chat = self.selected.as_deref()?;
-        if !self.info.open {
+        if !self.info.open && self.motion.info.value == 0. {
             return None;
         }
         let info = self

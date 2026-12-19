@@ -271,10 +271,11 @@ impl Wasabi {
             .child(label)
         };
         let extra = matches!(self.chat_filter, Pinned | Muted | Direct);
+        let progress = self.motion.filters.value;
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(8. * progress))
             .border_b_1()
             .border_color(rgb(theme::border()))
             .pb(px(14.))
@@ -303,9 +304,12 @@ impl Wasabi {
                             })),
                     ),
             )
-            .when(extra || self.more_filters, |d| {
+            .when(progress > 0., |d| {
                 d.child(
                     div()
+                        .h(px(32. * progress))
+                        .overflow_hidden()
+                        .opacity(progress)
                         .px_3()
                         .flex()
                         .gap_2()
