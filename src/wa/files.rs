@@ -195,6 +195,116 @@ mod tests {
     use waproto::protobuf::MessageField;
 
     #[test]
+    fn queued_documents_and_stickers_survive_restart_without_the_source_files() -> Result<()> {
+        use crate::media::{Pick, prepare};
+        let dir = tempfile::tempdir()?;
+        let database = dir.path().join("test.db");
+        let document = dir.path().join("notes.txt");
+        let sticker = dir.path().join("sample.png");
+        std::fs::write(&document, b"original text")?;
+        image::RgbaImage::new(32, 16).save(&sticker)?;
+        let doc = prepare(vec![document.clone()], Pick::File)?;
+        let art = prepare(vec![sticker.clone()], Pick::Sticker)?;
+        {
+            let mut store = Store::open(&database)?;
+            store.write(|w| upload::queue(w, "test", doc, None))?;
+            store.write(|w| upload::queue(w, "test", art, None))?;
+        }
+        std::fs::write(&document, b"edited text")?;
+        std::fs::remove_file(sticker)?;
+        let mut store = Store::open(&database)?;
+        store.write(|w| w.trim_media(0))?;
+        let rows = store.messages("test", None, 10)?;
+        assert_eq!(rows.len(), 2);
+        let gallery = store.shared("test", None, 6)?;
+        assert_eq!(gallery.len(), 1);
+        assert_eq!(gallery[0].details.filename.as_deref(), Some("notes.txt"));
+        let mut files = Files::default();
+        for row in rows {
+            let (reply, mut result) = oneshot::channel();
+            files.request(&mut store, None, row.media_key(), row.kind, reply);
+            let data = result.try_recv()?.unwrap();
+            match data.kind {
+                Kind::Document => {
+                    let copy = dir.path().join("copy.txt");
+                    crate::playback::save(&copy, &data.bytes)?;
+                    assert_eq!(std::fs::read(copy)?, b"original text");
+                }
+                Kind::Sticker => assert_eq!(
+                    crate::media::decode(&data.bytes).unwrap().dimensions(),
+                    (512, 512)
+                ),
+                _ => panic!("unexpected attachment kind"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn view_once_video_and_voice_cannot_be_recovered_from_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let database = dir.path().join("test.db");
+        let mut video = wa::message::VideoMessage::default();
+        video.view_once = Some(true);
+        video.caption = Some("private caption".into());
+        let mut voice = wa::message::AudioMessage::default();
+        voice.ptt = Some(true);
+        voice.view_once = Some(true);
+        let mut clip = wa::Message::default();
+        clip.video_message = MessageField::some(video);
+        let mut note = wa::Message::default();
+        note.audio_message = MessageField::some(voice);
+        let mut store = Store::open(&database)?;
+        for (id, message) in [("video", &clip), ("voice", &note)] {
+            let event = store.write(|w| {
+                apply_content(
+                    w,
+                    "test",
+                    "a",
+                    false,
+                    id,
+                    1,
+                    message,
+                    Status::Delivered,
+                    true,
+                )
+            })?;
+            assert!(event.unwrap().once.is_some());
+        }
+        drop(store);
+        let mut store = Store::open(&database)?;
+        let mut files = Files::default();
+        for (id, message) in [("video", &clip), ("voice", &note)] {
+            let replay = store.write(|w| {
+                apply_content(
+                    w,
+                    "test",
+                    "a",
+                    false,
+                    id,
+                    1,
+                    message,
+                    Status::Delivered,
+                    false,
+                )
+            })?;
+            assert!(replay.is_none());
+        }
+        let rows = store.messages("test", None, 10)?;
+        assert_eq!(rows.len(), 2);
+        assert!(store.shared("test", None, 6)?.is_empty());
+        for row in rows {
+            assert_eq!(row.kind, Kind::ViewOnce);
+            assert!(!row.has_original && row.body.is_none());
+            assert!(store.write(|w| w.media_source(&row.media_key()))?.is_none());
+            let (reply, mut result) = oneshot::channel();
+            files.request(&mut store, None, row.media_key(), row.kind, reply);
+            assert!(matches!(result.try_recv()?, Err(LoadError::Unavailable)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_one_live_copy_can_be_opened_even_with_two_completions() {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let mut photo = wa::message::ImageMessage::default();
