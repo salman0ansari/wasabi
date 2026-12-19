@@ -1087,6 +1087,25 @@ impl Store {
         }))
     }
 
+    /// Everyone saved in the phone's contacts, by name.
+    pub fn saved_contacts(&self, limit: usize) -> Result<Vec<Member>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT ct.jid, ct.full_name FROM contacts ct
+             WHERE ct.full_name IS NOT NULL
+               AND (ct.jid LIKE '%@s.whatsapp.net' OR ct.jid LIKE '%@lid')
+               AND NOT EXISTS (SELECT 1 FROM aliases a WHERE a.alias = ct.jid)
+             ORDER BY ct.full_name COLLATE NOCASE
+             LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit as i64], |r| {
+            Ok(Member {
+                jid: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Saved contacts without an existing chat. Push names alone may
     /// belong to strangers who happen to share a group with us.
     pub fn new_contacts(&self, query: &str, limit: usize) -> Result<Vec<Member>> {

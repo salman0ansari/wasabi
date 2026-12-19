@@ -43,6 +43,8 @@ pub enum Permission {
     Ui,
     /// Stop read receipts, typing or online status from going out.
     Signals,
+    /// Read chats and contacts; pin, mute, archive or mark chats unread.
+    Chats,
 }
 
 impl Permission {
@@ -52,6 +54,7 @@ impl Permission {
             Permission::Send => "Send messages on your behalf",
             Permission::Ui => "Add commands and fill in the message box",
             Permission::Signals => "Stop read receipts, typing or online status from being sent",
+            Permission::Chats => "See your chats and contacts, and pin, mute or archive chats",
         }
     }
 }
@@ -257,6 +260,8 @@ const TICK: Duration = Duration::from_millis(10);
 const MEMORY_LIMIT: usize = 64 << 20;
 /// Sends one plugin may make in a minute.
 const SENDS_PER_MINUTE: usize = 5;
+/// Chat actions (pin, mute, ...) one plugin may take in a minute.
+const ACTIONS_PER_MINUTE: usize = 20;
 
 /// The plugin thread's requests, once it's started.
 static REQUESTS: std::sync::OnceLock<std::sync::Mutex<mpsc::Sender<Request>>> =
@@ -272,7 +277,7 @@ pub fn request(r: Request) {
 }
 
 /// Start the plugin thread; it runs for the rest of the process.
-pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Command>) {
+pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Command>, db: PathBuf) {
     let (tx, rx) = mpsc::channel();
     if REQUESTS.set(std::sync::Mutex::new(tx)).is_err() {
         return;
@@ -303,6 +308,7 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
                 engine,
                 ui,
                 wa,
+                db,
                 running: Vec::new(),
             };
             host.reload();
@@ -346,6 +352,10 @@ struct State {
     table: ResourceTable,
     limits: StoreLimits,
     sent: VecDeque<Instant>,
+    acted: VecDeque<Instant>,
+    /// wasabi's database, opened read-only when first needed.
+    db: PathBuf,
+    store: Option<crate::store::Store>,
     ui: UiSender<Update>,
     wa: tokio::sync::mpsc::UnboundedSender<Command>,
 }
@@ -353,6 +363,26 @@ struct State {
 impl State {
     fn may_see(&self, chat: &str) -> bool {
         self.chats.as_ref().is_none_or(|c| c.contains(chat))
+    }
+
+    fn may(&self, p: Permission) -> Result<(), String> {
+        if self.granted.contains(&p) {
+            Ok(())
+        } else {
+            Err(format!(
+                "this plugin may not: {}",
+                p.describe().to_lowercase()
+            ))
+        }
+    }
+
+    fn store(&mut self) -> Result<&crate::store::Store, String> {
+        if self.store.is_none() {
+            let store = crate::store::Store::open_read(&self.db)
+                .map_err(|e| format!("chats aren't available: {e}"))?;
+            self.store = Some(store);
+        }
+        Ok(self.store.as_ref().expect("just opened"))
     }
 }
 
@@ -383,7 +413,7 @@ impl wit_host::Host for State {
         if text.trim().is_empty() {
             return Err("nothing to send".into());
         }
-        if !rate_ok(&mut self.sent, Instant::now()) {
+        if !rate_ok(&mut self.sent, Instant::now(), SENDS_PER_MINUTE) {
             return Err(format!("at most {SENDS_PER_MINUTE} messages a minute"));
         }
         self.wa
@@ -392,6 +422,66 @@ impl wit_host::Host for State {
                 text,
                 reply_to: None,
             })
+            .map_err(|_| "wasabi is shutting down".to_owned())
+    }
+
+    fn list_chats(&mut self) -> Result<Vec<wit_types::Chat>, String> {
+        self.may(Permission::Chats)?;
+        let chats = self.store()?.chats().map_err(|e| e.to_string())?;
+        Ok(chats
+            .into_iter()
+            .filter(|c| self.may_see(&c.jid))
+            .map(|c| wit_types::Chat {
+                id: c.jid,
+                name: c.name,
+                is_group: c.is_group,
+                unread: c.unread,
+                pinned: c.pinned,
+                archived: c.archived,
+                muted: c.muted,
+                last_activity: c.last_ts,
+            })
+            .collect())
+    }
+
+    fn list_contacts(&mut self) -> Result<Vec<wit_types::Contact>, String> {
+        self.may(Permission::Chats)?;
+        let contacts = self
+            .store()?
+            .saved_contacts(5000)
+            .map_err(|e| e.to_string())?;
+        Ok(contacts
+            .into_iter()
+            .map(|m| wit_types::Contact {
+                id: m.jid,
+                name: m.name,
+            })
+            .collect())
+    }
+
+    fn act_on_chat(&mut self, chat: String, action: wit_types::ChatAction) -> Result<(), String> {
+        use crate::wa::ChatAction;
+        use wit_types::ChatAction as Act;
+        self.may(Permission::Chats)?;
+        if !self.may_see(&chat) {
+            return Err("that chat is outside this plugin's chats".into());
+        }
+        if !rate_ok(&mut self.acted, Instant::now(), ACTIONS_PER_MINUTE) {
+            return Err(format!(
+                "at most {ACTIONS_PER_MINUTE} chat actions a minute"
+            ));
+        }
+        let action = match action {
+            Act::Pin => ChatAction::Pin(true),
+            Act::Unpin => ChatAction::Pin(false),
+            Act::Archive => ChatAction::Archive(true),
+            Act::Unarchive => ChatAction::Archive(false),
+            Act::Mute => ChatAction::Mute(-1),
+            Act::Unmute => ChatAction::Mute(0),
+            Act::MarkUnread => ChatAction::MarkUnread,
+        };
+        self.wa
+            .send(Command::ChatAction { chat, action })
             .map_err(|_| "wasabi is shutting down".to_owned())
     }
 
@@ -404,15 +494,15 @@ impl wit_host::Host for State {
     }
 }
 
-/// Count a send in the last minute's window; false once it's full.
-fn rate_ok(sent: &mut VecDeque<Instant>, now: Instant) -> bool {
+/// Count an action in the last minute's window; false once it holds `max`.
+fn rate_ok(sent: &mut VecDeque<Instant>, now: Instant, max: usize) -> bool {
     while sent
         .front()
         .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
     {
         sent.pop_front();
     }
-    if sent.len() >= SENDS_PER_MINUTE {
+    if sent.len() >= max {
         return false;
     }
     sent.push_back(now);
@@ -430,6 +520,7 @@ struct Host {
     engine: Engine,
     ui: UiSender<Update>,
     wa: tokio::sync::mpsc::UnboundedSender<Command>,
+    db: PathBuf,
     running: Vec<Running>,
 }
 
@@ -478,6 +569,9 @@ impl Host {
                 .instances(16)
                 .build(),
             sent: VecDeque::new(),
+            acted: VecDeque::new(),
+            db: self.db.clone(),
+            store: None,
             ui: self.ui.clone(),
             wa: self.wa.clone(),
         };
@@ -657,10 +751,18 @@ mod tests {
         let mut sent = VecDeque::new();
         let t = Instant::now();
         for _ in 0..SENDS_PER_MINUTE {
-            assert!(rate_ok(&mut sent, t));
+            assert!(rate_ok(&mut sent, t, SENDS_PER_MINUTE));
         }
-        assert!(!rate_ok(&mut sent, t + Duration::from_secs(30)));
-        assert!(rate_ok(&mut sent, t + Duration::from_secs(61)));
+        assert!(!rate_ok(
+            &mut sent,
+            t + Duration::from_secs(30),
+            SENDS_PER_MINUTE
+        ));
+        assert!(rate_ok(
+            &mut sent,
+            t + Duration::from_secs(61),
+            SENDS_PER_MINUTE
+        ));
     }
 
     /// Load the example plugin, when it has been built, and run it the way
@@ -681,6 +783,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::Store::open(&dir.path().join("wasabi.db")).unwrap();
         let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut engine_config = Config::new();
@@ -691,11 +795,17 @@ mod tests {
             engine: host_engine,
             ui,
             wa,
+            db: dir.path().join("wasabi.db"),
             running: Vec::new(),
         };
         let grant = Grant {
             enabled: true,
-            permissions: vec![Permission::Messages, Permission::Ui, Permission::Signals],
+            permissions: vec![
+                Permission::Messages,
+                Permission::Ui,
+                Permission::Signals,
+                Permission::Chats,
+            ],
             chats: vec![],
         };
         let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
@@ -748,6 +858,13 @@ mod tests {
         shown(&mut wa_rx);
         assert!(host.signal(&Signal::Typing("C".into())));
 
+        // Chats come from wasabi's database, limited to the plugin's scope.
+        host.run("echo", "count", None);
+        let Ok(Some(Update::PluginDraft(text))) = ui_rx.try_recv().map(Some) else {
+            panic!("no count");
+        };
+        assert_eq!(text, "echo sees 0 chats (0 unread) and 0 contacts");
+
         host.run("echo", "hello", None);
         let Ok(Some(Update::PluginDraft(text))) = ui_rx.try_recv().map(Some) else {
             panic!("no draft");
@@ -769,6 +886,8 @@ mod tests {
         let manifest =
             Manifest::parse("id = \"echo\"\nname = \"Echo\"\npermissions = [\"messages\"]")
                 .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::Store::open(&dir.path().join("wasabi.db")).unwrap();
         let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, _wa_rx) = tokio::sync::mpsc::unbounded_channel();
         let engine = engine().unwrap();
@@ -785,6 +904,7 @@ mod tests {
             engine,
             ui,
             wa,
+            db: dir.path().join("wasabi.db"),
             running: Vec::new(),
         };
         let grant = Grant {

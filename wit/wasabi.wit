@@ -48,6 +48,36 @@ interface types {
         online,
     }
 
+    /// A chat in the list.
+    record chat {
+        id: string,
+        name: string,
+        is-group: bool,
+        unread: u32,
+        pinned: bool,
+        archived: bool,
+        muted: bool,
+        /// Unix seconds of the last message.
+        last-activity: s64,
+    }
+
+    /// Someone saved in the phone's contacts.
+    record contact {
+        id: string,
+        name: string,
+    }
+
+    /// Something to do to a chat.
+    enum chat-action {
+        pin,
+        unpin,
+        archive,
+        unarchive,
+        mute,
+        unmute,
+        mark-unread,
+    }
+
     /// An entry the plugin adds to the Ctrl+K palette.
     record command {
         id: string,
@@ -56,12 +86,26 @@ interface types {
 }
 
 interface host {
+    use types.{chat, contact, chat-action};
+
     /// Write a line to wasabi's log, prefixed with the plugin's id.
     log: func(text: string);
 
     /// Send a text message. Needs the `send` permission and a chat in the
     /// plugin's scope; rate-limited.
     send-text: func(chat: string, text: string) -> result<_, string>;
+
+    /// The chats in the plugin's scope, newest first. Needs the `chats`
+    /// permission.
+    list-chats: func() -> result<list<chat>, string>;
+
+    /// Saved contacts. Needs the `chats` permission.
+    list-contacts: func() -> result<list<contact>, string>;
+
+    /// Pin, mute, archive or mark a chat unread. Needs the `chats`
+    /// permission and a chat in the plugin's scope; rate-limited. Muting is
+    /// until unmuted.
+    act-on-chat: func(chat: string, action: chat-action) -> result<_, string>;
 
     /// Put text in the message box of the open chat, for the user to send.
     /// Needs the `ui` permission.

@@ -4,6 +4,8 @@
 //! - A message containing "plugin hide" is hidden.
 //! - A message containing "plugin shout" is shown in capitals.
 //! - "Echo: say hello" in the palette fills the message box.
+//! - "Echo: count chats" fills it with how many chats and contacts it sees.
+//! - "Echo: pin or unpin this chat" does that to the open chat.
 //! - A message containing "plugin stall" never returns, to show that
 //!   wasabi turns off a plugin that runs too long.
 //! - "plugin ghost" holds back read receipts, typing and online status
@@ -18,6 +20,7 @@ wit_bindgen::generate!({ path: "../../wit/wasabi.wit", world: "plugin" });
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasabi::plugin::host;
+use wasabi::plugin::types::ChatAction;
 
 /// Whether signals are held back. A plugin keeps its state while it runs.
 static GHOST: AtomicBool = AtomicBool::new(false);
@@ -26,16 +29,56 @@ struct Echo;
 
 impl Guest for Echo {
     fn commands() -> Vec<Command> {
-        vec![Command {
-            id: "hello".into(),
-            title: "Echo: say hello".into(),
-        }]
+        vec![
+            Command {
+                id: "hello".into(),
+                title: "Echo: say hello".into(),
+            },
+            Command {
+                id: "count".into(),
+                title: "Echo: count chats".into(),
+            },
+            Command {
+                id: "pin".into(),
+                title: "Echo: pin or unpin this chat".into(),
+            },
+        ]
     }
 
     fn run_command(id: String, chat: Option<String>) {
-        if id == "hello" {
-            host::log(&format!("hello asked for, chat open: {}", chat.is_some()));
-            let _ = host::set_draft("hello from the echo plugin");
+        match id.as_str() {
+            "hello" => {
+                host::log(&format!("hello asked for, chat open: {}", chat.is_some()));
+                let _ = host::set_draft("hello from the echo plugin");
+            }
+            "count" => {
+                let text = match (host::list_chats(), host::list_contacts()) {
+                    (Ok(chats), Ok(contacts)) => format!(
+                        "echo sees {} chats ({} unread) and {} contacts",
+                        chats.len(),
+                        chats.iter().filter(|c| c.unread > 0).count(),
+                        contacts.len()
+                    ),
+                    (Err(e), _) | (_, Err(e)) => format!("echo can't look: {e}"),
+                };
+                let _ = host::set_draft(&text);
+            }
+            "pin" => {
+                let Some(chat) = chat else { return };
+                let pinned = host::list_chats()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|c| c.id == chat && c.pinned);
+                let action = if pinned {
+                    ChatAction::Unpin
+                } else {
+                    ChatAction::Pin
+                };
+                if let Err(e) = host::act_on_chat(&chat, action) {
+                    host::log(&format!("couldn't pin: {e}"));
+                }
+            }
+            _ => {}
         }
     }
 

@@ -49,7 +49,7 @@ fn main() {
     let settings = settings::Settings::load();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
     let commands = wa::start(paths.clone(), ui_tx.clone(), settings.media_cache_mib);
-    plugins::start(ui_tx, commands.clone());
+    plugins::start(ui_tx, commands.clone(), paths.app_db.clone());
     let (app_tx, mut app_rx) = futures::channel::mpsc::unbounded();
     let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
