@@ -23,6 +23,11 @@ const PANEL: Timing = Timing {
 };
 
 impl Timing {
+    pub(super) fn animation(self) -> gpui::Animation {
+        gpui::Animation::new(std::time::Duration::from_millis(self.ms as u64))
+            .with_easing(move |t| self.ease(t))
+    }
+
     // CSS cubic-bezier defines x as elapsed time. Solve for the parameter
     // first, then read y. All the curves here are monotonic in x.
     pub fn ease(self, time: f32) -> f32 {
@@ -92,6 +97,8 @@ pub(super) struct Motion {
     pressure: Transition,
     pub info: Transition,
     pub filters: Transition,
+    pub emoji: Transition,
+    pub send: Transition,
 }
 
 impl Wasabi {
@@ -117,6 +124,14 @@ impl Wasabi {
         }
         if self.popup.as_mut().is_some_and(|p| !p.advance(window, cx)) {
             self.popup = None;
+        }
+        let emoji = matches!(self.picker.mode, Some(PickerMode::Emoji(_)));
+        let send = !self.composer.read(cx).text().trim().is_empty();
+        if self.motion.emoji.sample(emoji, now, PANEL, reduced) {
+            window.request_animation_frame();
+        }
+        if self.motion.send.sample(send, now, QUICK, reduced) {
+            window.request_animation_frame();
         }
         self.motion.frame(window, cx);
     }

@@ -351,13 +351,7 @@ impl Wasabi {
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(move |d| {
-                    d.bg(rgb(if id == "send" {
-                        0x047443
-                    } else {
-                        theme::raised()
-                    }))
-                })
+                .when(id != "send", |d| d.hover(|d| d.bg(rgb(theme::raised()))))
         };
         div()
             .flex()
@@ -392,30 +386,56 @@ impl Wasabi {
                     .border_color(rgb(theme::border()))
                     .child(self.composer.clone()),
             )
-            .when(normal && !text, |d| {
-                d.child(
-                    control("record")
-                        .child(self.motion.icon("record", Icon::Mic, 21.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.focus.focus(window, cx);
-                            this.record(cx);
-                        })),
-                )
-            })
-            .when(text && self.attachment.is_none(), |d| {
-                d.child(
-                    control("send")
-                        .bg(rgb(theme::accent()))
-                        .child(
-                            self.motion
-                                .icon("send", Icon::SendHorizontal, 18.)
-                                .text_color(rgb(0xffffff)),
+            .when(normal || (text && self.attachment.is_none()), |d| {
+                // Use one stable target. The active action follows the current
+                // text immediately, even halfway through the visual swap.
+                let t = self.motion.send.value;
+                let id = if text { "send" } else { "record" };
+                let action = control(id)
+                    .relative()
+                    .group("composer-action")
+                    .when(t < 1., |d| {
+                        d.child(div().opacity(1. - t).child(self.motion.icon(
+                            "record",
+                            Icon::Mic,
+                            21. * (1. - 0.4 * t),
+                        )))
+                    })
+                    .when(t > 0., |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .size(px(21. + 13. * t))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgb(theme::accent()))
+                                        .group_hover("composer-action", |s| s.bg(rgb(0x047443)))
+                                        .opacity(t)
+                                        .child(
+                                            self.motion
+                                                .icon("send", Icon::SendHorizontal, 12. + 6. * t)
+                                                .text_color(rgb(0xffffff)),
+                                        ),
+                                ),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.composer
-                                .update(cx, |input, cx| input.submit_text(window, cx))
-                        })),
-                )
+                    });
+                d.child(action.on_click(cx.listener(move |this, _, window, cx| {
+                    if text {
+                        this.composer
+                            .update(cx, |input, cx| input.submit_text(window, cx));
+                    } else {
+                        this.focus.focus(window, cx);
+                        this.record(cx);
+                    }
+                })))
             })
     }
 }

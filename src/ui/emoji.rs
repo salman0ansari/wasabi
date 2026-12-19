@@ -12,7 +12,7 @@ pub(super) enum EmojiTarget {
 }
 
 /// Emojis per grid row.
-const PER_ROW: usize = 9;
+const PER_ROW: usize = 13;
 /// Grid rows and headings share one height, so the list can be virtual.
 const ROW_HEIGHT: f32 = 40.;
 
@@ -113,8 +113,81 @@ impl Wasabi {
         cx.notify();
     }
 
-    /// The emoji grid, for the picker overlay.
-    pub(super) fn emoji_grid(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn emoji_panel(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let layout = layout::Layout::new(width, self.placement.inbox, self.placement.info);
+        let progress = self.motion.emoji.value;
+        let scale = 0.42 + 0.58 * progress;
+        let center = (80. + layout.inbox + 41.).clamp(292., (width - 292.).max(292.));
+        let height = (f32::from(viewport.height) - 104.).clamp(180., 549.);
+        let open = self.picker.mode.is_some();
+        div()
+            .absolute()
+            .inset_0()
+            .when(open, |d| {
+                d.child(div().absolute().inset_0().occlude().on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_picker(window, cx);
+                    }),
+                ))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(80.))
+                    .left(px(center - 280. * scale))
+                    .w(px(560. * scale))
+                    .h(px(height * scale))
+                    .opacity((progress * 1.6).min(1.))
+                    .occlude()
+                    .overflow_hidden()
+                    .rounded(px(16.))
+                    .shadow_lg()
+                    .bg(rgb(theme::panel()))
+                    .border_1()
+                    .border_color(rgb(theme::border()))
+                    .flex()
+                    .flex_col()
+                    .py_2()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(rgb(theme::raised()))
+                                    .child(self.picker.filter.clone()),
+                            )
+                            .child(
+                                motion::button("close-emoji", cx)
+                                    .cursor_pointer()
+                                    .p_1()
+                                    .rounded_full()
+                                    .hover(|s| s.bg(rgb(theme::raised())))
+                                    .child(self.motion.icon("close-emoji", Icon::X, 18.))
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.close_picker(w, cx)),
+                                    ),
+                            ),
+                    )
+                    .child(self.emoji_grid(scale, cx))
+                    .when(!open, |d| d.child(div().absolute().inset_0().occlude())),
+            )
+            .into_any_element()
+    }
+
+    fn emoji_grid(&self, scale: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let lines = Rc::new(lines(&self.picker.query));
         if lines.is_empty() {
             return div()
@@ -132,7 +205,7 @@ impl Wasabi {
                 range
                     .map(|ix| match &lines[ix] {
                         Line::Heading(name) => div()
-                            .h(px(ROW_HEIGHT))
+                            .h(px(ROW_HEIGHT * scale))
                             .px_4()
                             .flex()
                             .items_end()
@@ -143,19 +216,19 @@ impl Wasabi {
                             .child(*name)
                             .into_any_element(),
                         Line::Emojis(row) => div()
-                            .h(px(ROW_HEIGHT))
-                            .px_3()
+                            .h(px(ROW_HEIGHT * scale))
+                            .px(px(16. * scale))
                             .flex()
                             .children(row.iter().map(|emoji| {
                                 let emoji: &'static str = emoji;
                                 div()
                                     .id(SharedString::from(format!("emoji-{emoji}")))
-                                    .size(px(ROW_HEIGHT))
+                                    .size(px(ROW_HEIGHT * scale))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .rounded_md()
-                                    .text_xl()
+                                    .text_size(px(23. * scale))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(theme::raised())))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -182,7 +255,17 @@ mod tests {
         let all = lines("");
         let headings = all.iter().filter(|l| matches!(l, Line::Heading(_))).count();
         assert_eq!(headings, Group::iter().count());
-        assert!(all.len() > 200);
+        let count: usize = all
+            .iter()
+            .map(|line| match line {
+                Line::Heading(_) => 0,
+                Line::Emojis(row) => row.len(),
+            })
+            .sum();
+        assert_eq!(
+            count,
+            Group::iter().map(|g| g.emojis().count()).sum::<usize>()
+        );
         assert!(all.iter().all(|l| match l {
             Line::Emojis(row) => (1..=PER_ROW).contains(&row.len()),
             Line::Heading(_) => true,

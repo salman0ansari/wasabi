@@ -1118,11 +1118,12 @@ impl Render for Wasabi {
             }
             _ => self.render_main(window, cx).into_any_element(),
         };
-        let overlay = self
-            .picker
-            .mode
-            .is_some()
-            .then(|| self.render_picker(cx).into_any_element());
+        let overlay = match &self.picker.mode {
+            Some(PickerMode::Emoji(_)) => Some(self.emoji_panel(window, cx)),
+            Some(_) => Some(self.render_picker(cx).into_any_element()),
+            None if self.motion.emoji.value > 0. => Some(self.emoji_panel(window, cx)),
+            None => None,
+        };
         div()
             .size_full()
             .relative()
@@ -1629,7 +1630,7 @@ impl Wasabi {
             Some(PickerMode::Emoji(_)) => "Choose an emoji",
             _ => "Go to a chat or command",
         };
-        let emoji = matches!(self.picker.mode, Some(PickerMode::Emoji(_)));
+        use gpui::AnimationExt;
         let rows: Vec<_> = self
             .choices()
             .into_iter()
@@ -1671,6 +1672,7 @@ impl Wasabi {
             .collect();
         div()
             .id("picker-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000099))
@@ -1721,15 +1723,15 @@ impl Wasabi {
                                 .child(self.picker.filter.clone()),
                         ),
                     )
-                    .when(emoji, |d| d.child(self.emoji_grid(cx)))
-                    .when(!emoji, |d| {
-                        d.child(
-                            div()
-                                .id("picker-choices")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .children(rows),
-                        )
+                    .child(
+                        div()
+                            .id("picker-choices")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                    .with_animation("picker-appear", motion::BUTTON.animation(), |d, t| {
+                        d.relative().top(px(8. * (1. - t))).opacity(t)
                     }),
             )
     }
@@ -2588,6 +2590,7 @@ fn problem_bar(problem: SharedString, cx: &mut Context<Wasabi>) -> impl IntoElem
 
 /// Above the message box while replying or editing: the message, and ✕.
 fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl IntoElement {
+    use gpui::AnimationExt;
     let author = if m.from_me {
         "You".to_owned()
     } else {
@@ -2623,6 +2626,11 @@ fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl Int
                 .hover(|s| s.text_color(rgb(theme::text())))
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_compose(cx)))
                 .child("✕"),
+        )
+        .with_animation(
+            ("quote-appear", m.row as u64),
+            motion::BUTTON.animation(),
+            |d, t| d.relative().top(px(8. * (1. - t))).opacity(t),
         )
 }
 
