@@ -150,7 +150,28 @@ impl Wasabi {
             .flex_col()
             .gap_2()
             .pb_3()
-            .child(heading("Status"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pr_4()
+                    .child(heading("Status"))
+                    .child(
+                        div()
+                            .id("new-status")
+                            .px_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(theme::accent()))
+                            .hover(|s| s.bg(rgb(theme::raised())))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ask(super::prompt::Ask::Status, "", cx)
+                            }))
+                            .child("+ New status"),
+                    ),
+            )
             .child(if posters.is_empty() {
                 div()
                     .px_5()

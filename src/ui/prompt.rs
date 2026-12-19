@@ -1,5 +1,5 @@
 //! One line of text asked for over the chat: a group's name or
-//! description, or an invite link to join.
+//! description, an invite link to join, or a Status post.
 use super::*;
 use crate::wa::GroupAct;
 use gpui::AnimationExt;
@@ -10,11 +10,14 @@ pub(super) enum Ask {
     Join,
     Rename(String),
     Describe(String),
+    Status,
 }
 
 pub(super) struct Prompt {
     ask: Ask,
     input: Entity<TextInput>,
+    /// Who a Status post would reach, once known, or why it can't be posted.
+    audience: Option<Result<String, String>>,
     _sub: Subscription,
 }
 
@@ -25,6 +28,7 @@ impl Ask {
             Ask::Join => "Join a group",
             Ask::Rename(_) => "Rename group",
             Ask::Describe(_) => "Group description",
+            Ask::Status => "New status",
         }
     }
 
@@ -33,6 +37,7 @@ impl Ask {
             Ask::NewGroup | Ask::Rename(_) => "Group name",
             Ask::Join => "Invite link, like https://chat.whatsapp.com/…",
             Ask::Describe(_) => "Description (empty removes it)",
+            Ask::Status => "Type a status",
         }
     }
 
@@ -41,6 +46,7 @@ impl Ask {
             Ask::NewGroup => "Create",
             Ask::Join => "Join",
             Ask::Rename(_) | Ask::Describe(_) => "Save",
+            Ask::Status => "Post",
         }
     }
 }
@@ -57,9 +63,31 @@ impl Wasabi {
         let sub = cx.subscribe(&input, |this: &mut Self, _, Submitted(_), cx| {
             this.answer(cx);
         });
+        if matches!(ask, Ask::Status) {
+            let (reply, audience) = tokio::sync::oneshot::channel();
+            let _ = self.commands.send(Command::StatusAudience { reply });
+            cx.spawn(async move |this, cx| {
+                let audience = audience
+                    .await
+                    .unwrap_or_else(|_| Err("wasabi isn't connected".into()));
+                this.update(cx, |this, cx| {
+                    if let Some(p) = this
+                        .prompt
+                        .as_mut()
+                        .filter(|p| matches!(p.ask, Ask::Status))
+                    {
+                        p.audience = Some(audience);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         self.prompt = Some(Prompt {
             ask,
             input,
+            audience: None,
             _sub: sub,
         });
         self.focus_prompt = true;
@@ -99,6 +127,9 @@ impl Wasabi {
                 chat,
                 act: GroupAct::Describe(text),
             },
+            // Only once it's clear who it reaches.
+            Ask::Status if !matches!(prompt.audience, Some(Ok(_))) => return,
+            Ask::Status => Command::PostStatus { text },
         };
         let _ = self.commands.send(command);
         self.close_prompt(cx);
@@ -158,6 +189,14 @@ impl Wasabi {
                                 .bg(rgb(theme::raised()))
                                 .child(prompt.input.clone()),
                         )
+                        .when(matches!(prompt.ask, Ask::Status), |d| {
+                            let (text, color) = match &prompt.audience {
+                                None => ("Checking who this reaches…".to_owned(), theme::muted()),
+                                Some(Ok(who)) => (who.clone(), theme::muted()),
+                                Some(Err(why)) => (why.clone(), theme::danger()),
+                            };
+                            d.child(div().text_xs().text_color(rgb(color)).child(text))
+                        })
                         .child(
                             div()
                                 .flex()
