@@ -1483,9 +1483,10 @@ fn norm(s: &str) -> String {
         .unwrap_or_else(|_| s.to_owned())
 }
 
-/// Chats wasabi doesn't show in the inbox yet (Status, Channels, broadcast lists).
+/// Chats wasabi doesn't keep: broadcast lists, which reach people as
+/// ordinary chats. Status and Channels are kept, see [`crate::store::is_update`].
 fn hidden_chat(chat: &str) -> bool {
-    chat.ends_with("@broadcast") || chat.ends_with("@newsletter")
+    chat.ends_with("@broadcast") && chat != crate::store::STATUS
 }
 
 fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Result<Option<Fresh>> {
@@ -1515,7 +1516,7 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
     if !src.is_from_me && !info.push_name.is_empty() {
         w.set_contact(&sender, None, Some(&info.push_name))?;
     }
-    apply_content(
+    let fresh = apply_content(
         w,
         &chat,
         &sender,
@@ -1529,7 +1530,9 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
             Status::Delivered
         },
         true,
-    )
+    )?;
+    // Status and Channel posts don't notify and don't reach plugins.
+    Ok(fresh.filter(|_| !crate::store::is_update(&chat)))
 }
 
 fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {

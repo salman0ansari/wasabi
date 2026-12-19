@@ -14,6 +14,14 @@ use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status
 /// Sender key used for our own messages, so the unique key stays stable no
 /// matter which of our devices or identities sent it.
 pub const ME: &str = "me";
+/// Where everyone's Status posts are kept, by sender.
+pub const STATUS: &str = "status@broadcast";
+
+/// Status and Channels: stored like chats, but shown on the Updates page
+/// instead of the inbox.
+pub fn is_update(chat: &str) -> bool {
+    chat == STATUS || chat.ends_with("@newsletter")
+}
 
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
@@ -599,6 +607,7 @@ impl Store {
                  WHERE chat_jid = c.jid
                  ORDER BY ts DESC, row DESC LIMIT 1)
              WHERE c.last_ts > 0
+               AND c.jid != 'status@broadcast' AND c.jid NOT LIKE '%@newsletter'
              ORDER BY c.pinned DESC, c.last_ts DESC",
         )?;
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1067,7 +1076,9 @@ impl Store {
              LEFT JOIN chats c ON c.jid = m.chat_jid
              LEFT JOIN contacts cc ON cc.jid = m.chat_jid
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
-             WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR m.chat_jid = ?2)
+             WHERE messages_fts MATCH ?1
+               AND (m.chat_jid = ?2 OR ?2 IS NULL AND m.chat_jid != 'status@broadcast'
+                    AND m.chat_jid NOT LIKE '%@newsletter')
                AND m.kind != 'deleted'
              ORDER BY m.ts DESC, m.row DESC
              LIMIT ?3",
@@ -2624,6 +2635,27 @@ mod tests {
     const A_LID: &str = "999@lid";
     const B: &str = "222@s.whatsapp.net";
     const G: &str = "123-456@g.us";
+
+    #[test]
+    fn status_and_channels_stay_out_of_the_inbox() {
+        let mut s = store();
+        let channel = "120363000000000000@newsletter";
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "hello there"))?;
+            w.insert_message(&msg(STATUS, B, "2", 2, "hello status"))?;
+            w.insert_message(&msg(channel, channel, "3", 3, "hello channel"))?;
+            Ok(())
+        })
+        .unwrap();
+        let chats = s.chats().unwrap();
+        assert_eq!(
+            chats.iter().map(|c| c.jid.as_str()).collect::<Vec<_>>(),
+            [A]
+        );
+        // Kept for the Updates page, and searchable only from there.
+        assert_eq!(s.search("hello", None, 10).unwrap().len(), 1);
+        assert_eq!(s.search("hello", Some(channel), 10).unwrap().len(), 1);
+    }
 
     fn photo(s: &mut Store, id: &str) -> MediaKey {
         let mut m = msg(A, A, id, 1, "caption");
