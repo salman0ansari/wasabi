@@ -541,6 +541,8 @@ impl Wasabi {
         }
         self.selected = None;
         self.thread = None;
+        self.motion.scrolling = None;
+        self.motion.jump = Default::default();
         self.popup = None;
         self.mentions = Default::default();
         self.info = Default::default();
@@ -601,9 +603,14 @@ impl Wasabi {
                 }
                 let weak = cx.entity().downgrade();
                 list.set_scroll_handler(move |event, _window, cx| {
-                    if event.visible_range.start < 8 {
-                        weak.update(cx, |this, cx| this.load_older(cx)).ok();
-                    }
+                    weak.update(cx, |this, cx| {
+                        this.motion.scrolling = None;
+                        if event.visible_range.start < 8 {
+                            this.load_older(cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
                 });
                 this.thread = Some(Thread {
                     reached_start: at.is_none() && messages.len() < PAGE,
@@ -2204,7 +2211,10 @@ impl Wasabi {
                     .children(self.replying_to.as_ref().map(|m| compose_bar(m, false, cx)))
                     .children(self.editing.as_ref().map(|m| compose_bar(m, true, cx)))
                     .children(self.mention_list(cx))
-                    .child(self.composer_bar(cx)),
+                    .child(self.composer_bar(cx))
+                    .when(self.motion.jump.value > 0., |d| {
+                        d.child(self.latest_button(cx))
+                    }),
             )
             .into_any_element()
     }

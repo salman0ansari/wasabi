@@ -99,6 +99,8 @@ pub(super) struct Motion {
     pub filters: Transition,
     pub emoji: Transition,
     pub send: Transition,
+    pub jump: Transition,
+    pub scrolling: Option<(Instant, gpui::Pixels)>,
 }
 
 impl Wasabi {
@@ -133,7 +135,59 @@ impl Wasabi {
         if self.motion.send.sample(send, now, QUICK, reduced) {
             window.request_animation_frame();
         }
+        if let Some(thread) = &self.thread {
+            let list = &thread.list;
+            if let Some((start, distance)) = self.motion.scrolling {
+                let elapsed = now.saturating_duration_since(start).as_secs_f32();
+                let t = PANEL.ease(elapsed * 1000. / PANEL.ms);
+                if reduced || t >= 1. {
+                    list.set_follow_mode(FollowMode::Tail);
+                    self.motion.scrolling = None;
+                } else {
+                    // Newly measured rows can change the distance mid-scroll.
+                    let remaining = distance_to_end(list) - distance * (1. - t);
+                    list.scroll_by(remaining.max(px(0.)));
+                    window.request_animation_frame();
+                }
+            }
+            let show = self.motion.scrolling.is_none() && !list.is_following_tail();
+            if self.motion.jump.sample(show, now, BUTTON, reduced) {
+                window.request_animation_frame();
+            }
+        }
         self.motion.frame(window, cx);
+    }
+}
+
+fn distance_to_end(list: &ListState) -> gpui::Pixels {
+    (list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y).max(px(0.))
+}
+
+impl Wasabi {
+    pub(super) fn latest_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.motion.jump.value;
+        button("latest", cx)
+            .absolute()
+            .right_1()
+            .top(px(-54. + 10. * (1. - t)))
+            .size(px(38.))
+            .rounded_full()
+            .shadow_md()
+            .opacity(t)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(theme::panel()))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(theme::raised())))
+            .child(self.motion.icon("latest", Icon::ChevronDown, 21.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(thread) = &this.thread {
+                    this.highlight = None;
+                    this.motion.scrolling = Some((Instant::now(), distance_to_end(&thread.list)));
+                    cx.notify();
+                }
+            }))
     }
 }
 
