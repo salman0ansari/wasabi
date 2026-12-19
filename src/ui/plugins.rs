@@ -51,11 +51,47 @@ impl Wasabi {
                 chats: std::mem::take(&mut grant.chats),
             };
         }
+        self.save_plugin_grants();
+        cx.notify();
+    }
+
+    /// Add a chat to the ones this plugin may use, or take it out again.
+    pub(super) fn toggle_plugin_chat(&mut self, plugin: &str, jid: &str) {
+        let grant = self.plugins.grants.0.entry(plugin.to_owned()).or_default();
+        if let Some(ix) = grant.chats.iter().position(|c| c == jid) {
+            grant.chats.remove(ix);
+        } else {
+            grant.chats.push(jid.to_owned());
+        }
+        self.save_plugin_grants();
+    }
+
+    /// Let this plugin use every chat again.
+    fn allow_all_chats(&mut self, plugin: &str, cx: &mut Context<Self>) {
+        if let Some(grant) = self.plugins.grants.0.get_mut(plugin) {
+            grant.chats.clear();
+        }
+        self.save_plugin_grants();
+        cx.notify();
+    }
+
+    fn save_plugin_grants(&mut self) {
         if let Err(e) = self.plugins.grants.save() {
             self.problem = Some(format!("Couldn't save plugin settings: {e}").into());
         }
         crate::plugins::request(Request::Reload);
-        cx.notify();
+    }
+
+    /// Whether the plugin whose chats are being picked may use this one.
+    pub(super) fn plugin_scope_has(&self, jid: &str) -> bool {
+        let Some(PickerMode::PluginScope(plugin)) = &self.picker.mode else {
+            return false;
+        };
+        self.plugins
+            .grants
+            .0
+            .get(plugin)
+            .is_some_and(|g| g.chats.iter().any(|c| c == jid))
     }
 
     /// Run a plugin's palette command, with the open chat.
@@ -79,8 +115,58 @@ impl Wasabi {
             .iter()
             .map(|f| {
                 let m = &f.manifest;
-                let on = self.plugins.grants.0.get(&m.id).is_some_and(|g| g.enabled);
+                let grant = self.plugins.grants.0.get(&m.id);
+                let on = grant.is_some_and(|g| g.enabled);
                 let id = m.id.clone();
+                // Which chats it may use matters only for what reads or
+                // sends messages.
+                let scoped = on
+                    && m.permissions.iter().any(|p| {
+                        matches!(
+                            p,
+                            crate::plugins::Permission::Messages | crate::plugins::Permission::Send
+                        )
+                    });
+                let picked = grant.map_or(0, |g| g.chats.len());
+                let scope = scoped.then(|| {
+                    let (pick, all) = (id.clone(), id.clone());
+                    div()
+                        .pt_1()
+                        .flex()
+                        .gap_3()
+                        .text_xs()
+                        .child(match picked {
+                            0 => "Chats: all".to_owned(),
+                            1 => "Chats: 1 chosen".to_owned(),
+                            n => format!("Chats: {n} chosen"),
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("plugin-chats-{id}")))
+                                .cursor_pointer()
+                                .text_color(rgb(theme::accent()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_picker(
+                                        PickerMode::PluginScope(pick.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                                .child("Choose chats"),
+                        )
+                        .when(picked > 0, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("plugin-all-{id}")))
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::accent()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.allow_all_chats(&all, cx)
+                                    }))
+                                    .child("Allow all chats"),
+                            )
+                        })
+                });
                 div()
                     .py_3()
                     .border_b_1()
@@ -118,7 +204,8 @@ impl Wasabi {
                                     .text_xs()
                                     .text_color(rgb(theme::muted()))
                                     .child(format!("• {}", p.describe()))
-                            })),
+                            }))
+                            .children(scope),
                     )
                     .child(
                         div()

@@ -153,6 +153,8 @@ enum PickerMode {
     Emoji(emoji::EmojiTarget),
     /// Someone to add to this group.
     AddMember(String),
+    /// The chats this plugin may see and send to.
+    PluginScope(String),
 }
 
 /// One choice in the picker.
@@ -1644,6 +1646,14 @@ impl Wasabi {
             (Some(PickerMode::Forward(row)), Choice::Chat { jid, .. }) => {
                 let _ = self.commands.send(Command::Forward { row, chat: jid });
             }
+            (Some(PickerMode::PluginScope(plugin)), Choice::Chat { jid, .. }) => {
+                // Stays open, so several chats can be picked in a row.
+                self.focus_composer = false;
+                self.toggle_plugin_chat(&plugin, &jid);
+                self.picker.mode = Some(PickerMode::PluginScope(plugin));
+                // Enter emptied the box; show every chat again to match.
+                self.picker.query.clear();
+            }
             (Some(PickerMode::AddMember(chat)), Choice::Chat { jid, .. }) => {
                 let _ = self.commands.send(Command::Group {
                     chat,
@@ -1734,6 +1744,7 @@ impl Wasabi {
             Some(PickerMode::Forward(_)) => "Forward message",
             Some(PickerMode::AddMember(_)) => "Add to the group",
             Some(PickerMode::Emoji(_)) => "Choose an emoji",
+            Some(PickerMode::PluginScope(_)) => "Chats the plugin may use",
             _ => "Go to a chat or command",
         };
         use gpui::AnimationExt;
@@ -1754,9 +1765,12 @@ impl Wasabi {
                     .when(ix == 0, |d| d.bg(rgb(theme::raised())))
                     .hover(|s| s.bg(rgb(theme::raised())));
                 let row = match &choice {
-                    Choice::Chat { name, .. } => row
+                    Choice::Chat { name, jid } => row
                         .child(avatar(name))
-                        .child(div().truncate().child(name.clone())),
+                        .child(div().flex_1().truncate().child(name.clone()))
+                        .when(self.plugin_scope_has(jid), |d| {
+                            d.child(div().text_color(rgb(theme::accent())).child("✓"))
+                        }),
                     Choice::Command(label, _) => row
                         .child(
                             div()
