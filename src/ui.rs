@@ -1324,19 +1324,42 @@ fn ui_font(cx: &gpui::App) -> SharedString {
 
 /// Run a read against a fresh read-only connection. A missing database
 /// (nothing linked yet) reads as empty.
+/// The UI's one read-only connection, reused: opening one parses the whole
+/// schema, and reads come with every change from WhatsApp. Kept with the
+/// file it was opened on, so a database replaced after unlinking is reopened.
+struct Reader {
+    path: std::path::PathBuf,
+    /// Device and inode of the file it was opened on.
+    file: (u64, u64),
+    store: Store,
+}
+static READER: std::sync::Mutex<Option<Reader>> = std::sync::Mutex::new(None);
+
 fn read<T: Default>(
     paths: &Paths,
     f: impl FnOnce(&Store) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    if !paths.app_db.exists() {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(file) = std::fs::metadata(&paths.app_db) else {
         return Ok(T::default());
+    };
+    let id = (file.dev(), file.ino());
+    let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*reader, Some(r) if r.path == paths.app_db && r.file == id) {
+        *reader = Some(Reader {
+            path: paths.app_db.clone(),
+            file: id,
+            store: Store::open_read(&paths.app_db)?,
+        });
     }
-    let store = Store::open_read(&paths.app_db)?;
+    let Some(Reader { store, .. }) = reader.as_ref() else {
+        return Ok(T::default());
+    };
     // The WhatsApp thread creates the schema; until then there's nothing to read.
     if !store.is_ready()? {
         return Ok(T::default());
     }
-    f(&store).inspect_err(|e| log::error!("read failed: {e:#}"))
+    f(store).inspect_err(|e| log::error!("read failed: {e:#}"))
 }
 
 impl Render for Wasabi {
