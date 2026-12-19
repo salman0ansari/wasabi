@@ -262,71 +262,81 @@ pub fn prepare(paths: Vec<std::path::PathBuf>, pick: Pick) -> anyhow::Result<Vec
             "Empty or oversized file"
         );
         let size = bytes.len() as u64;
-        let payload = match pick {
-            Pick::File => Payload::Document(name),
-            Pick::Media
-                if bytes.get(4..8) == Some(b"ftyp")
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) =>
-            {
-                Payload::Video
-            }
-            Pick::Media => {
-                let pixels =
-                    decode(&bytes).context("Choose a JPEG, PNG, WebP or MP4, or send as a file")?;
-                let (width, height) = pixels.dimensions();
-                let img = image::DynamicImage::ImageRgba8(pixels);
-                let mut thumb = Cursor::new(Vec::new());
-                img.thumbnail(160, 160)
-                    .write_to(&mut thumb, ImageFormat::Jpeg)?;
-                bytes.clear();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
-                    .encode_image(&img)?;
-                Payload::Photo {
-                    width,
-                    height,
-                    thumbnail: thumb.into_inner(),
-                }
-            }
-            Pick::Sticker => {
-                let animated = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
-                    .is_ok_and(|d| d.has_animation());
-                if animated {
-                    let d = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))?;
-                    ensure!(
-                        d.dimensions() == (512, 512) && bytes.len() <= 500 * 1024,
-                        "Animated stickers need 512 × 512 WebP, up to 500 KiB"
-                    );
-                } else {
-                    let pixels = decode(&bytes).context("Choose a JPEG, PNG or WebP sticker")?;
-                    let mut canvas = RgbaImage::new(512, 512);
-                    let img = DynamicImage::ImageRgba8(pixels)
-                        .thumbnail(512, 512)
-                        .into_rgba8();
-                    image::imageops::overlay(
-                        &mut canvas,
-                        &img,
-                        i64::from(512 - img.width()) / 2,
-                        i64::from(512 - img.height()) / 2,
-                    );
-                    let mut buf = Cursor::new(Vec::new());
-                    canvas.write_to(&mut buf, ImageFormat::WebP)?;
-                    bytes = buf.into_inner();
-                    ensure!(
-                        bytes.len() <= 100 * 1024,
-                        "Sticker exceeds 100 KiB. Try a simpler image."
-                    );
-                }
-                Payload::Sticker { animated }
-            }
-        };
+        let mp4 = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        let file = prepare_bytes(name, mp4, bytes, pick)?;
         budget = budget
-            .checked_sub(size.max(bytes.len() as u64))
+            .checked_sub(size.max(file.bytes.len() as u64))
             .context("Attachments exceed 64 MiB")?;
-        files.push(Attachment { bytes, payload });
+        files.push(file);
     }
     Ok(files)
+}
+
+/// One file's bytes as an attachment of the chosen kind: photos are
+/// re-encoded, stickers fitted to 512 × 512, files sent as they are.
+/// `mp4` says the name ends in .mp4, which marks a video.
+pub fn prepare_bytes(
+    name: String,
+    mp4: bool,
+    mut bytes: Vec<u8>,
+    pick: Pick,
+) -> anyhow::Result<Attachment> {
+    use anyhow::{Context, ensure};
+    let payload = match pick {
+        Pick::File => Payload::Document(name),
+        Pick::Media if bytes.get(4..8) == Some(b"ftyp") && mp4 => Payload::Video,
+        Pick::Media => {
+            let pixels =
+                decode(&bytes).context("Choose a JPEG, PNG, WebP or MP4, or send as a file")?;
+            let (width, height) = pixels.dimensions();
+            let img = image::DynamicImage::ImageRgba8(pixels);
+            let mut thumb = Cursor::new(Vec::new());
+            img.thumbnail(160, 160)
+                .write_to(&mut thumb, ImageFormat::Jpeg)?;
+            bytes.clear();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                .encode_image(&img)?;
+            Payload::Photo {
+                width,
+                height,
+                thumbnail: thumb.into_inner(),
+            }
+        }
+        Pick::Sticker => {
+            let animated = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
+                .is_ok_and(|d| d.has_animation());
+            if animated {
+                let d = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))?;
+                ensure!(
+                    d.dimensions() == (512, 512) && bytes.len() <= 500 * 1024,
+                    "Animated stickers need 512 × 512 WebP, up to 500 KiB"
+                );
+            } else {
+                let pixels = decode(&bytes).context("Choose a JPEG, PNG or WebP sticker")?;
+                let mut canvas = RgbaImage::new(512, 512);
+                let img = DynamicImage::ImageRgba8(pixels)
+                    .thumbnail(512, 512)
+                    .into_rgba8();
+                image::imageops::overlay(
+                    &mut canvas,
+                    &img,
+                    i64::from(512 - img.width()) / 2,
+                    i64::from(512 - img.height()) / 2,
+                );
+                let mut buf = Cursor::new(Vec::new());
+                canvas.write_to(&mut buf, ImageFormat::WebP)?;
+                bytes = buf.into_inner();
+                ensure!(
+                    bytes.len() <= 100 * 1024,
+                    "Sticker exceeds 100 KiB. Try a simpler image."
+                );
+            }
+            Payload::Sticker { animated }
+        }
+    };
+    Ok(Attachment { bytes, payload })
 }
 
 #[cfg(test)]
