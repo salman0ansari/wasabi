@@ -168,10 +168,16 @@ impl Wasabi {
             state.save();
         }));
     }
+    /// The window was focused or left: online only while it's in use.
+    pub(crate) fn set_looking(&mut self, looking: bool) {
+        let _ = self.commands.send(Command::Presence(looking));
+    }
+
     pub(crate) fn closed(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.placement.capture(window);
         self.placement.save();
         self.close_media();
+        self.set_looking(false);
         if !self.keeps_running_when_closed() {
             cx.quit();
         }

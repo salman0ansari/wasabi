@@ -126,7 +126,11 @@ fn open_window(cx: &mut App) {
                     this.placement.capture(w);
                     this.save_placement(cx);
                 })
-                .detach()
+                .detach();
+                cx.observe_window_activation(window, |this, w, _| {
+                    this.set_looking(w.is_window_active())
+                })
+                .detach();
             });
             window.on_window_should_close(cx, move |window, cx| {
                 closing_view.update(cx, |view, cx| view.closed(window, cx));

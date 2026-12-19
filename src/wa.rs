@@ -32,6 +32,8 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    /// Whether the user is looking at wasabi: shown as online only then.
+    Presence(bool),
     Portrait {
         address: String,
         reply: tokio::sync::oneshot::Sender<Option<Preview>>,
@@ -305,6 +307,10 @@ async fn session(
     let bot = Bot::builder()
         .with_backend(backend)
         .with_event_handler(Forward(event_tx))
+        // Online only while the window is in use, as on WhatsApp Web: an
+        // always-connected device that says it's available keeps the
+        // phone from notifying.
+        .with_presence_policy(whatsapp_rust::PresencePolicy::Manual)
         .build()
         .await
         .context("build WhatsApp client")?;
@@ -329,6 +335,8 @@ async fn session(
     let (steps, mut uploads) = unbounded_channel::<upload::Step>();
     let (sender, mut failures) = start_sender(client.clone(), steps);
     let mut online = false;
+    // Whether the window is in use, so we may show as online.
+    let mut looking = false;
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
     // Changes to stored messages, once WhatsApp has its answer.
     let (done_tx, mut done) = unbounded_channel::<Done>();
@@ -354,7 +362,12 @@ async fn session(
             event = events.recv() => {
                 let Some(event) = event else { continue };
                 match &*event {
-                    Event::Connected(_) => online = true,
+                    Event::Connected(_) => {
+                        online = true;
+                        if looking {
+                            tokio::spawn(send_presence(client.clone(), true));
+                        }
+                    }
                     Event::Disconnected(_) => online = false,
                     _ => {}
                 }
@@ -481,6 +494,14 @@ async fn session(
                     }
                 }
                 Some(Command::LoadMedia { key, reply }) => media.request(key, reply),
+                Some(Command::Presence(now)) => {
+                    if now != looking {
+                        looking = now;
+                        if online {
+                            tokio::spawn(send_presence(client.clone(), now));
+                        }
+                    }
+                }
                 Some(Command::Logout) => {
                     let report = client.logout().await;
                     log::info!("logout: {report:?}");
@@ -822,6 +843,20 @@ async fn resync_chat_state(client: Arc<Client>, done: UnboundedSender<bool>) {
 
 /// Send read receipts (grouped by sender in groups) and sync the chat's read
 /// state to the other devices. Respects the account's read-receipt setting.
+/// Show as online or not.
+async fn send_presence(client: Arc<Client>, available: bool) {
+    let presence = client.presence();
+    let result = if available {
+        presence.set_available().await
+    } else {
+        presence.set_unavailable().await
+    };
+    match result {
+        Ok(()) => log::debug!("shown as {}", if available { "online" } else { "away" }),
+        Err(e) => log::debug!("presence not sent: {e}"),
+    }
+}
+
 async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, String)>) {
     let Ok(chat_jid) = chat.parse::<Jid>() else {
         return;
