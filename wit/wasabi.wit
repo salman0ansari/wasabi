@@ -38,6 +38,16 @@ interface types {
         note(string),
     }
 
+    /// Something wasabi is about to tell others.
+    variant signal {
+        /// That the messages in this chat have been read.
+        read(string),
+        /// That you're typing in this chat.
+        typing(string),
+        /// That you're online.
+        online,
+    }
+
     /// An entry the plugin adds to the Ctrl+K palette.
     record command {
         id: string,
@@ -59,7 +69,7 @@ interface host {
 }
 
 world plugin {
-    use types.{message, display, command};
+    use types.{message, display, command, signal};
     import host;
 
     /// The palette entries this plugin offers. Needs the `ui` permission.
@@ -72,4 +82,9 @@ world plugin {
     /// A new message arrived or was sent, in a chat in the plugin's scope.
     /// Needs the `messages` permission.
     export on-message: func(message: message) -> display;
+
+    /// wasabi is about to send this signal; false keeps it from going out.
+    /// Needs the `signals` permission; read and typing only come for chats
+    /// in the plugin's scope.
+    export filter-signal: func(signal: signal) -> bool;
 }

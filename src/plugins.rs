@@ -29,7 +29,7 @@ mod bindings {
 
 use bindings::Plugin;
 use bindings::wasabi::plugin::{host as wit_host, types as wit_types};
-use wit_types::{Display, Message as PluginMessage};
+use wit_types::{Display, Message as PluginMessage, Signal as WitSignal};
 
 /// What a plugin may ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -41,6 +41,8 @@ pub enum Permission {
     Send,
     /// Add palette commands and fill the message box.
     Ui,
+    /// Stop read receipts, typing or online status from going out.
+    Signals,
 }
 
 impl Permission {
@@ -49,6 +51,7 @@ impl Permission {
             Permission::Messages => "Read new messages and change how they're shown",
             Permission::Send => "Send messages on your behalf",
             Permission::Ui => "Add commands and fill in the message box",
+            Permission::Signals => "Stop read receipts, typing or online status from being sent",
         }
     }
 }
@@ -202,6 +205,35 @@ pub struct NewMessage {
     pub text: Option<String>,
 }
 
+/// Something wasabi is about to tell others, which plugins may hold back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Read(String),
+    Typing(String),
+    Online,
+}
+
+impl Signal {
+    fn chat(&self) -> Option<&str> {
+        match self {
+            Signal::Read(chat) | Signal::Typing(chat) => Some(chat),
+            Signal::Online => None,
+        }
+    }
+}
+
+/// Whether the plugins let this signal go out. Yes when none objects, none
+/// is running, or they take too long to answer.
+pub async fn allows(signal: Signal) -> bool {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    request(Request::Signal { signal, reply });
+    tokio::time::timeout(Duration::from_secs(1), answer)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(true)
+}
+
 pub enum Request {
     /// Read the plugin folder and grants again, and start what's enabled.
     Reload,
@@ -210,6 +242,10 @@ pub enum Request {
         plugin: String,
         id: String,
         chat: Option<String>,
+    },
+    Signal {
+        signal: Signal,
+        reply: tokio::sync::oneshot::Sender<bool>,
     },
 }
 
@@ -275,6 +311,9 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
                     Request::Reload => host.reload(),
                     Request::Message(m) => host.message(&m),
                     Request::Run { plugin, id, chat } => host.run(&plugin, &id, chat.as_deref()),
+                    Request::Signal { signal, reply } => {
+                        let _ = reply.send(host.signal(&signal));
+                    }
                 }
             }
         })
@@ -518,6 +557,37 @@ impl Host {
         self.turn_off(failed);
     }
 
+    /// Ask the plugins that filter signals; any one can hold it back.
+    fn signal(&mut self, signal: &Signal) -> bool {
+        let wit = match signal {
+            Signal::Read(chat) => WitSignal::Read(chat.clone()),
+            Signal::Typing(chat) => WitSignal::Typing(chat.clone()),
+            Signal::Online => WitSignal::Online,
+        };
+        let mut allowed = true;
+        let mut failed = Vec::new();
+        for (ix, r) in self.running.iter_mut().enumerate() {
+            let state = r.store.data();
+            if !state.granted.contains(&Permission::Signals)
+                || signal.chat().is_some_and(|c| !state.may_see(c))
+            {
+                continue;
+            }
+            deadline(&mut r.store);
+            match r.plugin.call_filter_signal(&mut r.store, &wit) {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::debug!("plugin {} held back {signal:?}", r.id);
+                    allowed = false;
+                    break;
+                }
+                Err(e) => failed.push((ix, e)),
+            }
+        }
+        self.turn_off(failed);
+        allowed
+    }
+
     fn run(&mut self, plugin: &str, id: &str, chat: Option<&str>) {
         let Some(ix) = self.running.iter().position(|r| r.id == plugin) else {
             return;
@@ -625,7 +695,7 @@ mod tests {
         };
         let grant = Grant {
             enabled: true,
-            permissions: vec![Permission::Messages, Permission::Ui],
+            permissions: vec![Permission::Messages, Permission::Ui, Permission::Signals],
             chats: vec![],
         };
         let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
@@ -667,6 +737,16 @@ mod tests {
             shown(&mut wa_rx),
             Some(Shown::Note("seen by echo, from A".into()))
         );
+
+        // Ghost mode holds back every signal until it's lifted.
+        assert!(host.signal(&Signal::Online));
+        host.message(&message("plugin ghost"));
+        shown(&mut wa_rx);
+        assert!(!host.signal(&Signal::Online));
+        assert!(!host.signal(&Signal::Read("C".into())));
+        host.message(&message("plugin unghost"));
+        shown(&mut wa_rx);
+        assert!(host.signal(&Signal::Typing("C".into())));
 
         host.run("echo", "hello", None);
         let Ok(Some(Update::PluginDraft(text))) = ui_rx.try_recv().map(Some) else {

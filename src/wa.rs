@@ -855,6 +855,9 @@ async fn resync_chat_state(client: Arc<Client>, done: UnboundedSender<bool>) {
 /// state to the other devices. Respects the account's read-receipt setting.
 /// Show as online or not.
 async fn send_presence(client: Arc<Client>, available: bool) {
+    if available && !crate::plugins::allows(crate::plugins::Signal::Online).await {
+        return;
+    }
     let presence = client.presence();
     let result = if available {
         presence.set_available().await
@@ -872,6 +875,9 @@ async fn send_typing(client: Arc<Client>, chat: String, on: bool) {
     let Ok(jid) = chat.parse::<Jid>() else {
         return;
     };
+    if on && !crate::plugins::allows(crate::plugins::Signal::Typing(chat)).await {
+        return;
+    }
     let state = client.chatstate();
     let result = if on {
         state.send_composing(&jid).await
@@ -889,6 +895,10 @@ async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, Strin
         return;
     };
     let is_group = chat_jid.server == Server::Group;
+    // Only the receipts others see can be held back; our own devices still
+    // learn the chat was read.
+    let receipts = crate::plugins::allows(crate::plugins::Signal::Read(chat.clone())).await;
+    let unread = if receipts { unread } else { Vec::new() };
     let mut by_sender: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for (sender, id) in unread {
         by_sender.entry(sender).or_default().push(id);
