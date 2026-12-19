@@ -11,6 +11,8 @@
 //! - "Echo: send a test file" sends a small text file to the open chat.
 //! - "Echo: check the network" fetches example.com (its one approved site)
 //!   and tries example.org (not approved).
+//! - "Open Echo notes" shows a panel: type a note and press Enter; notes
+//!   can be removed one by one or cleared.
 //! - A message containing "plugin stall" never returns, to show that
 //!   wasabi turns off a plugin that runs too long.
 //! - "plugin ghost" holds back read receipts, typing and online status
@@ -25,10 +27,49 @@ wit_bindgen::generate!({ path: "../../wit/wasabi.wit", world: "plugin" });
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use wasabi::plugin::host;
-use wasabi::plugin::types::{AttachKind, ChatAction, HttpRequest};
+use wasabi::plugin::types::{AttachKind, Button, ChatAction, Field, HttpRequest, Item, Piece};
 
 /// Whether signals are held back. A plugin keeps its state while it runs.
 static GHOST: AtomicBool = AtomicBool::new(false);
+
+/// The notes in its panel.
+static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn notes_panel(chat: Option<String>) -> Panel {
+    let notes = NOTES.lock().unwrap();
+    let mut items = vec![Item::Muted(match chat {
+        Some(chat) => format!("Open chat: {chat}"),
+        None => "No chat open".into(),
+    })];
+    items.push(Item::Field(Field {
+        id: "new".into(),
+        placeholder: "Add a note and press Enter".into(),
+        value: String::new(),
+    }));
+    if notes.is_empty() {
+        items.push(Item::Muted("No notes yet.".into()));
+    }
+    for (ix, note) in notes.iter().enumerate() {
+        items.push(Item::Row(vec![
+            Piece::Text(note.clone()),
+            Piece::Button(Button {
+                id: format!("remove-{ix}"),
+                label: "Remove".into(),
+            }),
+        ]));
+    }
+    if !notes.is_empty() {
+        items.push(Item::Divider);
+        items.push(Item::Button(Button {
+            id: "clear".into(),
+            label: "Clear all".into(),
+        }));
+    }
+    Panel {
+        title: format!("Echo notes ({})", notes.len()),
+        items,
+    }
+}
 
 /// The newest message with media it has seen: chat and id.
 static LAST_MEDIA: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
@@ -180,6 +221,31 @@ impl Guest for Echo {
         } else {
             Display::Keep
         }
+    }
+
+    fn panel(chat: Option<String>) -> Option<Panel> {
+        Some(notes_panel(chat))
+    }
+
+    fn on_panel_event(event: PanelEvent, chat: Option<String>) -> Option<Panel> {
+        {
+            let mut notes = NOTES.lock().unwrap();
+            match event {
+                PanelEvent::Submit((id, text)) if id == "new" && !text.trim().is_empty() => {
+                    notes.push(text.trim().to_owned());
+                }
+                PanelEvent::Click(id) if id == "clear" => notes.clear(),
+                PanelEvent::Click(id) => {
+                    if let Some(ix) = id.strip_prefix("remove-").and_then(|n| n.parse().ok())
+                        && ix < notes.len()
+                    {
+                        notes.remove(ix);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(notes_panel(chat))
     }
 
     fn filter_signal(_signal: Signal) -> bool {

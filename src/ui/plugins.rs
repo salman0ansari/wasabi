@@ -1,7 +1,7 @@
 //! The plugin list: what's installed, what each asks for, and the switch
 //! that grants it.
 use super::*;
-use crate::plugins::{Found, Grant, Grants, Request};
+use crate::plugins::{Found, Grant, Grants, Panel, PanelEvent, PanelItem, PanelPiece, Request};
 
 #[derive(Default)]
 pub(super) struct PluginsView {
@@ -10,10 +10,213 @@ pub(super) struct PluginsView {
     grants: Grants,
     /// Commands the running plugins offer, for the palette.
     pub(super) commands: Vec<crate::plugins::PluginCommand>,
+    /// Panels they offer.
+    pub(super) panels: Vec<crate::plugins::PanelEntry>,
+    /// The panel on screen, in place of the list.
+    panel: Option<OpenPanel>,
+}
+
+struct OpenPanel {
+    plugin: String,
+    /// None until the plugin answers.
+    view: Option<Panel>,
+    /// Text fields by id: the input, and the text the plugin last gave it.
+    fields: std::collections::HashMap<String, (Entity<TextInput>, String, Subscription)>,
 }
 
 impl Wasabi {
+    /// Show a plugin's panel in the sidebar.
+    pub(super) fn open_plugin_panel(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.plugins.panels.get(ix) else {
+            return;
+        };
+        let plugin = entry.plugin.clone();
+        self.plugins.panel = Some(OpenPanel {
+            plugin: plugin.clone(),
+            view: None,
+            fields: Default::default(),
+        });
+        self.plugins.open = true;
+        self.focus_window = true;
+        crate::plugins::request(Request::Panel {
+            plugin,
+            chat: self.selected.clone(),
+            event: None,
+        });
+        cx.notify();
+    }
+
+    /// What the plugin wants on screen now.
+    pub(super) fn show_plugin_panel(
+        &mut self,
+        plugin: String,
+        panel: Option<Panel>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.plugins.panel.as_mut().filter(|p| p.plugin == plugin) else {
+            return;
+        };
+        let Some(panel) = panel else {
+            self.plugins.panel = None;
+            self.close_plugins(cx);
+            return;
+        };
+        // Keep each field's input; replace its text only when the plugin
+        // changed it.
+        let mut fields = std::mem::take(&mut open.fields);
+        let mut kept = std::collections::HashMap::new();
+        for item in &panel.items {
+            let PanelItem::Field {
+                id,
+                placeholder,
+                value,
+            } = item
+            else {
+                continue;
+            };
+            let entry = match fields.remove(id) {
+                Some((input, last, sub)) => {
+                    if &last != value {
+                        input.update(cx, |i, cx| i.replace(value, cx));
+                    }
+                    (input, value.clone(), sub)
+                }
+                None => {
+                    let input = cx.new(|cx| {
+                        let mut i = TextInput::new(placeholder.clone(), input_colors(), cx);
+                        i.replace(value, cx);
+                        i
+                    });
+                    let (plugin, id) = (plugin.clone(), id.clone());
+                    let sub =
+                        cx.subscribe(&input, move |this: &mut Self, _, Submitted(text), _| {
+                            crate::plugins::request(Request::Panel {
+                                plugin: plugin.clone(),
+                                chat: this.selected.clone(),
+                                event: Some(PanelEvent::Submit(id.clone(), text.clone())),
+                            });
+                        });
+                    (input, value.clone(), sub)
+                }
+            };
+            kept.insert(id.clone(), entry);
+        }
+        if let Some(open) = self.plugins.panel.as_mut() {
+            open.fields = kept;
+            open.view = Some(panel);
+        }
+        cx.notify();
+    }
+
+    fn panel_click(&self, plugin: &str, id: &str) {
+        crate::plugins::request(Request::Panel {
+            plugin: plugin.to_owned(),
+            chat: self.selected.clone(),
+            event: Some(PanelEvent::Click(id.to_owned())),
+        });
+    }
+
+    fn panel_view(&self, open: &OpenPanel, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let button = |plugin: &str, id: &str, label: &str, key: String, cx: &mut Context<Self>| {
+            let (plugin, id) = (plugin.to_owned(), id.to_owned());
+            div()
+                .id(SharedString::from(key))
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded_lg()
+                .cursor_pointer()
+                .text_sm()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .hover(|s| s.bg(rgb(theme::raised())))
+                .on_click(cx.listener(move |this, _, _, _| this.panel_click(&plugin, &id)))
+                .child(label.to_owned())
+        };
+        let muted = |t: &str| {
+            div()
+                .text_sm()
+                .text_color(rgb(theme::muted()))
+                .child(t.to_owned())
+        };
+        let mut body = div().flex().flex_col().gap_2().pt_3();
+        let title = match &open.view {
+            None => {
+                body = body.child(muted("Loading…"));
+                "…".to_owned()
+            }
+            Some(panel) => {
+                for (ix, item) in panel.items.iter().enumerate() {
+                    let key = |id: &str| format!("panel-{}-{ix}-{id}", open.plugin);
+                    body = body.child(match item {
+                        PanelItem::Heading(t) => div()
+                            .pt_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(t.clone())
+                            .into_any_element(),
+                        PanelItem::Text(t) => div().text_sm().child(t.clone()).into_any_element(),
+                        PanelItem::Muted(t) => muted(t).into_any_element(),
+                        PanelItem::Divider => {
+                            div().h(px(1.)).bg(rgb(theme::border())).into_any_element()
+                        }
+                        PanelItem::Button { id, label } => div()
+                            .flex()
+                            .child(button(&open.plugin, id, label, key(id), cx))
+                            .into_any_element(),
+                        PanelItem::Field { id, .. } => match open.fields.get(id) {
+                            Some((input, _, _)) => div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(rgb(theme::raised()))
+                                .child(input.clone())
+                                .into_any_element(),
+                            None => div().into_any_element(),
+                        },
+                        PanelItem::Row(pieces) => div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .children(pieces.iter().enumerate().map(|(p, piece)| {
+                                match piece {
+                                    PanelPiece::Text(t) => {
+                                        div().text_sm().child(t.clone()).into_any_element()
+                                    }
+                                    PanelPiece::Muted(t) => muted(t).into_any_element(),
+                                    PanelPiece::Button { id, label } => button(
+                                        &open.plugin,
+                                        id,
+                                        label,
+                                        key(&format!("{p}-{id}")),
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                }
+                            }))
+                            .into_any_element(),
+                    });
+                }
+                panel.title.clone()
+            }
+        };
+        div()
+            .id("plugin-panel")
+            .flex_1()
+            .overflow_y_scroll()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(theme::panel()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(body)
+            .into_any_element()
+    }
+
     pub(super) fn open_plugins(&mut self, cx: &mut Context<Self>) {
+        self.plugins.panel = None;
         self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
         self.plugins.grants = Grants::load();
         self.plugins.open = true;
@@ -32,6 +235,7 @@ impl Wasabi {
 
     pub(super) fn close_plugins(&mut self, cx: &mut Context<Self>) {
         self.plugins.open = false;
+        self.plugins.panel = None;
         self.focus_composer = true;
         cx.notify();
     }
@@ -109,6 +313,9 @@ impl Wasabi {
     pub(super) fn plugins_view(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if !self.plugins.open {
             return None;
+        }
+        if let Some(open) = &self.plugins.panel {
+            return Some(self.panel_view(open, cx));
         }
         let rows: Vec<_> = self
             .plugins

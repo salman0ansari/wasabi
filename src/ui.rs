@@ -178,6 +178,8 @@ enum PaletteCommand {
     Plugins,
     /// The plugin command at this place in the list.
     Plugin(usize),
+    /// The plugin panel at this place in the list.
+    PluginPanel(usize),
     NewGroup,
     JoinGroup,
     GroupInfo,
@@ -510,10 +512,12 @@ impl Wasabi {
                     self.show_invite(chat, link, cx);
                 }
                 Update::Open(chat) => self.open_chat(chat, cx),
-                Update::PluginCommands(commands) => {
+                Update::PluginCommands(commands, panels) => {
                     bind_all_keys(&commands, cx);
                     self.plugins.commands = commands;
+                    self.plugins.panels = panels;
                 }
+                Update::PluginPanel { plugin, panel } => self.show_plugin_panel(plugin, panel, cx),
                 Update::PluginDraft(text) => {
                     if self.selected.is_some() && self.editing.is_none() {
                         self.set_by_us = Some(text.clone());
@@ -1541,6 +1545,13 @@ impl Wasabi {
                     .enumerate()
                     .map(|(ix, c)| (c.title.clone(), PaletteCommand::Plugin(ix))),
             );
+            commands.extend(
+                self.plugins
+                    .panels
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, p)| (format!("Open {}", p.name), PaletteCommand::PluginPanel(ix))),
+            );
             use crate::settings::Preview;
             commands.extend(
                 [
@@ -1816,6 +1827,10 @@ impl Wasabi {
                     self.open_plugins(cx);
                 }
                 PaletteCommand::Plugin(ix) => self.run_plugin_command(ix),
+                PaletteCommand::PluginPanel(ix) => {
+                    self.focus_composer = false;
+                    self.open_plugin_panel(ix, cx);
+                }
                 PaletteCommand::JoinGroup => self.ask(prompt::Ask::Join, "", cx),
                 PaletteCommand::GroupInfo => self.open_info(cx),
                 PaletteCommand::Rename => {

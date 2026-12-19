@@ -111,6 +111,53 @@ interface types {
         body: list<u8>,
     }
 
+    /// A button in a panel; clicking it sends its id back.
+    record button {
+        id: string,
+        label: string,
+    }
+
+    /// A one-line text field; Enter sends its id and text back.
+    record field {
+        id: string,
+        placeholder: string,
+        /// The text it shows. Changing it from one panel to the next
+        /// replaces what's typed; leaving it the same keeps it.
+        value: string,
+    }
+
+    /// Something side by side in a row.
+    variant piece {
+        text(string),
+        muted(string),
+        button(button),
+    }
+
+    /// One line of a panel, top to bottom.
+    variant item {
+        heading(string),
+        text(string),
+        muted(string),
+        button(button),
+        field(field),
+        divider,
+        row(list<piece>),
+    }
+
+    /// A screen the plugin shows in wasabi's sidebar, drawn by wasabi.
+    record panel {
+        title: string,
+        items: list<item>,
+    }
+
+    /// What the user did in a panel.
+    variant panel-event {
+        /// A button, by id.
+        click(string),
+        /// Enter in a field: its id and text.
+        submit(tuple<string, string>),
+    }
+
     /// An entry the plugin adds to the Ctrl+K palette.
     record command {
         id: string,
@@ -163,7 +210,7 @@ interface host {
 }
 
 world plugin {
-    use types.{message, display, command, signal};
+    use types.{message, display, command, signal, panel, panel-event};
     import host;
 
     /// The palette entries this plugin offers. Needs the `ui` permission.
@@ -181,4 +228,13 @@ world plugin {
     /// Needs the `signals` permission; read and typing only come for chats
     /// in the plugin's scope.
     export filter-signal: func(signal: signal) -> bool;
+
+    /// The panel to show when the user opens it, with the open chat if the
+    /// plugin may see it. Needs the `ui` permission and a `panel` name in
+    /// plugin.toml.
+    export panel: func(chat: option<string>) -> option<panel>;
+
+    /// The user clicked or submitted something; the panel to show next.
+    /// None closes it.
+    export on-panel-event: func(event: panel-event, chat: option<string>) -> option<panel>;
 }

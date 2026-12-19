@@ -204,7 +204,16 @@ pub enum Update {
     /// A plugin filled the message box.
     PluginDraft(String),
     /// The palette commands running plugins offer.
-    PluginCommands(Vec<crate::plugins::PluginCommand>),
+    /// The running plugins' palette commands, and the panels they offer.
+    PluginCommands(
+        Vec<crate::plugins::PluginCommand>,
+        Vec<crate::plugins::PanelEntry>,
+    ),
+    /// A plugin's panel to show; None closes it.
+    PluginPanel {
+        plugin: String,
+        panel: Option<crate::plugins::Panel>,
+    },
 }
 
 /// A message stored for the first time that arrived live: from someone

@@ -76,6 +76,9 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    /// The name of its panel, if it has one: the palette offers "Open" it.
+    #[serde(default)]
+    pub panel: Option<String>,
     /// The only hosts it may reach, such as `api.example.com`, or
     /// `*.example.com` for its subdomains.
     #[serde(default)]
@@ -215,6 +218,103 @@ pub struct PluginCommand {
     pub shortcut: Option<String>,
 }
 
+/// A plugin's panel, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Panel {
+    pub title: String,
+    pub items: Vec<PanelItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelItem {
+    Heading(String),
+    Text(String),
+    Muted(String),
+    Button {
+        id: String,
+        label: String,
+    },
+    Field {
+        id: String,
+        placeholder: String,
+        value: String,
+    },
+    Divider,
+    Row(Vec<PanelPiece>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelPiece {
+    Text(String),
+    Muted(String),
+    Button { id: String, label: String },
+}
+
+#[derive(Clone, Debug)]
+pub enum PanelEvent {
+    Click(String),
+    Submit(String, String),
+}
+
+/// A panel a running plugin offers: plugin id and name.
+#[derive(Clone, Debug)]
+pub struct PanelEntry {
+    pub plugin: String,
+    pub name: String,
+}
+
+/// The most a panel may hold.
+const PANEL_ITEMS: usize = 200;
+const PANEL_TEXT: usize = 2000;
+
+fn clip(s: String) -> String {
+    if s.len() <= PANEL_TEXT {
+        s
+    } else {
+        s.chars().take(PANEL_TEXT).collect()
+    }
+}
+
+impl From<wit_types::Panel> for Panel {
+    fn from(p: wit_types::Panel) -> Panel {
+        use wit_types::{Item, Piece};
+        let piece = |p: Piece| match p {
+            Piece::Text(t) => PanelPiece::Text(clip(t)),
+            Piece::Muted(t) => PanelPiece::Muted(clip(t)),
+            Piece::Button(b) => PanelPiece::Button {
+                id: clip(b.id),
+                label: clip(b.label),
+            },
+        };
+        Panel {
+            title: p.title.chars().take(80).collect(),
+            items: p
+                .items
+                .into_iter()
+                .take(PANEL_ITEMS)
+                .map(|item| match item {
+                    Item::Heading(t) => PanelItem::Heading(clip(t)),
+                    Item::Text(t) => PanelItem::Text(clip(t)),
+                    Item::Muted(t) => PanelItem::Muted(clip(t)),
+                    Item::Button(b) => PanelItem::Button {
+                        id: clip(b.id),
+                        label: clip(b.label),
+                    },
+                    Item::Field(f) => PanelItem::Field {
+                        id: clip(f.id),
+                        placeholder: clip(f.placeholder),
+                        value: clip(f.value),
+                    },
+                    Item::Divider => PanelItem::Divider,
+                    Item::Row(pieces) => {
+                        PanelItem::Row(pieces.into_iter().take(12).map(piece).collect())
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
 /// How a plugin asked for a message to be shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
@@ -278,6 +378,12 @@ pub enum Request {
     Signal {
         signal: Signal,
         reply: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Open a plugin's panel, or tell it what the user did in it.
+    Panel {
+        plugin: String,
+        chat: Option<String>,
+        event: Option<PanelEvent>,
     },
 }
 
@@ -357,6 +463,11 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
                     Request::Signal { signal, reply } => {
                         let _ = reply.send(host.signal(&signal));
                     }
+                    Request::Panel {
+                        plugin,
+                        chat,
+                        event,
+                    } => host.panel(&plugin, chat.as_deref(), event),
                 }
             }
         })
@@ -737,6 +848,7 @@ fn rate_ok(sent: &mut VecDeque<Instant>, now: Instant, max: usize) -> bool {
 struct Running {
     id: String,
     name: String,
+    panel: Option<String>,
     store: Store<State>,
     plugin: Plugin,
 }
@@ -828,6 +940,7 @@ impl Host {
         Ok(Running {
             id: found.manifest.id.clone(),
             name: found.manifest.name.clone(),
+            panel: found.manifest.panel.clone(),
             store,
             plugin,
         })
@@ -853,7 +966,18 @@ impl Host {
             }
         }
         self.turn_off(failed);
-        let _ = self.ui.unbounded_send(Update::PluginCommands(all));
+        let panels = self
+            .running
+            .iter()
+            .filter(|r| r.store.data().granted.contains(&Permission::Ui))
+            .filter_map(|r| {
+                Some(PanelEntry {
+                    plugin: r.id.clone(),
+                    name: r.panel.clone()?.chars().take(60).collect(),
+                })
+            })
+            .collect();
+        let _ = self.ui.unbounded_send(Update::PluginCommands(all, panels));
     }
 
     fn message(&mut self, m: &NewMessage) {
@@ -927,6 +1051,44 @@ impl Host {
         }
         self.turn_off(failed);
         allowed
+    }
+
+    /// Ask a plugin for its panel, after an event or to open it.
+    fn panel(&mut self, plugin: &str, chat: Option<&str>, event: Option<PanelEvent>) {
+        let Some(ix) = self.running.iter().position(|r| r.id == plugin) else {
+            return;
+        };
+        let r = &mut self.running[ix];
+        if r.panel.is_none() || !r.store.data().granted.contains(&Permission::Ui) {
+            return;
+        }
+        let chat = chat.filter(|c| r.store.data().may_see(c));
+        deadline(&mut r.store);
+        let result = match event {
+            None => r.plugin.call_panel(&mut r.store, chat),
+            Some(event) => {
+                let event = match event {
+                    PanelEvent::Click(id) => wit_types::PanelEvent::Click(id),
+                    PanelEvent::Submit(id, text) => wit_types::PanelEvent::Submit((id, text)),
+                };
+                r.plugin.call_on_panel_event(&mut r.store, &event, chat)
+            }
+        };
+        match result {
+            Ok(panel) => {
+                let _ = self.ui.unbounded_send(Update::PluginPanel {
+                    plugin: plugin.to_owned(),
+                    panel: panel.map(Panel::from),
+                });
+            }
+            Err(e) => {
+                self.turn_off(vec![(ix, e)]);
+                let _ = self.ui.unbounded_send(Update::PluginPanel {
+                    plugin: plugin.to_owned(),
+                    panel: None,
+                });
+            }
+        }
     }
 
     fn run(&mut self, plugin: &str, id: &str, chat: Option<&str>) {
@@ -1082,7 +1244,7 @@ mod tests {
         host.running.push(running);
 
         host.publish_commands();
-        let Ok(Some(Update::PluginCommands(commands))) = ui_rx.try_recv().map(Some) else {
+        let Ok(Some(Update::PluginCommands(commands, _))) = ui_rx.try_recv().map(Some) else {
             panic!("no commands published");
         };
         assert_eq!(commands[0].title, "Echo: say hello");
@@ -1127,6 +1289,24 @@ mod tests {
         host.message(&message("plugin unghost"));
         shown(&mut wa_rx);
         assert!(host.signal(&Signal::Typing("C".into())));
+
+        // A panel opens, takes a note from its field, and clears it.
+        let mut panel = |event| {
+            host.panel("echo", None, event);
+            match ui_rx.try_recv() {
+                Ok(Update::PluginPanel { panel: Some(p), .. }) => p,
+                _ => panic!("no panel"),
+            }
+        };
+        assert_eq!(panel(None).title, "Echo notes (0)");
+        let p = panel(Some(PanelEvent::Submit("new".into(), " milk ".into())));
+        assert_eq!(p.title, "Echo notes (1)");
+        assert!(p.items.iter().any(|i| matches!(i,
+            PanelItem::Row(pieces) if pieces.first() == Some(&PanelPiece::Text("milk".into())))));
+        assert_eq!(
+            panel(Some(PanelEvent::Click("clear".into()))).title,
+            "Echo notes (0)"
+        );
 
         // Chats come from wasabi's database, limited to the plugin's scope.
         host.run("echo", "count", None);

@@ -4,3 +4,4 @@ version = "0.1.0"
 description = "An example plugin: notes and hides test messages, and fills the message box."
 permissions = ["messages", "ui", "signals", "chats", "media", "send", "network"]
 network = ["example.com"]
+panel = "Echo notes"
