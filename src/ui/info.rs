@@ -867,10 +867,11 @@ impl Wasabi {
                             } else {
                                 theme::border()
                             }))
-                            .when(muted, |d| d.justify_end())
                             .child(
                                 div()
                                     .size(px(19.))
+                                    .relative()
+                                    .left(px(19. * self.motion.mute.value))
                                     .rounded_full()
                                     .bg(rgb(0xffffff))
                                     .shadow_sm(),

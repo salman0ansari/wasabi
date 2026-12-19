@@ -1468,6 +1468,9 @@ impl Wasabi {
         if palette == theme::current() {
             return;
         }
+        if palette.bg != theme::bg() {
+            self.motion.background_changed(theme::bg());
+        }
         theme::apply(palette);
         for input in [
             &self.composer,
@@ -1886,10 +1889,10 @@ impl Wasabi {
                     .relative()
                     .overflow_hidden()
                     .when(self.thread.is_some(), |d| {
-                        d.child(layout::wallpaper(
-                            space,
-                            f32::from(window.viewport_size().height),
-                        ))
+                        d.child(
+                            self.motion
+                                .wallpaper(space, f32::from(window.viewport_size().height)),
+                        )
                     })
                     .child(self.render_thread(space, cx)),
             )
@@ -1990,11 +1993,28 @@ impl Wasabi {
             .flex_col()
             .border_x_1()
             .border_color(rgb(theme::border()));
+        use gpui::AnimationExt;
+        let enter = |d: gpui::Div, t: f32| d.relative().left(px(-14. * (1. - t))).opacity(t);
         if let Some(plugins) = self.plugins_view(cx) {
-            return panel.child(plugins);
+            return panel
+                .overflow_hidden()
+                .child(div().size_full().child(plugins).with_animation(
+                    "plugins-in",
+                    motion::BUTTON.animation(),
+                    enter,
+                ));
         }
         if self.page != nav::Page::Chats {
-            return panel.child(self.preferences(cx));
+            return panel.overflow_hidden().child(
+                div()
+                    .size_full()
+                    .child(self.preferences(cx))
+                    .with_animation(
+                        ("preferences-in", self.page as usize),
+                        motion::BUTTON.animation(),
+                        enter,
+                    ),
+            );
         }
         panel
             .when(self.show_archived, |d| {

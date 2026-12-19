@@ -251,7 +251,7 @@ impl Wasabi {
     }
 }
 
-pub(super) fn wallpaper(width: f32, height: f32) -> impl IntoElement {
+pub(super) fn wallpaper(width: f32, height: f32) -> gpui::Div {
     let cols = (width / 174.).ceil() as usize;
     let rows = (height / 160.).ceil() as usize;
     div()

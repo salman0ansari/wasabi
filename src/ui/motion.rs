@@ -102,6 +102,8 @@ pub(super) struct Motion {
     held: bool,
     pressure: Transition,
     pub info: Transition,
+    pub mute: Transition,
+    background: Option<(Instant, u32)>,
     pub filters: Transition,
     pub emoji: Transition,
     pub send: Transition,
@@ -114,30 +116,39 @@ impl Wasabi {
         let now = Instant::now();
         let reduced = cx.reduce_motion();
         let info = &mut self.motion.info;
-        if info.sample(self.info.open, now, PANEL, reduced) {
-            window.request_animation_frame();
-        } else if !self.info.open {
+        let leaving = !self.info.open && (info.target || info.value > 0.);
+        info.panel(self.info.open, window, cx);
+        if leaving && info.value == 0. {
             self.info.clear_details();
+        }
+        let muted = self.selected_chat().is_some_and(|chat| chat.muted);
+        if self
+            .motion
+            .mute
+            .sample(muted, now, BUTTON, reduced || !self.info.open)
+        {
+            window.request_animation_frame();
         }
         let extra = matches!(
             self.chat_filter,
             nav::Filter::Pinned | nav::Filter::Muted | nav::Filter::Direct
         );
-        if self
-            .motion
+        self.motion
             .filters
-            .sample(extra || self.more_filters, now, PANEL, reduced)
-        {
-            window.request_animation_frame();
+            .panel(extra || self.more_filters, window, cx);
+        if let Some((start, _)) = self.motion.background {
+            if reduced || now.duration_since(start).as_millis() >= 400 {
+                self.motion.background = None;
+            } else {
+                window.request_animation_frame();
+            }
         }
         if self.popup.as_mut().is_some_and(|p| !p.advance(window, cx)) {
             self.popup = None;
         }
         let emoji = matches!(self.picker.mode, Some(PickerMode::Emoji(_)));
         let send = !self.composer.read(cx).text().trim().is_empty();
-        if self.motion.emoji.sample(emoji, now, PANEL, reduced) {
-            window.request_animation_frame();
-        }
+        self.motion.emoji.panel(emoji, window, cx);
         if self.motion.send.sample(send, now, QUICK, reduced) {
             window.request_animation_frame();
         }
@@ -225,6 +236,28 @@ impl Motion {
         } else if !self.held {
             self.pressed = None;
         }
+    }
+
+    pub fn background_changed(&mut self, old: u32) {
+        self.background = Some((Instant::now(), old));
+    }
+
+    pub fn wallpaper(&self, width: f32, height: f32) -> impl IntoElement {
+        let mut background = div().absolute().inset_0();
+        let mut opacity = 1.;
+        if let Some((start, old)) = self.background {
+            let ms = start.elapsed().as_secs_f32() * 1000.;
+            let fade = Timing { ms: 300., ..PANEL };
+            let pattern = Timing {
+                ms: 300.,
+                curve: [0., 0., 0.58, 1.],
+            };
+            background = background.bg(rgba(
+                (old << 8) | ((1. - fade.ease(ms / fade.ms)) * 255.) as u32,
+            ));
+            opacity = pattern.ease((ms - 100.) / pattern.ms);
+        }
+        background.child(layout::wallpaper(width, height).opacity(opacity))
     }
 
     pub fn pressure(&self, id: &str) -> f32 {
