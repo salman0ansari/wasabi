@@ -34,6 +34,11 @@ use crate::store::{
 pub enum Command {
     /// Whether the user is looking at wasabi: shown as online only then.
     Presence(bool),
+    /// Started or stopped typing in this chat.
+    Typing {
+        chat: String,
+        on: bool,
+    },
     Portrait {
         address: String,
         reply: tokio::sync::oneshot::Sender<Option<Preview>>,
@@ -502,6 +507,11 @@ async fn session(
                         }
                     }
                 }
+                Some(Command::Typing { chat, on }) => {
+                    if online && looking {
+                        tokio::spawn(send_typing(client.clone(), chat, on));
+                    }
+                }
                 Some(Command::Logout) => {
                     let report = client.logout().await;
                     log::info!("logout: {report:?}");
@@ -854,6 +864,23 @@ async fn send_presence(client: Arc<Client>, available: bool) {
     match result {
         Ok(()) => log::debug!("shown as {}", if available { "online" } else { "away" }),
         Err(e) => log::debug!("presence not sent: {e}"),
+    }
+}
+
+/// Show "typing…" in a chat, or stop.
+async fn send_typing(client: Arc<Client>, chat: String, on: bool) {
+    let Ok(jid) = chat.parse::<Jid>() else {
+        return;
+    };
+    let state = client.chatstate();
+    let result = if on {
+        state.send_composing(&jid).await
+    } else {
+        state.send_paused(&jid).await
+    };
+    match result {
+        Ok(()) => log::debug!("typing {}", if on { "on" } else { "off" }),
+        Err(e) => log::debug!("typing not sent: {e}"),
     }
 }
 

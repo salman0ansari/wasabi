@@ -170,6 +170,9 @@ impl Wasabi {
     }
     /// The window was focused or left: online only while it's in use.
     pub(crate) fn set_looking(&mut self, looking: bool) {
+        if !looking {
+            self.stop_typing();
+        }
         let _ = self.commands.send(Command::Presence(looking));
     }
 

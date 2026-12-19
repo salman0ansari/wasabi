@@ -134,6 +134,11 @@ pub struct Wasabi {
     /// Give the window itself focus at the next render, for a screen with no
     /// field of its own, so Escape and shortcuts reach it.
     focus_window: bool,
+    /// The chat we told we're typing in, and when.
+    typing: Option<(String, std::time::Instant)>,
+    typing_seq: u64,
+    /// Text wasabi put in the message box itself: not typing.
+    set_by_us: Option<String>,
 }
 
 /// The overlay for picking a chat or a command.
@@ -419,6 +424,9 @@ impl Wasabi {
             focus_search: false,
             focus_composer: false,
             focus_window: false,
+            typing: None,
+            typing_seq: 0,
+            set_by_us: None,
         };
         this.reload_chats(cx);
         this
@@ -451,6 +459,7 @@ impl Wasabi {
                 Update::PluginCommands(commands) => self.plugins.commands = commands,
                 Update::PluginDraft(text) => {
                     if self.selected.is_some() && self.editing.is_none() {
+                        self.set_by_us = Some(text.clone());
                         self.composer
                             .update(cx, |input, cx| input.replace(&text, cx));
                         self.focus_composer = true;
@@ -563,6 +572,9 @@ impl Wasabi {
 
     /// Open a chat at its newest message, or around `at` (row, time).
     fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, cx: &mut Context<Self>) {
+        if self.selected.as_deref() != Some(jid.as_str()) {
+            self.stop_typing();
+        }
         if let Some((row, _)) = at
             && let Some(thread) = self.thread.as_mut().filter(|t| t.jid == jid)
             && let Some(ix) = media::visible_row(&thread.messages, row)
@@ -909,6 +921,8 @@ impl Wasabi {
                 return;
             }
             self.attachment = None;
+            // The message itself ends "typing" on the other side.
+            self.typing = None;
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             self.problem = None;
@@ -1038,6 +1052,7 @@ impl Wasabi {
     /// Put a chat's draft (or nothing) in the message box.
     fn restore_draft(&mut self, chat: &str, cx: &mut Context<Self>) {
         let text = self.draft_of(chat).to_owned();
+        self.set_by_us = Some(text.clone());
         self.composer.update(cx, |c, cx| c.replace(&text, cx));
     }
 
@@ -1045,11 +1060,15 @@ impl Wasabi {
     fn composer_changed(&mut self, text: String, cx: &mut Context<Self>) {
         cx.notify(); // Refresh the microphone/send button as the input changes.
         self.mentions_typed(&text, cx);
+        let ours = self.set_by_us.take().is_some_and(|t| t == text);
         let Some(chat) = self.selected.clone() else {
             return;
         };
         if self.editing.is_some() {
             return;
+        }
+        if !ours {
+            self.typed(&chat, !text.trim().is_empty(), cx);
         }
         self.draft_seq += 1;
         let seq = self.draft_seq;
@@ -1065,6 +1084,50 @@ impl Wasabi {
             .ok();
         })
         .detach();
+    }
+
+    /// Tell the chat we're typing, and that we stopped once the keys go
+    /// quiet or the box is emptied.
+    fn typed(&mut self, chat: &str, has_text: bool, cx: &mut Context<Self>) {
+        if !has_text {
+            self.stop_typing();
+            return;
+        }
+        if self.typing.as_ref().is_some_and(|(c, _)| c != chat) {
+            self.stop_typing();
+        }
+        // WhatsApp forgets "typing" after a while; say it again now and then.
+        let fresh = self
+            .typing
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(10));
+        if !fresh {
+            let _ = self.commands.send(Command::Typing {
+                chat: chat.to_owned(),
+                on: true,
+            });
+            self.typing = Some((chat.to_owned(), std::time::Instant::now()));
+        }
+        self.typing_seq += 1;
+        let seq = self.typing_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            this.update(cx, |this, _| {
+                if this.typing_seq == seq {
+                    this.stop_typing();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop_typing(&mut self) {
+        if let Some((chat, _)) = self.typing.take() {
+            let _ = self.commands.send(Command::Typing { chat, on: false });
+        }
     }
 
     fn start_edit(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
