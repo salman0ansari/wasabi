@@ -309,6 +309,7 @@ async fn session(
     let mut store = Store::open(&paths.app_db)?;
     store.write(|w| w.trim_media(cache_cap))?;
     let mut media = media::Loader::new(cache_cap);
+    let portraits = portrait::Portraits::new(&paths.account);
     let mut files = files::Files::default();
     let mut available = files.available();
     let _ = ui.unbounded_send(Update::OnceAvailable(available.clone()));
@@ -496,15 +497,9 @@ async fn session(
                         }
                     });
                 }
-                Some(Command::Portrait{address,mut reply})=>{
-                    if online && !reply.is_closed() {
-                        let client=client.clone();
-                        tokio::spawn(async move{
-                            tokio::select!{
-                                _=reply.closed()=>{},
-                                result=portrait::fetch(&client,&address)=>{let _=reply.send(result);}
-                            }
-                        });
+                Some(Command::Portrait { address, reply }) => {
+                    if !reply.is_closed() {
+                        portraits.request(&client, online, address, reply);
                     }
                 }
                 Some(Command::LoadMedia { key, reply }) => media.request(key, reply),
