@@ -360,6 +360,9 @@ struct State {
     limits: StoreLimits,
     sent: VecDeque<Instant>,
     acted: VecDeque<Instant>,
+    /// Time spent waiting in wasabi (downloads, web requests) since the
+    /// time limit was last checked: it doesn't count against the plugin.
+    waited: Duration,
     /// wasabi's database, opened read-only when first needed.
     db: PathBuf,
     store: Option<crate::store::Store>,
@@ -527,9 +530,13 @@ impl wit_host::Host for State {
                 {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(_) => return Err("the download didn't finish".into()),
+                Err(_) => {
+                    self.waited += started.elapsed();
+                    return Err("the download didn't finish".into());
+                }
             }
         };
+        self.waited += started.elapsed();
         let file = file.map_err(|e| match e {
             crate::media::LoadError::Unavailable => "that media is no longer available",
             crate::media::LoadError::Retry => "busy downloading; try again",
@@ -567,8 +574,10 @@ impl wit_host::Host for State {
             wit_types::AttachKind::Sticker => Pick::Sticker,
         };
         let mp4 = name.to_lowercase().ends_with(".mp4");
-        let file =
-            crate::media::prepare_bytes(name, mp4, bytes, pick).map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let file = crate::media::prepare_bytes(name, mp4, bytes, pick);
+        self.waited += started.elapsed();
+        let file = file.map_err(|e| e.to_string())?;
         if !rate_ok(&mut self.sent, Instant::now(), SENDS_PER_MINUTE) {
             return Err(format!("at most {SENDS_PER_MINUTE} messages a minute"));
         }
@@ -666,6 +675,7 @@ impl Host {
                 .build(),
             sent: VecDeque::new(),
             acted: VecDeque::new(),
+            waited: Duration::ZERO,
             db: self.db.clone(),
             store: None,
             ui: self.ui.clone(),
@@ -673,6 +683,16 @@ impl Host {
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
+        // Past the time limit: carry on only by as much as was spent
+        // waiting on wasabi; the plugin's own code gets the full limit.
+        store.epoch_deadline_callback(|mut s| {
+            let waited = std::mem::take(&mut s.data_mut().waited);
+            Ok(if waited.is_zero() {
+                wasmtime::UpdateDeadline::Interrupt
+            } else {
+                wasmtime::UpdateDeadline::Continue(ticks(waited) + 1)
+            })
+        });
         deadline(&mut store);
         let plugin = Plugin::instantiate(&mut store, &component, &linker).map_err(why)?;
         Ok(Running {
@@ -810,7 +830,13 @@ impl Host {
 
 /// Give the next call its time limit.
 fn deadline(store: &mut Store<State>) {
-    store.set_epoch_deadline((CALL_LIMIT.as_millis() / TICK.as_millis()) as u64);
+    store.data_mut().waited = Duration::ZERO;
+    store.set_epoch_deadline(ticks(CALL_LIMIT));
+}
+
+/// Clock ticks in this long.
+fn ticks(d: Duration) -> u64 {
+    (d.as_millis() / TICK.as_millis()) as u64
 }
 
 #[cfg(test)]
