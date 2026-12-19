@@ -86,7 +86,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    fn parse(text: &str) -> Result<Manifest> {
+    pub fn parse(text: &str) -> Result<Manifest> {
         let m: Manifest = toml::from_str(text)?;
         if m.id.is_empty()
             || !m

@@ -14,6 +14,17 @@ pub(super) struct PluginsView {
     pub(super) panels: Vec<crate::plugins::PanelEntry>,
     /// The panel on screen, in place of the list.
     panel: Option<OpenPanel>,
+    /// The registry, when browsing it instead of what's installed.
+    browse: Option<Browse>,
+    /// The plugin whose Remove was clicked once.
+    remove_armed: Option<String>,
+}
+
+struct Browse {
+    location: String,
+    entries: Result<Option<Vec<crate::registry::Entry>>, String>,
+    /// Plugins being downloaded.
+    busy: std::collections::HashSet<String>,
 }
 
 struct OpenPanel {
@@ -215,8 +226,215 @@ impl Wasabi {
             .into_any_element()
     }
 
+    /// Show what the registry offers, fetched in the background.
+    fn browse_plugins(&mut self, cx: &mut Context<Self>) {
+        let location = crate::registry::location();
+        self.plugins.browse = Some(Browse {
+            location: location.clone(),
+            entries: Ok(None),
+            busy: Default::default(),
+        });
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { crate::registry::fetch(&location) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(b) = this.plugins.browse.as_mut() {
+                    b.entries = fetched.map(Some).map_err(|e| format!("{e:#}"));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_plugin(&mut self, entry: crate::registry::Entry, cx: &mut Context<Self>) {
+        let Some(b) = self.plugins.browse.as_mut() else {
+            return;
+        };
+        if !b.busy.insert(entry.id.clone()) {
+            return;
+        }
+        let location = b.location.clone();
+        cx.spawn(async move |this, cx| {
+            let id = entry.id.clone();
+            let name = entry.name.clone();
+            let done = cx
+                .background_executor()
+                .spawn(async move { crate::registry::install(&location, &entry) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(b) = this.plugins.browse.as_mut() {
+                    b.busy.remove(&id);
+                }
+                if let Err(e) = done {
+                    this.problem = Some(format!("Couldn't install {name}: {e:#}").into());
+                }
+                this.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
+                crate::plugins::request(Request::Reload);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Delete a plugin, on the second click.
+    fn remove_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.plugins.remove_armed.as_deref() != Some(id) {
+            self.plugins.remove_armed = Some(id.to_owned());
+            cx.notify();
+            return;
+        }
+        self.plugins.remove_armed = None;
+        if let Err(e) = crate::registry::remove(id) {
+            self.problem = Some(format!("Couldn't remove the plugin: {e:#}").into());
+        }
+        self.plugins.grants.0.remove(id);
+        self.save_plugin_grants();
+        self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
+        cx.notify();
+    }
+
+    fn browse_view(&self, b: &Browse, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let muted = |t: String| div().text_xs().text_color(rgb(theme::muted())).child(t);
+        let body: Vec<gpui::AnyElement> = match &b.entries {
+            Ok(None) => vec![muted("Loading…".into()).into_any_element()],
+            Err(e) => vec![muted(format!("Couldn't load the registry: {e}")).into_any_element()],
+            Ok(Some(entries)) if entries.is_empty() => {
+                vec![muted("No plugins listed yet.".into()).into_any_element()]
+            }
+            Ok(Some(entries)) => entries
+                .iter()
+                .map(|e| {
+                    let installed = self
+                        .plugins
+                        .found
+                        .iter()
+                        .find(|f| f.manifest.id == e.id)
+                        .map(|f| f.manifest.version.clone());
+                    let busy = b.busy.contains(&e.id);
+                    let label = match (&installed, busy) {
+                        (_, true) => "Installing…",
+                        (Some(v), _) if *v == e.version => "Installed",
+                        (Some(_), _) => "Update",
+                        (None, _) => "Install",
+                    };
+                    let can = !busy && label != "Installed";
+                    let entry = e.clone();
+                    div()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(rgb(theme::border()))
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(e.name.clone()),
+                                        )
+                                        .child(muted(e.version.clone())),
+                                )
+                                .when(!e.author.is_empty(), |d| {
+                                    d.child(muted(format!("by {}", e.author)))
+                                })
+                                .when(!e.description.is_empty(), |d| {
+                                    d.child(div().text_sm().child(e.description.clone()))
+                                })
+                                .children(e.permissions.iter().map(|p| {
+                                    muted(if *p == crate::plugins::Permission::Network {
+                                        format!("• {} {}", p.describe(), e.network.join(", "))
+                                    } else {
+                                        format!("• {}", p.describe())
+                                    })
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("install-{}", e.id)))
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .h(px(28.))
+                                .rounded_lg()
+                                .text_sm()
+                                .when(can, |d| {
+                                    d.cursor_pointer()
+                                        .bg(rgb(theme::accent()))
+                                        .text_color(rgb(theme::bg()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.install_plugin(entry.clone(), cx)
+                                        }))
+                                })
+                                .when(!can, |d| {
+                                    d.border_1()
+                                        .border_color(rgb(theme::border()))
+                                        .text_color(rgb(theme::muted()))
+                                })
+                                .child(label),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        div()
+            .id("plugin-registry")
+            .flex_1()
+            .overflow_y_scroll()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(theme::panel()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Browse plugins"),
+                    )
+                    .child(
+                        div()
+                            .id("registry-back")
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(theme::accent()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plugins.browse = None;
+                                cx.notify();
+                            }))
+                            .child("Installed"),
+                    ),
+            )
+            .child(div().pt_1().child(muted(
+                "Plugins install switched off; turning one on grants what it lists.".into(),
+            )))
+            .children(body)
+            .into_any_element()
+    }
+
     pub(super) fn open_plugins(&mut self, cx: &mut Context<Self>) {
         self.plugins.panel = None;
+        self.plugins.browse = None;
+        self.plugins.remove_armed = None;
         self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
         self.plugins.grants = Grants::load();
         self.plugins.open = true;
@@ -317,6 +535,9 @@ impl Wasabi {
         if let Some(open) = &self.plugins.panel {
             return Some(self.panel_view(open, cx));
         }
+        if let Some(b) = &self.plugins.browse {
+            return Some(self.browse_view(b, cx));
+        }
         let rows: Vec<_> = self
             .plugins
             .found
@@ -416,7 +637,31 @@ impl Wasabi {
                                     },
                                 )
                             }))
-                            .children(scope),
+                            .children(scope)
+                            .child({
+                                let armed = self.plugins.remove_armed.as_deref() == Some(&*m.id);
+                                let remove = m.id.clone();
+                                div().pt_1().flex().child(
+                                    div()
+                                        .id(SharedString::from(format!("plugin-remove-{}", m.id)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(if armed {
+                                            theme::danger()
+                                        } else {
+                                            theme::muted()
+                                        }))
+                                        .hover(|s| s.text_color(rgb(theme::danger())))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_plugin(&remove, cx)
+                                        }))
+                                        .child(if armed {
+                                            "Click again to remove"
+                                        } else {
+                                            "Remove"
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -457,8 +702,22 @@ impl Wasabi {
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Plugins"),
+                        .flex()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Plugins"),
+                        )
+                        .child(
+                            div()
+                                .id("plugins-browse")
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(theme::accent()))
+                                .on_click(cx.listener(|this, _, _, cx| this.browse_plugins(cx)))
+                                .child("Browse plugins"),
+                        ),
                 )
                 .child(
                     div()

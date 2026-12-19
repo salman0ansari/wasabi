@@ -9,6 +9,7 @@ mod notify;
 mod paths;
 mod playback;
 mod plugins;
+mod registry;
 mod settings;
 mod store;
 mod tray;
