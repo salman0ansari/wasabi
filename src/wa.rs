@@ -702,8 +702,13 @@ async fn session(
                     }
                 }
                 Some(Command::StatusSeen { sender, ts }) => {
-                    store.write(|w| w.status_seen(&sender, ts))?;
+                    let ids = store.write(|w| w.status_seen(&sender, ts))?;
                     let _ = ui.unbounded_send(Update::DataChanged);
+                    // Tell the poster, as the phone does when read receipts are on.
+                    if online && !ids.is_empty() {
+                        let seen = ids.into_iter().map(|id| (sender.clone(), id)).collect();
+                        tokio::spawn(send_read(client.clone(), crate::store::STATUS.into(), seen));
+                    }
                 }
                 Some(Command::LoadMembers { chat }) => {
                     if online {
@@ -941,7 +946,8 @@ async fn send_read(client: Arc<Client>, chat: String, unread: Vec<(String, Strin
     let Ok(chat_jid) = chat.parse::<Jid>() else {
         return;
     };
-    let is_group = chat_jid.server == Server::Group;
+    // Receipts in groups and Status name whose message was read.
+    let is_group = chat_jid.server == Server::Group || chat == crate::store::STATUS;
     // Only the receipts others see can be held back; our own devices still
     // learn the chat was read.
     let receipts = crate::plugins::allows(crate::plugins::Signal::Read(chat.clone())).await;

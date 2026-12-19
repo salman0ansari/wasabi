@@ -2467,14 +2467,19 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Mark someone's Status posts up to `ts` as seen here.
-    pub fn status_seen(&self, sender: &str, ts: i64) -> Result<()> {
-        self.tx.execute(
-            "UPDATE messages SET status = ?4
-             WHERE chat_jid = ?1 AND sender_jid = ?2 AND ts <= ?3 AND NOT from_me AND status < ?4",
-            params![STATUS, sender, ts, Status::Read as i64],
-        )?;
-        Ok(())
+    /// Mark someone's Status posts up to `ts` as seen. Returns the ids
+    /// newly seen, for receipts.
+    pub fn status_seen(&self, sender: &str, ts: i64) -> Result<Vec<String>> {
+        let ids = self
+            .tx
+            .prepare(
+                "UPDATE messages SET status = ?4
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND ts <= ?3 AND NOT from_me AND status < ?4
+                 RETURNING msg_id",
+            )?
+            .query_map(params![STATUS, sender, ts, Status::Read as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
 
     pub fn set_read(&self, chat: &str, read: bool) -> Result<()> {
@@ -2731,7 +2736,8 @@ mod tests {
             (posters[0].jid.as_str(), posters[0].count, posters[0].unseen),
             (B, 1, 1)
         );
-        s.write(|w| w.status_seen(B, 2)).unwrap();
+        assert_eq!(s.write(|w| w.status_seen(B, 2)).unwrap(), ["2"]);
+        assert!(s.write(|w| w.status_seen(B, 2)).unwrap().is_empty());
         assert_eq!(s.status_posters(0).unwrap()[0].unseen, 0);
         assert!(s.status_posters(2).unwrap().is_empty());
         // Kept for the Updates page, and searchable only from there.
