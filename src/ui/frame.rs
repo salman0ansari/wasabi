@@ -198,7 +198,12 @@ impl Wasabi {
         div()
             .absolute()
             .top(px(17.))
-            .right(px(12.))
+            .right_0()
+            .pr(px(12.))
+            .pl_1()
+            .when(self.motion.info.value > 0., |d| {
+                d.occlude().bg(rgb(theme::panel()))
+            })
             .flex()
             .items_center()
             .text_color(rgb(theme::muted()))

@@ -1353,7 +1353,7 @@ impl Wasabi {
         } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
             self.dismiss_popup(window, cx);
         } else if self.info.open {
-            self.toggle_info(cx);
+            self.back_from_info(cx);
         } else if self.plugins.open {
             self.close_plugins(cx);
         } else if self.page != nav::Page::Chats {

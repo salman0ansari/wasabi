@@ -52,6 +52,17 @@ impl Wasabi {
         cx.notify();
     }
 
+    pub(super) fn back_from_info(&mut self, cx: &mut Context<Self>) {
+        if self.info.gallery && self.info.receipts.is_none() {
+            self.info.gallery = false;
+            self.info.cursors.clear();
+            self.load_gallery(cx);
+            cx.notify();
+        } else {
+            self.toggle_info(cx);
+        }
+    }
+
     /// Show the panel on the open group.
     pub(super) fn open_info(&mut self, cx: &mut Context<Self>) {
         if !self.info.open || self.info.receipts.is_some() {
@@ -160,6 +171,7 @@ impl Wasabi {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        use gpui::AnimationExt;
         let chat = self.selected.as_deref()?;
         if !self.info.open && self.motion.info.value == 0. {
             return None;
@@ -434,6 +446,10 @@ impl Wasabi {
                     .into_any_element()
             }
         };
+        // Keep the fixed window controls clear as this page enters.
+        let visible = width * self.motion.info.value;
+        let title_opacity = ((visible - 238.) / 48.).clamp(0., 1.);
+        let subpage = self.info.gallery || self.info.receipts.is_some();
         Some(
             div()
                 .id("group-info")
@@ -448,7 +464,8 @@ impl Wasabi {
                 .child(
                     div()
                         .pl_4()
-                        .pr(px(108.))
+                        .pr(px(102.))
+                        .opacity(title_opacity)
                         .h(px(64.))
                         .flex_none()
                         .flex()
@@ -459,17 +476,11 @@ impl Wasabi {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .when(self.info.gallery && self.info.receipts.is_none(), |d| {
                             d.child(
-                                div()
-                                    .id("back-info")
+                                motion::button("back-info", cx)
                                     .pr_2()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.info.gallery = false;
-                                        this.info.cursors.clear();
-                                        this.load_gallery(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::ArrowLeft, 18.)),
+                                    .on_click(cx.listener(|this, _, _, cx| this.back_from_info(cx)))
+                                    .child(self.motion.icon("back-info", Icon::ArrowLeft, 18.)),
                             )
                         })
                         .child(if self.info.receipts.is_some() {
@@ -481,13 +492,20 @@ impl Wasabi {
                         })
                         .child(frame::drag().flex_1().h_full())
                         .child(
-                            div()
-                                .id("close-info")
+                            motion::button("close-info", cx)
+                                .size(px(30.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity((1. - (width - visible) / 12.).clamp(0., 1.))
                                 .cursor_pointer()
                                 .text_color(rgb(theme::muted()))
-                                .hover(|s| s.text_color(rgb(theme::text())))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::raised())).text_color(rgb(theme::text()))
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
-                                .child(icon(Icon::X, 18.)),
+                                .child(self.motion.icon("close-info", Icon::X, 18.)),
                         ),
                 )
                 .child(
@@ -503,7 +521,18 @@ impl Wasabi {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .child(body),
+                        .child(body)
+                        .with_animation(
+                            ("info-page", subpage as usize),
+                            motion::BUTTON.animation(),
+                            move |d, t| {
+                                if subpage {
+                                    d.relative().left(px(16. * (1. - t))).opacity(t)
+                                } else {
+                                    d
+                                }
+                            },
+                        ),
                 )
                 .into_any_element(),
         )
