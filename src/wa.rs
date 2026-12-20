@@ -217,6 +217,10 @@ pub enum ChatAction {
     MarkUnread,
     /// Add to or take out of Favourites.
     Favorite(bool),
+    /// Delete every message but keep the chat.
+    Clear,
+    /// Delete every message and the chat.
+    Delete,
 }
 
 /// Notifications for the UI.
@@ -491,7 +495,9 @@ async fn session(
                         ChatAction::Mute(until) => w.set_muted(chat, until),
                         ChatAction::MarkUnread => w.set_read(chat, false),
                         ChatAction::Favorite(on) => w.set_favorites(&w.favorites_with(chat, on)?),
+                        ChatAction::Clear | ChatAction::Delete => Ok(()),
                     },
+                    Done::Cleared(chat, upto, remove) => w.clear_chat(chat, *upto, *remove),
                     Done::Group(chat, facts) => w.set_group(chat, facts),
                     Done::Joined(chat) => w.joined(chat, chrono::Utc::now().timestamp()),
                     Done::Voted(v, choices) => w.poll_vote(&v.chat_jid, &v.poll_id, &v.voter, v.ts_ms, choices),
@@ -1149,6 +1155,9 @@ enum Done {
     /// We pinned this message until then (Unix seconds), or unpinned it.
     Pinned(MessageTarget, i64, Option<i64>),
     ChatChanged(String, ChatAction),
+    /// A chat's messages up to this time (unix seconds) went; with true,
+    /// the chat too.
+    Cleared(String, i64, bool),
     Group(String, crate::store::GroupFacts),
     /// We made or joined this group.
     Joined(String),
@@ -1579,6 +1588,7 @@ async fn chat_action(
             None => None,
         };
         let actions = client.chat_actions();
+        let keep = whatsapp_rust::ClearChatOptions::default();
         match action {
             ChatAction::Pin(true) => actions.pin_chat(&jid).await?,
             ChatAction::Pin(false) => actions.unpin_chat(&jid).await?,
@@ -1588,6 +1598,10 @@ async fn chat_action(
             ChatAction::Archive(true) => actions.archive_chat(&jid, range).await?,
             ChatAction::Archive(false) => actions.unarchive_chat(&jid, range).await?,
             ChatAction::MarkUnread => actions.mark_chat_as_read(&jid, false, range).await?,
+            // Starred messages and downloaded files stay, as the phone's
+            // default.
+            ChatAction::Clear => actions.clear_chat_with_options(&jid, keep, range).await?,
+            ChatAction::Delete => actions.delete_chat(&jid, false, range).await?,
             // One list for the whole account: every change sends all of it.
             ChatAction::Favorite(_) => {
                 let mut value = wa::SyncActionValue::default();
@@ -1616,7 +1630,15 @@ async fn chat_action(
     }
     .await;
     let _ = done.send(match result {
-        Ok(()) => Done::ChatChanged(chat, action),
+        Ok(()) => {
+            // Up to the newest message the range named, or everything.
+            let upto = last.map_or_else(|| chrono::Utc::now().timestamp(), |t| t.ts);
+            match action {
+                ChatAction::Clear => Done::Cleared(chat, upto, false),
+                ChatAction::Delete => Done::Cleared(chat, upto, true),
+                _ => Done::ChatChanged(chat, action),
+            }
+        }
         Err(e) => {
             log::warn!("chat action {action:?} failed: {e:#}");
             Done::Failed(format!("Couldn't change the chat: {e}"))
@@ -1846,6 +1868,18 @@ fn on_event(
             store.write(|w| w.upsert_chat(&jid(&a.jid), None, None, None, a.action.archived))?;
             changed();
         }
+        Event::ClearChatUpdate(c) => {
+            if let Some(upto) = cleared_upto(&c.action.message_range, c.action_timestamp) {
+                store.write(|w| w.clear_chat(&jid(&c.jid), upto, false))?;
+                changed();
+            }
+        }
+        Event::DeleteChatUpdate(d) => {
+            if let Some(upto) = cleared_upto(&d.action.message_range, d.action_timestamp) {
+                store.write(|w| w.clear_chat(&jid(&d.jid), upto, true))?;
+                changed();
+            }
+        }
         Event::FavoritesUpdate(f) => {
             let ids: Vec<String> = f
                 .action
@@ -1880,6 +1914,21 @@ fn jid(j: &Jid) -> String {
 }
 
 /// Same as [`jid`] for jids that arrive as strings.
+/// How far a clear or delete from another device reaches (unix seconds):
+/// the newest message it names, else when it was made. Never a guess, so
+/// an old one replayed by a full sync can't take newer messages.
+fn cleared_upto(
+    range: &whatsapp_rust::waproto::protobuf::MessageField<
+        wa::sync_action_value::SyncActionMessageRange,
+    >,
+    made: Option<whatsapp_rust::wacore::time::Timestamp>,
+) -> Option<i64> {
+    range
+        .as_option()
+        .and_then(|r| r.last_message_timestamp)
+        .or_else(|| made.map(|t| t.as_secs()))
+}
+
 fn norm(s: &str) -> String {
     s.parse::<Jid>()
         .map(|j| j.to_non_ad_string())

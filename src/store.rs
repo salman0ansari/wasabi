@@ -375,6 +375,9 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
     END;
     ",
+    // 23: a cleared or deleted chat drops messages up to this time (unix
+    // seconds), so a later sync can't bring them back.
+    "ALTER TABLE chats ADD COLUMN cleared_ts INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// One member's receipt for our message.
@@ -1768,14 +1771,15 @@ impl Writer<'_> {
             return Ok(());
         }
         self.tx.execute(
-            "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived)
-             SELECT ?2, name, last_ts, unread, pinned, archived FROM chats WHERE jid = ?1
+            "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived, cleared_ts)
+             SELECT ?2, name, last_ts, unread, pinned, archived, cleared_ts FROM chats WHERE jid = ?1
              ON CONFLICT (jid) DO UPDATE SET
                  name = COALESCE(chats.name, excluded.name),
                  last_ts = MAX(chats.last_ts, excluded.last_ts),
                  unread = chats.unread + excluded.unread,
                  pinned = MAX(chats.pinned, excluded.pinned),
-                 archived = MIN(chats.archived, excluded.archived)",
+                 archived = MIN(chats.archived, excluded.archived),
+                 cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts)",
             params![from, to],
         )?;
         self.tx.execute(
@@ -1864,7 +1868,12 @@ impl Writer<'_> {
             params![chat, sender, m.msg_id],
             |r| r.get(0),
         )?;
-        if hidden {
+        let cleared: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND cleared_ts >= ?2)",
+            params![chat, m.ts],
+            |r| r.get(0),
+        )?;
+        if hidden || cleared {
             return Ok(false);
         }
         let revoked: bool = self.tx.query_row(
@@ -2743,6 +2752,63 @@ impl Writer<'_> {
         )?)
     }
 
+    /// Forget a chat's messages up to `upto` (unix seconds), here and in any
+    /// later sync. Deleting (`remove`) also takes the chat out of the list
+    /// until something newer arrives.
+    pub fn clear_chat(&self, chat: &str, upto: i64, remove: bool) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        self.tx.execute(
+            "INSERT INTO chats (jid, cleared_ts) VALUES (?1, ?2)
+             ON CONFLICT (jid) DO UPDATE SET cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts)",
+            params![chat, upto],
+        )?;
+        self.tx.execute(
+            "DELETE FROM messages WHERE chat_jid = ?1 AND ts <= ?2",
+            params![chat, upto],
+        )?;
+        // What hung off those messages goes with them.
+        for (table, id) in [
+            ("reactions", "msg_id"),
+            ("receipts", "msg_id"),
+            ("plugin_shown", "msg_id"),
+            ("polls", "poll_id"),
+            ("poll_options", "poll_id"),
+            ("poll_votes", "poll_id"),
+            ("poll_pending", "poll_id"),
+        ] {
+            self.tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE chat_jid = ?1
+                     AND {id} NOT IN (SELECT msg_id FROM messages WHERE chat_jid = ?1)"
+                ),
+                [&chat],
+            )?;
+        }
+        let left: i64 = self.tx.query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND NOT from_me",
+            [&chat],
+            |r| r.get(0),
+        )?;
+        self.tx.execute(
+            "UPDATE chats SET unread = MIN(unread, ?2) WHERE jid = ?1",
+            params![chat, left],
+        )?;
+        let empty: bool = self.tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1)",
+            [&chat],
+            |r| r.get(0),
+        )?;
+        if remove && empty {
+            self.tx.execute(
+                "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, draft = NULL
+                 WHERE jid = ?1",
+                [&chat],
+            )?;
+            self.set_favorites(&self.favorites_with(&chat, false)?)?;
+        }
+        Ok(())
+    }
+
     /// The Favourites list with `chat` added or taken out, keeping the ids
     /// WhatsApp gave for the others and their order.
     pub fn favorites_with(&self, chat: &str, on: bool) -> Result<Vec<String>> {
@@ -3114,6 +3180,49 @@ mod tests {
         s.write(|w| w.insert_message(&msg(A, A, "3", 30, "third")))
             .unwrap();
         assert!(!s.messages(A, None, 1).unwrap()[0].starred);
+    }
+
+    #[test]
+    fn cleared_chats_stay_cleared_and_deleted_ones_leave_the_list() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "old"))?;
+            w.insert_message(&msg(A, A, "2", 2, "old too"))?;
+            w.react(A, "1", B, false, "👍", 1000)?;
+            w.insert_message(&msg(A, A, "3", 5, "newer than the clear"))?;
+            w.set_favorites(&[A.to_owned()])?;
+            w.clear_chat(A, 2, false)
+        })
+        .unwrap();
+        let bodies = |s: &Store| {
+            s.messages(A, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.body.unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bodies(&s), ["newer than the clear"]);
+        let chat = &s.chats().unwrap()[0];
+        assert_eq!((chat.unread, chat.favorite), (1, true));
+        // History arriving later can't bring the cleared ones back.
+        assert!(
+            !s.write(|w| w.insert_message(&msg(A, A, "1", 1, "old")))
+                .unwrap()
+        );
+        assert_eq!(bodies(&s).len(), 1);
+
+        // Deleting everything takes the chat out of the list…
+        s.write(|w| w.clear_chat(A, 5, true)).unwrap();
+        assert!(bodies(&s).is_empty());
+        assert!(s.chats().unwrap().is_empty());
+        // …until someone writes again.
+        s.write(|w| w.insert_message(&msg(A, A, "4", 6, "hello again")))
+            .unwrap();
+        let chat = &s.chats().unwrap()[0];
+        assert_eq!(
+            (chat.jid.as_str(), chat.unread, chat.favorite),
+            (A, 1, false)
+        );
     }
 
     #[test]
