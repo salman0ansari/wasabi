@@ -442,6 +442,8 @@ async fn session(
                 }
                 if online && matches!(&*event, Event::Connected(_)) {
                     remember_own_ids(&client, &mut store)?;
+                    // Our name and number show on the Profile page.
+                    let _ = ui.unbounded_send(Update::DataChanged);
                     flush_outbox(&mut store, &sender)?;
                     if !resync_running && store.meta(CHAT_STATE_SNAPSHOT)?.is_none() {
                         resync_running = true;
@@ -940,9 +942,14 @@ async fn send_one(
 fn remember_own_ids(client: &Client, store: &mut Store) -> Result<()> {
     let pn = client.pn().map(|j| jid(&j));
     let lid = client.lid().map(|j| jid(&j));
+    let name = client.push_name();
     store.write(|w| {
         if let Some(pn) = &pn {
             w.set_meta("own_pn", pn)?;
+        }
+        // The name others see, shown on the Profile page.
+        if !name.trim().is_empty() {
+            w.set_meta("own_name", name.trim())?;
         }
         if let Some(lid) = &lid {
             w.set_meta("own_lid", lid)?;
