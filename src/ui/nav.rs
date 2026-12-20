@@ -59,16 +59,6 @@ impl Wasabi {
                     theme::muted()
                 })))
         };
-        let disabled = |name| {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(46.))
-                .flex_none()
-                .opacity(0.55)
-                .child(icon(name, 22.))
-        };
         div()
             .w(px(80.))
             .h_full()
@@ -96,9 +86,6 @@ impl Wasabi {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Updates, false, cx))),
             )
-            .child(disabled(Icon::Phone))
-            .child(disabled(Icon::Users))
-            .child(disabled(Icon::Star))
             .child(
                 item("archive", Icon::Archive, standard && self.show_archived)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Chats, true, cx))),
