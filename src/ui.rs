@@ -139,6 +139,7 @@ pub struct Wasabi {
     /// Which poll form field to focus at the next render: 0 question, 1 options.
     focus_poll: Option<u8>,
     picker: Picker,
+    emoji_tabs: emoji::EmojiTabs,
     focus: gpui::FocusHandle,
     /// Where focus goes once the picker has done its job.
     focus_search: bool,
@@ -496,6 +497,7 @@ impl Wasabi {
                 _subs: picker_subs,
                 query: String::new(),
             },
+            emoji_tabs: Default::default(),
             focus: cx.focus_handle(),
             focus_search: false,
             focus_composer: false,
