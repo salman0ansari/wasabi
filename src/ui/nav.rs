@@ -155,7 +155,12 @@ impl Wasabi {
                         .py_5()
                         .gap_3()
                         .child(self.own_photo(94., cx))
-                        .child("You")
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(self.own_name.clone().unwrap_or_else(|| "You".into())),
+                        )
                         .when_some(self.own_jid.as_deref(), |d, jid| {
                             d.child(
                                 div()

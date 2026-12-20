@@ -70,6 +70,8 @@ pub struct Wasabi {
     motion: motion::Motion,
     portraits: Entity<portrait::Portraits>,
     own_jid: Option<String>,
+    /// Our WhatsApp name, as others see it.
+    own_name: Option<String>,
     pub(crate) placement: frame::Placement,
     resizing: Option<layout::Divider>,
     pending_save: Option<gpui::Task<()>>,
@@ -418,6 +420,7 @@ impl Wasabi {
             motion: Default::default(),
             portraits,
             own_jid: None,
+            own_name: None,
             placement: frame::Placement::load(),
             resizing: None,
             pending_save: None,
@@ -573,15 +576,19 @@ impl Wasabi {
                 .spawn(async move {
                     read(&paths, |s| {
                         Ok((
-                            (s.chats()?, s.meta("own_pn")?.or(s.meta("own_lid")?)),
+                            (
+                                s.chats()?,
+                                s.meta("own_pn")?.or(s.meta("own_lid")?),
+                                s.meta("own_name")?,
+                            ),
                             (s.channels()?, s.status_posters(updates::since())?),
                         ))
                     })
                 })
                 .await;
             this.update(cx, |this, cx| {
-                let ((chats, own), (channels, posters)) = chats.unwrap_or_default();
-                (this.chats, this.own_jid) = (chats, own);
+                let ((chats, own, name), (channels, posters)) = chats.unwrap_or_default();
+                (this.chats, this.own_jid, this.own_name) = (chats, own, name);
                 this.channels = channels;
                 this.updates.posters = posters;
                 // The open chat may have been renamed, or named at last.
