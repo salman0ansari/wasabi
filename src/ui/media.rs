@@ -534,16 +534,9 @@ pub(super) fn tile(
     let sticker = message.kind == Kind::Sticker;
     // Reserve the same space during loading, on failure and after decoding.
     let (width, height) = bounds.unwrap_or(if sticker { (144., 144.) } else { (288., 208.) });
-    let save_view = view.clone();
-    let photo = message.clone();
+    // Right-click falls through to the message menu, which has Download.
     let frame = div()
         .id(("photo", key.row as u64))
-        .on_mouse_down(gpui::MouseButton::Right, move |_, _, cx| {
-            cx.stop_propagation();
-            save_view
-                .update(cx, |this, cx| this.get_file(&photo, true, cx))
-                .ok();
-        })
         .relative()
         .flex()
         .items_center()
