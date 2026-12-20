@@ -197,10 +197,12 @@ pub(super) fn selectable(
 ) -> gpui::AnyElement {
     let view = view.clone();
     div()
+        .w_full()
         .relative()
         .flex()
         .items_center()
         .gap_3()
+        .pl_4()
         .when(checked, |d| d.bg(rgba((theme::accent() << 8) | 0x14)))
         .child(
             div()
@@ -218,14 +220,18 @@ pub(super) fn selectable(
                 })
                 .when(!checked, |d| d.border_color(rgb(theme::muted()))),
         )
-        .child(div().flex_1().min_w_0().child(content))
+        // A column stretches the row to the full width, so own messages
+        // stay on the right.
+        .child(div().flex_1().min_w_0().flex().flex_col().child(content))
         .child(
             div()
                 .id(("select", row as u64))
                 .absolute()
                 .inset_0()
+                .occlude()
                 .cursor_pointer()
                 .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
                     view.update(cx, |this, cx| this.toggle_selected(row, cx))
                         .ok();
                 }),
