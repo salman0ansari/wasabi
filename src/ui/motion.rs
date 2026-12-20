@@ -71,6 +71,13 @@ impl Transition {
         }
     }
 
+    /// Grow from nothing, like WhatsApp's emoji panel and reaction bar.
+    pub(super) fn slide(&mut self, open: bool, window: &Window, cx: &gpui::App) {
+        if self.sample(open, Instant::now(), SLIDE, cx.reduce_motion()) {
+            window.request_animation_frame();
+        }
+    }
+
     pub(super) fn menu(&mut self, open: bool, window: &Window, cx: &gpui::App) {
         let timing = Timing {
             ms: if open { 300. } else { 150. },
@@ -278,7 +285,7 @@ impl Wasabi {
         }
         let emoji = matches!(self.picker.mode, Some(PickerMode::Emoji(_)));
         let send = !self.composer.read(cx).text().trim().is_empty();
-        self.motion.emoji.panel(emoji, window, cx);
+        self.motion.emoji.slide(emoji, window, cx);
         if self.motion.send.sample(send, now, QUICK, reduced) {
             window.request_animation_frame();
         }
@@ -487,7 +494,7 @@ mod tests {
 
     #[test]
     fn curves_match_css_time_and_stop_at_endpoints() {
-        for curve in [BUTTON, QUICK, PANEL] {
+        for curve in [BUTTON, QUICK, PANEL, SLIDE] {
             assert_eq!(curve.ease(0.), 0.);
             assert_eq!(curve.ease(1.), 1.);
             let [x1, y1, x2, y2] = curve.curve;

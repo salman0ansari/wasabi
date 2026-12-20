@@ -116,7 +116,9 @@ impl Wasabi {
         let width = f32::from(viewport.width);
         let layout = layout::Layout::new(width, self.placement.inbox, self.placement.info);
         let progress = self.motion.emoji.value;
-        let scale = 0.42 + 0.58 * progress;
+        // Grows from nothing and fades in, as WhatsApp's does; a floor keeps
+        // the grid's rows from being zero high.
+        let scale = progress.max(0.05);
         let center = (80. + layout.inbox + 41.).clamp(292., (width - 292.).max(292.));
         let height = (f32::from(viewport.height) - 104.).clamp(180., 549.);
         let open = self.picker.mode.is_some();
