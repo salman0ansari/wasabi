@@ -102,6 +102,8 @@ pub struct Wasabi {
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     font: SharedString,
+    /// Colour emoji fonts to try before the system's own fallback.
+    emoji_fonts: Option<gpui::FontFallbacks>,
     composer: Entity<TextInput>,
     _composer_sub: Subscription,
     _draft_sub: Subscription,
@@ -448,6 +450,7 @@ impl Wasabi {
             video: None,
             unlink_armed: false,
             font: ui_font(cx),
+            emoji_fonts: emoji_fonts(cx),
             composer,
             _composer_sub: composer_sub,
             _draft_sub: draft_sub,
@@ -1367,6 +1370,27 @@ fn ui_font(cx: &gpui::App) -> SharedString {
         .unwrap_or_else(|| "sans-serif".into())
 }
 
+/// Installed colour emoji fonts. Without them, emoji the UI font lacks go
+/// to fontconfig's fallback, which can pick a monochrome font first (DejaVu
+/// Sans has 😂 and 😢 as outlines).
+fn emoji_fonts(cx: &gpui::App) -> Option<gpui::FontFallbacks> {
+    const COLOUR: &[&str] = &[
+        "Noto Color Emoji",
+        "Twemoji",
+        "Twitter Color Emoji",
+        "JoyPixels",
+        "EmojiOne Color",
+        "Apple Color Emoji",
+    ];
+    let installed = cx.text_system().all_font_names();
+    let found: Vec<String> = COLOUR
+        .iter()
+        .filter(|f| installed.iter().any(|i| i == *f))
+        .map(|f| f.to_string())
+        .collect();
+    (!found.is_empty()).then(|| gpui::FontFallbacks::from_fonts(found))
+}
+
 /// Run a read against a fresh read-only connection. A missing database
 /// (nothing linked yet) reads as empty.
 /// The UI's one read-only connection, reused: opening one parses the whole
@@ -1509,6 +1533,10 @@ impl Render for Wasabi {
                 this.act_on_open_chat(|c| ChatAction::Pin(!c.pinned), cx)
             }))
             .font_family(self.font.clone())
+            .map(|mut root| {
+                root.text_style().font_fallbacks = self.emoji_fonts.clone();
+                root
+            })
             .bg(rgb(theme::bg()))
             .text_color(rgb(theme::text()))
             .text_sm()
