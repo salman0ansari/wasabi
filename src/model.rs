@@ -29,6 +29,8 @@ pub struct ChatSummary {
     /// Unsent text left in the message box.
     pub draft: Option<String>,
     pub is_group: bool,
+    /// In the account's Favourites list.
+    pub favorite: bool,
 }
 
 /// One message row in a thread.

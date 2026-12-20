@@ -134,6 +134,15 @@ impl Popup {
                 Chat(ChatAction::MarkUnread),
             ));
         }
+        rows.push((
+            Icon::Heart,
+            if chat.favorite {
+                "Remove from favourites"
+            } else {
+                "Add to favourites"
+            },
+            Chat(ChatAction::Favorite(!chat.favorite)),
+        ));
         if matches!(self.target, Target::Header) {
             rows.push((Icon::X, "Close chat", Close));
         }

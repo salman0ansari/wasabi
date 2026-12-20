@@ -215,6 +215,8 @@ pub enum ChatAction {
     Mute(i64),
     Archive(bool),
     MarkUnread,
+    /// Add to or take out of Favourites.
+    Favorite(bool),
 }
 
 /// Notifications for the UI.
@@ -488,6 +490,7 @@ async fn session(
                         ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
                         ChatAction::Mute(until) => w.set_muted(chat, until),
                         ChatAction::MarkUnread => w.set_read(chat, false),
+                        ChatAction::Favorite(on) => w.set_favorites(&w.favorites_with(chat, on)?),
                     },
                     Done::Group(chat, facts) => w.set_group(chat, facts),
                     Done::Joined(chat) => w.joined(chat, chrono::Utc::now().timestamp()),
@@ -729,7 +732,11 @@ async fn session(
                         continue;
                     }
                     let last = store.write(|w| w.last_message_target(&chat))?;
-                    tokio::spawn(chat_action(client.clone(), chat, action, last, done_tx.clone()));
+                    let favorites = match action {
+                        ChatAction::Favorite(on) => store.write(|w| w.favorites_with(&chat, on))?,
+                        _ => Vec::new(),
+                    };
+                    tokio::spawn(chat_action(client.clone(), chat, action, last, favorites, done_tx.clone()));
                 }
                 Some(Command::CreatePoll { chat, question, options, multiple }) => {
                     if !online {
@@ -1557,6 +1564,7 @@ async fn chat_action(
     chat: String,
     action: ChatAction,
     last: Option<MessageTarget>,
+    favorites: Vec<String>,
     done: UnboundedSender<Done>,
 ) {
     let result = async {
@@ -1580,6 +1588,29 @@ async fn chat_action(
             ChatAction::Archive(true) => actions.archive_chat(&jid, range).await?,
             ChatAction::Archive(false) => actions.unarchive_chat(&jid, range).await?,
             ChatAction::MarkUnread => actions.mark_chat_as_read(&jid, false, range).await?,
+            // One list for the whole account: every change sends all of it.
+            ChatAction::Favorite(_) => {
+                let mut value = wa::SyncActionValue::default();
+                let mut list = wa::sync_action_value::FavoritesAction::default();
+                list.favorites = favorites
+                    .into_iter()
+                    .map(|id| {
+                        let mut favorite =
+                            wa::sync_action_value::favorites_action::Favorite::default();
+                        favorite.id = Some(id);
+                        favorite
+                    })
+                    .collect();
+                value.favorites_action = Some(list).into();
+                value.timestamp = Some(chrono::Utc::now().timestamp_millis());
+                client
+                    .send_app_state_action(
+                        &whatsapp_rust::wacore::appstate::schemas::FAVORITES,
+                        &[],
+                        &value,
+                    )
+                    .await?;
+            }
         }
         anyhow::Ok(())
     }
@@ -1813,6 +1844,16 @@ fn on_event(
         }
         Event::ArchiveUpdate(a) => {
             store.write(|w| w.upsert_chat(&jid(&a.jid), None, None, None, a.action.archived))?;
+            changed();
+        }
+        Event::FavoritesUpdate(f) => {
+            let ids: Vec<String> = f
+                .action
+                .favorites
+                .iter()
+                .filter_map(|f| f.id.as_deref().map(norm))
+                .collect();
+            store.write(|w| w.set_favorites(&ids))?;
             changed();
         }
         Event::MarkChatAsReadUpdate(m) => {

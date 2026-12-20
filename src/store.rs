@@ -23,6 +23,16 @@ pub fn is_update(chat: &str) -> bool {
     chat == STATUS || chat.ends_with("@newsletter")
 }
 
+/// Meta key for the Favourites list: chat ids, one per line, in order.
+const FAVORITES: &str = "favorites";
+
+fn favorite_ids(value: Option<&str>) -> impl Iterator<Item = &str> {
+    value
+        .unwrap_or_default()
+        .lines()
+        .filter(|id| !id.is_empty())
+}
+
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
     "
@@ -739,15 +749,25 @@ impl Store {
                 last_from_me: r.get::<_, Option<bool>>(8)?.unwrap_or(false),
                 last_status: r.get::<_, Option<i64>>(9)?.map(Status::from_i64),
                 draft: r.get(11)?,
+                favorite: false,
             })
         })?;
         let mut chats: Vec<ChatSummary> = rows.collect::<rusqlite::Result<_>>()?;
+        let favorites = self.favorites()?;
         for c in &mut chats {
             if let Some(p) = &c.last_preview {
                 c.last_preview = Some(self.with_names(p));
             }
+            c.favorite = favorites.contains(&c.jid);
         }
         Ok(chats)
+    }
+
+    /// The chats in the Favourites list, by the id each is stored under.
+    fn favorites(&self) -> Result<Vec<String>> {
+        favorite_ids(self.meta(FAVORITES)?.as_deref())
+            .map(|id| self.canonical(id))
+            .collect()
     }
 
     /// Replace "@<number>" mentions with "@<name>" where the person is known.
@@ -2723,6 +2743,34 @@ impl Writer<'_> {
         )?)
     }
 
+    /// The Favourites list with `chat` added or taken out, keeping the ids
+    /// WhatsApp gave for the others and their order.
+    pub fn favorites_with(&self, chat: &str, on: bool) -> Result<Vec<String>> {
+        let chat = self.resolve(chat)?;
+        let value: Option<String> = self
+            .tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let mut ids = Vec::new();
+        for id in favorite_ids(value.as_deref()) {
+            if self.resolve(id)? != chat {
+                ids.push(id.to_owned());
+            }
+        }
+        if on {
+            ids.push(chat);
+        }
+        Ok(ids)
+    }
+
+    /// The whole Favourites list, as WhatsApp keeps it: one list for the
+    /// account, replaced on every change.
+    pub fn set_favorites(&self, ids: &[String]) -> Result<()> {
+        self.set_meta(FAVORITES, &ids.join("\n"))
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
@@ -3066,6 +3114,40 @@ mod tests {
         s.write(|w| w.insert_message(&msg(A, A, "3", 30, "third")))
             .unwrap();
         assert!(!s.messages(A, None, 1).unwrap()[0].starred);
+    }
+
+    #[test]
+    fn favourites_keep_whatsapps_ids_and_follow_aliases() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 1, "hi"))?;
+            w.insert_message(&msg(B, B, "2", 2, "hi"))?;
+            w.add_alias(A_LID, A)?;
+            // As the phone sent it: A by its linked id.
+            w.set_favorites(&[A_LID.to_owned(), G.to_owned()])
+        })
+        .unwrap();
+        let favorite = |s: &Store| {
+            s.chats()
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.favorite)
+                .map(|c| c.jid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(favorite(&s), [A]);
+        // Adding B keeps the others as they were, in order.
+        let list = s.write(|w| w.favorites_with(B, true)).unwrap();
+        assert_eq!(list, [A_LID, G, B]);
+        s.write(|w| w.set_favorites(&list)).unwrap();
+        assert_eq!(favorite(&s), [B, A]);
+        // Taking A out finds it under its other id.
+        let list = s.write(|w| w.favorites_with(A, false)).unwrap();
+        assert_eq!(list, [G, B]);
+        s.write(|w| w.set_favorites(&list)).unwrap();
+        assert_eq!(favorite(&s), [B]);
+        s.write(|w| w.set_favorites(&[])).unwrap();
+        assert!(favorite(&s).is_empty());
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub(super) enum Filter {
     #[default]
     All,
     Unread,
+    Favourites,
     Groups,
     Pinned,
     Muted,
@@ -28,6 +29,7 @@ impl Filter {
         match self {
             Self::All => true,
             Self::Unread => c.unread > 0,
+            Self::Favourites => c.favorite,
             Self::Groups => c.is_group,
             Self::Pinned => c.pinned,
             Self::Muted => c.muted,
@@ -231,6 +233,7 @@ impl Wasabi {
                     .gap_2()
                     .child(chip("All", Some(All)))
                     .child(chip("Unread", Some(Unread)))
+                    .child(chip("Favourites", Some(Favourites)))
                     .child(chip("Groups", Some(Groups)))
                     .child(div().flex_1())
                     .child(
