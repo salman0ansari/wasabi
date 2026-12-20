@@ -376,6 +376,16 @@ impl Wasabi {
             .relative()
             .items_center()
             .gap_1()
+            // Attach first, then emoji, as in WhatsApp.
+            .when(normal, |d| {
+                d.child(
+                    control("attach")
+                        .child(self.motion.icon("attach", Icon::Plus, 22.))
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                            this.show_popup(popup::Target::Attach, event.position(), window, cx);
+                        })),
+                )
+            })
             .child(
                 control("emoji")
                     .child(self.motion.icon("emoji", Icon::FaceSlightlySmiling, 21.))
@@ -383,15 +393,6 @@ impl Wasabi {
                         this.open_emoji(super::emoji::EmojiTarget::Composer, window, cx)
                     })),
             )
-            .when(normal, |d| {
-                d.child(
-                    control("attach")
-                        .child(self.motion.icon("attach", Icon::Paperclip, 21.))
-                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
-                            this.show_popup(popup::Target::Attach, event.position(), window, cx);
-                        })),
-                )
-            })
             .child(
                 div()
                     .flex_1()
