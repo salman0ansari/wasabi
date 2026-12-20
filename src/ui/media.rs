@@ -110,7 +110,16 @@ pub(super) struct Viewer {
     /// Owned by the bubble, so the viewer never frees it.
     placeholder: Option<Arc<RenderImage>>,
     zoom: Zoom,
+    /// The thumbnail strip, kept while stepping so it doesn't jump back.
+    strip: gpui::ScrollHandle,
+    /// Bring the current thumbnail into view on the next draw.
+    reveal: std::cell::Cell<bool>,
 }
+
+/// Height of the thumbnail strip along the bottom of the viewer.
+const STRIP: f32 = 100.;
+/// Side of a thumbnail in the strip.
+const THUMB: f32 = 56.;
 
 #[derive(Default)]
 struct Zoom {
@@ -168,11 +177,14 @@ impl Wasabi {
             p
         });
         cx.observe(&picture, |_, _, cx| cx.notify()).detach();
+        let strip = self.viewer.take().map(|v| v.strip).unwrap_or_default();
         self.viewer = Some(Viewer {
             key,
             picture,
             placeholder,
             zoom: Zoom::default(),
+            strip,
+            reveal: true.into(),
         });
         cx.notify();
     }
@@ -219,6 +231,8 @@ impl Viewer {
             key,
             picture,
             placeholder: None,
+            strip: Default::default(),
+            reveal: false.into(),
         }
     }
     pub fn still_present(&self, messages: &[Message]) -> bool {
@@ -232,14 +246,19 @@ impl Viewer {
     pub fn render(
         &self,
         messages: &[Message],
-        viewport: gpui::Size<gpui::Pixels>,
+        commands: &UnboundedSender<Command>,
+        window: &mut Window,
         cx: &mut Context<Wasabi>,
     ) -> impl IntoElement {
         use gpui::AnimationExt;
+        let viewport = window.viewport_size();
+        let photos = chat_photos(messages, &self.key);
+        // View-once photos aren't in the list, so they get no strip.
+        let index = photos.iter().position(|m| m.row == self.key.row);
+        let strip = index.map(|index| self.strip(&photos, index, commands, window, cx));
+        let strip_h = if strip.is_some() { STRIP } else { 0. };
         let picture = self.picture.read(cx);
         let image = picture.image.clone().or_else(|| self.placeholder.clone());
-        let photos = chat_photos(messages, &self.key);
-        let index = photos.iter().position(|m| m.row == self.key.row);
         let current = messages.iter().find(|m| m.media_key() == self.key).cloned();
         div()
             .id("photo-viewer")
@@ -267,19 +286,21 @@ impl Viewer {
                 let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
                 // Room left inside the padding, never enlarged past the original.
                 let room_w = (f32::from(viewport.width) - 160.).max(1.);
-                // The top bar takes 64 px; the counter needs a little below.
-                let room_h = (f32::from(viewport.height) - 64. - 112.).max(1.);
+                // Between the 64 px top bar and the strip, with a margin.
+                let room_h = (f32::from(viewport.height) - 64. - strip_h - 48.).max(1.);
                 let scale = (room_w / w).min(room_h / h).min(1.);
                 let (w, h) = (w * scale, h * scale);
                 let t = self.zoom.progress.value;
                 let (x, y) = self.zoom.focus;
                 let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+                // The middle of the room between the bar and the strip.
+                let cy = (vh + 64. - strip_h) * 0.5;
                 let row = self.key.row;
                 div()
                     .id("zoom-photo")
                     .absolute()
                     .left(px((vw - w * (1. + t)) * 0.5 - x * t * w))
-                    .top(px((vh + 64. - h * (1. + t)) * 0.5 - y * t * h))
+                    .top(px(cy - h * (1. + t) * 0.5 - y * t * h))
                     .w(px(w * (1. + t)))
                     .h(px(h * (1. + t)))
                     .flex()
@@ -292,7 +313,7 @@ impl Viewer {
                                 let p = event.position();
                                 viewer.zoom.focus = (
                                     ((f32::from(p.x) - vw * 0.5) / w).clamp(-0.5, 0.5),
-                                    ((f32::from(p.y) - vh * 0.5) / h).clamp(-0.5, 0.5),
+                                    ((f32::from(p.y) - cy) / h).clamp(-0.5, 0.5),
                                 );
                             }
                             viewer.zoom.active = !viewer.zoom.active;
@@ -308,22 +329,15 @@ impl Viewer {
                         },
                     ))
             }))
-            .when_some(index.filter(|_| photos.len() > 1), |d, index| {
-                d.child(step_button(false, cx))
-                    .child(step_button(true, cx))
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_4()
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(rgba(0xffffffb3))
-                            .child(format!("{} / {}", index + 1, photos.len())),
-                    )
+            .when(photos.len() > 1 && index.is_some(), |d| {
+                d.child(step_button(false, cx)).child(step_button(true, cx))
             })
+            // Slides up from below the window, as on WhatsApp.
+            .children(strip.map(|strip| {
+                strip.with_animation("viewer-strip", super::motion::SLIDE.animation(), |d, t| {
+                    d.bottom(px(-STRIP * (1. - t))).opacity(t)
+                })
+            }))
             .child(top_bar(current, cx).with_animation(
                 "viewer-bar",
                 super::motion::SLIDE.animation(),
@@ -333,6 +347,110 @@ impl Viewer {
                 d.opacity(t)
             })
     }
+}
+
+impl Viewer {
+    /// The chat's photos along the bottom, the current one outlined.
+    fn strip(
+        &self,
+        photos: &[&Message],
+        index: usize,
+        commands: &UnboundedSender<Command>,
+        window: &mut Window,
+        cx: &mut Context<Wasabi>,
+    ) -> gpui::Div {
+        if self.reveal.replace(false) {
+            self.strip.scroll_to_item(index);
+        }
+        let thumbs: Vec<_> = photos
+            .iter()
+            .enumerate()
+            .map(|(i, m)| thumb(m, i == index, commands, window, cx))
+            .collect();
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(STRIP))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("viewer-strip")
+                    .max_w_full()
+                    .h_full()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.strip)
+                    .children(thumbs),
+            )
+    }
+}
+
+/// One photo in the viewer's strip. Loads only once drawn on screen, at
+/// bubble size, and is freed when the viewer closes.
+fn thumb(
+    message: &Message,
+    current: bool,
+    commands: &UnboundedSender<Command>,
+    window: &mut Window,
+    cx: &mut Context<Wasabi>,
+) -> gpui::Stateful<gpui::Div> {
+    let key = message.media_key();
+    let state = window.use_keyed_state(
+        (SharedString::from("viewer-thumb"), key.row as usize),
+        cx,
+        |_, cx: &mut Context<Picture>| {
+            cx.on_release(Picture::release_image).detach();
+            Picture::default()
+        },
+    );
+    let image = state.read(cx).image.clone();
+    let loading = image.is_none() && state.read(cx).error.is_none();
+    let commands = commands.clone();
+    let open = key.clone();
+    div()
+        .id(("viewer-thumb", key.row as u64))
+        .relative()
+        .flex_none()
+        .size(px(THUMB))
+        .rounded_md()
+        .overflow_hidden()
+        .bg(rgba(0xffffff14))
+        .border_2()
+        .border_color(if current {
+            rgb(theme::accent()).into()
+        } else {
+            gpui::transparent_black()
+        })
+        .cursor_pointer()
+        .when(!current, |d| d.opacity(0.7).hover(|s| s.opacity(1.)))
+        .children(image.map(|image| img(image).size_full().object_fit(gpui::ObjectFit::Cover)))
+        .when(loading, |d| {
+            d.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        if bounds.intersects(&window.content_mask().bounds) {
+                            state.update(cx, |picture, cx| {
+                                picture.load(key, Fit::Bubble, &commands, cx)
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.open_photo(open.clone(), cx);
+        }))
 }
 
 /// The viewer's top bar: who sent the photo and when, and what can be

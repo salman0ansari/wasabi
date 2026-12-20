@@ -1516,7 +1516,7 @@ impl Render for Wasabi {
             .child(self.controls(window, cx))
             .children(self.popup_layer(window, cx))
             .children(self.viewer.as_ref().map(|viewer| {
-                viewer.render(self.viewer_messages(viewer), window.viewport_size(), cx)
+                viewer.render(self.viewer_messages(viewer), &self.commands, window, cx)
             }))
             .children(self.render_status(window.viewport_size(), cx))
             .children(overlay)
