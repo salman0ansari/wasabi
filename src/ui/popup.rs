@@ -51,6 +51,7 @@ enum Action {
     DeleteChat,
     NewGroup,
     MarkAllRead,
+    Starred,
     Settings,
     Logout,
 }
@@ -185,7 +186,10 @@ impl Wasabi {
     }
 
     fn main_options(&self) -> Vec<(Icon, &'static str, Action)> {
-        let mut rows = vec![(Icon::Users, "New group", Action::NewGroup)];
+        let mut rows = vec![
+            (Icon::Users, "New group", Action::NewGroup),
+            (Icon::Star, "Starred messages", Action::Starred),
+        ];
         if !self.unread_chats().is_empty() {
             rows.push((Icon::CheckCheck, "Mark all as read", Action::MarkAllRead));
         }
@@ -420,6 +424,7 @@ impl Wasabi {
             Action::Close => self.close_chat(cx),
             Action::NewGroup => self.ask(prompt::Ask::NewGroup, "", cx),
             Action::Settings => self.navigate(nav::Page::Settings, false, cx),
+            Action::Starred => self.navigate(nav::Page::Starred, false, cx),
             Action::Logout => {
                 // Dismissing disarmed it: arm again so this click counts.
                 self.unlink_armed = true;
