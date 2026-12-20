@@ -1,7 +1,8 @@
 //! One line of text asked for over the chat: a group's name or
-//! description, an invite link to join, or a Status post.
+//! description, an invite link to join, or a Status post. Or a yes before
+//! something that can't be undone.
 use super::*;
-use crate::wa::GroupAct;
+use crate::wa::{ChatAction, GroupAct};
 use gpui::AnimationExt;
 
 #[derive(Clone)]
@@ -12,6 +13,9 @@ pub(super) enum Ask {
     Describe(String),
     Status,
     FollowChannel,
+    /// Confirmations: the chat and its name.
+    ClearChat(String, SharedString),
+    DeleteChat(String, SharedString),
 }
 
 pub(super) struct Prompt {
@@ -31,7 +35,26 @@ impl Ask {
             Ask::Describe(_) => "Group description",
             Ask::Status => "New status",
             Ask::FollowChannel => "Follow a channel",
+            Ask::ClearChat(..) => "Clear this chat?",
+            Ask::DeleteChat(..) => "Delete this chat?",
         }
+    }
+
+    /// What a confirmation says, or None when a line of text is asked for.
+    fn question(&self) -> Option<String> {
+        Some(match self {
+            Ask::ClearChat(_, name) => format!(
+                "All messages in {name} will be deleted from your devices. The chat stays in your list."
+            ),
+            Ask::DeleteChat(_, name) => {
+                format!("{name} and all its messages will be deleted from your devices.")
+            }
+            _ => return None,
+        })
+    }
+
+    fn destructive(&self) -> bool {
+        matches!(self, Ask::ClearChat(..) | Ask::DeleteChat(..))
     }
 
     fn placeholder(&self) -> &'static str {
@@ -41,6 +64,7 @@ impl Ask {
             Ask::Describe(_) => "Description (empty removes it)",
             Ask::Status => "Type a status",
             Ask::FollowChannel => "Channel link, like https://whatsapp.com/channel/…",
+            Ask::ClearChat(..) | Ask::DeleteChat(..) => "",
         }
     }
 
@@ -51,6 +75,8 @@ impl Ask {
             Ask::Rename(_) | Ask::Describe(_) => "Save",
             Ask::Status => "Post",
             Ask::FollowChannel => "Follow",
+            Ask::ClearChat(..) => "Clear chat",
+            Ask::DeleteChat(..) => "Delete chat",
         }
     }
 }
@@ -119,6 +145,19 @@ impl Wasabi {
         };
         let text = prompt.input.read(cx).text().trim().to_owned();
         let command = match prompt.ask.clone() {
+            Ask::ClearChat(chat, _) => Command::ChatAction {
+                chat,
+                action: ChatAction::Clear,
+            },
+            Ask::DeleteChat(chat, _) => {
+                if self.selected.as_ref() == Some(&chat) {
+                    self.close_chat(cx);
+                }
+                Command::ChatAction {
+                    chat,
+                    action: ChatAction::Delete,
+                }
+            }
             // Every field but the description needs something in it.
             _ if text.is_empty() && !matches!(prompt.ask, Ask::Describe(_)) => return,
             Ask::NewGroup => Command::CreateGroup { name: text },
@@ -143,6 +182,12 @@ impl Wasabi {
     /// The prompt, over everything else, while it's open.
     pub(super) fn prompt_view(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let prompt = self.prompt.as_ref()?;
+        let question = prompt.ask.question();
+        let fill = if prompt.ask.destructive() {
+            theme::danger()
+        } else {
+            theme::accent()
+        };
         let button = |id: &'static str, label: &'static str, primary: bool| {
             div()
                 .id(id)
@@ -150,9 +195,7 @@ impl Wasabi {
                 .py_1p5()
                 .rounded_lg()
                 .cursor_pointer()
-                .when(primary, |d| {
-                    d.bg(rgb(theme::accent())).text_color(rgb(theme::bg()))
-                })
+                .when(primary, |d| d.bg(rgb(fill)).text_color(rgb(theme::bg())))
                 .when(!primary, |d| d.hover(|s| s.bg(rgb(theme::raised()))))
                 .child(label)
         };
@@ -186,14 +229,19 @@ impl Wasabi {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(prompt.ask.title()),
                         )
-                        .child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(rgb(theme::raised()))
-                                .child(prompt.input.clone()),
-                        )
+                        .when_some(question.clone(), |d, q| {
+                            d.child(div().text_sm().text_color(rgb(theme::muted())).child(q))
+                        })
+                        .when(question.is_none(), |d| {
+                            d.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(rgb(theme::raised()))
+                                    .child(prompt.input.clone()),
+                            )
+                        })
                         .when(matches!(prompt.ask, Ask::Status), |d| {
                             let (text, color) = match &prompt.audience {
                                 None => ("Checking who this reaches…".to_owned(), theme::muted()),

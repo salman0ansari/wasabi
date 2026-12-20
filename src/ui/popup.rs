@@ -44,6 +44,9 @@ enum Action {
     /// Pin for this many seconds, or unpin with None.
     Pin(Option<u32>),
     Delete(bool),
+    MarkRead,
+    ClearChat,
+    DeleteChat,
 }
 
 /// How long a message can be pinned for, as on the phone.
@@ -94,12 +97,23 @@ impl Popup {
                 .map(|(label, until)| (Icon::BellOff, label, Chat(ChatAction::Mute(until))))
                 .into();
         }
+        let header = matches!(self.target, Target::Header);
         let mut rows = vec![];
-        if matches!(self.target, Target::Header) {
+        if header {
             rows.push((Icon::Info, "Chat info", Info));
             rows.push((Icon::Search, "Search", Search));
             rows.push((Icon::Check, "Select messages", Select));
         }
+        // In the phone's order.
+        rows.push((
+            Icon::Archive,
+            if chat.archived {
+                "Unarchive chat"
+            } else {
+                "Archive chat"
+            },
+            Chat(ChatAction::Archive(!chat.archived)),
+        ));
         rows.push((
             Icon::Pin,
             if chat.pinned {
@@ -118,22 +132,15 @@ impl Popup {
         } else {
             (Icon::BellOff, "Mute notifications", MuteChoices)
         });
-        rows.push((
-            Icon::Archive,
-            if chat.archived {
-                "Unarchive chat"
-            } else {
-                "Archive chat"
-            },
-            Chat(ChatAction::Archive(!chat.archived)),
-        ));
-        if chat.unread == 0 {
-            rows.push((
+        rows.push(if chat.unread == 0 {
+            (
                 Icon::MessageSquare,
-                "Mark unread",
+                "Mark as unread",
                 Chat(ChatAction::MarkUnread),
-            ));
-        }
+            )
+        } else {
+            (Icon::CheckCheck, "Mark as read", MarkRead)
+        });
         rows.push((
             Icon::Heart,
             if chat.favorite {
@@ -143,9 +150,11 @@ impl Popup {
             },
             Chat(ChatAction::Favorite(!chat.favorite)),
         ));
-        if matches!(self.target, Target::Header) {
+        if header {
             rows.push((Icon::X, "Close chat", Close));
         }
+        rows.push((Icon::CircleMinus, "Clear chat", ClearChat));
+        rows.push((Icon::Trash, "Delete chat", DeleteChat));
         rows
     }
 }
@@ -309,7 +318,10 @@ impl Wasabi {
     }
 
     fn popup_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(popup) = self.popup.as_mut().filter(|p| p.active()) else {
+        if !self.popup.as_ref().is_some_and(|p| p.active()) {
+            return;
+        }
+        let Some(popup) = self.popup.as_mut() else {
             return;
         };
         if matches!(action, Action::MuteChoices | Action::PinChoices) {
@@ -363,6 +375,23 @@ impl Wasabi {
             Action::Search => self.search_open_chat(cx),
             Action::Select => self.start_selecting(cx),
             Action::Close => self.close_chat(cx),
+            Action::MarkRead | Action::ClearChat | Action::DeleteChat => {
+                let Some(chat) = chat else { return };
+                let name: SharedString = self
+                    .chats
+                    .iter()
+                    .find(|c| c.jid == chat)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| crate::store::display_jid(&chat))
+                    .into();
+                match action {
+                    Action::MarkRead => {
+                        let _ = self.commands.send(Command::MarkRead { chat });
+                    }
+                    Action::ClearChat => self.ask(prompt::Ask::ClearChat(chat, name), "", cx),
+                    _ => self.ask(prompt::Ask::DeleteChat(chat, name), "", cx),
+                }
+            }
             Action::Pick(pick) => self.pick(pick, cx),
             Action::Poll => self.start_poll(cx),
             Action::Chat(action) => {
@@ -526,9 +555,10 @@ impl Wasabi {
                             .gap_3()
                             .rounded_lg()
                             .text_size(px(14. * scale))
-                            .when(matches!(action, Action::Delete(_)), |d| {
-                                d.text_color(rgb(theme::danger()))
-                            })
+                            .when(
+                                matches!(action, Action::Delete(_) | Action::DeleteChat),
+                                |d| d.text_color(rgb(theme::danger())),
+                            )
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(theme::raised())))
                             .child(icon(name, 18. * scale).text_color(rgb(

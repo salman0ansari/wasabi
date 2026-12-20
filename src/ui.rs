@@ -57,7 +57,7 @@ gpui_kit_assets::icon_assets!(pub(crate) Icons, [
     Mic, Paperclip, SendHorizontal, X, Minus, Square, Copy, ChevronRight, ArrowLeft,
     Bell, Pencil, Pin, Moon, Sun, Check, CheckCheck, Image, FileText, Sticker,
     ChartColumn, BellOff, Reply, Download, Play, Pause, UserRound, LogOut, Clock,
-    Link, File, Music, Heart, Trash, Forward, Plus, Info, MessageSquare
+    Link, File, Music, Heart, Trash, Forward, Plus, Info, MessageSquare, CircleMinus
 ]);
 fn icon(name: Icon, size: f32) -> gpui::Svg {
     gpui::svg()
