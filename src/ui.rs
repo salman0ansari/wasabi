@@ -3192,7 +3192,7 @@ fn message_row(
     let text: String = match (&m.body, m.kind) {
         _ if plugin.replaced.is_some() => plugin.replaced.clone().unwrap_or_default().0,
         (Some(b), _) if inline => b.clone(),
-        (Some(b), Kind::Text) => b.clone(),
+        (Some(b), Kind::Text | Kind::Document) => b.clone(),
         (Some(b), k) => format!("{} · {b}", k.label()),
         (None, k) => k.label().to_owned(),
     };
@@ -3281,6 +3281,9 @@ fn message_row(
         .when(inline && !grouped, |d| {
             d.child(media::tile(m, None, commands, view, window, cx))
         })
+        .when(m.kind == Kind::Document, |d| {
+            d.child(files::document(m, row.busy, view))
+        })
         .when(compact, |d| {
             d.child(
                 div()
@@ -3305,7 +3308,7 @@ fn message_row(
         .when(
             !compact
                 && (!inline || m.body.is_some())
-                && !(m.kind == Kind::Voice && m.body.is_none())
+                && !(matches!(m.kind, Kind::Voice | Kind::Document) && m.body.is_none())
                 && !(row.once || (row.busy && m.kind == Kind::ViewOnce)),
             |d| {
                 d.child(
@@ -3343,7 +3346,7 @@ fn message_row(
                 && m.has_original
                 && matches!(
                     m.kind,
-                    Kind::Document | Kind::Image | Kind::Sticker | Kind::Video | Kind::Audio
+                    Kind::Image | Kind::Sticker | Kind::Video | Kind::Audio
                 ))
                 || (row.once || (row.busy && m.kind == Kind::ViewOnce)),
             |d| d.child(files::actions(m, view, row.busy)),

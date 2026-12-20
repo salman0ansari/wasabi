@@ -361,3 +361,86 @@ fn bars(samples: &[u8], count: usize) -> Vec<f32> {
         })
         .collect()
 }
+
+/// A document, drawn as a card: its type, name and size, with a button
+/// that saves it.
+pub(super) fn document(m: &Message, busy: bool, view: &WeakEntity<Wasabi>) -> impl IntoElement {
+    let name = m
+        .details
+        .filename
+        .clone()
+        .unwrap_or_else(|| "Document".into());
+    let ext = std::path::Path::new(&name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_uppercase);
+    // Colours by family, so a PDF reads as a PDF at a glance.
+    let tint = match ext.as_deref() {
+        Some("PDF") => 0xe5534b,
+        Some("DOC" | "DOCX" | "ODT" | "RTF") => 0x4a90e2,
+        Some("XLS" | "XLSX" | "ODS" | "CSV") => 0x2ea44f,
+        Some("PPT" | "PPTX" | "ODP") => 0xe08a2c,
+        Some("ZIP" | "RAR" | "7Z" | "TAR" | "GZ") => 0xb08d57,
+        _ => 0x3b9fd8,
+    };
+    let facts = [ext, m.details.size.map(size)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" • ");
+    let (message, view) = (m.clone(), view.clone());
+    div()
+        .w(px(300.))
+        .max_w_full()
+        .p_2()
+        .rounded(px(8.))
+        .bg(gpui::rgba(0x0000_0024))
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(icon(Icon::FileText, 30.).text_color(rgb(tint)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().truncate().child(name))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::muted()))
+                        .child(facts),
+                ),
+        )
+        .when(m.has_original, |d| {
+            d.child(
+                div()
+                    .id(("save-document", m.row as u64))
+                    .flex_none()
+                    .size(px(34.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(theme::muted()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::raised())))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        view.update(cx, |this, cx| this.get_file(&message, true, cx))
+                            .ok();
+                    })
+                    .child(icon(if busy { Icon::X } else { Icon::Download }, 17.)),
+            )
+        })
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1048576 => format!("{:.1} KB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MB", bytes as f64 / 1048576.),
+    }
+}
