@@ -2527,6 +2527,8 @@ impl Wasabi {
         let revealed = self.revealed.clone();
         let once = self.once.clone();
         let active = self.active.as_ref().map(|a| a.key.row);
+        let player = self.active.as_ref().and_then(|a| a.player.clone());
+        let own_jid = self.own_jid.clone();
         div()
             .flex_1()
             .min_w_0()
@@ -2579,6 +2581,8 @@ impl Wasabi {
                         once: messages[ix].kind == Kind::ViewOnce
                             && once.contains(&messages[ix].media_key()),
                         busy: active == Some(messages[ix].row),
+                        player: player.as_ref().filter(|_| active == Some(messages[ix].row)),
+                        own_jid: own_jid.as_deref(),
                         emphasis: effects.emphasis(messages[ix].row, cx.reduce_motion()),
                         entrance: effects.entrance(messages[ix].row),
                         revealed: revealed.contains(&messages[ix].row),
@@ -3045,6 +3049,9 @@ struct Row<'a> {
     album: &'a [Message],
     width: f32,
     busy: bool,
+    /// The voice note player, on the row that is playing.
+    player: Option<&'a crate::playback::Player>,
+    own_jid: Option<&'a str>,
     once: bool,
     is_group: bool,
     /// Jumped to from search.
@@ -3298,6 +3305,7 @@ fn message_row(
         .when(
             !compact
                 && (!inline || m.body.is_some())
+                && !(m.kind == Kind::Voice && m.body.is_none())
                 && !(row.once || (row.busy && m.kind == Kind::ViewOnce)),
             |d| {
                 d.child(
@@ -3322,17 +3330,20 @@ fn message_row(
                 .text_color(rgb(theme::muted()))
                 .child(format!("{note} — {by}"))
         }))
+        .when(m.kind == Kind::Voice, |d| {
+            let (jid, name) = match (m.from_me, row.own_jid) {
+                (true, Some(own)) => (own, "You"),
+                _ => (m.sender_jid.as_str(), author.as_str()),
+            };
+            let photo = portrait::portrait(row.portraits, commands, jid, name, 46., cx);
+            d.child(files::voice(m, row.player, photo, view))
+        })
         .when(
             (!grouped
                 && m.has_original
                 && matches!(
                     m.kind,
-                    Kind::Document
-                        | Kind::Image
-                        | Kind::Sticker
-                        | Kind::Voice
-                        | Kind::Video
-                        | Kind::Audio
+                    Kind::Document | Kind::Image | Kind::Sticker | Kind::Video | Kind::Audio
                 ))
                 || (row.once || (row.busy && m.kind == Kind::ViewOnce)),
             |d| d.child(files::actions(m, view, row.busy)),
@@ -3345,6 +3356,15 @@ fn message_row(
                     .gap_1()
                     .text_size(px(11.))
                     .text_color(rgb(theme::muted()))
+                    // A voice note's clock sits under its waveform.
+                    .when(m.kind == Kind::Voice, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .pl(px(if m.from_me { 102. } else { 44. }))
+                                .child(files::voice_clock(m, row.player, row.busy)),
+                        )
+                    })
                     .child(meta)
                     .when(
                         m.from_me

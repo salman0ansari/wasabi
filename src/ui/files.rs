@@ -220,3 +220,144 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
             ))
         })
 }
+
+/// A voice note, drawn like the phone: who sent it, a play button, and a
+/// waveform that fills as it plays. Clicking the waveform seeks.
+pub(super) fn voice(
+    m: &Message,
+    player: Option<&playback::Player>,
+    photo: gpui::AnyElement,
+    view: &WeakEntity<Wasabi>,
+) -> impl IntoElement {
+    const BARS: usize = 40;
+    let played = player.map_or(0., |p| p.fraction());
+    let playing = player.is_some_and(|p| !p.paused());
+    let bars = bars(&m.details.waveform, BARS);
+    let toggle = {
+        let (message, view, player) = (m.clone(), view.clone(), player.cloned());
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+            cx.stop_propagation();
+            match &player {
+                Some(p) => p.set_paused(!p.paused()),
+                None => {
+                    view.update(cx, |this, cx| this.get_file(&message, false, cx))
+                        .ok();
+                }
+            }
+        }
+    };
+    let avatar = div()
+        .relative()
+        .flex_none()
+        .size(px(46.))
+        .child(photo)
+        .child(
+            div()
+                .absolute()
+                .bottom(px(-2.))
+                .left(px(-2.))
+                .child(icon(Icon::Mic, 16.).text_color(rgb(theme::accent()))),
+        );
+    let track = div()
+        .relative()
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .children(bars.into_iter().enumerate().map(|(i, height)| {
+            let done = (i as f32 + 0.5) / BARS as f32 <= played;
+            let seek = player.cloned();
+            div()
+                .id(("voice-seek", (m.row as u64) << 8 | i as u64))
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when_some(seek, |d, p| {
+                    d.on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        p.seek(i as f32 / BARS as f32);
+                    })
+                })
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(height))
+                        .rounded_full()
+                        .bg(rgb(if done {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }))
+                        .opacity(if done { 1. } else { 0.55 }),
+                )
+        }))
+        .child(
+            div()
+                .absolute()
+                .top(px(7.))
+                .left(gpui::relative(played))
+                .ml(px(-6.))
+                .size(px(12.))
+                .rounded_full()
+                .bg(rgb(theme::accent())),
+        );
+    // Our own notes show our photo first, as on the phone.
+    let (lead, trail) = if m.from_me {
+        (Some(avatar), None)
+    } else {
+        (None, Some(avatar))
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .w(px(300.))
+        .max_w_full()
+        .py_0p5()
+        .children(lead)
+        .child(
+            div()
+                .id(("voice-play", m.row as u64))
+                .flex_none()
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded_full()
+                .hover(|s| s.bg(rgb(theme::raised())))
+                .on_click(toggle)
+                .child(
+                    icon(if playing { Icon::Pause } else { Icon::Play }, 22.)
+                        .text_color(rgb(theme::text())),
+                ),
+        )
+        .child(div().flex_1().min_w_0().child(track))
+        .children(trail)
+}
+
+/// The voice note's clock, shown on the time line: elapsed while it
+/// plays, its length otherwise.
+pub(super) fn voice_clock(m: &Message, player: Option<&playback::Player>, busy: bool) -> String {
+    if busy && player.is_none() {
+        return "Loading…".into();
+    }
+    let seconds = player.map_or(m.details.seconds.unwrap_or(0), |p| p.elapsed_secs());
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Scale a waveform to `count` bar heights, or a flat line without one.
+fn bars(samples: &[u8], count: usize) -> Vec<f32> {
+    if samples.is_empty() {
+        return vec![3.; count];
+    }
+    let peak = f32::from(samples.iter().copied().max().unwrap_or(1).max(1));
+    (0..count)
+        .map(|i| {
+            let sample = samples[i * samples.len() / count];
+            3. + 19. * f32::from(sample) / peak
+        })
+        .collect()
+}

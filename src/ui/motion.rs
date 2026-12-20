@@ -227,6 +227,15 @@ impl Wasabi {
         if let Some(viewer) = &mut self.viewer {
             viewer.advance(window, cx);
         }
+        // A playing voice note moves its waveform.
+        if self
+            .active
+            .as_ref()
+            .and_then(|a| a.player.as_ref())
+            .is_some_and(|p| !p.paused())
+        {
+            window.request_animation_frame();
+        }
         self.motion.frame(window, cx);
     }
 }
