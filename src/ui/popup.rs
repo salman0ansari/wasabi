@@ -242,7 +242,7 @@ impl Wasabi {
 
     fn pick_reaction(&mut self, ix: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Popup {
-            target: Target::Reactions(row),
+            target: Target::Reactions(row) | Target::Message(row),
             closing: false,
             ..
         }) = self.popup.as_ref()
@@ -325,19 +325,39 @@ impl Wasabi {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let popup = self.popup.as_ref()?;
-        let card = if let Target::Reactions(row) = popup.target {
-            let m = self.popup_message(row)?;
-            self.quick_reactions(popup, m, window, cx)
-        } else {
-            self.menu_card(popup, window, cx)?
+        let card = match popup.target {
+            Target::Reactions(row) => {
+                let m = self.popup_message(row)?;
+                self.quick_reactions(popup, m, None, window, cx)
+            }
+            // Like the phone, a message's menu comes with the reactions
+            // above it.
+            Target::Message(row) => {
+                let menu = self.menu_card(popup, window, cx)?;
+                let options = popup.options(self);
+                let reacts = options.iter().any(|(_, _, a)| matches!(a, Action::React));
+                let m = self.popup_message(row)?;
+                let (left, top, ..) = menu_frame(popup, options.len(), window);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .when(reacts, |d| {
+                        d.child(self.quick_reactions(popup, m, Some((left, top)), window, cx))
+                    })
+                    .child(menu)
+            }
+            _ => self.menu_card(popup, window, cx)?,
         };
         Some(self.popup_backdrop(popup, card, cx))
     }
 
+    /// The row of quick reactions. With a menu (`beside`, its top-left),
+    /// it sits just above the menu, aligned to its right edge.
     fn quick_reactions(
         &self,
         popup: &Popup,
         m: &Message,
+        beside: Option<(f32, f32)>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -345,9 +365,17 @@ impl Wasabi {
         let scale = if popup.closing { 1. } else { 0.75 + 0.25 * t };
         let width = 298. * scale;
         let view = window.viewport_size();
-        let left = fit(f32::from(popup.anchor.x) - width / 2., width, view.width);
         let y = f32::from(popup.anchor.y);
-        let top = fit(if y > 78. { y - 72. } else { y + 18. }, 54., view.height);
+        let (left, top) = match beside {
+            Some((menu_left, menu_top)) => (
+                fit(menu_left + 216. - width, width, view.width),
+                (menu_top - 62.).max(8.),
+            ),
+            None => (
+                fit(f32::from(popup.anchor.x) - width / 2., width, view.width),
+                fit(if y > 78. { y - 72. } else { y + 18. }, 54., view.height),
+            ),
+        };
         div()
             .absolute()
             .left(px(left))
@@ -381,7 +409,9 @@ impl Wasabi {
                             .justify_center()
                             .cursor_pointer()
                             .when(mine, |d| d.bg(rgb(theme::selected())))
-                            .when(popup.cursor == Some(ix), |d| d.bg(rgb(theme::raised())))
+                            .when(beside.is_none() && popup.cursor == Some(ix), |d| {
+                                d.bg(rgb(theme::raised()))
+                            })
                             .hover(|s| s.bg(rgb(theme::raised())).text_size(px(29.)))
                             .text_size(px(size))
                             .when(emoji == "❤️", |d| d.text_color(rgb(0xe3404b)))
@@ -403,32 +433,20 @@ impl Wasabi {
         if options.is_empty() {
             return None;
         }
-        let view = window.viewport_size();
+        if matches!(popup.target, Target::Reactions(_)) {
+            return None;
+        }
         let progress = popup.progress.value;
         let scale = if popup.closing {
             1.
         } else {
             0.95 + 0.05 * progress
         };
-        let width = 216. * scale;
-        let height = (16. + 36. * options.len() as f32) * scale + 2.;
-        let offset = if popup.closing {
-            0.
-        } else {
-            8. * (1. - progress)
-        };
-        let x = f32::from(popup.anchor.x);
-        let y = f32::from(popup.anchor.y);
-        let (left, top) = match popup.target {
-            Target::Header => (x + 16. - width, 54. - offset),
-            Target::Chat(_) | Target::Message(_) => (x, y - offset),
-            Target::Reactions(_) => return None,
-            Target::Attach => (x - width * 0.5, y - 32. - height + offset),
-        };
+        let (left, top, width) = menu_frame(popup, options.len(), window);
         let card = div()
             .absolute()
-            .left(px(fit(left, width, view.width)))
-            .top(px(fit(top, height, view.height)))
+            .left(px(left))
+            .top(px(top))
             .w(px(width))
             .opacity(progress)
             .occlude()
@@ -521,6 +539,36 @@ fn move_cursor(cursor: Option<usize>, key: &str, count: usize) -> Option<usize> 
         "end" => Some(count - 1),
         _ => None,
     }
+}
+
+/// Where a menu of `count` rows goes: its left, top and width.
+fn menu_frame(popup: &Popup, count: usize, window: &Window) -> (f32, f32, f32) {
+    let view = window.viewport_size();
+    let progress = popup.progress.value;
+    let scale = if popup.closing {
+        1.
+    } else {
+        0.95 + 0.05 * progress
+    };
+    let width = 216. * scale;
+    let height = (16. + 36. * count as f32) * scale + 2.;
+    let offset = if popup.closing {
+        0.
+    } else {
+        8. * (1. - progress)
+    };
+    let x = f32::from(popup.anchor.x);
+    let y = f32::from(popup.anchor.y);
+    let (left, top) = match popup.target {
+        Target::Header => (x + 16. - width, 54. - offset),
+        Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y - offset),
+        Target::Attach => (x - width * 0.5, y - 32. - height + offset),
+    };
+    (
+        fit(left, width, view.width),
+        fit(top, height, view.height),
+        width,
+    )
 }
 
 fn fit(position: f32, size: f32, available: Pixels) -> f32 {
