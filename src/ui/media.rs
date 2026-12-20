@@ -104,7 +104,6 @@ impl Photo {
 }
 
 pub(super) struct Viewer {
-    album: Option<String>,
     key: MediaKey,
     picture: Entity<Picture>,
     /// The smaller copy from the chat, shown until the full one is ready.
@@ -133,11 +132,7 @@ impl Wasabi {
         let Some(viewer) = self.viewer.as_ref() else {
             return;
         };
-        let photos = album_photos(
-            self.viewer_messages(viewer),
-            viewer.album.as_deref(),
-            &viewer.key,
-        );
+        let photos = chat_photos(self.viewer_messages(viewer), &viewer.key);
         let Some(index) = photos.iter().position(|m| m.row == viewer.key.row) else {
             return;
         };
@@ -151,12 +146,11 @@ impl Wasabi {
             (index + n - 1) % n
         };
         let key = photos[next].media_key();
-        let album = viewer.album.clone();
-        self.open_photo(key, album, cx);
+        self.open_photo(key, cx);
     }
 
-    fn open_photo(&mut self, key: MediaKey, album: Option<String>, cx: &mut Context<Self>) {
-        self.open_photo_over(key, album, None, cx);
+    fn open_photo(&mut self, key: MediaKey, cx: &mut Context<Self>) {
+        self.open_photo_over(key, None, cx);
     }
 
     /// Open the viewer on a photo at full size, showing `placeholder` while
@@ -164,7 +158,6 @@ impl Wasabi {
     fn open_photo_over(
         &mut self,
         key: MediaKey,
-        album: Option<String>,
         placeholder: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
@@ -177,7 +170,6 @@ impl Wasabi {
         cx.observe(&picture, |_, _, cx| cx.notify()).detach();
         self.viewer = Some(Viewer {
             key,
-            album,
             picture,
             placeholder,
             zoom: Zoom::default(),
@@ -186,23 +178,17 @@ impl Wasabi {
     }
 }
 
+/// The photos the viewer steps through: every photo and sticker of the
+/// open chat that has its original, in chat order.
+///
 /// A thread includes rows retained as placeholders by plugins. Do not
 /// expose their originals through the previous and next photo controls.
-fn album_photos<'a>(
-    messages: &'a [Message],
-    album: Option<&str>,
-    key: &MediaKey,
-) -> Vec<&'a Message> {
-    let Some(album) = album else {
-        return Vec::new();
-    };
+fn chat_photos<'a>(messages: &'a [Message], key: &MediaKey) -> Vec<&'a Message> {
     let mut photos: Vec<_> = messages
         .iter()
         .filter(|m| {
-            m.details.album.as_deref() == Some(album)
-                && m.sender_jid == key.sender
-                && m.chat_jid == key.chat
-                && m.kind == Kind::Image
+            m.chat_jid == key.chat
+                && matches!(m.kind, Kind::Image | Kind::Sticker)
                 && m.has_original
                 && !m
                     .plugin
@@ -229,7 +215,6 @@ impl Viewer {
             }
         });
         Self {
-            album: None,
             zoom: Zoom::default(),
             key,
             picture,
@@ -253,7 +238,7 @@ impl Viewer {
         use gpui::AnimationExt;
         let picture = self.picture.read(cx);
         let image = picture.image.clone().or_else(|| self.placeholder.clone());
-        let photos = album_photos(messages, self.album.as_deref(), &self.key);
+        let photos = chat_photos(messages, &self.key);
         let index = photos.iter().position(|m| m.row == self.key.row);
         let current = messages.iter().find(|m| m.media_key() == self.key).cloned();
         div()
@@ -595,7 +580,6 @@ pub(super) fn collage(
                     let mut last = tile_at(2, side, half);
                     if let Some(next) = items.get(3) {
                         let key = next.media_key();
-                        let album = next.details.album.clone();
                         let view = row.view.clone();
                         last = last.child(
                             div()
@@ -614,7 +598,7 @@ pub(super) fn collage(
                                 .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     view.update(cx, |this, cx| {
-                                        this.open_photo(key.clone(), album.clone(), cx);
+                                        this.open_photo(key.clone(), cx);
                                         this.focus.focus(w, cx);
                                         cx.notify();
                                     })
@@ -715,11 +699,10 @@ pub(super) fn tile(
     }
     if picture.image.is_some() {
         let view = view.clone();
-        let album = message.details.album.clone();
         return frame.cursor_pointer().on_click(move |_, window, cx| {
             let placeholder = state.read(cx).image.clone();
             view.update(cx, |this, cx| {
-                this.open_photo_over(key.clone(), album.clone(), placeholder, cx);
+                this.open_photo_over(key.clone(), placeholder, cx);
                 this.focus.focus(window, cx);
             })
             .ok();
@@ -869,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn album_navigation_respects_visibility_and_orders_both_sources_the_same_way() {
+    fn steps_through_the_chat_photos_in_order_from_both_sources() {
         let mut messages: Vec<_> = (1..=7).map(photo).collect();
         messages[1].plugin = Some(PluginView {
             hidden_by: Some("Hide".into()),
@@ -880,12 +863,17 @@ mod tests {
             ..Default::default()
         });
         messages[3].kind = Kind::ViewOnce;
+        // Other senders' photos, stickers and photos outside an album count.
         messages[4].sender_jid = "other".into();
+        messages[4].kind = Kind::Sticker;
+        messages[4].details.album = None;
         messages[5].has_original = false;
+        messages.push(photo(8));
+        messages[7].chat_jid = "elsewhere".into();
         let key = messages[0].media_key();
         for _ in 0..2 {
-            let visible = album_photos(&messages, Some("trip"), &key);
-            assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 7]);
+            let visible = chat_photos(&messages, &key);
+            assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 5, 7]);
             messages.reverse();
         }
     }
