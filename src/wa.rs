@@ -152,6 +152,10 @@ pub enum Command {
     UnfollowChannel {
         chat: String,
     },
+    /// Delete our own Status post, for everyone it went to.
+    DeleteStatus {
+        id: String,
+    },
     /// Status posts up to `ts` from this sender were viewed.
     StatusSeen {
         sender: String,
@@ -495,6 +499,7 @@ async fn session(
                     }),
                     Done::Channel(chat, name) => w.upsert_chat(chat, Some(name), None, None, None),
                     Done::Unfollowed(chat) => w.forget_channel(chat),
+                    Done::StatusDeleted(id) => w.revoke(crate::store::STATUS, ME, true, id),
                     Done::Posted(message, id) => apply_content(
                         w,
                         crate::store::STATUS,
@@ -763,6 +768,20 @@ async fn session(
                         continue;
                     }
                     tokio::spawn(channels::unfollow(client.clone(), chat, done_tx.clone()));
+                }
+                Some(Command::DeleteStatus { id }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    match status_audience(&store, &client) {
+                        Ok(audience) => {
+                            tokio::spawn(delete_status(client.clone(), id, audience, done_tx.clone()));
+                        }
+                        Err(problem) => {
+                            let _ = ui.unbounded_send(Update::Problem(problem));
+                        }
+                    }
                 }
                 Some(Command::StatusSeen { sender, ts }) => {
                     let ids = store.write(|w| w.status_seen(&sender, ts))?;
@@ -1068,6 +1087,8 @@ enum Done {
     /// We followed this channel, by name.
     Channel(String, String),
     Unfollowed(String),
+    /// Our Status post was deleted, by id.
+    StatusDeleted(String),
     /// Our Status post went out: the message as sent, and its id.
     Posted(Arc<wa::Message>, String),
     /// Something to tell the user.
@@ -1080,6 +1101,39 @@ fn status_audience(store: &Store, client: &Client) -> Result<status::Audience, S
     status::audience(privacy.as_deref(), &book, |j| {
         store.canonical(&norm(j)).unwrap_or_else(|_| norm(j))
     })
+}
+
+/// The deletion goes to the same audience the post did, as worked out now.
+async fn delete_status(
+    client: Arc<Client>,
+    id: String,
+    audience: status::Audience,
+    done: UnboundedSender<Done>,
+) {
+    let recipients: Vec<Jid> = audience
+        .recipients
+        .iter()
+        .filter_map(|j| j.parse().ok())
+        .collect();
+    let result = match MessageId::try_from(id.clone()) {
+        Ok(target) => {
+            let options =
+                whatsapp_rust::StatusSendOptions::default().with_privacy(audience.privacy());
+            client
+                .status()
+                .revoke(target, &recipients, options)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    let _ = done.send(match result {
+        Ok(_) => Done::StatusDeleted(id),
+        Err(e) => {
+            log::warn!("could not delete a Status post: {e}");
+            Done::Failed("Couldn't delete your Status post. Try again.".into())
+        }
+    });
 }
 
 async fn post_status(
