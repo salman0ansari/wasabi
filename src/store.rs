@@ -333,6 +333,38 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO thread_versions VALUES ('*', 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
     END;
     ",
+    // 22: starred messages, and messages pinned in their chat until a time.
+    // Keyed like reactions, by chat and message id, so a star or pin that
+    // syncs before its message still applies once the message arrives.
+    "
+    CREATE TABLE stars (
+        chat_jid TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        PRIMARY KEY (chat_jid, msg_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE pins (
+        chat_jid TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        until INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, msg_id)
+    ) WITHOUT ROWID;
+    CREATE TRIGGER stars_ins_version AFTER INSERT ON stars BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER stars_del_version AFTER DELETE ON stars BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER pins_ins_version AFTER INSERT ON pins BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER pins_upd_version AFTER UPDATE ON pins BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    CREATE TRIGGER pins_del_version AFTER DELETE ON pins BEGIN
+        INSERT INTO thread_versions VALUES (OLD.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    ",
 ];
 
 /// One member's receipt for our message.
@@ -423,6 +455,16 @@ pub struct SearchHit {
     pub author: String,
     /// The matching part of the text.
     pub snippet: String,
+}
+
+/// The message pinned in a chat, for the bar under its header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedMessage {
+    pub row: i64,
+    pub ts: i64,
+    /// Who wrote it: "You", a name or a number.
+    pub author: String,
+    pub preview: String,
 }
 
 /// Turn what the user typed into an FTS5 query: every word must appear,
@@ -972,7 +1014,10 @@ impl Store {
                     CASE WHEN m.kind IN ('image','video','audio','voice','document')
                          OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.')))
                          OR m.chat_jid = 'status@broadcast'
-                         THEN m.raw END
+                         THEN m.raw END,
+                    EXISTS (SELECT 1 FROM stars s WHERE s.chat_jid = m.chat_jid AND s.msg_id = m.msg_id),
+                    EXISTS (SELECT 1 FROM pins p WHERE p.chat_jid = m.chat_jid AND p.msg_id = m.msg_id
+                            AND p.until > CAST(strftime('%s', 'now') AS INTEGER))
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
@@ -1012,6 +1057,8 @@ impl Store {
                     plugin: None,
                     forwarded: r.get(15)?,
                     has_original: r.get(16)?,
+                    starred: r.get(18)?,
+                    pinned: r.get(19)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1182,6 +1229,98 @@ impl Store {
             .collect())
     }
 
+    /// Starred messages across chats, newest first, shaped like search hits.
+    pub fn starred(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.row, m.ts, m.chat_jid,
+                    COALESCE(c.name, cc.full_name, cc.push_name),
+                    m.from_me, m.sender_jid, COALESCE(ct.full_name, ct.push_name),
+                    m.kind, m.body
+             FROM stars s
+             JOIN messages m ON m.chat_jid = s.chat_jid AND m.msg_id = s.msg_id
+             LEFT JOIN chats c ON c.jid = m.chat_jid
+             LEFT JOIN contacts cc ON cc.jid = m.chat_jid
+             LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+             WHERE m.kind != 'deleted'
+             ORDER BY m.ts DESC, m.row DESC
+             LIMIT ?1",
+        )?;
+        let hits = stmt
+            .query_map([limit as i64], |r| {
+                let chat_jid: String = r.get(2)?;
+                let from_me: bool = r.get(4)?;
+                let sender: String = r.get(5)?;
+                let sender_name: Option<String> = r.get(6)?;
+                let kind = Kind::parse(&r.get::<_, String>(7)?);
+                let body: Option<String> = r.get(8)?;
+                Ok(SearchHit {
+                    row: r.get(0)?,
+                    ts: r.get(1)?,
+                    chat_name: r
+                        .get::<_, Option<String>>(3)?
+                        .unwrap_or_else(|| display_jid(&chat_jid)),
+                    chat_jid,
+                    author: if from_me {
+                        "You".to_owned()
+                    } else {
+                        sender_name.unwrap_or_else(|| display_jid(&sender))
+                    },
+                    snippet: preview(kind, body.as_deref()),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(hits
+            .into_iter()
+            .map(|mut h| {
+                if h.snippet.contains('@') {
+                    h.snippet = self.with_names(&h.snippet);
+                }
+                h
+            })
+            .collect())
+    }
+
+    /// The newest pin still in force in this chat, whose message we have.
+    pub fn pinned(&self, chat: &str, now: i64) -> Result<Option<PinnedMessage>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT m.row, m.ts, m.from_me, m.sender_jid,
+                        COALESCE(ct.full_name, ct.push_name), m.kind, m.body
+                 FROM pins p
+                 JOIN messages m ON m.chat_jid = p.chat_jid AND m.msg_id = p.msg_id
+                 LEFT JOIN contacts ct ON ct.jid = m.sender_jid
+                 WHERE p.chat_jid = ?1 AND p.until > ?2 AND m.kind != 'deleted'
+                 ORDER BY p.ts DESC
+                 LIMIT 1",
+                params![chat, now],
+                |r| {
+                    let from_me: bool = r.get(2)?;
+                    let sender: String = r.get(3)?;
+                    let name: Option<String> = r.get(4)?;
+                    let kind = Kind::parse(&r.get::<_, String>(5)?);
+                    let body: Option<String> = r.get(6)?;
+                    Ok(PinnedMessage {
+                        row: r.get(0)?,
+                        ts: r.get(1)?,
+                        author: if from_me {
+                            "You".to_owned()
+                        } else {
+                            name.unwrap_or_else(|| display_jid(&sender))
+                        },
+                        preview: preview(kind, body.as_deref()),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found.map(|mut p| {
+            if p.preview.contains('@') {
+                p.preview = self.with_names(&p.preview);
+            }
+            p
+        }))
+    }
+
     /// Resolve a quote in its own chat. If an older reply lacks a sender,
     /// only a unique match is safe to navigate to.
     pub fn quoted_location(&self, chat: &str, reply: i64) -> Result<Option<(i64, i64)>> {
@@ -1233,6 +1372,8 @@ impl Store {
                 forwarded: false,
                 poll: None,
                 plugin: None,
+                starred: false,
+                pinned: false,
             };
             Ok((message, raw))
         })?;
@@ -1815,10 +1956,52 @@ impl Writer<'_> {
             "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, msg_id],
         )?;
-        self.tx.execute(
+        for sql in [
             "DELETE FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2",
-            params![chat, msg_id],
+            "DELETE FROM stars WHERE chat_jid = ?1 AND msg_id = ?2",
+            "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
+        ] {
+            self.tx.execute(sql, params![chat, msg_id])?;
+        }
+        Ok(())
+    }
+
+    /// Star or unstar a message, whether or not it has arrived yet.
+    pub fn set_starred(&self, chat: &str, msg_id: &str, starred: bool) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let sql = if starred {
+            "INSERT OR IGNORE INTO stars (chat_jid, msg_id) VALUES (?1, ?2)"
+        } else {
+            "DELETE FROM stars WHERE chat_jid = ?1 AND msg_id = ?2"
+        };
+        self.tx.execute(sql, params![chat, msg_id])?;
+        Ok(())
+    }
+
+    /// Pin a message in its chat until `until` (Unix seconds), or unpin it
+    /// with None. `ts` is when it was pinned: an older pin or unpin than the
+    /// one stored doesn't undo it.
+    pub fn set_pin(&self, chat: &str, msg_id: &str, ts: i64, until: Option<i64>) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let newer: bool = self.tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM pins WHERE chat_jid = ?1 AND msg_id = ?2 AND ts > ?3)",
+            params![chat, msg_id, ts],
+            |r| r.get(0),
         )?;
+        if !newer {
+            return Ok(());
+        }
+        match until {
+            Some(until) => self.tx.execute(
+                "INSERT INTO pins (chat_jid, msg_id, ts, until) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (chat_jid, msg_id) DO UPDATE SET ts = ?3, until = ?4",
+                params![chat, msg_id, ts, until],
+            )?,
+            None => self.tx.execute(
+                "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
+                params![chat, msg_id],
+            )?,
+        };
         Ok(())
     }
 
@@ -2839,6 +3022,51 @@ mod tests {
     const A_LID: &str = "999@lid";
     const B: &str = "222@s.whatsapp.net";
     const G: &str = "123-456@g.us";
+
+    #[test]
+    fn stars_and_pins_apply_in_any_order_and_go_with_the_message() {
+        let mut s = store();
+        s.write(|w| {
+            // The star syncs before the message arrives.
+            w.set_starred(A, "1", true)?;
+            w.insert_message(&msg(A, A, "1", 10, "first"))?;
+            w.insert_message(&msg(B, ME, "2", 20, "second"))?;
+            w.set_starred(B, "2", true)?;
+            w.set_pin(A, "1", 100, Some(1000))?;
+            // An older unpin doesn't undo a newer pin.
+            w.set_pin(A, "1", 50, None)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.messages(A, None, 1).unwrap()[0].starred);
+        // Pinned till 1000: long past by the wall clock.
+        assert!(!s.messages(A, None, 1).unwrap()[0].pinned);
+        let starred = s.starred(10).unwrap();
+        assert_eq!(
+            starred
+                .iter()
+                .map(|h| (h.chat_jid.as_str(), h.author.as_str()))
+                .collect::<Vec<_>>(),
+            [(B, "You"), (A, "+111")]
+        );
+        assert_eq!(starred[1].snippet, "first");
+        let pin = s.pinned(A, 500).unwrap().unwrap();
+        assert_eq!((pin.preview.as_str(), pin.ts), ("first", 10));
+        // Pins run out.
+        assert!(s.pinned(A, 1000).unwrap().is_none());
+
+        s.write(|w| {
+            w.set_starred(B, "2", false)?;
+            w.hide(A, A, false, "1")
+        })
+        .unwrap();
+        assert!(s.starred(10).unwrap().is_empty());
+        assert!(s.pinned(A, 500).unwrap().is_none());
+        // Deleting for me forgot the star too: it doesn't come back.
+        s.write(|w| w.insert_message(&msg(A, A, "3", 30, "third")))
+            .unwrap();
+        assert!(!s.messages(A, None, 1).unwrap()[0].starred);
+    }
 
     #[test]
     fn status_and_channels_stay_out_of_the_inbox() {

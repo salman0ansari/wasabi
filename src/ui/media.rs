@@ -954,6 +954,8 @@ mod tests {
             ts: 10,
             kind: Kind::Image,
             has_original: true,
+            starred: false,
+            pinned: false,
             details: Details {
                 album: Some("trip".into()),
                 ..Default::default()

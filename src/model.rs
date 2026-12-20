@@ -58,6 +58,10 @@ pub struct Message {
     pub poll: Option<Poll>,
     /// What plugins asked about showing it.
     pub plugin: Option<PluginView>,
+    /// Starred, on this device or another.
+    pub starred: bool,
+    /// Pinned in its chat, and not yet run out.
+    pub pinned: bool,
 }
 
 /// How plugins asked for a message to be shown. The message itself is
