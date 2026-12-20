@@ -345,6 +345,8 @@ struct Thread {
     asked: bool,
     /// The chat's version when its messages were last read; None reloads.
     version: Option<(i64, i64)>,
+    /// The message pinned in this chat, shown in a bar under the header.
+    pinned: Option<crate::store::PinnedMessage>,
 }
 
 impl Wasabi {
@@ -731,7 +733,8 @@ impl Wasabi {
                                 m
                             }
                         };
-                        Ok((s.chat_name(&chat)?, messages, version))
+                        let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
+                        Ok((s.chat_name(&chat)?, messages, version, pinned))
                     })
                 })
                 .await;
@@ -740,7 +743,7 @@ impl Wasabi {
                 if this.selected.as_deref() != Some(jid.as_str()) {
                     return;
                 }
-                let (name, messages, version) = loaded.unwrap_or_default();
+                let (name, messages, version, pinned) = loaded.unwrap_or_default();
                 let list = ListState::new(messages.len(), ListAlignment::Bottom, px(800.));
                 list.set_follow_mode(FollowMode::Tail);
                 if let Some((row, _)) = at
@@ -774,6 +777,7 @@ impl Wasabi {
                     phone: None,
                     asked: false,
                     version,
+                    pinned,
                 });
                 cx.notify();
             })
@@ -973,11 +977,12 @@ impl Wasabi {
                             Some(from) => s.messages_from(&chat, from)?,
                             None => s.messages(&chat, None, PAGE)?,
                         };
-                        Ok(Some((messages, version)))
+                        let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
+                        Ok(Some((messages, version, pinned)))
                     })
                 })
                 .await;
-            let Ok(Some((fresh, version))) = fresh else {
+            let Ok(Some((fresh, version, pinned))) = fresh else {
                 return;
             };
             this.update(cx, |this, cx| {
@@ -989,6 +994,10 @@ impl Wasabi {
                     return;
                 }
                 thread.version = version;
+                if thread.pinned != pinned {
+                    thread.pinned = pinned;
+                    cx.notify();
+                }
                 let same = thread
                     .messages
                     .iter()
@@ -2576,6 +2585,12 @@ impl Wasabi {
             .flex()
             .flex_col()
             .child(self.thread_header(thread, width < 400. + self.header_padding(), cx))
+            .children(
+                thread
+                    .pinned
+                    .as_ref()
+                    .map(|p| pinned_bar(&thread.jid, p, cx)),
+            )
             .child(div().flex().justify_center().when(
                 thread.reached_start
                     && !thread.messages.is_empty()
@@ -2663,6 +2678,52 @@ impl Wasabi {
             )
             .into_any_element()
     }
+}
+
+/// The pinned message under the chat header. It slides down into place;
+/// clicking it goes to the message.
+fn pinned_bar(
+    chat: &str,
+    pinned: &crate::store::PinnedMessage,
+    cx: &mut Context<Wasabi>,
+) -> impl IntoElement {
+    use gpui::AnimationExt;
+    let (jid, row, ts) = (chat.to_owned(), pinned.row, pinned.ts);
+    div()
+        .id(("pinned", row as u64))
+        .flex_none()
+        .h(px(46.))
+        .px_4()
+        .flex()
+        .items_center()
+        .gap_3()
+        .bg(rgb(theme::panel()))
+        .border_b_1()
+        .border_color(rgb(theme::border()))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(theme::raised())))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_chat_at(jid.clone(), Some((row, ts)), cx);
+        }))
+        .child(icon(Icon::Pin, 16.))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_sm()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::accent()))
+                        .child(pinned.author.clone()),
+                )
+                .child(div().truncate().child(pinned.preview.clone())),
+        )
+        .with_animation(
+            ("pinned-in", row as u64),
+            motion::SLIDE.animation(),
+            |d, t| d.relative().top(px(-46. * (1. - t))).opacity(t),
+        )
 }
 
 /// Text field colours, from the theme.
@@ -3345,6 +3406,7 @@ fn message_row(
                             .items_center()
                             .text_size(px(11.))
                             .text_color(rgb(theme::muted()))
+                            .when(m.starred, |d| d.child(star_mark()))
                             .child(meta.clone())
                             .when(m.from_me, |d| d.children(tick(Some(m.status)))),
                     ),
@@ -3413,6 +3475,7 @@ fn message_row(
                                 .child(files::voice_clock(m, row.player, row.busy)),
                         )
                     })
+                    .when(m.starred, |d| d.child(star_mark()))
                     .child(meta)
                     .when(
                         m.from_me
@@ -3654,6 +3717,11 @@ fn rich_text(row: i64, text: &str) -> gpui::AnyElement {
 }
 
 /// The delivery mark for an outgoing message, coloured by state.
+/// Starred messages show a small star before their time, as on the phone.
+fn star_mark() -> gpui::Svg {
+    icon(Icon::Star, 11.).mt(px(1.))
+}
+
 fn tick(status: Option<Status>) -> Option<gpui::Div> {
     let (mark, color) = match status? {
         Status::Queued => ("🕓", theme::muted()),

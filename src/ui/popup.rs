@@ -15,6 +15,8 @@ pub(super) struct Popup {
     target: Target,
     anchor: Point<Pixels>,
     muted_choices: bool,
+    /// Showing how long to pin the message for.
+    pin_choices: bool,
     cursor: Option<usize>,
     closing: bool,
     progress: motion::Transition,
@@ -36,8 +38,19 @@ enum Action {
     Forward,
     Edit,
     Receipts,
+    Star(bool),
+    PinChoices,
+    /// Pin for this many seconds, or unpin with None.
+    Pin(Option<u32>),
     Delete(bool),
 }
+
+/// How long a message can be pinned for, as on the phone.
+const PIN_CHOICES: [(&str, u32); 3] = [
+    ("24 hours", 24 * 60 * 60),
+    ("7 days", 7 * 24 * 60 * 60),
+    ("30 days", 30 * 24 * 60 * 60),
+];
 
 impl Popup {
     pub fn active(&self) -> bool {
@@ -63,6 +76,11 @@ impl Popup {
                     (Icon::ChartColumn, "Poll", Poll),
                     (Icon::Sticker, "Sticker", Pick(crate::media::Pick::Sticker)),
                 ];
+            }
+            Target::Message(_) if self.pin_choices => {
+                return PIN_CHOICES
+                    .map(|(label, secs)| (Icon::Pin, label, Pin(Some(secs))))
+                    .into();
             }
             Target::Message(row) => return app.message_options(*row),
             Target::Reactions(_) => return vec![],
@@ -168,6 +186,23 @@ impl Wasabi {
         if m.from_me && sent && m.chat_jid.ends_with("@g.us") {
             rows.push((Icon::Info, "Message info", Action::Receipts));
         }
+        // Pins go to everyone in the chat; Status and Channels have none.
+        let pinnable = sent
+            && !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album)
+            && m.chat_jid != crate::store::STATUS
+            && !updates::is_channel(&m.chat_jid);
+        if m.pinned {
+            rows.push((Icon::Pin, "Unpin", Action::Pin(None)));
+        } else if pinnable {
+            rows.push((Icon::Pin, "Pin", Action::PinChoices));
+        }
+        if m.kind != Kind::Deleted {
+            rows.push(if m.starred {
+                (Icon::Star, "Unstar", Action::Star(false))
+            } else {
+                (Icon::Star, "Star", Action::Star(true))
+            });
+        }
         rows.push((Icon::Trash, "Delete for me", Action::Delete(false)));
         if (m.from_me && sent && age < REVOKE_WINDOW_SECS)
             || (self.admin_here() && !m.from_me && m.kind != Kind::Deleted)
@@ -188,6 +223,7 @@ impl Wasabi {
             target,
             anchor,
             muted_choices: false,
+            pin_choices: false,
             cursor: None,
             closing: false,
             progress: Default::default(),
@@ -265,8 +301,9 @@ impl Wasabi {
         let Some(popup) = self.popup.as_mut().filter(|p| p.active()) else {
             return;
         };
-        if matches!(action, Action::MuteChoices) {
-            popup.muted_choices = true;
+        if matches!(action, Action::MuteChoices | Action::PinChoices) {
+            popup.muted_choices = matches!(action, Action::MuteChoices);
+            popup.pin_choices = matches!(action, Action::PinChoices);
             popup.cursor = None;
             cx.notify();
             return;
@@ -297,6 +334,12 @@ impl Wasabi {
                 }
                 Action::Download => self.get_file(&m, true, cx),
                 Action::Receipts => self.show_receipts(row, cx),
+                Action::Star(starred) => {
+                    let _ = self.commands.send(Command::Star { row, starred });
+                }
+                Action::Pin(secs) => {
+                    let _ = self.commands.send(Command::Pin { row, secs });
+                }
                 Action::Delete(for_everyone) => {
                     let _ = self.commands.send(Command::Delete { row, for_everyone });
                 }
