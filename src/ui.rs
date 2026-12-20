@@ -18,6 +18,7 @@ mod plugins;
 mod poll;
 mod popup;
 mod portrait;
+mod prefs;
 mod prompt;
 
 use std::rc::Rc;
@@ -1310,7 +1311,7 @@ impl Wasabi {
         self.has_tray && self.settings.close_to_tray
     }
 
-    fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
         self.settings.close_to_tray = !self.settings.close_to_tray;
         if let Err(e) = self.settings.save() {
             log::warn!("could not save settings: {e:#}");
@@ -1318,7 +1319,7 @@ impl Wasabi {
         cx.notify();
     }
 
-    fn unlink(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn unlink(&mut self, cx: &mut Context<Self>) {
         if !self.unlink_armed {
             self.unlink_armed = true;
         } else {

@@ -134,19 +134,6 @@ impl Wasabi {
     }
 
     pub(super) fn preferences(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = |id: &'static str, name, label: &str| {
-            div()
-                .id(id)
-                .p_3()
-                .rounded_lg()
-                .flex()
-                .items_center()
-                .gap_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme::raised())))
-                .child(icon(name, 18.))
-                .child(label.to_string())
-        };
         let profile = self.page == Page::Profile;
         div()
             .flex()
@@ -179,58 +166,7 @@ impl Wasabi {
                 )
                 .child(muted("Manage your profile on your phone."))
             })
-            .when(!profile, |d| {
-                d.child(
-                    row(
-                        "appearance",
-                        if self.settings.dark_mode {
-                            Icon::Sun
-                        } else {
-                            Icon::Moon
-                        },
-                        if self.settings.dark_mode {
-                            "Use light theme"
-                        } else {
-                            "Use dark theme"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings.dark_mode = !this.settings.dark_mode;
-                        this.set_theme(theme::load(this.settings.dark_mode), cx);
-                        if let Err(e) = this.settings.save() {
-                            log::warn!("Could not save theme: {e}");
-                        }
-                        cx.notify();
-                    })),
-                )
-                .when(self.has_tray, |d| {
-                    d.child(
-                        row(
-                            "tray-preference",
-                            Icon::Archive,
-                            if self.settings.close_to_tray {
-                                "Close to tray · On"
-                            } else {
-                                "Close to tray · Off"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx))),
-                    )
-                })
-                .child(
-                    row(
-                        "unlink",
-                        Icon::LogOut,
-                        if self.unlink_armed {
-                            "Confirm unlink and delete local data"
-                        } else {
-                            "Unlink this device"
-                        },
-                    )
-                    .text_color(rgb(theme::danger()))
-                    .on_click(cx.listener(|this, _, _, cx| this.unlink(cx))),
-                )
-            })
+            .when(!profile, |d| d.child(self.settings_list(cx)))
     }
 
     pub(super) fn filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
