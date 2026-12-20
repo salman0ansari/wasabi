@@ -2555,9 +2555,58 @@ impl Wasabi {
             })
             .when(self.search.query.trim().is_empty(), |d| {
                 d.child(self.filters(cx))
+                    .children(self.archived_row(cx))
                     .when(count == 0, |d| d.child(centered(muted("No chats here"))))
                     .child(list(cx))
             })
+    }
+
+    /// Like the phone: archived chats sit behind one row at the top of the
+    /// list, counting those with something unread.
+    fn archived_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.show_archived || self.chat_filter != nav::Filter::All {
+            return None;
+        }
+        let mut archived = self.chats.iter().filter(|c| c.archived).peekable();
+        archived.peek()?;
+        let unread = archived.filter(|c| c.unread > 0).count();
+        Some(
+            div().w_full().px(px(5.)).pt(px(5.)).child(
+                div()
+                    .id("archived-row")
+                    .h(px(52.))
+                    .rounded(px(11.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::raised())))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_archive(cx)))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex()
+                            .justify_center()
+                            .child(icon(Icon::Archive, 20.).text_color(rgb(theme::accent()))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(14.5))
+                            .child("Archived"),
+                    )
+                    .when(unread > 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::accent()))
+                                .child(unread.to_string()),
+                        )
+                    }),
+            ),
+        )
     }
 
     fn render_thread(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
