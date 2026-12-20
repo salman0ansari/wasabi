@@ -4,6 +4,8 @@ use crate::media::Pick;
 use gpui::{MouseButton, Pixels, Point};
 
 pub(super) enum Target {
+    /// The menu by the Chats title.
+    Main,
     Header,
     Chat(String),
     Attach,
@@ -47,6 +49,10 @@ enum Action {
     MarkRead,
     ClearChat,
     DeleteChat,
+    NewGroup,
+    MarkAllRead,
+    Settings,
+    Logout,
 }
 
 /// How long a message can be pinned for, as on the phone.
@@ -86,6 +92,7 @@ impl Popup {
                     .map(|(label, secs)| (Icon::Pin, label, Pin(Some(secs))))
                     .into();
             }
+            Target::Main => return app.main_options(),
             Target::Message(row) => return app.message_options(*row),
             Target::Reactions(_) => return vec![],
             Target::Header => app.selected_chat(),
@@ -166,6 +173,33 @@ impl Wasabi {
                 && (self.revealed.contains(&row)
                     || !m.plugin.as_ref().is_some_and(|p| p.hidden_by.is_some()))
         })
+    }
+
+    /// Chats with something unread, archived ones included.
+    fn unread_chats(&self) -> Vec<String> {
+        self.chats
+            .iter()
+            .filter(|c| c.unread > 0)
+            .map(|c| c.jid.clone())
+            .collect()
+    }
+
+    fn main_options(&self) -> Vec<(Icon, &'static str, Action)> {
+        let mut rows = vec![(Icon::Users, "New group", Action::NewGroup)];
+        if !self.unread_chats().is_empty() {
+            rows.push((Icon::CheckCheck, "Mark all as read", Action::MarkAllRead));
+        }
+        rows.push((Icon::Settings, "Settings", Action::Settings));
+        rows.push((
+            Icon::LogOut,
+            if self.unlink_armed {
+                "Click again to log out"
+            } else {
+                "Log out"
+            },
+            Action::Logout,
+        ));
+        rows
     }
 
     fn message_options(&self, row: i64) -> Vec<(Icon, &'static str, Action)> {
@@ -254,6 +288,9 @@ impl Wasabi {
 
     pub(super) fn dismiss_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(popup) = &mut self.popup {
+            if matches!(popup.target, Target::Main) {
+                self.unlink_armed = false;
+            }
             popup.closing = true;
             self.focus_main(window, cx);
             cx.notify();
@@ -321,6 +358,12 @@ impl Wasabi {
         if !self.popup.as_ref().is_some_and(|p| p.active()) {
             return;
         }
+        // Logging out takes a second click, as in Settings: the menu stays
+        // open for it.
+        if matches!(action, Action::Logout) && !self.unlink_armed {
+            self.unlink(cx);
+            return;
+        }
         let Some(popup) = self.popup.as_mut() else {
             return;
         };
@@ -375,6 +418,23 @@ impl Wasabi {
             Action::Search => self.search_open_chat(cx),
             Action::Select => self.start_selecting(cx),
             Action::Close => self.close_chat(cx),
+            Action::NewGroup => self.ask(prompt::Ask::NewGroup, "", cx),
+            Action::Settings => self.navigate(nav::Page::Settings, false, cx),
+            Action::Logout => {
+                // Dismissing disarmed it: arm again so this click counts.
+                self.unlink_armed = true;
+                self.unlink(cx);
+            }
+            Action::MarkAllRead => {
+                let chats = self.unread_chats();
+                if chats.len() > 1 {
+                    self.ask(prompt::Ask::MarkAllRead(chats), "", cx);
+                } else {
+                    for chat in chats {
+                        let _ = self.commands.send(Command::MarkRead { chat });
+                    }
+                }
+            }
             Action::MarkRead | Action::ClearChat | Action::DeleteChat => {
                 let Some(chat) = chat else { return };
                 let name: SharedString = self
@@ -556,7 +616,8 @@ impl Wasabi {
                             .rounded_lg()
                             .text_size(px(14. * scale))
                             .when(
-                                matches!(action, Action::Delete(_) | Action::DeleteChat),
+                                matches!(action, Action::Delete(_) | Action::DeleteChat)
+                                    || (matches!(action, Action::Logout) && self.unlink_armed),
                                 |d| d.text_color(rgb(theme::danger())),
                             )
                             .cursor_pointer()
@@ -659,6 +720,7 @@ fn menu_frame(popup: &Popup, count: usize, window: &Window) -> (f32, f32, f32) {
     let y = f32::from(popup.anchor.y);
     let (left, top) = match popup.target {
         Target::Header => (x + 16. - width, 54. - offset),
+        Target::Main => (x + 16. - width, y + 18. - offset),
         Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y - offset),
         // Opens up from the attach button, its left edge on the button's.
         Target::Attach => (x - 20., y - 24. - height + offset),

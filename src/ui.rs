@@ -2480,18 +2480,40 @@ impl Wasabi {
         }
         panel
             .child(
-                frame::drag()
+                div()
                     .flex_none()
-                    .px_5()
+                    .pl_5()
+                    .pr_3()
                     .pt_4()
                     .pb_3()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if self.show_archived {
-                        "Archived"
-                    } else {
-                        "Chats"
-                    }),
+                    .flex()
+                    .items_center()
+                    // The title moves the window; the button beside it can't.
+                    .child(
+                        frame::drag()
+                            .flex_1()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(if self.show_archived {
+                                "Archived"
+                            } else {
+                                "Chats"
+                            }),
+                    )
+                    .child(
+                        motion::button("main-menu", cx)
+                            .size(px(34.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::raised())))
+                            .child(self.motion.icon("main-menu", Icon::EllipsisVertical, 20.))
+                            .on_click(cx.listener(|this, e: &gpui::ClickEvent, w, cx| {
+                                this.show_popup(popup::Target::Main, e.position(), w, cx)
+                            })),
+                    ),
             )
             .child(
                 div().px_4().pb_4().child(

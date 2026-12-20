@@ -13,9 +13,10 @@ pub(super) enum Ask {
     Describe(String),
     Status,
     FollowChannel,
-    /// Confirmations: the chat and its name.
+    /// Confirmations: the chat and its name, or the chats to mark read.
     ClearChat(String, SharedString),
     DeleteChat(String, SharedString),
+    MarkAllRead(Vec<String>),
 }
 
 pub(super) struct Prompt {
@@ -37,6 +38,7 @@ impl Ask {
             Ask::FollowChannel => "Follow a channel",
             Ask::ClearChat(..) => "Clear this chat?",
             Ask::DeleteChat(..) => "Delete this chat?",
+            Ask::MarkAllRead(_) => "Mark all as read?",
         }
     }
 
@@ -49,6 +51,10 @@ impl Ask {
             Ask::DeleteChat(_, name) => {
                 format!("{name} and all its messages will be deleted from your devices.")
             }
+            Ask::MarkAllRead(chats) => format!(
+                "Mark {} chats as read? Their senders will see read receipts if yours are on.",
+                chats.len()
+            ),
             _ => return None,
         })
     }
@@ -64,7 +70,7 @@ impl Ask {
             Ask::Describe(_) => "Description (empty removes it)",
             Ask::Status => "Type a status",
             Ask::FollowChannel => "Channel link, like https://whatsapp.com/channel/…",
-            Ask::ClearChat(..) | Ask::DeleteChat(..) => "",
+            Ask::ClearChat(..) | Ask::DeleteChat(..) | Ask::MarkAllRead(_) => "",
         }
     }
 
@@ -77,6 +83,7 @@ impl Ask {
             Ask::FollowChannel => "Follow",
             Ask::ClearChat(..) => "Clear chat",
             Ask::DeleteChat(..) => "Delete chat",
+            Ask::MarkAllRead(_) => "Mark as read",
         }
     }
 }
@@ -157,6 +164,13 @@ impl Wasabi {
                     chat,
                     action: ChatAction::Delete,
                 }
+            }
+            Ask::MarkAllRead(chats) => {
+                for chat in chats {
+                    let _ = self.commands.send(Command::MarkRead { chat });
+                }
+                self.close_prompt(cx);
+                return;
             }
             // Every field but the description needs something in it.
             _ if text.is_empty() && !matches!(prompt.ask, Ask::Describe(_)) => return,
