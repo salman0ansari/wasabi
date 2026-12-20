@@ -216,12 +216,13 @@ impl Wasabi {
             .flex_1()
             .overflow_y_scroll()
             .p_4()
-            .rounded_lg()
-            .bg(rgb(theme::panel()))
-            .border_1()
-            .border_color(rgb(theme::border()))
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
             .child(body)
             .into_any_element()
     }
@@ -397,10 +398,6 @@ impl Wasabi {
             .flex_1()
             .overflow_y_scroll()
             .p_4()
-            .rounded_lg()
-            .bg(rgb(theme::panel()))
-            .border_1()
-            .border_color(rgb(theme::border()))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -408,6 +405,7 @@ impl Wasabi {
                     .justify_between()
                     .child(
                         div()
+                            .text_lg()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child("Browse plugins"),
                     )
@@ -695,10 +693,6 @@ impl Wasabi {
                 .flex_1()
                 .overflow_y_scroll()
                 .p_4()
-                .rounded_lg()
-                .bg(rgb(theme::panel()))
-                .border_1()
-                .border_color(rgb(theme::border()))
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -706,6 +700,7 @@ impl Wasabi {
                         .justify_between()
                         .child(
                             div()
+                                .text_lg()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child("Plugins"),
                         )
@@ -726,7 +721,7 @@ impl Wasabi {
                         .text_color(rgb(theme::muted()))
                         .child(format!(
                             "Turning a plugin on gives it what it lists. Plugins live in {}.",
-                            crate::plugins::plugins_dir().display()
+                            home_relative(&crate::plugins::plugins_dir())
                         )),
                 )
                 .children(rows)
@@ -740,5 +735,13 @@ impl Wasabi {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+/// A path with the home folder written as `~`, as people say it.
+fn home_relative(path: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(|p| p.to_owned())) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
