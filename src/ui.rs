@@ -20,6 +20,7 @@ mod popup;
 mod portrait;
 mod prefs;
 mod prompt;
+mod select;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -126,6 +127,8 @@ pub struct Wasabi {
     /// Selected result in the search sidebar.
     highlight: Option<i64>,
     popup: Option<popup::Popup>,
+    /// Selecting messages in the open chat.
+    selecting: Option<select::Selection>,
     /// Starred messages, newest first, for the Starred page.
     starred: Rc<Vec<SearchHit>>,
     mentions: mention::Mentions,
@@ -165,8 +168,8 @@ struct Picker {
 }
 
 enum PickerMode {
-    /// Where to forward the message in this row.
-    Forward(i64),
+    /// Where to forward the messages in these rows, oldest first.
+    Forward(Vec<i64>),
     /// Ctrl+K: commands and chats.
     Palette,
     /// An emoji, for a reaction or the message box.
@@ -208,6 +211,7 @@ enum PaletteCommand {
     Preview(crate::settings::Preview),
     Chat(crate::wa::ChatAction),
     Starred,
+    SelectMessages,
 }
 
 gpui::actions!(
@@ -487,6 +491,7 @@ impl Wasabi {
             },
             highlight: None,
             popup: None,
+            selecting: None,
             starred: Rc::default(),
             mentions: Default::default(),
             info: Default::default(),
@@ -675,6 +680,7 @@ impl Wasabi {
         }
         self.selected = None;
         self.thread = None;
+        self.selecting = None;
         self.motion.scrolling = None;
         self.motion.jump = Default::default();
         self.motion.messages = Default::default();
@@ -1574,7 +1580,7 @@ impl Render for Wasabi {
 
 impl Wasabi {
     fn start_forward(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_picker(PickerMode::Forward(message.row), window, cx);
+        self.open_picker(PickerMode::Forward(vec![message.row]), window, cx);
     }
 
     fn open_picker(&mut self, mode: PickerMode, window: &mut Window, cx: &mut Context<Self>) {
@@ -1624,6 +1630,8 @@ impl Wasabi {
             self.focus_main(window, cx);
         } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
             self.dismiss_popup(window, cx);
+        } else if self.selecting.is_some() {
+            self.stop_selecting(cx);
         } else if self.info.open {
             self.back_from_info(cx);
         } else if self.plugins.open {
@@ -1754,6 +1762,10 @@ impl Wasabi {
                 }
                 commands.extend([
                     (format!("Search in {name}"), PaletteCommand::SearchChat),
+                    (
+                        format!("Select messages in {name}"),
+                        PaletteCommand::SelectMessages,
+                    ),
                     (
                         format!("Create a poll in {name}"),
                         PaletteCommand::CreatePoll,
@@ -1921,8 +1933,11 @@ impl Wasabi {
         let mode = self.picker.mode.take();
         self.focus_composer = true;
         match (mode, choice) {
-            (Some(PickerMode::Forward(row)), Choice::Chat { jid, .. }) => {
-                let _ = self.commands.send(Command::Forward { row, chat: jid });
+            (Some(PickerMode::Forward(rows)), Choice::Chat { jid, .. }) => {
+                for row in rows {
+                    let chat = jid.clone();
+                    let _ = self.commands.send(Command::Forward { row, chat });
+                }
             }
             (Some(PickerMode::PluginScope(plugin)), Choice::Chat { jid, .. }) => {
                 // Stays open, so several chats can be picked in a row.
@@ -2004,6 +2019,7 @@ impl Wasabi {
                 }
                 PaletteCommand::ToggleArchive => self.toggle_archive(cx),
                 PaletteCommand::Starred => self.navigate(nav::Page::Starred, false, cx),
+                PaletteCommand::SelectMessages => self.start_selecting(cx),
                 PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(cx),
                 PaletteCommand::Preview(preview) => {
                     self.settings.notification_preview = preview;
@@ -2024,6 +2040,7 @@ impl Wasabi {
     /// The picker overlay, over everything else.
     fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.picker.mode {
+            Some(PickerMode::Forward(rows)) if rows.len() > 1 => "Forward messages",
             Some(PickerMode::Forward(_)) => "Forward message",
             Some(PickerMode::AddMember(_)) => "Add to the group",
             Some(PickerMode::Emoji(_)) => "Choose an emoji",
@@ -2590,6 +2607,7 @@ impl Wasabi {
         let active = self.active.as_ref().map(|a| a.key.row);
         let player = self.active.as_ref().and_then(|a| a.player.clone());
         let own_jid = self.own_jid.clone();
+        let selection = self.selection_rows();
         div()
             .flex_1()
             .min_w_0()
@@ -2656,7 +2674,14 @@ impl Wasabi {
                         commands: &commands,
                         view: &view,
                     };
-                    message_row(&messages[ix], prev, row, window, cx).into_any_element()
+                    let shown = message_row(&messages[ix], prev, row, window, cx);
+                    match &selection {
+                        Some(rows) => {
+                            let at = messages[ix].row;
+                            select::selectable(shown, at, rows.contains(&at), &view)
+                        }
+                        None => shown,
+                    }
                 })
                 .flex_1()
                 .px_5()
@@ -2681,9 +2706,13 @@ impl Wasabi {
                     .when(updates::is_channel(&thread.jid), |d| {
                         d.child(updates::read_only())
                     })
-                    .when(!updates::is_channel(&thread.jid), |d| {
-                        d.child(self.composer_bar(cx))
+                    .when(self.selecting.is_some(), |d| {
+                        d.child(self.selection_bar(cx))
                     })
+                    .when(
+                        self.selecting.is_none() && !updates::is_channel(&thread.jid),
+                        |d| d.child(self.composer_bar(cx)),
+                    )
                     .when(self.motion.jump.value > 0., |d| {
                         d.child(self.latest_button(cx))
                     }),

@@ -26,6 +26,7 @@ pub(super) struct Popup {
 enum Action {
     Info,
     Search,
+    Select,
     Close,
     Chat(ChatAction),
     MuteChoices,
@@ -97,6 +98,7 @@ impl Popup {
         if matches!(self.target, Target::Header) {
             rows.push((Icon::Info, "Chat info", Info));
             rows.push((Icon::Search, "Search", Search));
+            rows.push((Icon::Check, "Select messages", Select));
         }
         rows.push((
             Icon::Pin,
@@ -350,6 +352,7 @@ impl Wasabi {
         match action {
             Action::Info => self.open_info(cx),
             Action::Search => self.search_open_chat(cx),
+            Action::Select => self.start_selecting(cx),
             Action::Close => self.close_chat(cx),
             Action::Pick(pick) => self.pick(pick, cx),
             Action::Poll => self.start_poll(cx),
