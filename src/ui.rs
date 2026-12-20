@@ -2394,16 +2394,20 @@ impl Wasabi {
             );
         }
         panel
-            .when(self.show_archived, |d| {
-                d.child(
-                    frame::drag()
-                        .px_4()
-                        .pt_3()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Archived"),
-                )
-            })
-            .child(frame::drag().h(px(16.)).flex_none())
+            .child(
+                frame::drag()
+                    .flex_none()
+                    .px_5()
+                    .pt_4()
+                    .pb_3()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(if self.show_archived {
+                        "Archived"
+                    } else {
+                        "Chats"
+                    }),
+            )
             .child(
                 div().px_4().pb_4().child(
                     div()
