@@ -1148,11 +1148,24 @@ async fn post_status(
         .filter_map(|j| j.parse().ok())
         .collect();
     let message = status::text_post(&text);
-    let options = whatsapp_rust::StatusSendOptions::default().with_privacy(audience.privacy());
-    let result = client
-        .status()
-        .send_raw(message.clone(), &recipients, options)
-        .await;
+    // Looking up a large audience's devices can fail once and then work;
+    // nothing is sent when it fails.
+    let mut retried = false;
+    let result = loop {
+        let options = whatsapp_rust::StatusSendOptions::default().with_privacy(audience.privacy());
+        match client
+            .status()
+            .send_raw(message.clone(), &recipients, options)
+            .await
+        {
+            Err(e) if !retried && e.to_string().contains("bad-request") => {
+                log::warn!("Status post refused, trying once more: {e}");
+                retried = true;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            result => break result,
+        }
+    };
     let _ = done.send(match result {
         Ok(sent) => Done::Posted(Arc::new(message), sent.message_id.to_string()),
         Err(e) => {
