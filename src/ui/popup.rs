@@ -54,14 +54,14 @@ impl Popup {
         let chat = match &self.target {
             Target::Attach => {
                 return vec![
+                    (Icon::FileText, "Document", Pick(crate::media::Pick::File)),
                     (
                         Icon::Image,
                         "Photos and videos",
                         Pick(crate::media::Pick::Media),
                     ),
-                    (Icon::FileText, "Document", Pick(crate::media::Pick::File)),
-                    (Icon::Sticker, "Sticker", Pick(crate::media::Pick::Sticker)),
                     (Icon::ChartColumn, "Poll", Poll),
+                    (Icon::Sticker, "Sticker", Pick(crate::media::Pick::Sticker)),
                 ];
             }
             Target::Message(row) => return app.message_options(*row),
@@ -478,7 +478,7 @@ impl Wasabi {
                             .hover(|s| s.bg(rgb(theme::raised())))
                             .child(icon(name, 18. * scale).text_color(rgb(
                                 if matches!(popup.target, Target::Attach) {
-                                    theme::accent()
+                                    attach_tint(action)
                                 } else {
                                     theme::muted()
                                 },
@@ -541,6 +541,19 @@ fn move_cursor(cursor: Option<usize>, key: &str, count: usize) -> Option<usize> 
     }
 }
 
+/// Each kind of attachment has its own colour, so the menu reads at a
+/// glance.
+fn attach_tint(action: Action) -> u32 {
+    use crate::media::Pick;
+    match action {
+        Action::Pick(Pick::File) => 0x7f66ff,
+        Action::Pick(Pick::Media) => 0x007bfc,
+        Action::Poll => 0xffbc38,
+        Action::Pick(Pick::Sticker) => 0x02a698,
+        _ => theme::accent(),
+    }
+}
+
 /// Where a menu of `count` rows goes: its left, top and width.
 fn menu_frame(popup: &Popup, count: usize, window: &Window) -> (f32, f32, f32) {
     let view = window.viewport_size();
@@ -562,7 +575,8 @@ fn menu_frame(popup: &Popup, count: usize, window: &Window) -> (f32, f32, f32) {
     let (left, top) = match popup.target {
         Target::Header => (x + 16. - width, 54. - offset),
         Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y - offset),
-        Target::Attach => (x - width * 0.5, y - 32. - height + offset),
+        // Opens up from the attach button, its left edge on the button's.
+        Target::Attach => (x - 20., y - 24. - height + offset),
     };
     (
         fit(left, width, view.width),
