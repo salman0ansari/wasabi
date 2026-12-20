@@ -371,10 +371,12 @@ impl Wasabi {
                                             .id(("send-sticker", row as u64))
                                             .absolute()
                                             .inset_0()
+                                            .occlude()
                                             .cursor_pointer()
                                             .on_click({
                                                 let view = view.clone();
                                                 move |_, window, cx| {
+                                                    cx.stop_propagation();
                                                     view.update(cx, |this, cx| {
                                                         this.send_sticker(row, window, cx)
                                                     })
