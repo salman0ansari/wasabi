@@ -94,6 +94,17 @@ pub enum Command {
         row: i64,
         for_everyone: bool,
     },
+    /// Star or unstar a message, on every device.
+    Star {
+        row: i64,
+        starred: bool,
+    },
+    /// Pin a message in its chat for everyone, for this many seconds (one
+    /// day, seven or thirty), or unpin it with None.
+    Pin {
+        row: i64,
+        secs: Option<u32>,
+    },
     /// Pin, mute, archive or mark a chat unread, on every device.
     ChatAction {
         chat: String,
@@ -470,6 +481,8 @@ async fn session(
                     Done::Unreacted(t) => w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()),
                     Done::Edited(t, text) => w.edit(&t.chat_jid, ME, true, &t.msg_id, text),
                     Done::Revoked(t) => w.revoke(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id),
+                    Done::Starred(t, on) => w.set_starred(&t.chat_jid, &t.msg_id, *on),
+                    Done::Pinned(t, ts_ms, until) => w.set_pin(&t.chat_jid, &t.msg_id, *ts_ms, *until),
                     Done::ChatChanged(chat, action) => match *action {
                         ChatAction::Pin(on) => w.upsert_chat(chat, None, None, Some(on), None),
                         ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
@@ -685,6 +698,30 @@ async fn session(
                             tokio::spawn(sync_delete_for_me(client.clone(), t));
                         }
                     }
+                }
+                Some(Command::Star { row, starred }) => {
+                    let Some(t) = store.write(|w| w.message_target(row))? else {
+                        continue;
+                    };
+                    // Shown at once; set back if WhatsApp doesn't take it.
+                    store.write(|w| w.set_starred(&t.chat_jid, &t.msg_id, starred))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    if online {
+                        tokio::spawn(sync_star(client.clone(), t, starred, done_tx.clone()));
+                    } else {
+                        let _ = done_tx.send(Done::Starred(t, !starred));
+                        let _ = done_tx.send(Done::Failed(OFFLINE.into()));
+                    }
+                }
+                Some(Command::Pin { row, secs }) => {
+                    let Some(t) = store.write(|w| w.message_target(row))? else {
+                        continue;
+                    };
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(send_pin(client.clone(), t, secs, done_tx.clone()));
                 }
                 Some(Command::ChatAction { chat, action }) => {
                     if !online {
@@ -1100,6 +1137,10 @@ enum Done {
     Unreacted(MessageTarget),
     Edited(MessageTarget, String),
     Revoked(MessageTarget),
+    /// A star that should be as given: set back when syncing it failed.
+    Starred(MessageTarget, bool),
+    /// We pinned this message until then (Unix seconds), or unpinned it.
+    Pinned(MessageTarget, i64, Option<i64>),
     ChatChanged(String, ChatAction),
     Group(String, crate::store::GroupFacts),
     /// We made or joined this group.
@@ -1444,6 +1485,73 @@ async fn send_revoke(client: Arc<Client>, target: MessageTarget, done: Unbounded
     });
 }
 
+/// Star or unstar on our other devices, through app state like the phone.
+async fn sync_star(
+    client: Arc<Client>,
+    target: MessageTarget,
+    starred: bool,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let (chat, sender, id) = addressing(&target)?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)?;
+        let actions = client.chat_actions();
+        if starred {
+            actions.star_message(&message).await?;
+        } else {
+            actions.unstar_message(&message).await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        log::warn!("could not sync a star: {e:#}");
+        let _ = done.send(Done::Starred(target, !starred));
+        let _ = done.send(Done::Failed(format!("Couldn't star the message: {e}")));
+    }
+}
+
+/// How long a pin lasts, as WhatsApp offers it: 24 hours, 7 days or 30 days.
+fn pin_duration(secs: u32) -> whatsapp_rust::PinDuration {
+    use whatsapp_rust::PinDuration;
+    match secs {
+        ..=86_400 => PinDuration::Hours24,
+        2_592_000.. => PinDuration::Days30,
+        _ => PinDuration::Days7,
+    }
+}
+
+/// Pin or unpin a message for everyone in the chat.
+async fn send_pin(
+    client: Arc<Client>,
+    target: MessageTarget,
+    secs: Option<u32>,
+    done: UnboundedSender<Done>,
+) {
+    let result = async {
+        let (chat, sender, id) = addressing(&target)?;
+        let message = whatsapp_rust::MessageRef::new(&chat, id, sender.as_ref(), target.from_me)?;
+        match secs {
+            Some(secs) => client.pin_message(&message, pin_duration(secs)).await?,
+            None => client.unpin_message(&message).await?,
+        };
+        anyhow::Ok(())
+    }
+    .await;
+    let now = chrono::Utc::now();
+    let _ = done.send(match result {
+        Ok(()) => Done::Pinned(
+            target,
+            now.timestamp_millis(),
+            secs.map(|s| now.timestamp() + i64::from(s)),
+        ),
+        Err(e) => {
+            log::warn!("could not pin a message: {e:#}");
+            Done::Failed(format!("Couldn't pin the message: {e}"))
+        }
+    });
+}
+
 async fn chat_action(
     client: Arc<Client>,
     chat: String,
@@ -1631,6 +1739,11 @@ fn on_event(
                 .map(jid)
                 .unwrap_or_else(|| chat.clone());
             store.write(|w| w.hide(&chat, &sender, d.from_me, &d.message_id))?;
+            changed();
+        }
+        Event::StarUpdate(s) => {
+            let starred = s.action.starred.unwrap_or(false);
+            store.write(|w| w.set_starred(&jid(&s.chat_jid), &s.message_id, starred))?;
             changed();
         }
         Event::MuteUpdate(m) => {
@@ -1848,6 +1961,9 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 history_status(info),
                 false,
             )?;
+            if info.starred == Some(true) {
+                w.set_starred(&chat, id, true)?;
+            }
             // Votes on this poll as of the sync, already decrypted.
             if !info.poll_updates.is_empty()
                 && let Some(options) = poll_options(message)
@@ -1977,6 +2093,11 @@ fn apply_content(
         Content::Edit(target, body) => {
             let (author, author_is_me) = target.author(sender, from_me);
             w.edit(chat, &author, author_is_me, &target.id, &body)?;
+        }
+        Content::Pin { id, secs, ts_ms } => {
+            let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
+            let until = secs.map(|s| ts_ms / 1000 + i64::from(s));
+            w.set_pin(chat, &id, ts_ms, until)?;
         }
         Content::React { id, emoji, ts_ms } => {
             // Reactions without a time sort by when the message was sent.
@@ -2238,10 +2359,20 @@ impl Target {
     }
 }
 
+/// How long a pin lasts when its message doesn't say: WhatsApp's default.
+const DEFAULT_PIN_SECS: u32 = 7 * 24 * 60 * 60;
+
 enum Content {
     Show(Kind, Option<String>),
     Revoke(Target),
     Edit(Target, String),
+    /// A message pinned in its chat for this many seconds, or unpinned
+    /// (None), at this time in milliseconds.
+    Pin {
+        id: String,
+        secs: Option<u32>,
+        ts_ms: i64,
+    },
     /// A reaction to the message with this id. An empty emoji removes it.
     React {
         id: String,
@@ -2403,6 +2534,33 @@ fn classify(message: &wa::Message) -> Content {
     // Messages from businesses and bots: show their text.
     if let Some(text) = business_text(base) {
         return Content::Show(Kind::Text, Some(text));
+    }
+    if let Some(p) = base.pin_in_chat_message.as_option() {
+        use wa::message::pin_in_chat_message::Type;
+        let id = p.key.as_option().and_then(|k| k.id.clone());
+        // The duration rides on the message that carries the pin.
+        let secs = [message, base]
+            .iter()
+            .find_map(|m| {
+                m.message_context_info
+                    .as_option()
+                    .and_then(|c| c.message_add_on_duration_in_secs)
+            })
+            .filter(|&s| s > 0)
+            .unwrap_or(DEFAULT_PIN_SECS);
+        return match (id, p.r#type) {
+            (Some(id), Some(Type::PinForAll)) => Content::Pin {
+                id,
+                secs: Some(secs),
+                ts_ms: p.sender_timestamp_ms.unwrap_or(0),
+            },
+            (Some(id), Some(Type::UnpinForAll)) => Content::Pin {
+                id,
+                secs: None,
+                ts_ms: p.sender_timestamp_ms.unwrap_or(0),
+            },
+            _ => Content::Skip,
+        };
     }
     if let Some(r) = base.reaction_message.as_option() {
         let id = r.key.as_option().and_then(|k| k.id.clone());
@@ -2668,6 +2826,50 @@ mod tests {
         let mut m = wa::Message::default();
         m.poll_update_message = waproto::protobuf::MessageField::some(update);
         assert!(matches!(classify(&m), Content::Vote { poll_id, .. } if poll_id == "POLL"));
+    }
+
+    #[test]
+    fn pins_are_recognised_with_their_duration() {
+        use wa::message::pin_in_chat_message::Type;
+        let pin = |kind: Type, secs: Option<u32>| {
+            let mut key = wa::MessageKey::default();
+            key.id = Some("ABC".into());
+            let mut p = wa::message::PinInChatMessage::default();
+            p.key = waproto::protobuf::MessageField::some(key);
+            p.r#type = Some(kind);
+            p.sender_timestamp_ms = Some(5000);
+            let mut m = wa::Message::default();
+            m.pin_in_chat_message = waproto::protobuf::MessageField::some(p);
+            if let Some(secs) = secs {
+                let mut info = wa::MessageContextInfo::default();
+                info.message_add_on_duration_in_secs = Some(secs);
+                m.message_context_info = waproto::protobuf::MessageField::some(info);
+            }
+            classify(&m)
+        };
+        assert!(matches!(
+            pin(Type::PinForAll, Some(86_400)),
+            Content::Pin { id, secs: Some(86_400), ts_ms: 5000 } if id == "ABC"
+        ));
+        assert!(matches!(
+            pin(Type::PinForAll, None),
+            Content::Pin {
+                secs: Some(DEFAULT_PIN_SECS),
+                ..
+            }
+        ));
+        assert!(matches!(
+            pin(Type::UnpinForAll, None),
+            Content::Pin { secs: None, .. }
+        ));
+        assert!(matches!(
+            pin_duration(86_400),
+            whatsapp_rust::PinDuration::Hours24
+        ));
+        assert!(matches!(
+            pin_duration(2_592_000),
+            whatsapp_rust::PinDuration::Days30
+        ));
     }
 
     #[test]
