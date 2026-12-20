@@ -1,5 +1,6 @@
 //! Transitions use elapsed time so dropped frames don't slow the interface.
 use super::*;
+use std::collections::HashMap;
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -109,7 +110,75 @@ pub(super) struct Motion {
     pub send: Transition,
     pub jump: Transition,
     pub messages: MessageMotion,
+    pub chats: ChatMoves,
     pub scrolling: Option<(Instant, gpui::Pixels)>,
+}
+
+/// Chats gliding to a new place in the list, as WhatsApp's do when a
+/// message moves one up: each starts where it was and eases home.
+#[derive(Default)]
+pub(super) struct ChatMoves {
+    start: Option<Instant>,
+    /// How far each chat started from its new place, in pixels.
+    from: HashMap<String, f32>,
+}
+
+const REORDER: Timing = Timing {
+    ms: 200.,
+    curve: [0.42, 0., 0.58, 1.],
+};
+
+impl ChatMoves {
+    pub fn reorder(&mut self, old: &[ChatSummary], new: &[ChatSummary]) {
+        let was: HashMap<&str, usize> = old
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.jid.as_str(), i))
+            .collect();
+        let now = Instant::now();
+        // Rows still moving start from where they are now.
+        let current: HashMap<String, f32> = self
+            .from
+            .keys()
+            .map(|jid| (jid.clone(), self.offset_at(jid, now)))
+            .collect();
+        let mut from = HashMap::new();
+        for (i, chat) in new.iter().enumerate() {
+            if let Some(&j) = was.get(chat.jid.as_str()) {
+                let offset = (j as f32 - i as f32) * super::CHAT_ROW
+                    + current.get(&chat.jid).copied().unwrap_or(0.);
+                if offset != 0. {
+                    from.insert(chat.jid.clone(), offset);
+                }
+            }
+        }
+        if !from.is_empty() {
+            self.from = from;
+            self.start = Some(now);
+        }
+    }
+
+    fn offset_at(&self, jid: &str, now: Instant) -> f32 {
+        let (Some(start), Some(from)) = (self.start, self.from.get(jid)) else {
+            return 0.;
+        };
+        let t = now.saturating_duration_since(start).as_secs_f32() * 1000. / REORDER.ms;
+        from * (1. - REORDER.ease(t))
+    }
+
+    pub fn offset(&self, jid: &str) -> f32 {
+        self.offset_at(jid, Instant::now())
+    }
+
+    fn advance(&mut self, now: Instant, reduced: bool) -> bool {
+        let done = self.start.is_none_or(|start| {
+            reduced || now.saturating_duration_since(start).as_secs_f32() * 1000. >= REORDER.ms
+        });
+        if done {
+            *self = Self::default();
+        }
+        !done
+    }
 }
 
 /// Track message IDs independently of virtual row lifetimes. Scrolling an
@@ -165,6 +234,9 @@ impl Wasabi {
         let now = Instant::now();
         let reduced = cx.reduce_motion();
         if self.motion.messages.advance(now, reduced) {
+            window.request_animation_frame();
+        }
+        if self.motion.chats.advance(now, reduced) {
             window.request_animation_frame();
         }
         let info = &mut self.motion.info;
@@ -382,6 +454,29 @@ mod tests {
         assert_eq!(m.emphasis(40, true), 1.);
         assert_eq!(m.emphasis(42, true), 0.);
         assert!(!m.advance(Instant::now() + Duration::from_secs(2), false));
+    }
+
+    #[test]
+    fn a_chat_moved_to_the_top_glides_from_its_old_row() {
+        let chat = |jid: &str| ChatSummary {
+            jid: jid.into(),
+            ..Default::default()
+        };
+        let old = [chat("a"), chat("b"), chat("c")];
+        let new = [chat("c"), chat("a"), chat("b")];
+        let mut moves = ChatMoves::default();
+        moves.reorder(&old, &new);
+        let start = moves.start.unwrap();
+        // c came up two rows; a and b went down one.
+        assert_eq!(moves.offset_at("c", start), 2. * super::super::CHAT_ROW);
+        assert_eq!(moves.offset_at("a", start), -super::super::CHAT_ROW);
+        let end = start + Duration::from_millis(200);
+        assert_eq!(moves.offset_at("c", end), 0.);
+        assert!(!moves.advance(end, false));
+        assert!(moves.from.is_empty());
+        // Nothing moved: nothing animates.
+        moves.reorder(&new, &new);
+        assert!(moves.start.is_none());
     }
 
     #[test]

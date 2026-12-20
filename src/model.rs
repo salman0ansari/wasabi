@@ -13,7 +13,7 @@ pub struct StatusPoster {
 }
 
 /// A chat as shown in the inbox.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatSummary {
     pub jid: String,
     pub name: String,

@@ -82,6 +82,8 @@ pub struct Wasabi {
     /// The chats the sidebar lists: the inbox or the archive. Shared with
     /// the list renderer; cloning the Rc is free.
     inbox: Rc<Vec<ChatSummary>>,
+    /// Which list the inbox shows, so moves animate only within one list.
+    inbox_view: (nav::Page, bool, nav::Filter),
     show_archived: bool,
     page: nav::Page,
     chat_filter: nav::Filter,
@@ -429,6 +431,7 @@ impl Wasabi {
             link: Link::Starting,
             chats: Vec::new(),
             inbox: Rc::default(),
+            inbox_view: Default::default(),
             show_archived: false,
             page: Default::default(),
             chat_filter: Default::default(),
@@ -616,13 +619,20 @@ impl Wasabi {
             return;
         }
         let archived = self.show_archived;
-        self.inbox = Rc::new(
-            self.chats
-                .iter()
-                .filter(|c| c.archived == archived && self.chat_filter.matches(c))
-                .cloned()
-                .collect(),
-        );
+        let inbox: Vec<ChatSummary> = self
+            .chats
+            .iter()
+            .filter(|c| c.archived == archived && self.chat_filter.matches(c))
+            .cloned()
+            .collect();
+        let view = (self.page, archived, self.chat_filter);
+        if view == self.inbox_view {
+            self.motion.chats.reorder(&self.inbox, &inbox);
+        } else {
+            self.motion.chats = Default::default();
+        }
+        self.inbox_view = view;
+        self.inbox = Rc::new(inbox);
     }
 
     fn toggle_archive(&mut self, cx: &mut Context<Self>) {
@@ -2705,8 +2715,10 @@ fn chat_row(
     div()
         .id(SharedString::from(chat.jid.clone()))
         .w_full()
-        .h(px(86.))
+        .h(px(CHAT_ROW))
         .p(px(5.))
+        .relative()
+        .top(px(view.motion.chats.offset(&chat.jid)))
         .child(
             div()
                 .id("chat-row")
@@ -3039,6 +3051,9 @@ fn compose_bar(m: &Message, editing: bool, cx: &mut Context<Wasabi>) -> impl Int
             motion::rise,
         )
 }
+
+/// Height of a row in the chat list.
+const CHAT_ROW: f32 = 86.;
 
 /// The quick reactions offered by the picker.
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
