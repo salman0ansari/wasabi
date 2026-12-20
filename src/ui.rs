@@ -1583,7 +1583,8 @@ impl Wasabi {
     /// Focus the composer, or with no chat open, the window itself, so
     /// shortcuts keep working.
     fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_some() {
+        // Selecting hides the composer: keys like Escape need the window.
+        if self.selected.is_some() && self.selecting.is_none() {
             self.composer.focus_handle(cx).focus(window, cx);
         } else {
             self.focus.focus(window, cx);

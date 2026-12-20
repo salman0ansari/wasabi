@@ -14,11 +14,13 @@ pub(super) struct Selection {
 impl Wasabi {
     pub(super) fn start_selecting(&mut self, cx: &mut Context<Self>) {
         self.selecting = Some(Selection::default());
+        self.focus_composer = true;
         cx.notify();
     }
 
     pub(super) fn stop_selecting(&mut self, cx: &mut Context<Self>) {
         self.selecting = None;
+        self.focus_composer = true;
         cx.notify();
     }
 
