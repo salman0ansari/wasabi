@@ -48,7 +48,8 @@ pub(super) async fn follow(client: Arc<Client>, link: String, done: UnboundedSen
     };
     let newsletter = client.newsletter();
     let joined = match newsletter.get_metadata_by_invite(code).await {
-        Ok(meta) => newsletter.join(&meta.jid).await,
+        // The join's answer may leave the name out; the lookup has it.
+        Ok(meta) => newsletter.join(&meta.jid).await.map(|_| meta),
         Err(e) => Err(e),
     };
     match joined {
