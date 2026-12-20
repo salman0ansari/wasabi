@@ -244,18 +244,58 @@ pub(super) fn voice(
             }
         }
     };
-    let avatar = div()
-        .relative()
-        .flex_none()
-        .size(px(46.))
-        .child(photo)
-        .child(
+    // While it plays (or is paused), the photo makes way for the speed.
+    let avatar = match player {
+        Some(p) => {
+            let (p, view) = (p.clone(), view.clone());
+            let label = match p.speed() {
+                s if s >= 2. => "2×",
+                s if s > 1. => "1.5×",
+                _ => "1×",
+            };
             div()
-                .absolute()
-                .bottom(px(-2.))
-                .left(px(-2.))
-                .child(icon(Icon::Mic, 16.).text_color(rgb(theme::accent()))),
-        );
+                .flex_none()
+                .size(px(46.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id(("voice-speed", m.row as u64))
+                        .h(px(26.))
+                        .min_w(px(40.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(gpui::rgba(0x0000_0080))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            p.cycle_speed();
+                            // Paused, nothing else would redraw the label.
+                            view.update(cx, |_, cx| cx.notify()).ok();
+                        }),
+                )
+        }
+        None => div()
+            .relative()
+            .flex_none()
+            .size(px(46.))
+            .child(photo)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-2.))
+                    .left(px(-2.))
+                    .child(icon(Icon::Mic, 16.).text_color(rgb(theme::accent()))),
+            ),
+    };
     let track = div()
         .relative()
         .h(px(26.))
