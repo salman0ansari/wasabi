@@ -551,10 +551,22 @@ pub(super) fn tile(
         .text_color(rgb(theme::muted()))
         .when(!sticker, |d| d.bg(rgb(theme::bg())))
         .children(picture.image.clone().map(|image| {
-            img(image)
+            use gpui::AnimationExt;
+            // Fades in once decoded, as WhatsApp's photos do.
+            div()
                 .size_full()
-                .rounded(px(10.))
-                .when(bounds.is_some(), |d| d.object_fit(gpui::ObjectFit::Cover))
+                .child(
+                    img(image)
+                        .size_full()
+                        .rounded(px(10.))
+                        .when(bounds.is_some(), |d| d.object_fit(gpui::ObjectFit::Cover)),
+                )
+                .with_animation(
+                    ("photo-in", key.row as u64),
+                    gpui::Animation::new(std::time::Duration::from_millis(300))
+                        .with_easing(gpui::ease_out_quint()),
+                    |d, t| d.opacity(t),
+                )
         }));
 
     if picture.error == Some(LoadError::Unavailable) {
