@@ -40,6 +40,8 @@ pub(super) struct StatusView {
     posts: Vec<Message>,
     index: usize,
     photo: Option<Photo>,
+    /// First click on Delete arms it; the second deletes.
+    delete_armed: bool,
 }
 
 impl Wasabi {
@@ -93,6 +95,7 @@ impl Wasabi {
                         posts,
                         index,
                         photo: None,
+                        delete_armed: false,
                     });
                     this.show_post(cx);
                 }
@@ -129,6 +132,7 @@ impl Wasabi {
         let Some(view) = self.status.as_mut() else {
             return;
         };
+        view.delete_armed = false;
         let post = &view.posts[view.index];
         view.photo = (post.kind == Kind::Image && post.has_original)
             .then(|| Photo::load(post.media_key(), &self.commands, cx));
@@ -342,6 +346,44 @@ impl Wasabi {
                                         .child(short_time(post.ts)),
                                 )
                                 .child(div().flex_1())
+                                .when(post.from_me, |d| {
+                                    let armed = view.delete_armed;
+                                    let id = post.msg_id.clone();
+                                    d.child(
+                                        div()
+                                            .id("delete-status")
+                                            .cursor_pointer()
+                                            .px_2()
+                                            .rounded_md()
+                                            .text_color(rgb(if armed {
+                                                theme::danger()
+                                            } else {
+                                                0xffffff
+                                            }))
+                                            .hover(|s| s.bg(rgba(0xffffff23)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let Some(view) = this.status.as_mut() else {
+                                                    return;
+                                                };
+                                                if view.delete_armed {
+                                                    let _ =
+                                                        this.commands.send(Command::DeleteStatus {
+                                                            id: id.clone(),
+                                                        });
+                                                    this.status = None;
+                                                } else {
+                                                    view.delete_armed = true;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if armed {
+                                                "Delete for everyone?"
+                                            } else {
+                                                "Delete"
+                                            }),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("close-status")
