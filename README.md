@@ -117,4 +117,4 @@ cargo build --release --target wasm32-wasip2
 
 ## License
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
