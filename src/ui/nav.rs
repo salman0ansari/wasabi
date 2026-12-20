@@ -8,6 +8,8 @@ pub(super) enum Page {
     Settings,
     Profile,
     Updates,
+    /// Starred messages from every chat.
+    Starred,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -120,6 +122,9 @@ impl Wasabi {
     pub(super) fn navigate(&mut self, page: Page, archive: bool, cx: &mut Context<Self>) {
         if page == Page::Updates {
             self.refresh_updates();
+        }
+        if page == Page::Starred {
+            self.load_starred(cx);
         }
         self.page = page;
         self.plugins.open = false;

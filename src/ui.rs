@@ -126,6 +126,8 @@ pub struct Wasabi {
     /// Selected result in the search sidebar.
     highlight: Option<i64>,
     popup: Option<popup::Popup>,
+    /// Starred messages, newest first, for the Starred page.
+    starred: Rc<Vec<SearchHit>>,
     mentions: mention::Mentions,
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
@@ -205,6 +207,7 @@ enum PaletteCommand {
     ToggleCloseToTray,
     Preview(crate::settings::Preview),
     Chat(crate::wa::ChatAction),
+    Starred,
 }
 
 gpui::actions!(
@@ -484,6 +487,7 @@ impl Wasabi {
             },
             highlight: None,
             popup: None,
+            starred: Rc::default(),
             mentions: Default::default(),
             info: Default::default(),
             poll_form: None,
@@ -570,6 +574,9 @@ impl Wasabi {
             }
         }
         if data_changed {
+            if self.page == nav::Page::Starred {
+                self.load_starred(cx);
+            }
             self.reload_chats(cx);
             self.refresh_thread(cx);
             self.mentions_refresh(cx);
@@ -1648,6 +1655,7 @@ impl Wasabi {
             use crate::wa::ChatAction;
             let mut commands = vec![
                 ("Search messages".to_owned(), PaletteCommand::Search),
+                ("Starred messages".to_owned(), PaletteCommand::Starred),
                 ("New group".to_owned(), PaletteCommand::NewGroup),
                 ("Plugins".to_owned(), PaletteCommand::Plugins),
                 ("Join a group by link".to_owned(), PaletteCommand::JoinGroup),
@@ -1995,6 +2003,7 @@ impl Wasabi {
                     self.arm_leave(cx);
                 }
                 PaletteCommand::ToggleArchive => self.toggle_archive(cx),
+                PaletteCommand::Starred => self.navigate(nav::Page::Starred, false, cx),
                 PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(cx),
                 PaletteCommand::Preview(preview) => {
                     self.settings.notification_preview = preview;
@@ -2416,6 +2425,9 @@ impl Wasabi {
             )
             .flex_1()
         };
+        if self.page == nav::Page::Starred {
+            return panel.overflow_hidden().child(self.starred_page(cx));
+        }
         if self.page == nav::Page::Updates {
             return panel
                 .overflow_hidden()
@@ -2733,6 +2745,82 @@ fn input_colors() -> input::Colors {
         placeholder: rgb(theme::muted()),
         cursor: rgb(theme::accent()),
         selection: rgba((theme::accent() << 8) | 0x44),
+    }
+}
+
+impl Wasabi {
+    fn load_starred(&mut self, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let starred = cx
+                .background_executor()
+                .spawn(async move { read(&paths, |s| s.starred(500)) })
+                .await;
+            this.update(cx, |this, cx| {
+                match starred {
+                    Ok(starred) => this.starred = Rc::new(starred),
+                    Err(e) => log::warn!("could not read starred messages: {e:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starred messages from every chat, newest first. Clicking one opens
+    /// its chat at that message.
+    fn starred_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let starred = self.starred.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                frame::drag()
+                    .flex_none()
+                    .px_4()
+                    .pt_4()
+                    .pb_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("starred-back")
+                            .size(px(32.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::raised())))
+                            .child(icon(Icon::ArrowLeft, 18.).text_color(rgb(theme::text())))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(nav::Page::Chats, false, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Starred messages"),
+                    ),
+            )
+            .when(starred.is_empty(), |d| {
+                d.child(centered(muted("No starred messages")))
+            })
+            .child(
+                div()
+                    .id("starred-list")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(
+                        starred
+                            .iter()
+                            .map(|h| hit_row(h, self.highlight == Some(h.row), cx)),
+                    ),
+            )
     }
 }
 
