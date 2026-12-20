@@ -18,6 +18,12 @@ pub(super) const QUICK: Timing = Timing {
     curve: [0.2, 0., 0., 1.],
 };
 
+/// WhatsApp's curve for the photo viewer: fast out, long settle.
+pub(super) const SLIDE: Timing = Timing {
+    ms: 300.,
+    curve: [0.1, 0.82, 0.25, 1.],
+};
+
 const PANEL: Timing = Timing {
     ms: 200.,
     curve: [0.25, 0.1, 0.25, 1.],

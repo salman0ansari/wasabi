@@ -255,25 +255,13 @@ impl Viewer {
         let image = picture.image.clone().or_else(|| self.placeholder.clone());
         let photos = album_photos(messages, self.album.as_deref(), &self.key);
         let index = photos.iter().position(|m| m.row == self.key.row);
-        let step = |label: &'static str, forward| {
-            div()
-                .id(label)
-                .cursor_pointer()
-                .px_3()
-                .rounded_lg()
-                .hover(|s| s.bg(rgba(0xffffff23)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.step_photo(forward, cx);
-                }))
-        };
+        let current = messages.iter().find(|m| m.media_key() == self.key).cloned();
         div()
             .id("photo-viewer")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgba(0x08090bef))
+            .bg(rgb(0x0b0c0e))
             .text_color(rgb(0xffffff))
             .p_8()
             .flex()
@@ -293,8 +281,9 @@ impl Viewer {
                 let size = image.size(0);
                 let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
                 // Room left inside the padding, never enlarged past the original.
-                let room_w = (f32::from(viewport.width) - 64.).max(1.);
-                let room_h = (f32::from(viewport.height) - 64.).max(1.);
+                let room_w = (f32::from(viewport.width) - 160.).max(1.);
+                // The top bar takes 64 px; the counter needs a little below.
+                let room_h = (f32::from(viewport.height) - 64. - 112.).max(1.);
                 let scale = (room_w / w).min(room_h / h).min(1.);
                 let (w, h) = (w * scale, h * scale);
                 let t = self.zoom.progress.value;
@@ -305,7 +294,7 @@ impl Viewer {
                     .id("zoom-photo")
                     .absolute()
                     .left(px((vw - w * (1. + t)) * 0.5 - x * t * w))
-                    .top(px((vh - h * (1. + t)) * 0.5 - y * t * h))
+                    .top(px((vh + 64. - h * (1. + t)) * 0.5 - y * t * h))
                     .w(px(w * (1. + t)))
                     .h(px(h * (1. + t)))
                     .flex()
@@ -335,45 +324,170 @@ impl Viewer {
                     ))
             }))
             .when_some(index.filter(|_| photos.len() > 1), |d, index| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom_2()
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .gap_3()
-                        .child(step("‹ Previous", false))
-                        .child(format!("{} / {}", index + 1, photos.len()))
-                        .child(step("Next ›", true)),
-                )
-            })
-            .when_some(
-                messages.iter().find(|m| {
-                    m.media_key() == self.key && matches!(m.kind, Kind::Image | Kind::Sticker)
-                }),
-                |d, m| {
-                    let photo = m.clone();
-                    d.child(
+                d.child(step_button(false, cx))
+                    .child(step_button(true, cx))
+                    .child(
                         div()
-                            .id("save-viewer")
                             .absolute()
-                            .left_4()
-                            .top_2()
-                            .child("Save as…")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.get_file(&photo, true, cx);
-                            })),
+                            .bottom_4()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgba(0xffffffb3))
+                            .child(format!("{} / {}", index + 1, photos.len())),
                     )
-                },
-            )
-            .child(div().absolute().right_4().top_2().child("Close  ×"))
-            .with_animation("viewer-in", super::motion::BUTTON.animation(), |d, t| {
+            })
+            .child(top_bar(current, cx).with_animation(
+                "viewer-bar",
+                super::motion::SLIDE.animation(),
+                |d, t| d.top(px(-64. * (1. - t))).opacity(t),
+            ))
+            .with_animation("viewer-in", super::motion::SLIDE.animation(), |d, t| {
                 d.opacity(t)
             })
     }
+}
+
+/// The viewer's top bar: who sent the photo and when, and what can be
+/// done with it.
+fn top_bar(m: Option<Message>, cx: &mut Context<Wasabi>) -> gpui::Div {
+    let mut bar = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .h(px(64.))
+        .px_5()
+        .flex()
+        .items_center()
+        .justify_between();
+    let Some(m) = m else {
+        return bar.child(div()).child(close_button(cx));
+    };
+    let author = if m.from_me {
+        "You".to_owned()
+    } else {
+        m.sender_name
+            .clone()
+            .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid))
+    };
+    let when = chrono::DateTime::from_timestamp(m.ts, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%d/%m/%Y at %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default();
+    bar = bar.child(
+        div()
+            .flex()
+            .flex_col()
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(author))
+            .child(div().text_xs().text_color(rgba(0xffffffa6)).child(when)),
+    );
+    // View-once photos are only looked at.
+    let kept = matches!(m.kind, Kind::Image | Kind::Sticker);
+    let action = |id: &'static str, name: super::Icon| {
+        div()
+            .id(id)
+            .size(px(40.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(0xffffff1f)))
+            .child(super::icon(name, 21.).text_color(rgb(0xffffff)))
+    };
+    let (reply, forward, save) = (m.clone(), m.clone(), m);
+    bar.child(
+        div()
+            .flex()
+            .gap_1()
+            .when(kept, |d| {
+                d.child(
+                    action("viewer-reply", super::Icon::Reply).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.viewer = None;
+                            this.start_reply(reply.clone(), window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    action("viewer-forward", super::Icon::Forward).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.viewer = None;
+                            this.start_forward(forward.clone(), window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    action("viewer-save", super::Icon::Download).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.get_file(&save, true, cx);
+                        },
+                    )),
+                )
+            })
+            .child(close_button(cx)),
+    )
+}
+
+fn close_button(cx: &mut Context<Wasabi>) -> impl IntoElement {
+    div()
+        .id("viewer-close")
+        .size(px(40.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0xffffff1f)))
+        .child(super::icon(super::Icon::X, 22.).text_color(rgb(0xffffff)))
+        .on_click(cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.cancel(window, cx);
+        }))
+}
+
+/// A round arrow on the side of the viewer, to the previous or next photo.
+fn step_button(forward: bool, cx: &mut Context<Wasabi>) -> impl IntoElement {
+    let arrow = super::icon(super::Icon::ChevronRight, 24.).text_color(rgb(0xffffff));
+    let arrow = if forward {
+        arrow
+    } else {
+        arrow.with_transformation(gpui::Transformation::rotate(gpui::radians(
+            std::f32::consts::PI,
+        )))
+    };
+    div()
+        .id(if forward {
+            "viewer-next"
+        } else {
+            "viewer-previous"
+        })
+        .absolute()
+        .top(gpui::relative(0.5))
+        .mt(px(-22.))
+        .when(forward, |d| d.right_5())
+        .when(!forward, |d| d.left_5())
+        .size(px(44.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(rgba(0xffffff14))
+        .hover(|s| s.bg(rgba(0xffffff2e)))
+        .child(arrow)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.step_photo(forward, cx);
+        }))
 }
 
 /// Find the visible tile for an album header or a collapsed photo.
