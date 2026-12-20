@@ -215,14 +215,14 @@ impl Wasabi {
             .pb(px(14.))
             .child(
                 div()
-                    .px_3()
+                    .px_4()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
                     .child(chip("All", Some(All)))
                     .child(chip("Unread", Some(Unread)))
-                    .child(chip("Favorites", None))
                     .child(chip("Groups", Some(Groups)))
+                    .child(div().flex_1())
                     .child(
                         motion::button("more-filters", cx)
                             .p_1()
