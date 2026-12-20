@@ -67,6 +67,21 @@ impl Player {
         self.0.0.paused.store(paused, Relaxed);
     }
 
+    /// How fast it plays: 1, 1.5 or 2.
+    pub fn speed(&self) -> f32 {
+        self.0.0.speed.load(Relaxed) as f32 / 2.
+    }
+
+    /// 1× → 1.5× → 2× → 1×, like WhatsApp.
+    pub fn cycle_speed(&self) {
+        let next = match self.0.0.speed.load(Relaxed) {
+            2 => 3,
+            3 => 4,
+            _ => 2,
+        };
+        self.0.0.speed.store(next, Relaxed);
+    }
+
     /// Jump to `fraction` of the way through, on a frame boundary.
     pub fn seek(&self, fraction: f32) {
         let channels = self.0.0.channels.max(1);
@@ -194,6 +209,8 @@ struct SharedInner {
     at: std::sync::atomic::AtomicUsize,
     paused: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
+    /// Speed in halves: 2 is 1×, 3 is 1.5×, 4 is 2×.
+    speed: std::sync::atomic::AtomicU8,
 }
 
 impl Shared {
@@ -205,6 +222,7 @@ impl Shared {
             at: Default::default(),
             paused: Default::default(),
             failed: Default::default(),
+            speed: std::sync::atomic::AtomicU8::new(2),
         }))
     }
 
@@ -225,6 +243,12 @@ fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
     use cpal::traits::DeviceTrait;
     use std::sync::atomic::Ordering;
     let failed = shared.clone();
+    let channels = shared.0.channels.max(1);
+    let mut stretcher = crate::stretch::Stretcher::new(channels);
+    // Stretched sound made but not yet played, and where in the original
+    // the next piece should come from if nobody has seeked meanwhile.
+    let mut pending: Vec<f32> = Vec::with_capacity(4 * crate::stretch::Stretcher::hop() * channels);
+    let mut expected: Option<usize> = None;
     Ok(device.build_output_stream(
         config,
         move |out: &mut [T], _| {
@@ -232,9 +256,33 @@ fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 out.fill(T::from_sample(0.0));
                 return;
             }
-            let at = shared.0.at.fetch_add(out.len(), Ordering::Relaxed);
-            for (i, slot) in out.iter_mut().enumerate() {
-                let sample = shared.0.samples.get(at + i).copied().unwrap_or(0.0);
+            let halves = shared.0.speed.load(Ordering::Relaxed) as usize;
+            if halves <= 2 {
+                // Normal speed plays the samples as they are.
+                pending.clear();
+                expected = None;
+                let at = shared.0.at.fetch_add(out.len(), Ordering::Relaxed);
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let sample = shared.0.samples.get(at + i).copied().unwrap_or(0.0);
+                    *slot = T::from_sample(sample);
+                }
+                return;
+            }
+            // Faster: each piece of output covers more of the original, so
+            // the position (in original samples) moves on by more.
+            let hop = crate::stretch::Stretcher::hop();
+            let advance = hop * halves / 2 * channels;
+            while pending.len() < out.len() {
+                let at = shared.0.at.fetch_add(advance, Ordering::Relaxed);
+                if expected != Some(at) {
+                    // A seek, or coming back from 1×: start afresh.
+                    stretcher.reset();
+                }
+                expected = Some(at + advance);
+                stretcher.next(&shared.0.samples, at / channels, &mut pending);
+            }
+            let n = out.len();
+            for (slot, sample) in out.iter_mut().zip(pending.drain(..n)) {
                 *slot = T::from_sample(sample);
             }
         },

@@ -12,6 +12,7 @@ mod plugins;
 mod registry;
 mod settings;
 mod store;
+mod stretch;
 mod tray;
 mod ui;
 mod voice;
