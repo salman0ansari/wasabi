@@ -1200,6 +1200,59 @@ impl Store {
             .optional()?)
     }
 
+    /// Stickers that can be sent again, most recently seen first, each file
+    /// once.
+    pub fn recent_stickers(&self, limit: usize) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.row, m.chat_jid, m.msg_id, m.sender_jid, m.from_me, m.ts,
+                    m.status, m.raw
+             FROM messages m
+             WHERE m.kind = 'sticker' AND m.raw IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.row = m.row)
+             ORDER BY m.ts DESC, m.row DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([(limit * 4) as i64], |r| {
+            let raw: Vec<u8> = r.get(7)?;
+            let message = Message {
+                row: r.get(0)?,
+                chat_jid: r.get(1)?,
+                msg_id: r.get(2)?,
+                sender_jid: r.get(3)?,
+                sender_name: None,
+                from_me: r.get(4)?,
+                ts: r.get(5)?,
+                kind: Kind::Sticker,
+                has_original: true,
+                details: crate::wa::details(Kind::Sticker, None, Some(&raw)),
+                body: None,
+                edited: false,
+                status: Status::from_i64(r.get(6)?),
+                quote: None,
+                reactions: Vec::new(),
+                forwarded: false,
+                poll: None,
+                plugin: None,
+            };
+            Ok((message, raw))
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let (message, raw) = row?;
+            let Some(hash) = crate::wa::sticker_hash(&raw) else {
+                continue;
+            };
+            if seen.insert(hash) {
+                out.push(message);
+                if out.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Every message of a chat from `from` (inclusive) to the newest, oldest
     /// first. Used to refresh an open thread without losing its loaded range.
     pub fn messages_from(&self, chat: &str, from: (i64, i64)) -> Result<Vec<Message>> {
@@ -1863,6 +1916,44 @@ impl Writer<'_> {
             raw,
             quote: None,
             forwarded: true,
+        })?;
+        self.tx.execute(
+            "INSERT INTO outbox (row) SELECT row FROM messages
+             WHERE sender_jid = 'me' AND msg_id = ?1",
+            [msg_id],
+        )?;
+        Ok(true)
+    }
+
+    /// Queue a stored sticker to `chat` as a new message (not a forward),
+    /// reusing its file on WhatsApp's servers. False if it can't be sent.
+    pub fn queue_sticker(&self, chat: &str, msg_id: &str, source: i64, ts: i64) -> Result<bool> {
+        let raw = self
+            .tx
+            .query_row(
+                "SELECT raw FROM messages WHERE row = ?1 AND kind = 'sticker'
+                 AND NOT EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
+                [source],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(raw) = raw.as_deref().and_then(crate::wa::fresh_sticker) else {
+            return Ok(false);
+        };
+        self.insert_message(&NewMessage {
+            chat_jid: chat.to_owned(),
+            sender_jid: ME.to_owned(),
+            msg_id: msg_id.to_owned(),
+            from_me: true,
+            ts,
+            kind: Kind::Sticker,
+            body: None,
+            status: Status::Queued,
+            count_unread: false,
+            raw: Some(raw),
+            quote: None,
+            forwarded: false,
         })?;
         self.tx.execute(
             "INSERT INTO outbox (row) SELECT row FROM messages
@@ -3570,6 +3661,73 @@ mod tests {
         );
         s.write(|w| w.set_draft(A, "  ")).unwrap();
         assert_eq!(s.chats().unwrap()[0].draft, None);
+    }
+
+    fn sticker_raw(hash: u8) -> Vec<u8> {
+        use whatsapp_rust::waproto::protobuf::{Message as _, MessageField};
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.file_sha256 = Some(vec![hash; 32]);
+        sticker.media_key = Some(vec![1; 32]);
+        sticker.direct_path = Some(format!("/v/{hash}"));
+        let mut m = wa::Message::default();
+        m.sticker_message = MessageField::some(sticker);
+        m.encode_to_vec()
+    }
+
+    #[test]
+    fn recent_stickers_are_newest_first_and_each_file_once() {
+        let mut s = store();
+        s.write(|w| {
+            for (id, ts, raw) in [
+                ("1", 1, Some(sticker_raw(1))),
+                ("2", 2, Some(sticker_raw(2))),
+                ("3", 3, Some(sticker_raw(1))),
+                ("4", 4, None),
+            ] {
+                let mut m = msg(A, A, id, ts, "");
+                (m.kind, m.body, m.raw) = (Kind::Sticker, None, raw);
+                w.insert_message(&m)?;
+            }
+            w.insert_message(&msg(A, A, "t", 5, "just text"))?;
+            Ok(())
+        })
+        .unwrap();
+        let ids = |s: &Store| -> Vec<String> {
+            s.recent_stickers(10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.msg_id)
+                .collect()
+        };
+        assert_eq!(ids(&s), ["3", "2"]);
+        assert_eq!(s.recent_stickers(1).unwrap().len(), 1);
+
+        // Sending one again is a new sticker, not a forward.
+        let row = s.recent_stickers(1).unwrap()[0].row;
+        s.write(|w| {
+            assert!(w.queue_sticker(G, "S1", row, 10)?);
+            let text = s_row(w, A, "t");
+            assert!(!w.queue_sticker(G, "S2", text, 11)?);
+            Ok(())
+        })
+        .unwrap();
+        let out = s.write(|w| w.outbox_pending()).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].forward.is_none() && out[0].media.is_some());
+        let sent = &s.messages(G, None, 10).unwrap()[0];
+        assert!(sent.from_me && !sent.forwarded && sent.kind == Kind::Sticker);
+        // The new one is in the list too, but it's the same file.
+        assert_eq!(ids(&s), ["S1", "2"]);
+    }
+
+    fn s_row(w: &Writer<'_>, chat: &str, id: &str) -> i64 {
+        w.tx.query_row(
+            "SELECT row FROM messages WHERE chat_jid=?1 AND msg_id=?2",
+            [chat, id],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     #[test]

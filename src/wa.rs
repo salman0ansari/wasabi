@@ -9,8 +9,10 @@ mod files;
 mod media;
 mod portrait;
 mod status;
+mod sticker;
 mod upload;
 pub use details::details;
+pub use sticker::{fresh_sticker, sticker_hash};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,6 +165,11 @@ pub enum Command {
     },
     /// Refresh a group's member list, for mentions.
     LoadMembers {
+        chat: String,
+    },
+    /// Send a sticker from history to a chat, as a new sticker.
+    SendSticker {
+        row: i64,
         chat: String,
     },
     /// Send a stored message on to another chat.
@@ -797,6 +804,20 @@ async fn session(
                 Some(Command::LoadMembers { chat }) => {
                     if online {
                         tokio::spawn(load_members(client.clone(), chat, done_tx.clone()));
+                    }
+                }
+                Some(Command::SendSticker { row, chat }) => {
+                    let id = new_message_id();
+                    let now = chrono::Utc::now().timestamp();
+                    if store.write(|w| w.queue_sticker(&chat, &id, row, now))? {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
+                    } else {
+                        let _ = ui.unbounded_send(Update::Problem(
+                            "This sticker can't be sent from wasabi.".into(),
+                        ));
                     }
                 }
                 Some(Command::Forward { row, chat }) => {
