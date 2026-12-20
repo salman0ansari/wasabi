@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -42,17 +43,59 @@ fn wait(child: &mut Child, stop: mpsc::Receiver<()>) -> Result<bool> {
     }
 }
 
-/// Play `bytes`; the result says whether it played to the end (rather
-/// than being stopped).
-pub fn play(bytes: Vec<u8>, video: bool) -> (Control, oneshot::Receiver<Result<bool>>) {
+/// A voice note playing in-process: where it is, and pause and seek.
+#[derive(Clone)]
+pub struct Player(Shared);
+
+impl Player {
+    /// How far through, from 0 to 1.
+    pub fn fraction(&self) -> f32 {
+        let len = self.0.0.samples.len().max(1);
+        (self.0.0.at.load(Relaxed).min(len) as f32 / len as f32).clamp(0., 1.)
+    }
+
+    pub fn elapsed_secs(&self) -> u32 {
+        let per_second = (self.0.0.rate as usize * self.0.0.channels).max(1);
+        (self.0.0.at.load(Relaxed).min(self.0.0.samples.len()) / per_second) as u32
+    }
+
+    pub fn paused(&self) -> bool {
+        self.0.0.paused.load(Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.0.0.paused.store(paused, Relaxed);
+    }
+
+    /// Jump to `fraction` of the way through, on a frame boundary.
+    pub fn seek(&self, fraction: f32) {
+        let channels = self.0.0.channels.max(1);
+        let frames = self.0.0.samples.len() / channels;
+        let frame = (fraction.clamp(0., 1.) * frames as f32) as usize;
+        self.0.0.at.store(frame.min(frames) * channels, Relaxed);
+    }
+}
+
+/// What [`play`] hands back: a way to stop, the voice note [`Player`]
+/// once it starts (never sent for other media), and whether it played to
+/// the end rather than being stopped.
+pub type Playing = (
+    Control,
+    oneshot::Receiver<Player>,
+    oneshot::Receiver<Result<bool>>,
+);
+
+pub fn play(bytes: Vec<u8>, video: bool) -> Playing {
     let (tx, stop) = mpsc::channel();
     let (done, result) = oneshot::channel();
+    let (started, player) = oneshot::channel();
     if !video && crate::voice::is_ogg_opus(&bytes) {
         std::thread::spawn(move || {
-            let _ = done.send(play_opus(&bytes, &stop));
+            let _ = done.send(play_opus(&bytes, &stop, started));
         });
-        return (Control(tx), result);
+        return (Control(tx), player, result);
     }
+    drop(started);
     std::thread::spawn(move || {
         let _ = done.send((|| {
             let mut player = Command::new("ffplay");
@@ -81,11 +124,15 @@ pub fn play(bytes: Vec<u8>, video: bool) -> (Control, oneshot::Receiver<Result<b
             wait(&mut child, stop)
         })());
     });
-    (Control(tx), result)
+    (Control(tx), player, result)
 }
 
 /// Play an Ogg Opus file on the default sound output.
-fn play_opus(bytes: &[u8], stop: &mpsc::Receiver<()>) -> Result<bool> {
+fn play_opus(
+    bytes: &[u8],
+    stop: &mpsc::Receiver<()>,
+    started: oneshot::Sender<Player>,
+) -> Result<bool> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let audio = crate::voice::decode(bytes)?;
     let device = cpal::default_host()
@@ -110,7 +157,7 @@ fn play_opus(bytes: &[u8], stop: &mpsc::Receiver<()>) -> Result<bool> {
             });
         }
     }
-    let shared = Shared::new(out);
+    let shared = Shared::new(out, config.sample_rate, to);
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => output::<f32>(&device, config, shared.clone()),
         cpal::SampleFormat::I16 => output::<i16>(&device, config, shared.clone()),
@@ -119,9 +166,10 @@ fn play_opus(bytes: &[u8], stop: &mpsc::Receiver<()>) -> Result<bool> {
         other => anyhow::bail!("Sound output format {other} isn't supported"),
     }?;
     stream.play()?;
+    let _ = started.send(Player(shared.clone()));
     loop {
         ensure!(!shared.failed(), "Sound output stopped working");
-        if shared.finished() {
+        if shared.finished() && !shared.0.paused.load(Relaxed) {
             // Let the device play what it has buffered.
             std::thread::sleep(Duration::from_millis(250));
             return Ok(true);
@@ -141,15 +189,21 @@ struct Shared(std::sync::Arc<SharedInner>);
 
 struct SharedInner {
     samples: Vec<f32>,
+    rate: u32,
+    channels: usize,
     at: std::sync::atomic::AtomicUsize,
+    paused: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
-    fn new(samples: Vec<f32>) -> Self {
+    fn new(samples: Vec<f32>, rate: u32, channels: usize) -> Self {
         Self(std::sync::Arc::new(SharedInner {
             samples,
+            rate,
+            channels,
             at: Default::default(),
+            paused: Default::default(),
             failed: Default::default(),
         }))
     }
@@ -174,6 +228,10 @@ fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
     Ok(device.build_output_stream(
         config,
         move |out: &mut [T], _| {
+            if shared.0.paused.load(Ordering::Relaxed) {
+                out.fill(T::from_sample(0.0));
+                return;
+            }
             let at = shared.0.at.fetch_add(out.len(), Ordering::Relaxed);
             for (i, slot) in out.iter_mut().enumerate() {
                 let sample = shared.0.samples.get(at + i).copied().unwrap_or(0.0);

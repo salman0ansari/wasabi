@@ -208,7 +208,7 @@ impl Wasabi {
     fn listen(&mut self, cx: &mut Context<Self>) {
         if let Some(Draft::Ready { files, preview, .. }) = &mut self.attachment {
             if preview.take().is_none() {
-                let (control, done) = playback::play(files[0].bytes.clone(), false);
+                let (control, _, done) = playback::play(files[0].bytes.clone(), false);
                 *preview = Some(cx.spawn(async move |this, cx| {
                     let _guard = control;
                     let result = done.await;

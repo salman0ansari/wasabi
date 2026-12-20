@@ -7,6 +7,8 @@ use anyhow::{Context as _, Result};
 
 pub(super) struct Active {
     pub key: MediaKey,
+    /// Set once a voice note starts playing in-process.
+    pub player: Option<playback::Player>,
     _task: gpui::Task<()>,
 }
 
@@ -102,7 +104,16 @@ impl Wasabi {
                         return Ok(());
                     }
                     Kind::Audio | Kind::Voice | Kind::Video => {
-                        let (_control, done) = playback::play(file.bytes, file.kind == Kind::Video);
+                        let (_control, started, done) =
+                            playback::play(file.bytes, file.kind == Kind::Video);
+                        if let Ok(player) = started.await {
+                            this.update(cx, |this, cx| {
+                                if let Some(active) = this.active.as_mut() {
+                                    active.player = Some(player);
+                                }
+                                cx.notify();
+                            })?;
+                        }
                         if !done.await.context("Playback interrupted")?? {
                             return Ok(());
                         }
@@ -124,6 +135,7 @@ impl Wasabi {
         });
         self.active = Some(Active {
             key: active_key,
+            player: None,
             _task: task,
         });
         cx.notify();
