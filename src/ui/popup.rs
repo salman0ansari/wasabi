@@ -32,6 +32,7 @@ enum Action {
     Reply,
     React,
     Copy,
+    Download,
     Forward,
     Edit,
     Receipts,
@@ -147,6 +148,19 @@ impl Wasabi {
             if m.from_me && sent && age < EDIT_WINDOW_SECS && self.attachment.is_none() {
                 rows.push((Icon::Pencil, "Edit", Action::Edit));
             }
+        }
+        if m.has_original
+            && matches!(
+                m.kind,
+                Kind::Image
+                    | Kind::Sticker
+                    | Kind::Video
+                    | Kind::Audio
+                    | Kind::Voice
+                    | Kind::Document
+            )
+        {
+            rows.push((Icon::Download, "Download", Action::Download));
         }
         if !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album) {
             rows.push((Icon::Forward, "Forward", Action::Forward));
@@ -281,6 +295,7 @@ impl Wasabi {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(body));
                     }
                 }
+                Action::Download => self.get_file(&m, true, cx),
                 Action::Receipts => self.show_receipts(row, cx),
                 Action::Delete(for_everyone) => {
                     let _ = self.commands.send(Command::Delete { row, for_everyone });

@@ -212,12 +212,10 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
             1024..1048576 => format!("{:.1} KiB", s as f64 / 1024.),
             _ => format!("{:.1} MiB", s as f64 / 1048576.),
         }))
-        .when(m.kind != Kind::ViewOnce && (!busy || !play), |d| {
-            d.child(button(
-                "save-file",
-                if busy { "Cancel" } else { "Save as…" },
-                true,
-            ))
+        // Saving lives in the message menu; a running download can be
+        // cancelled here.
+        .when(m.kind != Kind::ViewOnce && busy && !play, |d| {
+            d.child(button("save-file", "Cancel", true))
         })
 }
 
