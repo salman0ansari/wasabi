@@ -1,6 +1,7 @@
 //! wasabi: a fast WhatsApp desktop client.
 
 mod format;
+mod icon;
 mod input;
 mod instance;
 mod keymap;
@@ -139,6 +140,7 @@ fn open_window(cx: &mut App) {
                 ..Default::default()
             }),
             app_id: Some("wasabi".into()),
+            icon: icon::rgba(64).map(std::sync::Arc::new),
             ..Default::default()
         },
         move |window, cx| {

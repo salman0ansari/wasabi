@@ -19,7 +19,7 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![icon(32), icon(64)]
+        [24, 32, 64].into_iter().filter_map(icon).collect()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -88,22 +88,27 @@ pub fn start(events: UnboundedSender<AppEvent>) -> bool {
             .unwrap_or(false)
 }
 
-/// A filled circle in wasabi green, as ARGB32 (network byte order).
-fn icon(size: i32) -> ksni::Icon {
-    let r = size as f32 / 2.0;
-    let mut data = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 + 0.5 - r;
-            let dy = y as f32 + 0.5 - r;
-            // Soft 1px edge.
-            let alpha = ((r - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) * 255.0) as u8;
-            data.extend_from_slice(&[alpha, 0x9b, 0xd3, 0x5a]);
-        }
+/// The app icon as the tray wants it: ARGB32, network byte order.
+fn icon(size: u32) -> Option<ksni::Icon> {
+    let mut data = crate::icon::rgba(size)?.into_raw();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.rotate_right(1);
     }
-    ksni::Icon {
-        width: size,
-        height: size,
+    Some(ksni::Icon {
+        width: size as i32,
+        height: size as i32,
         data,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_icon_is_opaque_inside_and_clear_at_the_corners() {
+        let icon = super::icon(32).unwrap();
+        assert_eq!(icon.data.len(), 32 * 32 * 4);
+        let alpha = |x: usize, y: usize| icon.data[(y * 32 + x) * 4];
+        assert_eq!(alpha(0, 0), 0);
+        assert_eq!(alpha(16, 16), 255);
     }
 }
