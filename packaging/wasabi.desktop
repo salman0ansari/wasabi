@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=wasabi
+GenericName=WhatsApp client
+Comment=Chat on WhatsApp
+Exec=wasabi
+Icon=wasabi
+Terminal=false
+Categories=Network;InstantMessaging;
+Keywords=whatsapp;chat;messenger;
+StartupNotify=false
+StartupWMClass=wasabi
