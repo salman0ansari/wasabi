@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces the run before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGES: cmake pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
+      - run: |
+          rustup toolchain install stable --profile minimal -c rustfmt,clippy -t wasm32-wasip2
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ hashFiles('Cargo.lock', 'plugins/echo/Cargo.lock') }}
+          restore-keys: check-
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # The plugin host's tests are skipped unless the example plugin is built.
+      - run: cargo build --locked --release --target wasm32-wasip2
+        working-directory: plugins/echo
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
+      - run: cargo test --locked
+
+  build:
+    # The oldest supported Ubuntu: the binary needs its glibc or newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-
+      - run: sh packaging/tarball.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wasabi-x86_64-linux
+          path: target/dist/*.tar.gz*
+          if-no-files-found: error
