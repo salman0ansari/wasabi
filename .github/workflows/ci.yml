@@ -5,39 +5,49 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push replaces the run before it.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGES: cmake pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev
+  CARGO_INCREMENTAL: 0
+  # cmake and pkg-config are already pre-installed on GitHub Ubuntu runners.
+  PACKAGES: libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libfreetype-dev
 
 jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal -c rustfmt
+          rustup default stable
+      - run: cargo fmt --check
+
   check:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
       - run: |
-          rustup toolchain install stable --profile minimal -c rustfmt,clippy -t wasm32-wasip2
+          rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
           rustup default stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: check-${{ hashFiles('Cargo.lock', 'plugins/echo/Cargo.lock') }}
-          restore-keys: check-
-      - run: cargo fmt --check
+          key: check
+          # Target folders are relative to their workspace.
+          workspaces: |
+            . -> target
+            plugins/echo -> ../../target/plugins
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The plugin host's tests are skipped unless the example plugin is built.
       - run: cargo build --locked --release --target wasm32-wasip2
@@ -47,6 +57,9 @@ jobs:
       - run: cargo test --locked
 
   build:
+    needs: [fmt, check]
+    # Remove this `if` if you also want to build release tarballs on PRs.
+    if: github.event_name != 'pull_request'
     # The oldest supported Ubuntu: the binary needs its glibc or newer.
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -56,14 +69,9 @@ jobs:
       - run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/release
-          key: release-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-
+          key: release
       - run: sh packaging/tarball.sh
       - uses: actions/upload-artifact@v7
         with:
