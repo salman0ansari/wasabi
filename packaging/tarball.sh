@@ -7,14 +7,21 @@ name=wasabi-$version-$(uname -m)-linux
 dist=target/dist
 
 cargo build --release --locked
-rm -rf "${dist:?}/$name"
-install -Dm755 target/release/wasabi "$dist/$name/bin/wasabi"
-install -Dm644 packaging/wasabi.desktop "$dist/$name/share/applications/wasabi.desktop"
-install -Dm644 assets/icon.svg "$dist/$name/share/icons/hicolor/scalable/apps/wasabi.svg"
-install -Dm644 assets/icon.png "$dist/$name/share/icons/hicolor/128x128/apps/wasabi.png"
-install -m755 packaging/install.sh "$dist/$name/install.sh"
-install -m644 README.md LICENSE-MIT LICENSE-APACHE "$dist/$name/"
-install -Dm644 -t "$dist/$name/licenses" assets/Inter-LICENSE.txt assets/Lucide-LICENSE.txt
-tar -C "$dist" --owner=0 --group=0 --numeric-owner -czf "$dist/$name.tar.gz" "$name"
+# Put together outside target/, which may be on a drive without Unix permissions.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+install -Dm755 target/release/wasabi "$stage/$name/bin/wasabi"
+install -Dm644 packaging/wasabi.desktop "$stage/$name/share/applications/wasabi.desktop"
+install -Dm644 assets/icon.svg "$stage/$name/share/icons/hicolor/scalable/apps/wasabi.svg"
+install -Dm644 assets/icon.png "$stage/$name/share/icons/hicolor/128x128/apps/wasabi.png"
+install -m755 packaging/install.sh "$stage/$name/install.sh"
+install -m644 README.md LICENSE-MIT LICENSE-APACHE "$stage/$name/"
+install -Dm644 -t "$stage/$name/licenses" assets/Inter-LICENSE.txt assets/Lucide-LICENSE.txt
+chmod 755 "$stage/$name"
+mkdir -p "$dist"
+tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "$dist/$name.tar.gz" "$name"
 (cd "$dist" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
+# The same files unpacked, to install from right away.
+rm -rf "${dist:?}/$name"
+cp -r "$stage/$name" "$dist/"
 echo "$dist/$name.tar.gz"
