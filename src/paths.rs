@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 
 #[derive(Clone, Debug)]
 pub struct Paths {
+    /// Everything below, for every account.
+    pub root: PathBuf,
     /// One folder per account. v1 has a single account called `default`.
     pub account: PathBuf,
     /// WhatsApp protocol state, owned by whatsapp-rust.
@@ -31,6 +33,7 @@ impl Paths {
             wa_db: account.join("whatsapp.db"),
             app_db: account.join("wasabi.db"),
             account,
+            root,
         }
     }
 

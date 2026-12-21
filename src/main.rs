@@ -2,6 +2,7 @@
 
 mod format;
 mod input;
+mod instance;
 mod keymap;
 mod media;
 mod model;
@@ -48,11 +49,30 @@ fn main() {
     .init();
 
     let paths = paths::Paths::new();
+    // Before anything connects: two sessions on one account cut each other off.
+    let claimed = paths
+        .create_private()
+        .and_then(|()| instance::claim(&paths.root));
+    let guard = match claimed {
+        Ok(instance::Claim::First(guard)) => guard,
+        Ok(instance::Claim::Running) => {
+            log::info!("already running, showing its window");
+            return;
+        }
+        Err(e) => {
+            log::error!("could not start: {e:#}");
+            std::process::exit(1);
+        }
+    };
     let settings = settings::Settings::load();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
     let commands = wa::start(paths.clone(), ui_tx.clone(), settings.media_cache_mib);
     plugins::start(ui_tx, commands.clone(), paths.app_db.clone());
     let (app_tx, mut app_rx) = futures::channel::mpsc::unbounded();
+    let opener = app_tx.clone();
+    guard.on_open(move || {
+        let _ = opener.unbounded_send(AppEvent::Open);
+    });
     let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
