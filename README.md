@@ -45,9 +45,13 @@ Build from source. You need Rust 1.95+, `cmake` and a Vulkan driver.
 ```sh
 git clone https://github.com/salman0ansari/wasabi
 cd wasabi
-cargo build --release
-./target/release/wasabi
+./packaging/tarball.sh
+./target/dist/wasabi-*-linux/install.sh
 ```
+
+This adds wasabi to your app menu, under `~/.local`. Run `install.sh
+--uninstall` to remove it. To try it without installing, use
+`cargo run --release`.
 
 Then link it from WhatsApp on your phone: **Settings → Linked devices**, and
 scan the QR code (or link with your phone number instead).
