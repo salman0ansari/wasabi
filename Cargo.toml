@@ -40,7 +40,8 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 url = "2"
 wacore = "=0.8.0"
 waproto = "=0.8.0"
-whatsapp-rust = "=0.8.0"
+# `voip`: voice and video calls.
+whatsapp-rust = { version = "=0.8.0", features = ["voip"] }
 # Plugins: WASM components, sandboxed, called synchronously on their own thread.
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
