@@ -380,6 +380,15 @@ const MIGRATIONS: &[&str] = &[
     // 23: a cleared or deleted chat drops messages up to this time (unix
     // seconds), so a later sync can't bring them back.
     "ALTER TABLE chats ADD COLUMN cleared_ts INTEGER NOT NULL DEFAULT 0;",
+    // 24: how far a chat has been read, here or on another device, so a read
+    // holds whichever order it and its messages arrive in. `read_upto` is a
+    // message time, `read_at` when that reading happened, and `marked_at`
+    // when it was marked unread by hand (0: it isn't).
+    "
+    ALTER TABLE chats ADD COLUMN read_upto INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN marked_at INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// One member's receipt for our message.
@@ -1867,15 +1876,20 @@ impl Writer<'_> {
             return Ok(());
         }
         self.tx.execute(
-            "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived, cleared_ts)
-             SELECT ?2, name, last_ts, unread, pinned, archived, cleared_ts FROM chats WHERE jid = ?1
+            "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived, cleared_ts,
+                 read_upto, read_at, marked_at)
+             SELECT ?2, name, last_ts, unread, pinned, archived, cleared_ts,
+                 read_upto, read_at, marked_at FROM chats WHERE jid = ?1
              ON CONFLICT (jid) DO UPDATE SET
                  name = COALESCE(chats.name, excluded.name),
                  last_ts = MAX(chats.last_ts, excluded.last_ts),
                  unread = chats.unread + excluded.unread,
                  pinned = MAX(chats.pinned, excluded.pinned),
                  archived = MIN(chats.archived, excluded.archived),
-                 cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts)",
+                 cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts),
+                 read_upto = MAX(chats.read_upto, excluded.read_upto),
+                 read_at = MAX(chats.read_at, excluded.read_at),
+                 marked_at = MAX(chats.marked_at, excluded.marked_at)",
             params![from, to],
         )?;
         self.tx.execute(
@@ -1896,7 +1910,8 @@ impl Writer<'_> {
             .execute("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
         self.tx
             .execute("DELETE FROM chats WHERE jid = ?1", [from])?;
-        Ok(())
+        // Each side may have known about reading the other didn't.
+        self.clamp_unread(to)
     }
 
     /// Create the chat if needed and update the fields that are given.
@@ -2034,13 +2049,19 @@ impl Writer<'_> {
             )?;
         }
         if inserted {
+            let unread = m.count_unread && !m.from_me && !self.is_read(&chat, m.ts)?;
             self.tx.execute(
                 "INSERT INTO chats (jid, last_ts, unread) VALUES (?1, ?2, ?3)
                  ON CONFLICT (jid) DO UPDATE SET
                      last_ts = MAX(chats.last_ts, excluded.last_ts),
                      unread = chats.unread + excluded.unread",
-                params![chat, m.ts, i64::from(m.count_unread && !m.from_me)],
+                params![chat, m.ts, i64::from(unread)],
             )?;
+            // Replying from the phone reads what came before. Only live:
+            // history carries the phone's own count.
+            if m.count_unread && m.from_me && !is_update(&chat) {
+                self.read_upto(&chat, m.ts - 1, m.ts)?;
+            }
         }
         Ok(inserted)
     }
@@ -2941,7 +2962,112 @@ impl Writer<'_> {
             .collect::<rusqlite::Result<_>>()?;
         self.tx
             .execute("UPDATE chats SET unread = 0 WHERE jid = ?1", [&chat])?;
+        // Remember it, so a later history sync can't bring the count back.
+        if !is_update(&chat) {
+            self.tx.execute(
+                "UPDATE chats SET marked_at = 0, read_at = MAX(read_at, ?2),
+                     read_upto = MAX(read_upto, COALESCE(
+                         (SELECT MAX(ts) FROM messages WHERE chat_jid = ?1), 0))
+                 WHERE jid = ?1",
+                params![chat, chrono::Utc::now().timestamp()],
+            )?;
+        }
         Ok(ids)
+    }
+
+    /// Another of our devices read these messages at `at`. It may say so
+    /// before the messages arrive: then everything up to `at` is read.
+    pub fn read_elsewhere(&self, chat: &str, ids: &[String], at: i64) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        let mut newest = 0;
+        for id in ids {
+            let ts: Option<i64> = self.tx.query_row(
+                "SELECT MAX(ts) FROM messages WHERE chat_jid = ?1 AND msg_id = ?2",
+                params![chat, id],
+                |r| r.get(0),
+            )?;
+            let Some(ts) = ts else {
+                newest = at;
+                break;
+            };
+            newest = newest.max(ts);
+        }
+        self.read_upto(&chat, newest, at)
+    }
+
+    /// Everything up to the message time `upto` was read at `at`. This only
+    /// ever lowers the unread count.
+    pub fn read_upto(&self, chat: &str, upto: i64, at: i64) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        self.tx.execute(
+            "INSERT INTO chats (jid) VALUES (?1) ON CONFLICT (jid) DO NOTHING",
+            [&chat],
+        )?;
+        self.tx.execute(
+            "UPDATE chats SET read_upto = MAX(read_upto, ?2), read_at = MAX(read_at, ?3),
+                 marked_at = CASE WHEN marked_at > ?3 THEN marked_at ELSE 0 END
+             WHERE jid = ?1",
+            params![chat, upto, at],
+        )?;
+        self.clamp_unread(&chat)
+    }
+
+    /// Lower a chat's unread count to what is newer than what was read. It
+    /// stays where it is when the history we hold doesn't reach back that
+    /// far, as then we can't tell how many of the unread are newer. A mark
+    /// made by hand keeps one.
+    pub fn clamp_unread(&self, chat: &str) -> Result<()> {
+        self.tx.execute(
+            "UPDATE chats SET unread = MAX(
+                 MIN(unread, (
+                     SELECT CASE WHEN n = 0 OR EXISTS (
+                                SELECT 1 FROM messages
+                                WHERE chat_jid = ?1 AND ts <= chats.read_upto + from_me)
+                            THEN n ELSE chats.unread END
+                     FROM (SELECT COUNT(*) AS n FROM messages
+                           WHERE chat_jid = ?1 AND NOT from_me AND ts > chats.read_upto))),
+                 CASE WHEN marked_at > 0 THEN MIN(unread, 1) ELSE 0 END)
+             WHERE jid = ?1 AND read_upto > 0",
+            [chat],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a message of this time was already read somewhere.
+    pub fn is_read(&self, chat: &str, ts: i64) -> Result<bool> {
+        let chat = self.resolve(chat)?;
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND read_upto >= ?2)",
+            params![chat, ts],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The unread count a history sync gives a chat whose newest message
+    /// there is from `newest`: live messages newer than that stay unread.
+    pub fn history_unread(&self, chat: &str, count: u32, newest: i64) -> Result<u32> {
+        let chat = self.resolve(chat)?;
+        let newer: u32 = self.tx.query_row(
+            "SELECT MIN(
+                 (SELECT COUNT(*) FROM messages
+                  WHERE chat_jid = ?1 AND NOT from_me AND ts > ?2),
+                 COALESCE((SELECT unread FROM chats WHERE jid = ?1), 0))",
+            params![chat, newest],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(newer))
+    }
+
+    /// Another device marked the chat unread at `at`. Nothing happens if the
+    /// chat has been read since: it's an old mark arriving again.
+    pub fn marked_unread(&self, chat: &str, at: i64) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        self.tx.execute(
+            "UPDATE chats SET unread = MAX(unread, 1), marked_at = ?2
+             WHERE jid = ?1 AND read_at <= ?2",
+            params![chat, at],
+        )?;
+        Ok(())
     }
 
     /// Whether a jid is this account (its phone number or linked id).
@@ -3140,12 +3266,17 @@ impl Writer<'_> {
 
     pub fn set_read(&self, chat: &str, read: bool) -> Result<()> {
         let chat = self.resolve(chat)?;
-        let sql = if read {
-            "UPDATE chats SET unread = 0 WHERE jid = ?1"
+        if read {
+            self.tx.execute(
+                "UPDATE chats SET unread = 0, marked_at = 0 WHERE jid = ?1",
+                [chat],
+            )?;
         } else {
-            "UPDATE chats SET unread = MAX(unread, 1) WHERE jid = ?1"
-        };
-        self.tx.execute(sql, [chat])?;
+            self.tx.execute(
+                "UPDATE chats SET unread = MAX(unread, 1), marked_at = ?2 WHERE jid = ?1",
+                params![chat, chrono::Utc::now().timestamp()],
+            )?;
+        }
         Ok(())
     }
 
