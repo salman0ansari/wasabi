@@ -67,6 +67,70 @@ pub fn compose(notices: &[Notice], preview: Preview) -> Vec<Shown> {
         .collect()
 }
 
+/// A notification about a call from `name`, as the preview setting has it.
+/// `what` is "Incoming voice call", "Missed video call" and so on.
+pub fn call(name: &str, what: &str, preview: Preview) -> (String, String) {
+    match preview {
+        Preview::Hidden => ("wasabi".into(), what.into()),
+        _ => (name.into(), format!("{what} from {name}")),
+    }
+}
+
+/// The notification of a call ringing now. Dropping it takes it away.
+pub struct Ringing(#[allow(dead_code)] futures::channel::oneshot::Sender<()>);
+
+/// Show an incoming call, with buttons to answer and decline it.
+pub fn ring((title, body): (String, String), call: u64, opener: Opener) -> Ringing {
+    let (keep, gone) = futures::channel::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("wasabi-ringing".into())
+        .spawn(move || {
+            let shown = notify_rust::Notification::new()
+                .appname("wasabi")
+                .summary(&title)
+                .body(&escape(&body))
+                .hint(notify_rust::Hint::Category("call.incoming".into()))
+                .hint(notify_rust::Hint::DesktopEntry("wasabi".into()))
+                // Stays up until it stops ringing; wasabi rings itself.
+                .hint(notify_rust::Hint::SuppressSound(true))
+                .urgency(notify_rust::Urgency::Critical)
+                .timeout(notify_rust::Timeout::Never)
+                .action("answer", "Answer")
+                .action("decline", "Decline")
+                .action("default", "Open")
+                .show();
+            let handle = match shown {
+                Ok(h) => h,
+                Err(e) => {
+                    log::warn!("could not show a call notification: {e}");
+                    return;
+                }
+            };
+            futures::executor::block_on(async {
+                let answered = handle.wait_for_action_async(|response| {
+                    use notify_rust::NotificationResponse as R;
+                    let event = match response {
+                        R::Default => crate::AppEvent::Open,
+                        R::Action(a) if a == "answer" => crate::AppEvent::AnswerCall(call),
+                        R::Action(a) if a == "decline" => crate::AppEvent::DeclineCall(call),
+                        _ => return,
+                    };
+                    let _ = opener.unbounded_send(event);
+                });
+                let answered = std::pin::pin!(answered);
+                if let futures::future::Either::Right(_) =
+                    futures::future::select(answered, gone).await
+                {
+                    handle.close_async().await;
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        log::warn!("could not start a notification thread: {e}");
+    }
+    Ringing(keep)
+}
+
 /// Show a notification. A click opens its chat (or just the window).
 pub fn show(n: Shown, opener: Opener) {
     // Waiting for a click blocks, so each notification gets a short-lived
@@ -172,6 +236,18 @@ mod tests {
         assert_eq!(
             compose(&one_chat, Preview::Hidden)[0].body,
             "4 new messages in 1 chats"
+        );
+    }
+
+    #[test]
+    fn a_hidden_preview_does_not_say_who_calls() {
+        assert_eq!(
+            call("Asha", "Incoming voice call", Preview::Full),
+            ("Asha".into(), "Incoming voice call from Asha".into())
+        );
+        assert_eq!(
+            call("Asha", "Incoming voice call", Preview::Hidden),
+            ("wasabi".into(), "Incoming voice call".into())
         );
     }
 

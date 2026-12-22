@@ -4,6 +4,7 @@
 //! This is the only module that sees whatsapp-rust types.
 
 pub mod account;
+mod call;
 mod channels;
 pub mod compose;
 mod contact;
@@ -20,6 +21,7 @@ mod twins;
 mod upload;
 mod vcard;
 
+pub use call::CallCommand;
 pub use details::{business_body, details};
 pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
@@ -48,6 +50,7 @@ use crate::store::{
 /// Requests from the UI.
 #[derive(Debug)]
 pub enum Command {
+    Call(CallCommand),
     /// Whether the user is looking at wasabi: shown as online only then.
     Presence(bool),
     /// Started or stopped typing in this chat.
@@ -293,6 +296,14 @@ pub enum GroupAct {
 #[derive(Debug)]
 pub enum Update {
     OnceAvailable(std::collections::HashSet<MediaKey>),
+    /// The current call, or the one just over.
+    Call(Option<crate::calls::Call>),
+    /// A call rang and nobody here took it.
+    MissedCall {
+        chat: String,
+        name: String,
+        video: bool,
+    },
     HistoryStored,
     Link(Link),
     /// Stored data changed: reload what's visible.
@@ -476,6 +487,7 @@ async fn session(
         }
     });
     let mut resync_running = false;
+    let (mut calls, mut call_notes) = call::Calls::new(client.clone(), ui.clone());
 
     loop {
         let now_available = files.available();
@@ -506,8 +518,12 @@ async fn session(
                     Event::Disconnected(_) => online = false,
                     _ => {}
                 }
+                if let Err(e) = calls.event(&event, &mut store) {
+                    log::error!("could not handle a call: {e:#}");
+                }
                 match on_event(&event, &mut store, ui, &mut files) {
                     Ok(Some(End::LoggedOut)) => {
+                        calls.clear();
                         stop(running).await;
                         return Ok(End::LoggedOut);
                     }
@@ -539,6 +555,7 @@ async fn session(
                     }
                 }
             }
+            Some(note) = call_notes.recv() => calls.note(note, &mut store)?,
             done = resynced.recv() => {
                 resync_running = false;
                 // One attempt per account, whatever the result: repeated
@@ -618,6 +635,7 @@ async fn session(
                 let _ = ui.unbounded_send(Update::DataChanged);
             }
             command = commands.recv() => match command {
+                Some(Command::Call(command)) => calls.command(command, online, &mut store)?,
                 Some(Command::SendFiles{chat,files,caption}) => {
                     if store.write(|w|upload::queue(w,&chat,files,caption)).is_err() {
                         let _ = ui.unbounded_send(Update::Problem("Could not queue the attachment.".into()));
@@ -715,6 +733,8 @@ async fn session(
                     *cap = cache_cap;
                 }
                 Some(Command::Logout) => {
+                    calls.lost(&mut store)?;
+                    calls.clear();
                     let report = client.logout().await;
                     log::info!("logout: {report:?}");
                     stop(running).await;
@@ -832,7 +852,7 @@ async fn session(
                         let _ = ui.unbounded_send(Update::DataChanged);
                         files.forget(&t.chat_jid,&t.msg_id);
                         // Tell our other devices; if this fails they keep it.
-                        if online {
+                        if online && !t.msg_id.starts_with(crate::calls::RECORD_ID) {
                             tokio::spawn(sync_delete_for_me(client.clone(), t));
                         }
                     }
@@ -1043,6 +1063,7 @@ async fn session(
             },
             outcome = &mut running => {
                 log::warn!("WhatsApp client stopped: {outcome:?}");
+                calls.lost(&mut store)?;
                 return Ok(End::Stopped);
             }
         }
@@ -2485,6 +2506,23 @@ fn history_status(info: &wa::WebMessageInfo) -> Status {
     }
 }
 
+/// The words of a call WhatsApp itself recorded.
+fn call_line(log: &wa::message::CallLogMessage, from_me: bool) -> String {
+    use crate::calls::Outcome;
+    use wa::message::call_log_message::CallOutcome;
+    let seconds = log.duration_secs.unwrap_or(0).clamp(0, u32::MAX.into()) as u32;
+    let outcome = match log.call_outcome {
+        Some(CallOutcome::MISSED) if from_me => Outcome::NoAnswer,
+        Some(CallOutcome::MISSED | CallOutcome::SILENCED_BY_DND)
+        | Some(CallOutcome::SILENCED_UNKNOWN_CALLER) => Outcome::Missed,
+        Some(CallOutcome::FAILED) => Outcome::Failed,
+        Some(CallOutcome::REJECTED) => Outcome::Declined,
+        Some(CallOutcome::ACCEPTED_ELSEWHERE) => Outcome::Elsewhere,
+        _ => Outcome::Answered(seconds),
+    };
+    crate::calls::describe(log.is_video == Some(true), outcome)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_content(
     w: &Writer<'_>,
@@ -2498,7 +2536,15 @@ fn apply_content(
     live: bool,
 ) -> Result<Option<Fresh>> {
     match classify(message) {
-        Content::Show(kind, body) => {
+        Content::Show(kind, mut body) => {
+            // A call of ours that nobody took reads differently from one
+            // we missed.
+            if kind == Kind::Call
+                && from_me
+                && let Some(log) = message.call_log_messsage.as_option()
+            {
+                body = Some(call_line(log, true));
+            }
             let new = w.insert_message(&NewMessage {
                 chat_jid: chat.to_owned(),
                 sender_jid: sender.to_owned(),
@@ -3002,8 +3048,8 @@ fn classify(message: &wa::Message) -> Content {
     if let Some(m) = base.event_message.as_option() {
         return Content::Show(Kind::Event, owned(m.name.as_deref()));
     }
-    if base.call_log_messsage.is_set() {
-        return Content::Show(Kind::Call, None);
+    if let Some(log) = base.call_log_messsage.as_option() {
+        return Content::Show(Kind::Call, Some(call_line(log, false)));
     }
     if let Some(m) = base.group_invite_message.as_option() {
         let name = m.group_name.as_deref().unwrap_or("a group");
@@ -3390,6 +3436,19 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].msg_id, "old");
         assert_eq!(rows[1].msg_id, "now");
+    }
+
+    #[test]
+    fn whatsapps_call_records_say_how_the_call_went() {
+        use wa::message::call_log_message::CallOutcome;
+        let mut log = wa::message::CallLogMessage::default();
+        log.call_outcome = Some(CallOutcome::MISSED);
+        assert_eq!(call_line(&log, false), "Missed voice call");
+        assert_eq!(call_line(&log, true), "Voice call · No answer");
+        log.call_outcome = Some(CallOutcome::CONNECTED);
+        log.duration_secs = Some(75);
+        log.is_video = Some(true);
+        assert_eq!(call_line(&log, false), "Video call · 1:15");
     }
 
     #[test]

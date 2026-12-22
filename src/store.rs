@@ -825,7 +825,10 @@ impl Store {
                 muted: muted_until == -1 || muted_until > now_ms,
                 last_preview: preview,
                 last_from_me: r.get::<_, Option<bool>>(8)?.unwrap_or(false),
-                last_status: r.get::<_, Option<i64>>(9)?.map(Status::from_i64),
+                last_status: r
+                    .get::<_, Option<i64>>(9)?
+                    .filter(|_| r.get_ref(6).is_ok_and(|k| k.as_str() != Ok("call")))
+                    .map(Status::from_i64),
                 draft: r.get(11)?,
                 favorite: false,
             })
@@ -2053,6 +2056,9 @@ impl Writer<'_> {
         if hidden || cleared {
             return Ok(false);
         }
+        if m.kind == Kind::Call && self.has_call_line(&chat, m)? {
+            return Ok(false);
+        }
         let revoked: bool = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM tombstones
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3)",
@@ -2165,6 +2171,25 @@ impl Writer<'_> {
             }
         }
         Ok(inserted)
+    }
+
+    /// Whether this call already has its line: wasabi writes one for the
+    /// calls it sees, and WhatsApp may send its own for the same call.
+    fn has_call_line(&self, chat: &str, m: &NewMessage) -> Result<bool> {
+        let ours = m.msg_id.starts_with(crate::calls::RECORD_ID);
+        let body = m.body.as_deref().unwrap_or_default();
+        let mut others = self.tx.prepare_cached(
+            "SELECT ts, COALESCE(body, '') FROM messages
+             WHERE chat_jid = ?1 AND kind = 'call' AND from_me = ?2
+                 AND (msg_id LIKE 'call:%') != ?3",
+        )?;
+        let mut rows = others.query(params![chat, m.from_me, ours])?;
+        while let Some(row) = rows.next()? {
+            if crate::calls::same_record(row.get(0)?, &row.get::<_, String>(1)?, m.ts, body) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Make message `id` part of `parent`, which it is another copy of:
@@ -2516,7 +2541,8 @@ impl Writer<'_> {
         let row: Option<i64> = self
             .tx
             .query_row(
-                "SELECT row FROM messages WHERE chat_jid = ?1 ORDER BY ts DESC, row DESC LIMIT 1",
+                "SELECT row FROM messages WHERE chat_jid = ?1 AND msg_id NOT LIKE 'call:%'
+                 ORDER BY ts DESC, row DESC LIMIT 1",
                 [chat],
                 |r| r.get(0),
             )
@@ -3118,6 +3144,11 @@ impl Writer<'_> {
                  ORDER BY ts DESC, row DESC LIMIT ?2",
             )?
             .query_map(params![chat, unread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            // Our own call lines are counted, but aren't messages to
+            // send receipts for.
+            .filter(|r: &rusqlite::Result<(String, String)>| {
+                !matches!(r, Ok((_, id)) if id.starts_with(crate::calls::RECORD_ID))
+            })
             .collect::<rusqlite::Result<_>>()?;
         self.tx
             .execute("UPDATE chats SET unread = 0 WHERE jid = ?1", [&chat])?;
@@ -3657,6 +3688,8 @@ pub fn preview(kind: Kind, body: Option<&str>) -> String {
     match (kind, body) {
         (Kind::Text, Some(b)) => first_line(b),
         (Kind::Deleted, _) => kind.label().to_owned(),
+        // A call's line says what it was by itself.
+        (Kind::Call, Some(b)) => first_line(b),
         (_, Some(b)) if !b.is_empty() => format!("{}: {}", kind.label(), first_line(b)),
         _ => kind.label().to_owned(),
     }
@@ -3713,6 +3746,43 @@ mod tests {
     const A_LID: &str = "999@lid";
     const B: &str = "222@s.whatsapp.net";
     const G: &str = "123-456@g.us";
+
+    #[test]
+    fn a_call_gets_one_line_and_sends_nothing_back() {
+        let line = |id: &str, ts, body: &str| NewMessage {
+            kind: Kind::Call,
+            raw: None,
+            ..msg(A, A, id, ts, body)
+        };
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "m1", 500, "hi"))?;
+            assert!(w.insert_message(&line("call:X", 1000, "Missed voice call"))?);
+            // WhatsApp's own record of it, and a replay of ours.
+            assert!(!w.insert_message(&line("3EB0", 1020, "Missed voice call"))?);
+            assert!(!w.insert_message(&line("call:X", 1000, "Missed voice call"))?);
+            // Another call soon after, and one the phone made later.
+            assert!(w.insert_message(&line("call:Y", 1030, "Missed voice call"))?);
+            assert!(w.insert_message(&line("3EB1", 9000, "Voice call · 0:40"))?);
+            // Theirs first, then ours.
+            assert!(!w.insert_message(&line("call:Z", 9010, "Voice call · 0:40"))?);
+            Ok(())
+        })
+        .unwrap();
+        // Calls count as unread, but get no receipt, and no chat action
+        // names one as the newest message.
+        assert_eq!(s.chats().unwrap()[0].unread, 4);
+        let ids = s.write(|w| w.take_unread(A)).unwrap();
+        assert!(
+            ids.iter().all(|(_, id)| !id.starts_with("call:")),
+            "{ids:?}"
+        );
+        let last = s.write(|w| w.last_message_target(A)).unwrap().unwrap();
+        assert_eq!(last.msg_id, "3EB1");
+        let chat = &s.chats().unwrap()[0];
+        assert_eq!(chat.last_preview.as_deref(), Some("Voice call · 0:40"));
+        assert_eq!(chat.last_status, None);
+    }
 
     #[test]
     fn a_status_is_found_behind_many_newer_ones() {

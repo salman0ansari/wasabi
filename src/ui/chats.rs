@@ -37,6 +37,8 @@ impl Wasabi {
                     self.link = link;
                 }
                 Update::OnceAvailable(keys) => self.once = Rc::new(keys),
+                Update::Call(call) => self.show_call(call, tx),
+                Update::MissedCall { chat, name, video } => self.notify_missed(chat, &name, video),
                 Update::HistoryStored => {
                     if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
                         t.reached_start = false;
@@ -71,6 +73,7 @@ impl Wasabi {
                 }
                 Update::Wiped => {
                     self.compose_form = None;
+                    self.show_call(None, tx);
                     self.portraits.clear();
                     self.photo = None;
                     self.own_jid = None;
@@ -405,7 +408,12 @@ impl Wasabi {
         if t.phone.is_some() || !t.reached_start || t.loading_older {
             return;
         }
-        let Some(m) = t.messages.first() else { return };
+        // The oldest real message: our own call lines mean nothing to
+        // the phone.
+        let real = |m: &&Message| !m.msg_id.starts_with(crate::calls::RECORD_ID);
+        let Some(m) = t.messages.iter().find(real) else {
+            return;
+        };
         let (reply, ack) = tokio::sync::oneshot::channel();
         let _ = self.commands.send(Command::Older {
             chat: t.jid.clone(),
@@ -746,6 +754,25 @@ impl Wasabi {
         }
     }
 
+    fn notify_missed(&mut self, chat: String, name: &str, video: bool) {
+        let looking = self.focused && self.selected.as_deref() == Some(chat.as_str());
+        if !self.settings.notifications || looking {
+            return;
+        }
+        let what = if video {
+            "Missed video call"
+        } else {
+            "Missed voice call"
+        };
+        let (title, body) = notify::call(name, what, self.settings.notification_preview);
+        let shown = notify::Shown {
+            title,
+            body,
+            open_chat: Some(chat),
+        };
+        notify::show(shown, self.opener.clone());
+    }
+
     pub(super) fn request_pair_code(&mut self, text: &str) {
         match phone_digits(text) {
             Some(number) => {
@@ -785,7 +812,8 @@ impl Wasabi {
     }
 
     pub(super) fn cancel(&mut self, tx: &mut Tx) {
-        if self.photo.is_some() {
+        if self.minimize_call(tx) {
+        } else if self.photo.is_some() {
             self.close_photo(tx);
         } else if self.interactive.choosing() {
             self.close_list(tx);

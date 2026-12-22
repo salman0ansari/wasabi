@@ -219,7 +219,9 @@ impl Wasabi {
         let age = chrono::Utc::now().timestamp() - m.ts;
         let sent = !matches!(m.status, Status::Queued | Status::Failed | Status::Unknown);
         let mut rows = vec![];
-        if m.kind != Kind::Deleted {
+        // A call's line is no message: nothing to reply to or pass on.
+        let call = m.kind == Kind::Call;
+        if m.kind != Kind::Deleted && !call {
             if self.attachment.is_none() {
                 rows.push((Icon::Reply, "Reply", Action::Reply));
             }
@@ -250,7 +252,7 @@ impl Wasabi {
         {
             rows.push((Icon::Download, "Download", Action::Download));
         }
-        if !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album) {
+        if !call && !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album) {
             rows.push((Icon::Forward, "Forward", Action::Forward));
         }
         if m.from_me && sent && m.chat_jid.ends_with("@g.us") {
@@ -258,6 +260,7 @@ impl Wasabi {
         }
         // Pins go to everyone in the chat; Status and Channels have none.
         let pinnable = sent
+            && !call
             && !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album)
             && m.chat_jid != crate::store::STATUS
             && !updates::is_channel(&m.chat_jid);
@@ -266,7 +269,7 @@ impl Wasabi {
         } else if pinnable {
             rows.push((Icon::Pin, "Pin", Action::PinChoices));
         }
-        if m.kind != Kind::Deleted {
+        if m.kind != Kind::Deleted && !call {
             rows.push(if m.starred {
                 (Icon::Star, "Unstar", Action::Star(false))
             } else {
@@ -274,7 +277,7 @@ impl Wasabi {
             });
         }
         rows.push((Icon::Trash, "Delete for me", Action::Delete(false)));
-        if (m.from_me && sent && age < REVOKE_WINDOW_SECS)
+        if (m.from_me && sent && !call && age < REVOKE_WINDOW_SECS)
             || (self.admin_here() && !m.from_me && m.kind != Kind::Deleted)
         {
             rows.push((Icon::Trash, "Delete for everyone", Action::Delete(true)));

@@ -281,7 +281,7 @@ impl Wasabi {
         let body: String = match (&m.body, m.kind) {
             _ if plugin.replaced.is_some() => plugin.replaced.clone().unwrap_or_default().0,
             (Some(b), _) if inline => b.clone(),
-            (Some(b), Kind::Text | Kind::Document) => b.clone(),
+            (Some(b), Kind::Text | Kind::Document | Kind::Call) => b.clone(),
             (Some(b), k) => format!("{} · {b}", k.label()),
             (None, k) => k.label().to_owned(),
         };
@@ -531,7 +531,9 @@ impl Wasabi {
                                     ),
                             )
                         })
-                        .when(m.from_me, |d| d.children(tick(Some(m.status))))
+                        .when(m.from_me && m.kind != Kind::Call, |d| {
+                            d.children(tick(Some(m.status)))
+                        })
                         .when(retryable, |d| {
                             d.child(
                                 text("· Tap to retry")
@@ -559,6 +561,7 @@ impl Wasabi {
         // Floating menus must not disturb the scroll anchor or bubble width.
         let actions = {
             let deleted = m.kind == Kind::Deleted;
+            let call = m.kind == Kind::Call;
             let at = m.row;
             let button = |id: &'static str, label: &'static str, name: Icon| {
                 el().key(format!("{id}-{at}"))
@@ -588,7 +591,7 @@ impl Wasabi {
                 .self_center()
                 .group_opacity(0., 1.)
                 // A narrow chat keeps only the menu, which has these too.
-                .when(!deleted && row_.width >= 500., |d| {
+                .when(!deleted && !call && row_.width >= 500., |d| {
                     d.child(
                         button("react", "React", Icon::FaceSlightlySmiling).on_press(
                             move |s: &mut Wasabi, tx: &mut Tx| {

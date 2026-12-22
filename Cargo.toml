@@ -46,6 +46,10 @@ whatsapp-rust = { version = "=0.8.0", features = ["voip"] }
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 
+[dev-dependencies]
+# The library's fake server, to test calls without a network.
+whatsapp-rust = { version = "=0.8.0", features = ["voip", "test-support"] }
+
 [features]
 # Live editing with `rune dev`; never in the shipped build.
 hot = ["rune/hot"]

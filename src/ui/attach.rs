@@ -243,6 +243,16 @@ impl Wasabi {
         });
     }
 
+    /// End a recording under way, keeping what was said, and any playing
+    /// back of one.
+    pub(super) fn stop_recording(&mut self) {
+        match &mut self.attachment {
+            Some(Draft::Recording { control, .. }) => control.stop(),
+            Some(Draft::Ready { preview, .. }) => *preview = None,
+            _ => {}
+        }
+    }
+
     fn listen(&mut self, _tx: &mut Tx) {
         let bytes = match &mut self.attachment {
             Some(Draft::Ready { files, preview, .. }) => {

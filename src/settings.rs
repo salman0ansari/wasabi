@@ -30,6 +30,8 @@ pub struct Settings {
     /// Chats show photos in HD where there is an HD copy, instead of loading
     /// it when the photo is opened.
     pub hd_photos: bool,
+    /// The note about headphones, on the first call, has been read.
+    pub headphones_noted: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +70,7 @@ impl Default for Settings {
             notification_preview: Preview::Full,
             media_cache_mib: 256,
             hd_photos: false,
+            headphones_noted: false,
         }
     }
 }
@@ -129,5 +132,6 @@ mod tests {
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
         assert!(!s.hd_photos);
+        assert!(!s.headphones_noted);
     }
 }

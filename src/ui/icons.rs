@@ -29,6 +29,8 @@ icons! {
     MessageCircleMore = "message-circle-more",
     CircleDashed = "circle-dashed",
     Phone = "phone",
+    PhoneOff = "phone-off",
+    MicOff = "mic-off",
     Users = "users",
     Star = "star",
     Archive = "archive",

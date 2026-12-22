@@ -99,7 +99,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Bell,
         title: "Notifications",
         note: "Messages, groups and what they show",
-        also: "preview close to tray window",
+        also: "preview close to tray window call ring ringtone",
     },
     Section {
         sub: Sub::Storage,

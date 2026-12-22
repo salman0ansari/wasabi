@@ -32,6 +32,9 @@ pub enum AppEvent {
     OpenChat(String),
     /// Open a chat with the cursor in its message box.
     ReplyTo(String),
+    /// Answer or decline the call ringing, by wasabi's number for it.
+    AnswerCall(u64),
+    DeclineCall(u64),
     Quit,
 }
 
@@ -67,6 +70,7 @@ fn main() {
     guard.on_open(move || {
         let _ = opener.unbounded_send(AppEvent::Open);
     });
+    let quitting = commands.clone();
     let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
@@ -139,6 +143,14 @@ fn main() {
                         window.open();
                         window.update(move |s, tx| s.reply_to_chat(chat, tx));
                     }
+                    AppEvent::AnswerCall(call) => {
+                        window.open();
+                        window.update(move |s, tx| s.answer_call(call, tx));
+                    }
+                    // Declining needs no window.
+                    AppEvent::DeclineCall(call) => {
+                        window.update(move |s, _| s.decline_call(call));
+                    }
                     AppEvent::Quit => window.quit(),
                 }
             }
@@ -149,4 +161,10 @@ fn main() {
     }
     log::info!("app started, opening window");
     app.run();
+    // A call under way is hung up properly before the process goes.
+    let (done, ended) = std::sync::mpsc::channel();
+    let hang_up = wa::Command::Call(wa::CallCommand::ShutDown(done));
+    if quitting.send(hang_up).is_ok() {
+        let _ = ended.recv_timeout(std::time::Duration::from_millis(1500));
+    }
 }
