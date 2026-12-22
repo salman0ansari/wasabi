@@ -1,9 +1,9 @@
 //! On-demand photos and stickers. Only the session touches the store.
 //! Dropping the session aborts its jobs, including on unlink.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -27,7 +27,12 @@ pub(super) struct Loader {
     /// What to load, how large, and whether in HD.
     pending: VecDeque<(MediaKey, (Fit, bool), Reply)>,
     running: JoinSet<Option<Loaded>>,
+    /// HD copies that wouldn't download, and when: not tried again at once.
+    failed_hd: HashMap<MediaKey, Instant>,
 }
+
+/// How long the standard copy does before the HD one is tried again.
+const HD_AGAIN: Duration = Duration::from_secs(300);
 
 pub(super) struct Loaded {
     key: MediaKey,
@@ -36,6 +41,8 @@ pub(super) struct Loaded {
     /// Keep only successful downloads, never thumbnails.
     download: Option<Vec<u8>>,
     hd: bool,
+    /// The HD copy was asked for from WhatsApp.
+    tried_hd: bool,
 }
 
 impl Loader {
@@ -48,6 +55,7 @@ impl Loader {
             cap,
             pending: VecDeque::new(),
             running: JoinSet::new(),
+            failed_hd: HashMap::new(),
         }
     }
 
@@ -78,7 +86,16 @@ impl Loader {
             };
             let hd = hd
                 .then(|| store.write(|w| w.hd_source(&key)).ok().flatten())
-                .flatten();
+                .flatten()
+                .filter(|source| {
+                    matches!(source, MediaSource::Cached(_))
+                        || online
+                            && self
+                                .failed_hd
+                                .get(&key)
+                                .is_none_or(|at| at.elapsed() > HD_AGAIN)
+                });
+            let tried_hd = matches!(hd, Some(MediaSource::Original(_)));
             let client = online.then(|| client.clone());
             let plain = Plain::allowed_in(&key.chat);
             self.running.spawn(async move {
@@ -86,6 +103,7 @@ impl Loader {
                 match best(hd, source, fit, client, &mut reply).await {
                     Ok((preview, download, hd)) => Some(Loaded {
                         hd,
+                        tried_hd,
                         key,
                         reply,
                         preview,
@@ -107,14 +125,19 @@ impl Loader {
         }
     }
 
-    pub fn finish(&self, store: &mut Store, loaded: Loaded) {
+    pub fn finish(&mut self, store: &mut Store, loaded: Loaded) {
         let Loaded {
             key,
             reply,
             preview,
             download,
             hd,
+            tried_hd,
         } = loaded;
+        if tried_hd && !hd {
+            log::info!("an HD photo didn't download, showing the standard one");
+            self.failed_hd.insert(key.clone(), Instant::now());
+        }
         if reply.is_closed() {
             return;
         }
@@ -209,8 +232,9 @@ async fn best(
     client: impl Downloader + Copy,
     reply: &mut Reply,
 ) -> Result<(Preview, Option<Vec<u8>>, bool), LoadError> {
+    let sharp = if fit == Fit::Full { Fit::Hd } else { fit };
     if let Some(hd) = hd
-        && let Ok((preview, download)) = load(hd, fit, client, reply).await
+        && let Ok((preview, download)) = load(hd, sharp, client, reply).await
         && !preview.thumbnail
     {
         return Ok((preview, download, true));

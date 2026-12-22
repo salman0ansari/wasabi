@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{
     Cursor, Drag, Edge, El, Phase, Pixels, SurfaceFit, Transition, Tx, WheelEvent, col, el, row,
@@ -463,7 +463,12 @@ pub(super) struct Viewer {
     /// The smaller copy from the chat, shown until the full one is ready.
     placeholder: Option<Pixels>,
     zoom: Zoom,
+    opened: Instant,
 }
+
+/// A photo already here opens sooner than this; only a download takes
+/// longer, and then the viewer says so.
+const SLOW: Duration = Duration::from_millis(700);
 
 /// Height of the thumbnail strip along the bottom of the viewer.
 const STRIP: f32 = 100.;
@@ -542,7 +547,10 @@ impl Wasabi {
             video: None,
             placeholder,
             zoom: Zoom::default(),
+            opened: Instant::now(),
         });
+        // Draw again then, in case it's still loading.
+        self.after(SLOW, |_, _| {}).detach();
     }
 }
 
@@ -577,6 +585,7 @@ impl Viewer {
             video: None,
             placeholder: None,
             zoom: Zoom::default(),
+            opened: Instant::now(),
         }
     }
 
@@ -587,6 +596,7 @@ impl Viewer {
             video: Some(Box::new(video)),
             placeholder: None,
             zoom: Zoom::default(),
+            opened: Instant::now(),
         }
     }
 
@@ -730,25 +740,28 @@ impl Viewer {
                 )
             })
             .children(photo)
-            .when(loading_hd && image.is_some(), |d| {
-                d.child(
-                    row()
-                        .key("viewer-hd")
-                        .pin(Some(0.), None, Some(0.), Some(strip_h + 32.))
-                        .justify_center()
-                        .child(
-                            row()
-                                .h(32.)
-                                .px(12.)
-                                .gap(8.)
-                                .center_y()
-                                .radius(16.)
-                                .fill(color(0x000000).alpha(0.6))
-                                .child(super::rt::spinner(16., color(0xffffff)))
-                                .child(text("Loading HD").font(SMALL).color(color(0xffffff))),
-                        ),
-                )
-            })
+            .when(
+                loading_hd && image.is_some() && self.opened.elapsed() >= SLOW,
+                |d| {
+                    d.child(
+                        row()
+                            .key("viewer-hd")
+                            .pin(Some(0.), None, Some(0.), Some(strip_h + 32.))
+                            .justify_center()
+                            .child(
+                                row()
+                                    .h(32.)
+                                    .px(12.)
+                                    .gap(8.)
+                                    .center_y()
+                                    .radius(16.)
+                                    .fill(color(0x000000).alpha(0.6))
+                                    .child(super::rt::spinner(16., color(0xffffff)))
+                                    .child(text("Loading HD").font(SMALL).color(color(0xffffff))),
+                            ),
+                    )
+                },
+            )
             .children(stage.into_iter().flatten())
             .when(photos.len() > 1 && index.is_some(), |d| {
                 d.child(step_button(false, (vw, vh)))

@@ -38,6 +38,9 @@ pub enum Fit {
     Bubble,
     /// In the photo viewer.
     Full,
+    /// An HD copy in the photo viewer. Not at its full 4096: drawn that
+    /// much smaller than it is, fine detail turns jagged.
+    Hd,
 }
 
 impl Fit {
@@ -45,6 +48,7 @@ impl Fit {
         match self {
             Fit::Bubble => 640,
             Fit::Full => FULL,
+            Fit::Hd => 2560,
         }
     }
 }
@@ -162,6 +166,9 @@ mod tests {
     fn decode_preserves_aspect_ratio_and_sticker_transparency() {
         let photo = decode(&encoded(2560, 128, ImageFormat::Jpeg)).unwrap();
         assert_eq!(photo.dimensions(), (1280, 64));
+        // An HD copy is shown in HD.
+        let hd = Preview::decode_fit(&encoded(4096, 256, ImageFormat::Jpeg), Fit::Hd).unwrap();
+        assert_eq!(hd.frames[0].buffer().dimensions(), (2560, 160));
         let sticker = decode(&encoded(8, 8, ImageFormat::WebP)).unwrap();
         assert_eq!(sticker.get_pixel(0, 0)[3], 0);
     }
