@@ -1737,4 +1737,158 @@ mod tests {
         assert!(matches!(ui_rx.try_recv(), Ok(Update::PluginCompose(e)) if e.is_empty()));
         assert!(wa_rx.try_recv().is_err(), "it sends nothing by itself");
     }
+
+    /// A built plugin running on data in `dir`, or None if it isn't built.
+    fn built(
+        dir: &Path,
+        id: &str,
+    ) -> Option<(
+        Host,
+        tokio::sync::mpsc::UnboundedReceiver<Command>,
+        futures::channel::mpsc::UnboundedReceiver<Update>,
+    )> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wasm = root.join(format!(
+            "target/plugins/wasm32-wasip2/release/wasabi_{}.wasm",
+            id.replace('-', "_")
+        ));
+        if !wasm.is_file() {
+            eprintln!("skipped: {id} plugin not built");
+            return None;
+        }
+        let manifest = Manifest::parse(
+            &std::fs::read_to_string(root.join(format!("plugins/{id}/plugin.toml"))).unwrap(),
+        )
+        .unwrap();
+        crate::store::Store::open(&dir.join("wasabi.db")).unwrap();
+        let (ui, ui_rx) = futures::channel::mpsc::unbounded();
+        let (wa, wa_rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = engine().unwrap();
+        start_clock(&engine);
+        let mut host = Host {
+            engine,
+            ui,
+            wa,
+            db: dir.join("wasabi.db"),
+            running: Vec::new(),
+            composing: Vec::new(),
+        };
+        let grant = Grant {
+            enabled: true,
+            permissions: manifest.permissions.clone(),
+            chats: vec![],
+            domains: vec![],
+        };
+        let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
+        host.running.push(running);
+        Some((host, wa_rx, ui_rx))
+    }
+
+    fn said(from_me: bool, text: &str) -> NewMessage {
+        NewMessage {
+            chat: "1@s.whatsapp.net".into(),
+            chat_name: "A".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: "A".into(),
+            from_me,
+            id: "M".into(),
+            ts: 1,
+            kind: "text".into(),
+            text: Some(text.into()),
+        }
+    }
+
+    fn answer(
+        host: &mut Host,
+        wa: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+        message: NewMessage,
+    ) -> Option<Shown> {
+        host.message(&message);
+        assert_eq!(host.running.len(), 1, "the plugin stopped");
+        match wa.try_recv() {
+            Ok(Command::PluginShown { shown, .. }) => Some(shown),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_ghost_mode_plugin_holds_back_what_is_switched_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut host, _wa, mut ui)) = built(dir.path(), "ghost-mode") else {
+            return;
+        };
+        let signals = |host: &mut Host| {
+            [
+                Signal::Read("status@broadcast".into()),
+                Signal::Typing("1@s.whatsapp.net".into()),
+                Signal::Online,
+            ]
+            .map(|s| host.signal(&s))
+        };
+        assert_eq!(signals(&mut host), [false, false, false]);
+        host.panel(
+            "ghost-mode",
+            None,
+            Some(PanelEvent::Click("send-typing".into())),
+        );
+        assert!(matches!(ui.try_recv(), Ok(Update::PluginPanel { .. })));
+        assert_eq!(signals(&mut host), [false, true, false]);
+
+        let (mut host, _wa, _ui) = built(dir.path(), "ghost-mode").unwrap();
+        assert_eq!(signals(&mut host), [false, true, false]);
+        host.run("ghost-mode", "all", None);
+        assert_eq!(signals(&mut host), [false, false, false]);
+        host.run("ghost-mode", "all", None);
+        assert_eq!(signals(&mut host), [true, true, true]);
+        let (mut host, _wa, _ui) = built(dir.path(), "ghost-mode").unwrap();
+        assert_eq!(signals(&mut host), [true, true, true]);
+    }
+
+    #[test]
+    fn the_clean_links_plugin_strips_trackers() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut host, mut wa, _ui)) = built(dir.path(), "clean-links") else {
+            return;
+        };
+        let text = "see https://youtu.be/a?si=x&t=3, ok?";
+        assert_eq!(
+            answer(&mut host, &mut wa, said(false, text)),
+            Some(Shown::Replace("see https://youtu.be/a?t=3, ok?".into()))
+        );
+        assert_eq!(
+            answer(&mut host, &mut wa, said(false, "https://a.com/?q=1")),
+            None
+        );
+        let deleted = NewMessage {
+            kind: "deleted".into(),
+            ..said(false, text)
+        };
+        assert_eq!(answer(&mut host, &mut wa, deleted), None);
+    }
+
+    #[test]
+    fn the_word_filter_plugin_hides_and_remembers() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut host, mut wa, mut ui)) = built(dir.path(), "word-filter") else {
+            return;
+        };
+        assert_eq!(answer(&mut host, &mut wa, said(false, "spam")), None);
+        host.panel(
+            "word-filter",
+            None,
+            Some(PanelEvent::Submit("new".into(), " Spam ".into())),
+        );
+        assert!(matches!(ui.try_recv(), Ok(Update::PluginPanel { .. })));
+
+        let (mut host, mut wa, _ui) = built(dir.path(), "word-filter").unwrap();
+        assert_eq!(
+            answer(&mut host, &mut wa, said(false, "SPAM!")),
+            Some(Shown::Hide)
+        );
+        assert_eq!(answer(&mut host, &mut wa, said(false, "spammer")), None);
+        assert_eq!(answer(&mut host, &mut wa, said(true, "spam")), None);
+        host.panel("word-filter", None, Some(PanelEvent::Click("clear".into())));
+        let (mut host, mut wa, _ui) = built(dir.path(), "word-filter").unwrap();
+        assert_eq!(answer(&mut host, &mut wa, said(false, "spam")), None);
+    }
 }
