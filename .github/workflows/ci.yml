@@ -79,9 +79,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release
+      # Assembly for the small ffmpeg that ships in the tarball.
+      - run: sudo apt-get install -y --no-install-recommends nasm
       - run: sh packaging/tarball.sh
       - uses: actions/upload-artifact@v7
         with:
           name: wasabi-x86_64-linux
-          path: target/dist/*.tar.gz*
+          path: |
+            target/dist/*.tar.gz*
+            target/dist/ffmpeg-*.tar.xz
           if-no-files-found: error

@@ -7,6 +7,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 prefix=${PREFIX:-$HOME/.local}
 files="bin/wasabi
+lib/wasabi/ffmpeg
+lib/wasabi/ffprobe
 share/applications/wasabi.desktop
 share/icons/hicolor/scalable/apps/wasabi.svg
 share/icons/hicolor/128x128/apps/wasabi.png"
@@ -15,7 +17,7 @@ case "${1:-}" in
 "")
     for f in $files; do
         mode=644
-        [ "$f" = bin/wasabi ] && mode=755
+        case $f in bin/* | lib/*) mode=755 ;; esac
         # install replaces the file, so updating works while wasabi runs.
         install -Dm"$mode" "$here/$f" "$prefix/$f"
     done
@@ -27,6 +29,7 @@ case "${1:-}" in
     ;;
 --uninstall)
     for f in $files; do rm -f "$prefix/$f"; done
+    rmdir "$prefix/lib/wasabi" 2>/dev/null || true
     echo "Removed wasabi from $prefix. Your chats are still in ~/.local/share/wasabi"
     ;;
 *)
