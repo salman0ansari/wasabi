@@ -40,6 +40,8 @@ pub struct Settings {
     /// Chats show photos in HD where there is an HD copy, instead of loading
     /// it when the photo is opened.
     pub hd_photos: bool,
+    /// Photos we send keep more detail.
+    pub hd_uploads: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +85,7 @@ impl Default for Settings {
             security_notifications: false,
             media_cache_mib: 256,
             hd_photos: false,
+            hd_uploads: false,
         }
     }
 }
@@ -143,9 +146,9 @@ mod tests {
         assert!(s.wallpaper && s.notifications && s.notify_groups);
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
-        assert!(!s.hd_photos);
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
         assert!(!s.security_notifications);
+        assert!(!s.hd_photos && !s.hd_uploads);
     }
 }

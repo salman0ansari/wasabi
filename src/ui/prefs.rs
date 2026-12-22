@@ -21,6 +21,7 @@ thread_local! {
 pub(super) fn apply(settings: &Settings) {
     CLOCK_24H.set(settings.clock_24h);
     TEXT_SIZE.set(settings.text_size);
+    crate::media::set_hd_uploads(settings.hd_uploads);
 }
 
 pub(super) fn clock_24h() -> bool {
@@ -91,7 +92,8 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::MessageSquare,
         title: "Chats",
         note: "Theme, wallpaper, text size",
-        also: "dark light system appearance enter send clock time 12 24 hour",
+        also: "dark light system appearance enter send clock time 12 24 hour photo upload \
+               quality hd standard",
     },
     Section {
         sub: Sub::Notifications,

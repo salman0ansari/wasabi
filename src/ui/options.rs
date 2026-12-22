@@ -165,6 +165,23 @@ impl Wasabi {
                     this.save_settings();
                 },
             )))
+            .child(heading("Media"))
+            .child(setting(
+                "Photo upload quality",
+                Some(if s.hd_uploads {
+                    "Sharper, and slower to send"
+                } else {
+                    "Smaller, and quicker to send"
+                }),
+            ))
+            .child(row().px(20.).pb(8.).child(segmented(
+                "upload-quality",
+                [("Standard", !s.hd_uploads), ("HD", s.hd_uploads)],
+                |this, i, _tx| {
+                    this.settings.hd_uploads = i == 1;
+                    this.save_settings();
+                },
+            )))
             .child(heading("Typing"))
             .child(setting(
                 "Send with",
