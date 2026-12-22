@@ -276,7 +276,17 @@ mod tests {
         let location = root.to_string_lossy().into_owned();
         let entries = fetch(&location).unwrap();
         let ids: Vec<_> = entries.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["echo", "compose"]);
+        assert_eq!(
+            ids,
+            [
+                "echo",
+                "compose",
+                "ghost-mode",
+                "clean-links",
+                "word-filter",
+                "keep-deleted"
+            ]
+        );
         let dir = tempfile::tempdir().unwrap();
         for entry in &entries {
             install_into(dir.path(), &location, entry).unwrap();

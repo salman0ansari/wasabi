@@ -28,3 +28,45 @@ permissions = ["ui", "send"]
 compose = ["template", "list", "buttons"]
 wasm = "compose.wasm"
 sha256 = "8e4635b5263ee00d6a03a4ea6a540240a31c2b5e232079356b15b16395c673da"
+
+[[plugin]]
+id = "ghost-mode"
+name = "Ghost mode"
+version = "0.1.0"
+author = "wasabi"
+description = "Holds back read receipts, typing and online status from wasabi, each with its own switch. Your phone is not affected."
+permissions = ["signals", "ui"]
+panel = "Ghost mode"
+wasm = "ghost-mode.wasm"
+sha256 = "ad1ad7c21fcebfdb62e556080c5a77a1c054ff30c4763b8830c0c19a2943eb42"
+
+[[plugin]]
+id = "clean-links"
+name = "Clean links"
+version = "0.1.0"
+author = "wasabi"
+description = "Shows links without tracking parameters such as utm_source or fbclid. Only the text shown on this computer changes; the message itself and what others see stay the same."
+permissions = ["messages"]
+wasm = "clean-links.wasm"
+sha256 = "9af77ab63d975ac1900ab66c354a858fb1affb2dd284889679705ae3a6de168d"
+
+[[plugin]]
+id = "word-filter"
+name = "Word filter"
+version = "0.1.0"
+author = "wasabi"
+description = "Hides new messages from others that contain words or phrases you choose, behind a line you can open."
+permissions = ["messages", "ui"]
+panel = "Word filter"
+wasm = "word-filter.wasm"
+sha256 = "dd1f5bb6733446c85278bd3d91e48d7f62ebfac20138e3baa014cfae829f46bc"
+
+[[plugin]]
+id = "keep-deleted"
+name = "Keep deleted messages"
+version = "0.1.0"
+author = "wasabi"
+description = "Shows what a message said after its sender deletes it: only text and captions, and only if wasabi was running and had received it. People delete things for a reason, so please respect their privacy."
+permissions = ["messages"]
+wasm = "keep-deleted.wasm"
+sha256 = "ec6661c5ebe48dbda530f6af1df93069134d5bda6b9d97f7d7cdd516c24457f0"
