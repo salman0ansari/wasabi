@@ -208,6 +208,43 @@ impl Wasabi {
                         ),
                     ),
                 )
+                .child(
+                    setting("Reaction notifications", Some("Reactions to your messages")).child(
+                        switch(
+                            "notify-reactions",
+                            "Reaction notifications",
+                            s.notify_reactions,
+                        )
+                        .on_press(|w: &mut Wasabi| {
+                            w.settings.notify_reactions = !w.settings.notify_reactions;
+                            w.save_settings();
+                        }),
+                    ),
+                )
+                .child(
+                    setting(
+                        "Status notifications",
+                        Some("When a contact posts a Status"),
+                    )
+                    .child(
+                        switch("notify-status", "Status notifications", s.notify_status).on_press(
+                            |w: &mut Wasabi| {
+                                w.settings.notify_status = !w.settings.notify_status;
+                                w.save_settings();
+                            },
+                        ),
+                    ),
+                )
+                .child(
+                    setting("Play sound", Some("For incoming notifications")).child(
+                        switch("notification-sound", "Play sound", s.notification_sound).on_press(
+                            |w: &mut Wasabi| {
+                                w.settings.notification_sound = !w.settings.notification_sound;
+                                w.save_settings();
+                            },
+                        ),
+                    ),
+                )
                 .child(heading("Show in notifications"))
                 .child(
                     col().px(10.).children(
@@ -226,7 +263,32 @@ impl Wasabi {
                         }),
                     ),
                 )
+                .child(
+                    setting("Send test notification", None).child(
+                        pill_button("test-notification", "Send", None)
+                            .label("Send test notification")
+                            .on_press(|w: &mut Wasabi| w.test_notification()),
+                    ),
+                )
             })
+            .child(heading("Sent messages"))
+            .child(
+                setting(
+                    "Play sound for outgoing messages",
+                    Some("A short tick when a message goes out"),
+                )
+                .child(
+                    switch(
+                        "sent-sound",
+                        "Play sound for outgoing messages",
+                        s.sent_sound,
+                    )
+                    .on_press(|w: &mut Wasabi| {
+                        w.settings.sent_sound = !w.settings.sent_sound;
+                        w.save_settings();
+                    }),
+                ),
+            )
             .when(self.has_tray, |d| {
                 let keeps = s.close_to_tray;
                 d.child(heading("Window")).child(

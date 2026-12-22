@@ -31,6 +31,8 @@ pub enum AppEvent {
     OpenChat(String),
     /// Open a chat with the cursor in its message box.
     ReplyTo(String),
+    /// Open the Updates page.
+    Updates,
     Quit,
 }
 
@@ -137,6 +139,10 @@ fn main() {
                     AppEvent::ReplyTo(chat) => {
                         window.open();
                         window.update(move |s, tx| s.reply_to_chat(chat, tx));
+                    }
+                    AppEvent::Updates => {
+                        window.open();
+                        window.update(|s, tx| s.show_updates(tx));
                     }
                     AppEvent::Quit => window.quit(),
                 }

@@ -45,6 +45,11 @@ impl Wasabi {
                 }
                 Update::DataChanged => data_changed = true,
                 Update::Notify(notices) => self.notify(notices, tx),
+                Update::Sent => {
+                    if self.settings.sent_sound {
+                        crate::playback::tick();
+                    }
+                }
                 Update::Problem(problem) => self.problem = Some(problem.into()),
                 Update::Invite(chat, link) => {
                     tx.copy(link.clone());
@@ -728,22 +733,39 @@ impl Wasabi {
         }
     }
 
-    /// Show notifications for new messages, except in the chat being read.
+    /// Show the notifications wanted, leaving out what is being looked at.
     fn notify(&mut self, mut notices: Vec<crate::store::Notice>, _tx: &mut Tx) {
+        let mut open = Vec::new();
         if self.focused {
-            notices.retain(|n| self.selected.as_deref() != Some(n.chat_jid.as_str()));
+            open.extend(self.selected.as_deref());
+            if self.page == nav::Page::Updates {
+                open.push(crate::store::STATUS);
+            }
         }
         let s = &self.settings;
-        notify::wanted(&mut notices, s.notifications, s.notify_groups);
+        notify::wanted(&mut notices, s, &open);
         let shown = notify::compose(&notices, s.notification_preview);
         log::debug!(
             "{} new message(s) to notify about, {} notification(s)",
             notices.len(),
             shown.len()
         );
-        for shown in shown {
-            notify::show(shown, self.opener.clone());
+        // Several at once make one sound.
+        for (i, shown) in shown.into_iter().enumerate() {
+            let sound = s.notification_sound && i == 0;
+            notify::show(shown, sound, self.opener.clone());
         }
+    }
+
+    /// One made-up notification, shown the way real ones are.
+    pub(super) fn test_notification(&self) {
+        let sound = self.settings.notification_sound;
+        notify::show(notify::test(), sound, self.opener.clone());
+    }
+
+    /// The Updates page, as from a Status notification.
+    pub fn show_updates(&mut self, tx: &mut Tx) {
+        self.navigate(nav::Page::Updates, false, tx);
     }
 
     pub(super) fn request_pair_code(&mut self, text: &str) {

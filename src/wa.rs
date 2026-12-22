@@ -303,8 +303,10 @@ pub enum Update {
     PairCode(Result<String, String>),
     /// Something the user asked for went wrong; say so.
     Problem(String),
-    /// New incoming messages in chats that aren't muted.
+    /// New messages, reactions and Status posts from chats that aren't muted.
     Notify(Vec<Notice>),
+    /// A message written here has gone out.
+    Sent,
     /// A group's invite link.
     Invite(String, String),
     /// A group we just made or joined: open it.
@@ -337,6 +339,8 @@ struct Fresh {
     ts: i64,
     kind: Kind,
     body: Option<String>,
+    /// Not a message but someone's new reaction to the message `id`.
+    reaction: Option<String>,
 }
 
 /// Start the WhatsApp thread. It runs until the command sender is dropped.
@@ -2045,6 +2049,18 @@ fn on_event(
             changed();
             let mut notices = Vec::new();
             for f in fresh {
+                if let Some(emoji) = &f.reaction {
+                    notices.extend(store.reaction_notice(&f.chat, &f.id, &f.sender, emoji)?);
+                    continue;
+                }
+                // Status posts tell only the notifications, and only while
+                // they are still up.
+                if f.chat == crate::store::STATUS {
+                    if !f.from_me && chrono::Utc::now().timestamp() - f.ts < 86_400 {
+                        notices.extend(store.status_notice(&f.sender, &f.id)?);
+                    }
+                    continue;
+                }
                 if let Some((key, message)) = f.once {
                     files.remember(key, message);
                 }
@@ -2234,8 +2250,13 @@ fn on_event(
             if let Some(code) = &a.error {
                 log::warn!("server rejected a message (code {code})");
             }
-            store.write(|w| w.server_ack(&a.id, a.error.is_none()))?;
+            if store.write(|w| w.server_ack(&a.id, a.error.is_none()))? {
+                let _ = ui.unbounded_send(Update::Sent);
+            }
             changed();
+        }
+        Event::UserStatusMuteUpdate(m) => {
+            store.write(|w| w.set_status_muted(&jid(&m.jid), m.muted))?;
         }
         _ => {}
     }
@@ -2321,8 +2342,12 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
         },
         true,
     )?;
-    // Status and Channel posts don't notify and don't reach plugins.
-    Ok(fresh.filter(|_| !crate::store::is_update(&chat)))
+    // Channel posts don't notify and don't reach plugins. Status only tells
+    // of new posts, for the notification.
+    Ok(fresh.filter(|f| {
+        !crate::store::is_update(&chat)
+            || (chat == crate::store::STATUS && f.kind != Kind::Deleted && f.reaction.is_none())
+    }))
 }
 
 fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
@@ -2539,6 +2564,7 @@ fn apply_content(
                     ts,
                     kind,
                     body,
+                    reaction: None,
                 }));
             }
         }
@@ -2568,6 +2594,7 @@ fn apply_content(
                     ts,
                     kind: Kind::Deleted,
                     body,
+                    reaction: None,
                 }));
             }
         }
@@ -2583,7 +2610,20 @@ fn apply_content(
         Content::React { id, emoji, ts_ms } => {
             // Reactions without a time sort by when the message was sent.
             let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
-            w.react(chat, &id, sender, from_me, &emoji, ts_ms)?;
+            let new = w.react(chat, &id, sender, from_me, &emoji, ts_ms)?;
+            if new && live && !from_me {
+                return Ok(Some(Fresh {
+                    from_me,
+                    once: None,
+                    chat: w.resolve(chat)?,
+                    sender: w.resolve(sender)?,
+                    id,
+                    ts,
+                    kind: Kind::Text,
+                    body: None,
+                    reaction: Some(emoji),
+                }));
+            }
         }
         Content::Vote {
             poll_id,

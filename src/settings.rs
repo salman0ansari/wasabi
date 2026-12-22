@@ -25,6 +25,14 @@ pub struct Settings {
     pub notify_groups: bool,
     /// How much of a new message its notification shows.
     pub notification_preview: Preview,
+    /// Whether a new message's notification asks the desktop for a sound.
+    pub notification_sound: bool,
+    /// A tick when a message sent from here goes out.
+    pub sent_sound: bool,
+    /// Say when someone reacts to one of our messages.
+    pub notify_reactions: bool,
+    /// Say when a contact posts a Status.
+    pub notify_status: bool,
     /// Maximum downloaded media kept per account. Zero disables caching.
     pub media_cache_mib: u32,
     /// Chats show photos in HD where there is an HD copy, instead of loading
@@ -66,6 +74,10 @@ impl Default for Settings {
             notifications: true,
             notify_groups: true,
             notification_preview: Preview::Full,
+            notification_sound: true,
+            sent_sound: false,
+            notify_reactions: false,
+            notify_status: false,
             media_cache_mib: 256,
             hd_photos: false,
         }
@@ -129,5 +141,7 @@ mod tests {
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
         assert!(!s.hd_photos);
+        assert!(s.notification_sound);
+        assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
     }
 }
