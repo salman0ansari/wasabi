@@ -309,6 +309,9 @@ struct Ring {
     queue: Mutex<VecDeque<f32>>,
     /// Samples the device has taken.
     taken: AtomicU64,
+    /// The last lot it took: how many, and when. It plays them until it
+    /// takes the next.
+    lot: Mutex<Option<(u64, Instant)>>,
     /// Not to be heard before the first picture.
     held: AtomicBool,
     ended: AtomicBool,
@@ -391,7 +394,13 @@ impl Sound {
 
     /// Seconds of sound played.
     fn played(&self) -> f64 {
-        self.ring.taken.load(Relaxed) as f64 / self.per_second
+        let lot = lock(&self.ring.lot);
+        let taken = self.ring.taken.load(Relaxed) as f64 / self.per_second;
+        let Some((samples, at)) = *lot else {
+            return taken;
+        };
+        let lasts = samples as f64 / self.per_second;
+        taken - (lasts - at.elapsed().as_secs_f64()).max(0.)
     }
 
     /// Nothing more will play.
@@ -437,7 +446,11 @@ fn output<T: cpal::SizedSample + cpal::FromSample<f32>>(
             for (slot, sample) in out.iter_mut().zip(queue.drain(..n)) {
                 *slot = T::from_sample(sample * loud);
             }
-            ring.taken.fetch_add(n as u64, Relaxed);
+            if n > 0 {
+                let mut lot = lock(&ring.lot);
+                ring.taken.fetch_add(n as u64, Relaxed);
+                *lot = Some((n as u64, Instant::now()));
+            }
         },
         move |e| {
             log::warn!("sound output: {e}");
