@@ -179,6 +179,8 @@ pub enum Command {
         msg_id: String,
         plugin: String,
         shown: crate::plugins::Shown,
+        /// The plugin was answering the message's deletion.
+        deleted: bool,
     },
     /// Read the Channels followed and their latest posts.
     Channels,
@@ -904,8 +906,15 @@ async fn session(
                     }
                     tokio::spawn(join_group(client.clone(), link, ui.clone(), done_tx.clone()));
                 }
-                Some(Command::PluginShown { chat, sender, msg_id, plugin, shown }) => {
-                    store.write(|w| w.plugin_shown(&chat, &sender, &msg_id, &plugin, &shown))?;
+                Some(Command::PluginShown { chat, sender, msg_id, plugin, shown, deleted }) => {
+                    store.write(|w| {
+                        // An answer about what the message used to say can
+                        // arrive after it's gone: it no longer applies.
+                        if !deleted && w.is_deleted(&chat, &sender, &msg_id)? {
+                            return Ok(());
+                        }
+                        w.plugin_shown(&chat, &sender, &msg_id, &plugin, &shown)
+                    })?;
                     let _ = ui.unbounded_send(Update::DataChanged);
                 }
                 Some(Command::Channels) => {
@@ -2031,7 +2040,8 @@ fn on_event(
                 if let Some((key, message)) = f.once {
                     files.remember(key, message);
                 }
-                if !f.from_me {
+                // A deletion is only for plugins: nothing new to announce.
+                if !f.from_me && f.kind != Kind::Deleted {
                     notices.extend(store.notice(&f.chat, &f.sender, f.kind, f.body.as_deref())?);
                 }
                 // View-once content never reaches plugins.
@@ -2457,7 +2467,30 @@ fn apply_content(
         Content::Revoke(target) => {
             // Admins can delete someone else's message: the key names the author.
             let (author, author_is_me) = target.author(sender, from_me);
+            // What it said, read before it goes, for plugins: only when
+            // someone else deletes it while we're here to see.
+            let was = if live && !from_me {
+                w.revocable(chat, &author, author_is_me, &target.id)?
+            } else {
+                None
+            };
             w.revoke(chat, &author, author_is_me, &target.id)?;
+            if let Some((ts, body)) = was {
+                return Ok(Some(Fresh {
+                    from_me: author_is_me,
+                    once: None,
+                    chat: w.resolve(chat)?,
+                    sender: if author_is_me {
+                        ME.to_owned()
+                    } else {
+                        w.resolve(&author)?
+                    },
+                    id: target.id,
+                    ts,
+                    kind: Kind::Deleted,
+                    body,
+                }));
+            }
         }
         Content::Edit(target, body) => {
             let (author, author_is_me) = target.author(sender, from_me);
@@ -3048,6 +3081,140 @@ fn is_only_noise(m: &wa::Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who a deletion is reported for, and what goes.
+    #[test]
+    fn plugins_hear_of_deletions_by_others_once() {
+        use waproto::protobuf::MessageField;
+        const DM: &str = "123@s.whatsapp.net";
+        const GROUP: &str = "55-66@g.us";
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let info = |chat: &str, sender: &str, mine: bool, id: &str, ts: i64| {
+            let mut info = MessageInfo::default();
+            info.source.chat = chat.parse().unwrap();
+            info.source.sender = sender.parse().unwrap();
+            info.source.is_from_me = mine;
+            info.id = id.into();
+            info.timestamp = whatsapp_rust::wacore::time::from_secs_or_now(ts);
+            info
+        };
+        let revoke = |id: &str, mine: bool, participant: Option<&str>| {
+            let mut key = wa::MessageKey::default();
+            key.id = Some(id.into());
+            key.from_me = Some(mine);
+            key.participant = participant.map(str::to_owned);
+            let mut pm = wa::message::ProtocolMessage::default();
+            pm.key = MessageField::some(key);
+            pm.r#type = Some(wa::message::protocol_message::Type::Revoke);
+            let mut m = wa::Message::default();
+            m.protocol_message = MessageField::some(pm);
+            m
+        };
+        let mut live = |message: &wa::Message, info: &MessageInfo| {
+            db.write(|w| ingest_live(w, message, info)).unwrap()
+        };
+        let text = wa::Message::text("secret");
+
+        // Someone else deletes their own: reported with the original's
+        // details and text, then never again.
+        live(&text, &info(DM, DM, false, "a", 10));
+        let gone = live(&revoke("a", true, None), &info(DM, DM, false, "r1", 20)).unwrap();
+        assert_eq!(
+            (gone.chat.as_str(), gone.sender.as_str(), gone.id.as_str()),
+            (DM, DM, "a")
+        );
+        assert_eq!(
+            (gone.ts, gone.from_me, gone.kind, gone.body.as_deref()),
+            (10, false, Kind::Deleted, Some("secret"))
+        );
+        assert!(live(&revoke("a", true, None), &info(DM, DM, false, "r2", 21)).is_none());
+
+        // I delete mine, from the phone: not reported.
+        live(&text, &info(DM, DM, true, "b", 30));
+        assert!(live(&revoke("b", true, None), &info(DM, DM, true, "r3", 31)).is_none());
+
+        // View-once is never kept, so never reported.
+        let mut image = wa::message::ImageMessage::default();
+        image.view_once = Some(true);
+        let mut once = wa::Message::default();
+        once.image_message = MessageField::some(image);
+        live(&once, &info(DM, DM, false, "c", 40));
+        assert!(live(&revoke("c", true, None), &info(DM, DM, false, "r4", 41)).is_none());
+
+        // Status posts stay out of plugins.
+        let status = crate::store::STATUS;
+        live(&text, &info(status, DM, false, "d", 50));
+        assert!(live(&revoke("d", true, None), &info(status, DM, false, "r5", 51)).is_none());
+
+        // Never received.
+        assert!(live(&revoke("e", true, None), &info(DM, DM, false, "r6", 60)).is_none());
+
+        // A group admin deletes someone's message: the author's, not theirs.
+        let author = "777@s.whatsapp.net";
+        let admin = "888@s.whatsapp.net";
+        live(&text, &info(GROUP, author, false, "f", 70));
+        let gone = live(
+            &revoke("f", false, Some(author)),
+            &info(GROUP, admin, false, "r7", 71),
+        )
+        .unwrap();
+        assert_eq!((gone.sender.as_str(), gone.ts), (author, 70));
+
+        // Deleted by history sync or an older page (not live): silent.
+        live(&text, &info(DM, DM, false, "g", 80));
+        let quiet = db
+            .write(|w| {
+                apply_content(
+                    w,
+                    DM,
+                    DM,
+                    false,
+                    "r8",
+                    81,
+                    &revoke("g", true, None),
+                    Status::Delivered,
+                    false,
+                )
+            })
+            .unwrap();
+        assert!(quiet.is_none());
+
+        // However it was reported, nothing of the originals is left.
+        let left = db.messages(DM, None, 50).unwrap();
+        for id in ["a", "b", "g"] {
+            let m = left.iter().find(|m| m.msg_id == id).unwrap();
+            assert_eq!((m.kind, m.body.as_deref()), (Kind::Deleted, None), "{id}");
+        }
+    }
+
+    /// Deleting leaves unread counts alone, and takes what plugins made of
+    /// the text with it, but not what they say about the deletion.
+    #[test]
+    fn a_deletion_replaces_what_plugins_showed() {
+        use crate::plugins::Shown;
+        const DM: &str = "123@s.whatsapp.net";
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        db.write(|w| {
+            let m = wa::Message::text("secret");
+            apply_content(w, DM, DM, false, "a", 10, &m, Status::Delivered, true)?;
+            w.plugin_shown(DM, DM, "a", "Upper", &Shown::Replace("SECRET".into()))
+        })
+        .unwrap();
+        let unread = db.chats().unwrap()[0].unread;
+        db.write(|w| {
+            w.revoke(DM, DM, false, "a")?;
+            w.plugin_shown(DM, DM, "a", "Keep", &Shown::Note("Deleted: secret".into()))?;
+            // The same deletion again.
+            w.revoke(DM, DM, false, "a")?;
+            assert!(w.is_deleted(DM, DM, "a")?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.chats().unwrap()[0].unread, unread);
+        let view = db.messages(DM, None, 5).unwrap()[0].plugin.clone().unwrap();
+        assert_eq!(view.replaced, None);
+        assert_eq!(view.notes, [("Deleted: secret".into(), "Keep".into())]);
+    }
 
     #[test]
     fn chat_changes_show_at_once_and_can_be_put_back() {

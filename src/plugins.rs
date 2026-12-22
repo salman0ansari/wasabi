@@ -22,6 +22,8 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use futures::channel::mpsc::UnboundedSender as UiSender;
 
+mod data;
+
 use crate::model::ComposeKind;
 use crate::wa::{Command, Update};
 
@@ -310,6 +312,10 @@ fn compose_entries(
         .collect()
 }
 
+/// The longest note under a message: room for a long one kept after its
+/// deletion.
+const NOTE_TEXT: usize = 4000;
+
 /// The most a panel may hold.
 const PANEL_ITEMS: usize = 200;
 const PANEL_TEXT: usize = 2000;
@@ -416,6 +422,8 @@ pub async fn allows(signal: Signal) -> bool {
 pub enum Request {
     /// Read the plugin folder and grants again, and start what's enabled.
     Reload,
+    /// The user removed this plugin: stop it and drop what it saved.
+    Forget(String),
     Message(NewMessage),
     Run {
         plugin: String,
@@ -436,6 +444,8 @@ pub enum Request {
 
 /// How long one call into a plugin may run.
 const CALL_LIMIT: Duration = Duration::from_millis(500);
+/// Past this, reading or writing saved data is the disk's doing.
+const SLOW_DISK: Duration = Duration::from_millis(50);
 /// How often the clock that enforces it ticks.
 const TICK: Duration = Duration::from_millis(10);
 /// The most memory one plugin may hold.
@@ -495,6 +505,7 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
             for request in rx {
                 match request {
                     Request::Reload => host.reload(),
+                    Request::Forget(plugin) => host.forget(&plugin),
                     Request::Message(m) => host.message(&m),
                     Request::Run { plugin, id, chat } => host.run(&plugin, &id, chat.as_deref()),
                     Request::Signal { signal, reply } => {
@@ -564,6 +575,15 @@ impl State {
                 "this plugin may not: {}",
                 p.describe().to_lowercase()
             ))
+        }
+    }
+
+    /// A slow disk doesn't count against the plugin. Quick calls do, so one
+    /// that saves in a loop is still stopped.
+    fn forgive(&mut self, started: Instant) {
+        let took = started.elapsed();
+        if took > SLOW_DISK {
+            self.waited += took;
         }
     }
 
@@ -848,6 +868,20 @@ impl wit_host::Host for State {
         })
     }
 
+    fn saved(&mut self, key: String) -> Result<Option<String>, String> {
+        let started = Instant::now();
+        let value = data::get(&data::path(&self.db), &self.id, &key);
+        self.forgive(started);
+        value
+    }
+
+    fn save(&mut self, key: String, value: Option<String>) -> Result<(), String> {
+        let started = Instant::now();
+        let done = data::set(&data::path(&self.db), &self.id, &key, value.as_deref());
+        self.forgive(started);
+        done
+    }
+
     fn set_draft(&mut self, text: String) -> Result<(), String> {
         if !self.granted.contains(&Permission::Ui) {
             return Err("this plugin may not use the message box".into());
@@ -919,6 +953,19 @@ impl Host {
         }
         self.publish_commands();
         self.publish_compose();
+    }
+
+    /// Stop a removed plugin first, so it can't save again, then drop its
+    /// data. Turning off, updating and reinstalling don't come here.
+    fn forget(&mut self, plugin: &str) {
+        self.running.retain(|r| r.id != plugin);
+        self.publish_compose();
+        if let Err(e) = data::forget(&data::path(&self.db), plugin) {
+            log::warn!("plugin {plugin}: {e}");
+            let _ = self.ui.unbounded_send(Update::Problem(format!(
+                "Couldn't delete what {plugin} saved: {e}"
+            )));
+        }
     }
 
     /// Tell the UI what the running plugins add to the + menu, if that
@@ -1062,7 +1109,9 @@ impl Host {
                 Ok(Display::Keep) => None,
                 Ok(Display::Hide) => Some(Shown::Hide),
                 Ok(Display::Replace(text)) => Some(Shown::Replace(text)),
-                Ok(Display::Note(text)) => Some(Shown::Note(text.chars().take(500).collect())),
+                Ok(Display::Note(text)) => {
+                    Some(Shown::Note(text.chars().take(NOTE_TEXT).collect()))
+                }
                 Err(e) => {
                     failed.push((ix, e));
                     continue;
@@ -1075,6 +1124,7 @@ impl Host {
                     msg_id: m.id.clone(),
                     plugin: r.name.clone(),
                     shown,
+                    deleted: m.kind == "deleted",
                 });
             }
         }
@@ -1537,6 +1587,103 @@ mod tests {
         let entries = compose_entries(&kinds, &both, &chats);
         assert!(entries[0].offered_in("1@s.whatsapp.net"));
         assert!(!entries[0].offered_in("2@s.whatsapp.net"));
+    }
+
+    /// The real keep-deleted plugin, when built, notes what was deleted and
+    /// leaves everything else alone.
+    #[test]
+    fn the_keep_deleted_plugin_notes_what_was_deleted() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wasm = root.join("target/plugins/wasm32-wasip2/release/wasabi_keep_deleted.wasm");
+        if !wasm.is_file() {
+            eprintln!("skipped: keep-deleted plugin not built");
+            return;
+        }
+        let manifest = Manifest::parse(
+            &std::fs::read_to_string(root.join("plugins/keep-deleted/plugin.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.permissions, [Permission::Messages]);
+        let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
+        let (wa, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = engine().unwrap();
+        start_clock(&engine);
+        let mut host = Host {
+            engine,
+            ui,
+            wa,
+            db: PathBuf::new(),
+            running: Vec::new(),
+            composing: Vec::new(),
+        };
+        let grant = Grant {
+            enabled: true,
+            permissions: manifest.permissions.clone(),
+            chats: vec![],
+            domains: vec![],
+        };
+        let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
+        host.running.push(running);
+        let mut ask = |kind: &str, text: Option<String>| {
+            host.message(&NewMessage {
+                chat: "1@s.whatsapp.net".into(),
+                chat_name: "A".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: "A".into(),
+                from_me: false,
+                id: "M".into(),
+                ts: 1,
+                kind: kind.into(),
+                text,
+            });
+            match wa_rx.try_recv() {
+                Ok(Command::PluginShown { shown, deleted, .. }) => {
+                    assert!(deleted);
+                    Some(shown)
+                }
+                _ => None,
+            }
+        };
+        assert_eq!(ask("text", Some("hello".into())), None);
+        assert_eq!(
+            ask("deleted", Some("hello".into())),
+            Some(Shown::Note("Deleted: hello".into()))
+        );
+        assert_eq!(
+            ask("deleted", None),
+            Some(Shown::Note(
+                "A message without text was deleted; it can't be kept".into()
+            ))
+        );
+        // A long message survives, up to the note limit.
+        let Some(Shown::Note(note)) = ask("deleted", Some("é".repeat(5000))) else {
+            panic!("no note");
+        };
+        assert_eq!(note.chars().count(), NOTE_TEXT);
+        assert!(ui_rx.try_recv().is_err(), "no problems");
+    }
+
+    /// Removing a plugin stops it and drops what it saved, and only that.
+    #[test]
+    fn removing_a_plugin_forgets_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wasabi.db");
+        let file = data::path(&db);
+        data::set(&file, "gone", "k", Some("1")).unwrap();
+        data::set(&file, "kept", "k", Some("2")).unwrap();
+        let (ui, _ui_rx) = futures::channel::mpsc::unbounded();
+        let (wa, _wa_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut host = Host {
+            engine: engine().unwrap(),
+            ui,
+            wa,
+            db,
+            running: Vec::new(),
+            composing: Vec::new(),
+        };
+        host.forget("gone");
+        assert_eq!(data::get(&file, "gone", "k"), Ok(None));
+        assert_eq!(data::get(&file, "kept", "k"), Ok(Some("2".into())));
     }
 
     /// The compose plugin, when built, adds its entries and takes them away

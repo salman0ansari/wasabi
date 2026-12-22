@@ -1,0 +1,5 @@
+id = "keep-deleted"
+name = "Keep deleted messages"
+version = "0.1.0"
+description = "Shows what a message said after its sender deletes it: only text and captions, and only if wasabi was running and had received it. People delete things for a reason, so please respect their privacy."
+permissions = ["messages"]
