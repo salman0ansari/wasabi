@@ -651,6 +651,7 @@ pub(super) fn tile(app: &Wasabi, message: &Message, (width, height): (f32, f32))
         .label("Play video")
         .focusable(true)
         .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.open_video(&open, tx))
+        .children(app.auto_fetch(message))
         .when_some(pixels, |d, pixels| {
             d.child(
                 el().key(format!("video-in-{}", message.row))

@@ -24,8 +24,8 @@ const PARALLEL: usize = 4;
 
 pub(super) struct Loader {
     cap: i64,
-    /// What to load, how large, and whether in HD.
-    pending: VecDeque<(MediaKey, (Fit, bool), Reply)>,
+    /// What to load, how large, whether in HD, and whether to download it.
+    pending: VecDeque<(MediaKey, (Fit, bool, bool), Reply)>,
     running: JoinSet<Option<Loaded>>,
     /// HD copies that wouldn't download, and when: not tried again at once.
     failed_hd: HashMap<MediaKey, Instant>,
@@ -59,14 +59,14 @@ impl Loader {
         }
     }
 
-    pub fn request(&mut self, key: MediaKey, fit: (Fit, bool), reply: Reply) {
+    pub fn request(&mut self, key: MediaKey, fit: (Fit, bool, bool), reply: Reply) {
         self.pending.retain(|(_, _, tx)| !tx.is_closed());
         self.pending.push_back((key, fit, reply));
     }
 
     pub fn start(&mut self, store: &mut Store, client: &Arc<Client>, online: bool) {
         while self.running.len() < PARALLEL {
-            let Some((key, (fit, hd), mut reply)) = self.pending.pop_front() else {
+            let Some((key, (fit, hd, fetch), mut reply)) = self.pending.pop_front() else {
                 break;
             };
             if reply.is_closed() {
@@ -84,6 +84,8 @@ impl Loader {
                     continue;
                 }
             };
+            // Without `fetch`, only what's here: the cache, or the preview.
+            let online = online && fetch;
             let hd = hd
                 .then(|| store.write(|w| w.hd_source(&key)).ok().flatten())
                 .flatten()

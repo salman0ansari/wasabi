@@ -7,11 +7,21 @@ use super::prefs::{Confirm, Load, radio, segmented, setting, switch, two_lines};
 use super::rt::{When, color, list_row, pill_button, style};
 use super::updates::heading;
 use super::{Icon, Wasabi, muted, read, theme};
+use crate::model::Kind;
 use crate::settings::{Preview, TextSize};
-use crate::wa::account::Request;
+use crate::wa::{Command, account::Request};
 
 /// Media cache limits to choose from, in MiB.
 const LIMITS: [u32; 6] = [0, 128, 256, 512, 1024, 2048];
+
+/// A kind of media that can download by itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Auto {
+    Photos,
+    Audio,
+    Videos,
+    Documents,
+}
 
 /// How much downloaded media there is.
 pub(super) type Storage = Load<u64>;
@@ -182,6 +192,24 @@ impl Wasabi {
                     this.save_settings();
                 },
             )))
+            .child(
+                setting(
+                    "Animate stickers",
+                    Some(if s.animate_stickers {
+                        "Stickers move by themselves"
+                    } else {
+                        "Stickers move under the pointer"
+                    }),
+                )
+                .child(
+                    switch("animate-stickers", "Animate stickers", s.animate_stickers).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.animate_stickers = !w.settings.animate_stickers;
+                            w.save_settings();
+                        },
+                    ),
+                ),
+            )
             .child(heading("Typing"))
             .child(setting(
                 "Send with",
@@ -389,6 +417,48 @@ impl Wasabi {
         });
     }
 
+    fn auto_switch(&self, what: Auto) -> El {
+        let s = &self.settings;
+        let (key, label, on) = match what {
+            Auto::Photos => ("auto-photos", "Photos", s.auto_photos),
+            Auto::Audio => ("auto-audio", "Audio", s.auto_audio),
+            Auto::Videos => ("auto-videos", "Videos", s.auto_videos),
+            Auto::Documents => ("auto-documents", "Documents", s.auto_documents),
+        };
+        let note = match what {
+            Auto::Photos if on => "Load as you see them",
+            Auto::Photos => "Load when you click them",
+            _ if on && s.media_cache_mib == 0 => "Needs downloads to be kept",
+            _ if on => "Ready to open once you've seen them",
+            _ => "Download when you open them",
+        };
+        setting(label, Some(note)).child(
+            switch(key, label, on)
+                .on_press(move |w: &mut Wasabi, tx: &mut Tx| w.toggle_auto(what, tx)),
+        )
+    }
+
+    fn toggle_auto(&mut self, what: Auto, _tx: &mut Tx) {
+        let s = &mut self.settings;
+        let (on, kinds): (_, &[Kind]) = match what {
+            Auto::Photos => (&mut s.auto_photos, &[]),
+            Auto::Audio => (&mut s.auto_audio, &[Kind::Voice, Kind::Audio]),
+            Auto::Videos => (&mut s.auto_videos, &[Kind::Video]),
+            Auto::Documents => (&mut s.auto_documents, &[Kind::Document]),
+        };
+        *on = !*on;
+        if !*on {
+            for kind in kinds {
+                let _ = self.commands.send(Command::StopPrefetch(*kind));
+            }
+        }
+        if what == Auto::Photos {
+            // Drawn again, previews load or wait as now chosen.
+            self.pictures.reload();
+        }
+        self.save_settings();
+    }
+
     pub(super) fn storage_page(&self) -> El {
         let used = match &self.prefs.storage {
             Load::Ready(bytes) => size_label(*bytes),
@@ -434,11 +504,17 @@ impl Wasabi {
                     ),
                 )
             })
-            .child(heading("Quality"))
+            .child(heading("Media auto-download"))
+            .child(self.auto_switch(Auto::Photos))
+            .child(self.auto_switch(Auto::Audio))
+            .child(self.auto_switch(Auto::Videos))
+            .child(self.auto_switch(Auto::Documents))
             .child(
                 setting(
                     "Download photos in HD",
-                    Some(if self.settings.hd_photos {
+                    Some(if self.settings.hd_photos && !self.settings.auto_photos {
+                        "Photos you download come in HD"
+                    } else if self.settings.hd_photos {
                         "Uses more data and storage"
                     } else {
                         "HD loads when you open a photo"

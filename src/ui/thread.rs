@@ -464,6 +464,8 @@ impl Wasabi {
                         .when(on_photo, |d| d.child(photo_meta(m, &meta))),
                 )
             })
+            // Videos ask from their tile, which albums use too.
+            .children(self.auto_fetch(m).filter(|_| m.kind != Kind::Video))
             .when(m.kind == Kind::Document, |d| {
                 d.child(files::document(m, row_.busy).when(media_first, |d| d.mt(-3.)))
             })

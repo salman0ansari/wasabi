@@ -70,6 +70,13 @@ pub enum Command {
         reply: files::Reply,
     },
     Played(MediaKey),
+    /// Download this into the cache when there's time, so it opens at once.
+    Prefetch {
+        key: MediaKey,
+        kind: Kind,
+    },
+    /// Auto-download of this kind was turned off.
+    StopPrefetch(Kind),
     Older {
         chat: String,
         id: String,
@@ -83,6 +90,8 @@ pub enum Command {
         fit: crate::media::Fit,
         /// The HD copy, where there is one and it loads.
         hd: bool,
+        /// Download it if it isn't here; else show its small preview.
+        fetch: bool,
         reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
     },
     /// Fetch a full-size profile picture to show, keeping it in memory only.
@@ -490,6 +499,7 @@ async fn session(
             let _ = ui.unbounded_send(Update::OnceAvailable(available.clone()));
         }
         media.start(&mut store, &client, online);
+        files.pump(&mut store, online.then(|| client.clone()), cache_cap);
         tokio::select! {
             Some(step) = uploads.recv() => step.run(&mut store,cache_cap),
             result = files.next() => {
@@ -662,7 +672,9 @@ async fn session(
                         portraits.request(&client, online, address, reply);
                     }
                 }
-                Some(Command::LoadMedia { key, fit, hd, reply }) => media.request(key, (fit, hd), reply),
+                Some(Command::LoadMedia { key, fit, hd, fetch, reply }) => media.request(key, (fit, hd, fetch), reply),
+                Some(Command::Prefetch { key, kind }) => files.want(key, kind),
+                Some(Command::StopPrefetch(kind)) => files.unwant(kind),
                 Some(Command::FullPhoto { address, reply }) => {
                     portraits.full(&client, online, address, reply);
                 }

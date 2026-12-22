@@ -22,6 +22,7 @@ pub(super) fn apply(settings: &Settings) {
     CLOCK_24H.set(settings.clock_24h);
     TEXT_SIZE.set(settings.text_size);
     crate::media::set_hd_uploads(settings.hd_uploads);
+    super::media::set_animate(settings.animate_stickers);
 }
 
 pub(super) fn clock_24h() -> bool {
@@ -93,7 +94,7 @@ const SECTIONS: [Section; 7] = [
         title: "Chats",
         note: "Theme, wallpaper, text size",
         also: "dark light system appearance enter send clock time 12 24 hour photo upload \
-               quality hd standard replace text emoji smiley",
+               quality hd standard replace text emoji smiley animate stickers",
     },
     Section {
         sub: Sub::Notifications,
@@ -108,8 +109,8 @@ const SECTIONS: [Section; 7] = [
         key: "settings-storage",
         icon: Icon::Database,
         title: "Storage",
-        note: "Downloaded media, HD photos",
-        also: "cache clear limit disk space quality download",
+        note: "Downloaded media, auto-download",
+        also: "cache clear limit disk space quality download hd photos audio videos documents",
     },
     Section {
         sub: Sub::Shortcuts,

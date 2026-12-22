@@ -42,8 +42,15 @@ pub struct Settings {
     pub hd_photos: bool,
     /// Photos we send keep more detail.
     pub hd_uploads: bool,
+    /// Download media as it comes on screen, without being asked.
+    pub auto_photos: bool,
+    pub auto_audio: bool,
+    pub auto_videos: bool,
+    pub auto_documents: bool,
     /// A typed smiley such as ":)" turns into its emoji.
     pub emoji_text: bool,
+    /// Animated stickers move by themselves, not only under the pointer.
+    pub animate_stickers: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +95,12 @@ impl Default for Settings {
             media_cache_mib: 256,
             hd_photos: false,
             hd_uploads: false,
+            auto_photos: true,
+            auto_audio: false,
+            auto_videos: false,
+            auto_documents: false,
             emoji_text: true,
+            animate_stickers: true,
         }
     }
 }
@@ -153,6 +165,7 @@ mod tests {
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
         assert!(!s.security_notifications);
         assert!(!s.hd_photos && !s.hd_uploads);
-        assert!(s.emoji_text);
+        assert!(s.auto_photos && !s.auto_audio && !s.auto_videos && !s.auto_documents);
+        assert!(s.emoji_text && s.animate_stickers);
     }
 }

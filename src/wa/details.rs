@@ -116,6 +116,8 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
             .take(64)
             .copied()
             .collect();
+    } else if let Some(photo) = base.image_message.as_option() {
+        out.size = photo.file_length;
     } else if let Some(video) = base
         .video_message
         .as_option()
