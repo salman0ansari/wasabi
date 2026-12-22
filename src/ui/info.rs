@@ -206,7 +206,7 @@ impl Wasabi {
             chrono::DateTime::from_timestamp(ts, 0)
                 .map(|d| {
                     d.with_timezone(&chrono::Local)
-                        .format("%-d %b, %H:%M")
+                        .format("%-d %b, %-I:%M %P")
                         .to_string()
                 })
                 .unwrap_or_default()

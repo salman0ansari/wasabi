@@ -583,7 +583,7 @@ fn day(ts: i64) -> chrono::NaiveDate {
 }
 
 fn short_clock(ts: i64) -> String {
-    local(ts).format("%H:%M").to_string()
+    local(ts).format("%-I:%M %P").to_string()
 }
 
 fn short_time(ts: i64) -> String {

@@ -776,7 +776,7 @@ fn top_bar(m: Option<Message>) -> El {
     let when = chrono::DateTime::from_timestamp(m.ts, 0)
         .map(|t| {
             t.with_timezone(&chrono::Local)
-                .format("%d/%m/%Y at %H:%M")
+                .format("%d/%m/%Y at %-I:%M %P")
                 .to_string()
         })
         .unwrap_or_default();
