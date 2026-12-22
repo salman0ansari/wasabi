@@ -9,6 +9,15 @@ pub mod picture;
 /// How long a call may ring, or take to connect, before we give up.
 pub const RING_SECS: u64 = 45;
 
+/// How long our asking to switch to video waits. The library gives up after
+/// five seconds (`VIDEO_UPGRADE_TIMEOUT`), so this is only a little more.
+pub const ASKING_SECS: u64 = 6;
+
+/// How long their asking stays up if we don't hear that they gave up.
+pub const ASKED_SECS: u64 = 30;
+
+const NOT_SWITCHED: &str = "They didn't switch to video";
+
 /// Signals kept while our own offer has no call id yet.
 const EARLY: usize = 8;
 
@@ -71,6 +80,15 @@ impl End {
     }
 }
 
+/// A question about switching a voice call to video that has no answer yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// We turned our camera on and wait for them.
+    Ours,
+    /// They want to, and wait for us.
+    Theirs,
+}
+
 /// The current call, or the one just over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -91,6 +109,16 @@ pub struct Call {
     /// The microphone or speaker can't be used just now.
     pub no_microphone: bool,
     pub no_speaker: bool,
+    /// The call shows video: it was offered so, or both agreed to switch.
+    pub video_on: bool,
+    /// Our camera is meant to be on. Only ever set by a press.
+    pub camera: bool,
+    pub their_camera: bool,
+    pub ask: Option<Ask>,
+    /// Numbers the questions, so a late timer ends only its own.
+    asks: u32,
+    /// What went wrong with a picture, to show.
+    pub problem: Option<&'static str>,
 }
 
 impl Call {
@@ -179,6 +207,35 @@ pub fn same_record(a_ts: i64, a_body: &str, b_ts: i64, b_body: &str) -> bool {
 pub enum Wait {
     Ring,
     Connect,
+    /// The question to switch to video with this number.
+    Ask(u32),
+}
+
+impl Wait {
+    pub fn secs(self, ask: Option<Ask>) -> u64 {
+        match self {
+            Wait::Ring | Wait::Connect => RING_SECS,
+            Wait::Ask(_) if ask == Some(Ask::Theirs) => ASKED_SECS,
+            Wait::Ask(_) => ASKING_SECS,
+        }
+    }
+}
+
+/// What the other side did about video in a call under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerVideo {
+    /// Asks to switch the call to video.
+    Asks,
+    /// Agreed to our asking.
+    Accepts,
+    /// Said no to it.
+    Refuses,
+    /// Their camera is on.
+    On,
+    /// Their camera is off; the call still shows video.
+    Off,
+    /// Video is over for both, or their asking is withdrawn.
+    Ended,
 }
 
 /// Something the other side said about a call.
@@ -222,7 +279,14 @@ pub enum Effect {
         seq: u64,
         on: bool,
     },
-    /// Call [`Calls::timeout`] after [`RING_SECS`].
+    /// Turn our camera on or off, and tell the other side. `ask` when turning
+    /// it on first needs them to agree. Only a press leads to `on`.
+    Camera {
+        seq: u64,
+        on: bool,
+        ask: bool,
+    },
+    /// Call [`Calls::timeout`] after [`Wait::secs`].
     Timer {
         seq: u64,
         wait: Wait,
@@ -278,6 +342,13 @@ impl Calls {
             connected: None,
             no_microphone: false,
             no_speaker: false,
+            video_on: video,
+            // Ringing here, nothing is opened until the user answers.
+            camera: video && direction == Direction::Outgoing,
+            their_camera: video,
+            ask: None,
+            asks: 0,
+            problem: None,
         });
         self.last_seq
     }
@@ -292,6 +363,10 @@ impl Calls {
             return;
         };
         call.phase = Phase::Ended(end);
+        call.camera = false;
+        call.their_camera = false;
+        call.ask = None;
+        call.problem = None;
         out.push(Effect::Record(Record {
             chat: call.chat.clone(),
             id: match &call.id {
@@ -312,13 +387,21 @@ impl Calls {
             return Vec::new();
         }
         let seq = self.begin(None, chat.clone(), Direction::Outgoing, video, now);
-        vec![
-            Effect::Place { seq, chat, video },
-            Effect::Timer {
+        let mut out = Vec::new();
+        if video {
+            // Ahead of the offer, which takes the camera's pictures.
+            out.push(Effect::Camera {
                 seq,
-                wait: Wait::Ring,
-            },
-        ]
+                on: true,
+                ask: false,
+            });
+        }
+        out.push(Effect::Place { seq, chat, video });
+        out.push(Effect::Timer {
+            seq,
+            wait: Wait::Ring,
+        });
+        out
     }
 
     /// Someone rings us. A second caller is declined and noted as missed.
@@ -362,6 +445,7 @@ impl Calls {
         if call.muted {
             out.push(Effect::Mute { seq, on: true });
         }
+        out.extend(camera_off(call));
         for (early_id, signal) in std::mem::take(&mut self.early) {
             if early_id == id {
                 out.extend(self.signal(&early_id, signal, now));
@@ -370,17 +454,27 @@ impl Calls {
         out
     }
 
-    pub fn accept(&mut self, seq: u64) -> Vec<Effect> {
+    /// Answer the call ringing, with our camera on if it is a video call and
+    /// the user chose that.
+    pub fn accept(&mut self, seq: u64, camera: bool) -> Vec<Effect> {
         match self.call(seq) {
             Some(call) if call.phase == Phase::Incoming => {
                 call.phase = Phase::Connecting;
-                vec![
-                    Effect::Answer { seq },
-                    Effect::Timer {
+                call.camera = camera && call.video;
+                let mut out = Vec::new();
+                if call.camera {
+                    out.push(Effect::Camera {
                         seq,
-                        wait: Wait::Connect,
-                    },
-                ]
+                        on: true,
+                        ask: false,
+                    });
+                }
+                out.push(Effect::Answer { seq });
+                out.push(Effect::Timer {
+                    seq,
+                    wait: Wait::Connect,
+                });
+                out
             }
             _ => Vec::new(),
         }
@@ -511,12 +605,10 @@ impl Calls {
             Some(call) if !matches!(call.phase, Phase::Incoming | Phase::Connected) => {
                 call.phase = Phase::Connected;
                 call.connected = Some(now);
-                // A mute chosen while it rang has to be said again.
-                if call.muted {
-                    vec![Effect::Mute { seq, on: true }]
-                } else {
-                    Vec::new()
-                }
+                // A mute or camera off chosen while it rang has to be said
+                // again.
+                let mute = call.muted.then_some(Effect::Mute { seq, on: true });
+                mute.into_iter().chain(camera_off(call)).collect()
             }
             _ => Vec::new(),
         }
@@ -538,6 +630,149 @@ impl Calls {
         out
     }
 
+    /// The user's camera button. In a voice call it asks them to switch; when
+    /// they have asked, it is the yes.
+    pub fn camera(&mut self, seq: u64, on: bool) -> Vec<Effect> {
+        let Some(call) = self.call(seq).filter(|c| c.phase != Phase::Incoming) else {
+            return Vec::new();
+        };
+        if !on {
+            if !call.camera {
+                return Vec::new();
+            }
+            call.problem = None;
+            call.ask = None;
+            call.camera = false;
+            return vec![Effect::Camera {
+                seq,
+                on: false,
+                ask: false,
+            }];
+        }
+        if call.camera {
+            return Vec::new();
+        }
+        if call.ask == Some(Ask::Theirs) {
+            call.ask = None;
+            call.video_on = true;
+            call.their_camera = true;
+        }
+        // There is nothing to ask until the call is on.
+        if !call.video_on && call.phase != Phase::Connected {
+            return Vec::new();
+        }
+        call.problem = None;
+        call.camera = true;
+        let ask = !call.video_on;
+        let mut out = vec![Effect::Camera { seq, on: true, ask }];
+        if ask {
+            call.ask = Some(Ask::Ours);
+            call.asks += 1;
+            out.push(Effect::Timer {
+                seq,
+                wait: Wait::Ask(call.asks),
+            });
+        }
+        out
+    }
+
+    /// "Not now" to their asking. There is no way to say so: theirs runs out.
+    pub fn refuse(&mut self, seq: u64) {
+        if let Some(call) = self.call(seq)
+            && call.ask == Some(Ask::Theirs)
+        {
+            call.ask = None;
+        }
+    }
+
+    /// The other side, about video.
+    pub fn peer_video(&mut self, seq: u64, what: PeerVideo) -> Vec<Effect> {
+        let Some(call) = self.call(seq).filter(|c| c.phase != Phase::Incoming) else {
+            return Vec::new();
+        };
+        let ours = call.ask == Some(Ask::Ours);
+        let mut out = Vec::new();
+        match what {
+            // Both asking at once is a yes to each other.
+            PeerVideo::Asks if ours => return self.peer_video(seq, PeerVideo::Accepts),
+            PeerVideo::Asks => {
+                if !call.video_on && call.ask.is_none() {
+                    call.ask = Some(Ask::Theirs);
+                    call.asks += 1;
+                    out.push(Effect::Timer {
+                        seq,
+                        wait: Wait::Ask(call.asks),
+                    });
+                }
+            }
+            PeerVideo::Accepts => {
+                if ours {
+                    call.ask = None;
+                    call.video_on = true;
+                    call.their_camera = true;
+                }
+            }
+            PeerVideo::On => {
+                call.ask = None;
+                call.video_on = true;
+                call.their_camera = true;
+            }
+            PeerVideo::Off => {
+                call.their_camera = false;
+                if call.ask == Some(Ask::Theirs) {
+                    call.ask = None;
+                }
+            }
+            PeerVideo::Refuses => {
+                if ours {
+                    out.extend(not_switched(call));
+                }
+            }
+            PeerVideo::Ended => {
+                if ours {
+                    out.extend(not_switched(call));
+                } else if call.camera {
+                    call.camera = false;
+                    out.push(Effect::Camera {
+                        seq,
+                        on: false,
+                        ask: false,
+                    });
+                }
+                call.ask = None;
+                call.video_on = false;
+                call.their_camera = false;
+            }
+        }
+        out
+    }
+
+    /// Our camera can't be used, or (no words) the call let go of it. The call
+    /// goes on without our picture.
+    pub fn camera_failed(&mut self, seq: u64, why: Option<&'static str>) -> Vec<Effect> {
+        let Some(call) = self.call(seq).filter(|c| c.camera) else {
+            return Vec::new();
+        };
+        let why = why.or((call.ask == Some(Ask::Ours)).then_some(NOT_SWITCHED));
+        if call.ask == Some(Ask::Ours) {
+            call.ask = None;
+        }
+        call.camera = false;
+        call.problem = why;
+        vec![Effect::Camera {
+            seq,
+            on: false,
+            ask: false,
+        }]
+    }
+
+    /// Their picture can't be decoded here.
+    pub fn picture_failed(&mut self, seq: u64) {
+        if let Some(call) = self.call(seq) {
+            call.problem = Some("Their video can't be shown");
+        }
+    }
+
     pub fn timeout(&mut self, seq: u64, wait: Wait) -> Vec<Effect> {
         let Some(call) = self.call(seq) else {
             return Vec::new();
@@ -556,6 +791,10 @@ impl Calls {
                 out.push(Effect::Terminate { seq });
                 self.end(End::Failed, Outcome::Failed, &mut out);
             }
+            (Wait::Ask(n), _) if n == call.asks => match call.ask {
+                Some(Ask::Ours) => out.extend(not_switched(call)),
+                _ => call.ask = None,
+            },
             _ => {}
         }
         out
@@ -582,6 +821,26 @@ impl Calls {
             call.no_speaker = !speaker;
         }
     }
+}
+
+/// Our camera is off in a call that shows video: say so to the other side.
+fn camera_off(call: &Call) -> Option<Effect> {
+    (call.video_on && !call.camera).then_some(Effect::Camera {
+        seq: call.seq,
+        on: false,
+        ask: false,
+    })
+}
+
+/// Our asking to switch came to nothing.
+fn not_switched(call: &mut Call) -> Option<Effect> {
+    call.ask = None;
+    call.problem = Some(NOT_SWITCHED);
+    std::mem::take(&mut call.camera).then_some(Effect::Camera {
+        seq: call.seq,
+        on: false,
+        ask: false,
+    })
 }
 
 #[cfg(test)]

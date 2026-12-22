@@ -1,6 +1,7 @@
 //! The glue against the library's own fake server: real signalling, no
 //! network, no media and no sound devices.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,7 +12,7 @@ use whatsapp_rust::NodeBuilder;
 use whatsapp_rust::test_support::CallFixture;
 
 use super::*;
-use crate::calls::{Call, End, audio};
+use crate::calls::{Ask, Call, End, audio};
 
 /// Devices never opened; counted to see that they are let go.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
@@ -19,6 +20,51 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 fn no_sound(_: Report) -> audio::Endpoints {
     OPEN.fetch_add(1, Ordering::SeqCst);
     audio::silent()
+}
+
+/// What the fake cameras of one test have done. Tests run on their own
+/// threads, and cameras are opened from the test's.
+#[derive(Default)]
+struct Cameras {
+    /// Those on now.
+    on: Arc<AtomicUsize>,
+    asked: Vec<String>,
+    /// The last one's way of saying what happens to it.
+    report: Option<OnCamera>,
+}
+
+thread_local! {
+    static CAMERAS: RefCell<Cameras> = RefCell::default();
+}
+
+struct FakeLens(Arc<AtomicUsize>);
+
+impl Lens for FakeLens {
+    fn keyframe(&self) {}
+}
+
+impl Drop for FakeLens {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn fake_eye(name: &str, report: OnCamera) -> (Box<dyn Lens>, camera::Source) {
+    CAMERAS.with_borrow_mut(|c| {
+        c.on.fetch_add(1, Ordering::SeqCst);
+        c.asked.push(name.to_owned());
+        c.report = Some(report);
+        let lens: Box<dyn Lens> = Box::new(FakeLens(c.on.clone()));
+        (lens, camera::Source::silent())
+    })
+}
+
+fn cameras_on() -> usize {
+    CAMERAS.with_borrow(|c| c.on.load(Ordering::SeqCst))
+}
+
+fn cameras_opened() -> usize {
+    CAMERAS.with_borrow(|c| c.asked.len())
 }
 
 struct Rig {
@@ -42,6 +88,7 @@ impl Rig {
         let (ui_tx, ui) = unbounded();
         let (mut calls, notes) = Calls::new(fixture.client().clone(), ui_tx);
         calls.sound = no_sound;
+        calls.eye = fake_eye;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("a.db")).unwrap();
         Rig {
@@ -256,4 +303,276 @@ fn numbers_are_kept_out_of_the_log() {
         "no …@lid at … Hz"
     );
     assert_eq!(redact("status 463"), "status 463");
+}
+
+fn video_offer(rig: &Rig, id: &str) -> NodeBuilder {
+    let codec = |tag: &'static str, attr: &'static str, value: &'static str| {
+        NodeBuilder::new(tag)
+            .attr("enc", attr)
+            .attr("rate", value)
+            .build()
+    };
+    NodeBuilder::new("offer")
+        .attr("call-id", id.to_owned())
+        .attr("call-creator", rig.fixture.peer().clone())
+        .children([
+            codec("audio", "opus", "16000"),
+            NodeBuilder::new("video")
+                .attr("enc", "H264")
+                .attr("dec", "H264")
+                .build(),
+        ])
+}
+
+/// What must hold nothing once a call is over, taken while it is on.
+fn held(rig: &Rig) -> async_channel::Sender<VideoFrame> {
+    rig.calls.picture.as_ref().expect("a decoder").sink()
+}
+
+fn released(rig: &Rig, decoder: &async_channel::Sender<VideoFrame>) {
+    assert_eq!(cameras_on(), 0, "camera left on");
+    assert!(rig.calls.camera.is_none() && rig.calls.source.is_none());
+    assert!(rig.calls.picture.is_none() && decoder.is_closed());
+    assert!(rig.calls.audio.is_none());
+}
+
+impl Rig {
+    async fn video_call(&mut self) -> String {
+        let chat = self.peer();
+        self.command(CallCommand::Start { chat, video: true });
+        let offer = self.fixture.next_offer().await.expect("an offer");
+        assert!(
+            offer
+                .stanza()
+                .get_optional_child("offer")
+                .is_some_and(|o| o.get_optional_child("video").is_some())
+        );
+        offer.complete().unwrap();
+        let note = self.notes.recv().await.unwrap();
+        self.calls.note(note, &mut self.store).unwrap();
+        self.call().id.clone().expect("an id")
+    }
+
+    /// Whether a `<video>` with this state has gone to the server.
+    async fn sent_video(&self, state: u8) -> bool {
+        for _ in 0..200 {
+            let nodes = self.fixture.outgoing_stanzas().unwrap();
+            let found = nodes.iter().filter(|n| n.tag == "call").any(|n| {
+                n.get_optional_child("video").is_some_and(|v| {
+                    v.attrs()
+                        .optional_string("state")
+                        .is_some_and(|s| *s == state.to_string())
+                })
+            });
+            if found {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// Let the glue hear its own notes until this holds.
+    async fn until(&mut self, what: impl Fn(&Call) -> bool) {
+        while !what(self.call()) {
+            let note = tokio::time::timeout(Duration::from_secs(5), self.notes.recv())
+                .await
+                .unwrap_or_else(|_| panic!("never: {:?}", self.calls.rules.current()))
+                .unwrap();
+            self.calls.note(note, &mut self.store).unwrap();
+        }
+    }
+
+    async fn their_video(&mut self, id: &str, state: u8) {
+        let action = self
+            .action("video", id)
+            .attr("state", state.to_string())
+            .attr("dec", "H264");
+        self.peer_says(false, action).await;
+    }
+
+    fn media(&mut self, event: Option<CallEvent>) {
+        let seq = self.call().seq;
+        self.calls
+            .note(Note::Media { seq, event }, &mut self.store)
+            .unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    HangUp,
+    Quit,
+    Dropped,
+    Unlinked,
+    Declined,
+    TheyHungUp,
+    NoAnswer,
+    MediaGone,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_way_a_video_call_ends_releases_the_camera_and_decoder() {
+    for way in [
+        Way::HangUp,
+        Way::Quit,
+        Way::Dropped,
+        Way::Unlinked,
+        Way::Declined,
+        Way::TheyHungUp,
+        Way::NoAnswer,
+        Way::MediaGone,
+    ] {
+        let mut rig = Rig::new().await;
+        let id = rig.video_call().await;
+        assert_eq!(cameras_on(), 1, "{way:?}");
+        assert!(rig.call().camera && rig.call().video);
+        let decoder = held(&rig);
+        let seq = rig.call().seq;
+        match way {
+            Way::HangUp => rig.command(CallCommand::HangUp(seq)),
+            Way::Quit => {
+                let (done, _ended) = std::sync::mpsc::channel();
+                rig.command(CallCommand::ShutDown(done));
+            }
+            Way::Dropped => rig.calls.lost(&mut rig.store).unwrap(),
+            Way::Unlinked => rig.calls.clear(),
+            Way::Declined => {
+                let no = rig.action("reject", &id);
+                rig.peer_says(false, no).await;
+            }
+            Way::TheyHungUp => {
+                let gone = rig.action("terminate", &id);
+                rig.peer_says(false, gone).await;
+            }
+            Way::NoAnswer => {
+                let note = Note::Timer {
+                    seq,
+                    wait: Wait::Ring,
+                };
+                rig.calls.note(note, &mut rig.store).unwrap();
+            }
+            Way::MediaGone => rig.media(None),
+        }
+        released(&rig, &decoder);
+        rig.fixture.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_offer_opens_no_camera_until_answered_with_it() {
+    let mut rig = Rig::new().await;
+    let node = video_offer(&rig, "IN1");
+    rig.peer_says(false, node).await;
+    let seq = rig.call().seq;
+    assert!(rig.call().video && rig.call().phase == Phase::Incoming);
+    rig.command(CallCommand::Camera { seq, on: true });
+    assert_eq!((cameras_opened(), rig.calls.picture.is_none()), (0, true));
+    // Answered elsewhere while ringing.
+    let gone = NodeBuilder::new("terminate")
+        .attr("call-id", "IN1")
+        .attr("call-creator", rig.fixture.peer().clone())
+        .attr("reason", "accepted_elsewhere");
+    rig.peer_says(false, gone).await;
+    assert_eq!(rig.call().phase, Phase::Ended(End::Elsewhere));
+    assert_eq!(cameras_opened(), 0);
+
+    // Without the camera: their picture still has somewhere to go.
+    let node = video_offer(&rig, "IN2");
+    rig.peer_says(false, node).await;
+    let seq = rig.call().seq;
+    rig.command(CallCommand::Accept { seq, camera: false });
+    assert_eq!(cameras_opened(), 0);
+    let decoder = held(&rig);
+    rig.command(CallCommand::HangUp(seq));
+    released(&rig, &decoder);
+
+    // With it, by name. The library can't set this offer up (it has no
+    // key), which is one more way for a call to end.
+    let node = video_offer(&rig, "IN3");
+    rig.peer_says(false, node).await;
+    let seq = rig.call().seq;
+    rig.command(CallCommand::ChooseCamera("Desk".into()));
+    rig.command(CallCommand::Accept { seq, camera: true });
+    assert_eq!((cameras_on(), cameras_opened()), (1, 1));
+    CAMERAS.with_borrow(|c| assert_eq!(c.asked, ["Desk"]));
+    let decoder = held(&rig);
+    rig.until(|c| !c.active()).await;
+    released(&rig, &decoder);
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_camera_goes_off_and_on_in_a_video_call() {
+    let mut rig = Rig::new().await;
+    let id = rig.video_call().await;
+    let seq = rig.call().seq;
+    rig.command(CallCommand::Camera { seq, on: false });
+    assert_eq!(cameras_on(), 0);
+    assert!(rig.sent_video(6).await, "not told it is off");
+    rig.command(CallCommand::Camera { seq, on: true });
+    assert_eq!(cameras_on(), 1);
+    assert!(rig.sent_video(1).await, "not told it is on");
+
+    // A camera that stops leaves the call on, and says why. One already
+    // turned off says nothing.
+    let stale = Note::CameraStopped {
+        seq,
+        camera: 1,
+        why: Some("old"),
+    };
+    rig.calls.note(stale, &mut rig.store).unwrap();
+    assert!(rig.call().camera && rig.call().problem.is_none());
+    CAMERAS.with_borrow(|c| {
+        c.report.as_ref().unwrap()(camera::Event::Stopped(Some("No camera found")));
+    });
+    rig.until(|c| !c.camera).await;
+    assert_eq!(cameras_on(), 0);
+    assert!(rig.call().active());
+    assert_eq!(rig.call().problem, Some("No camera found"));
+
+    rig.their_video(&id, 6).await;
+    rig.until(|c| !c.their_camera).await;
+    rig.their_video(&id, 1).await;
+    rig.until(|c| c.their_camera).await;
+    rig.command(CallCommand::HangUp(seq));
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voice_call_turns_to_video_only_when_both_agree() {
+    let mut rig = Rig::new().await;
+    let id = rig.ring_them().await;
+    let seq = rig.call().seq;
+    rig.media(Some(CallEvent::MediaConnected));
+    assert_eq!((rig.call().phase, cameras_opened()), (Phase::Connected, 0));
+
+    // We ask, they agree.
+    rig.command(CallCommand::Camera { seq, on: true });
+    assert_eq!(rig.call().ask, Some(Ask::Ours));
+    assert!(rig.sent_video(11).await, "not asked");
+    rig.their_video(&id, 4).await;
+    rig.until(|c| c.video_on).await;
+    assert!(rig.call().camera && rig.call().ask.is_none());
+    let decoder = held(&rig);
+    rig.command(CallCommand::HangUp(seq));
+    released(&rig, &decoder);
+
+    // They ask: nothing opens until we say yes.
+    rig.fixture.shutdown().await.unwrap();
+    let mut rig = Rig::new().await;
+    let id = rig.ring_them().await;
+    let seq = rig.call().seq;
+    rig.media(Some(CallEvent::MediaConnected));
+    let opened = cameras_opened();
+    rig.their_video(&id, 11).await;
+    rig.until(|c| c.ask == Some(Ask::Theirs)).await;
+    assert_eq!(cameras_opened(), opened);
+    rig.command(CallCommand::Camera { seq, on: true });
+    assert!(rig.sent_video(4).await, "not accepted");
+    assert!(rig.call().video_on && rig.call().camera);
+    let decoder = held(&rig);
+    rig.command(CallCommand::HangUp(seq));
+    released(&rig, &decoder);
+    rig.fixture.shutdown().await.unwrap();
 }

@@ -42,6 +42,8 @@ pub struct Settings {
     pub hd_photos: bool,
     /// The note about headphones, on the first call, has been read.
     pub headphones_noted: bool,
+    /// The camera for video calls, by name; empty for whichever works.
+    pub camera: String,
     /// Photos we send keep more detail.
     pub hd_uploads: bool,
     /// Download media as it comes on screen, without being asked.
@@ -97,6 +99,7 @@ impl Default for Settings {
             media_cache_mib: 256,
             hd_photos: false,
             headphones_noted: false,
+            camera: String::new(),
             hd_uploads: false,
             auto_photos: true,
             auto_audio: false,
@@ -165,6 +168,7 @@ mod tests {
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
         assert!(!s.headphones_noted);
+        assert!(s.camera.is_empty());
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
         assert!(!s.security_notifications);

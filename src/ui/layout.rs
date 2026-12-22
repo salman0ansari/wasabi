@@ -214,13 +214,19 @@ impl Wasabi {
                         .child(icon(name, 20.))
                 };
                 let chat = thread.jid.clone();
-                // A narrow chat has room for the call that works.
-                d.when(!compact, |d| {
-                    d.child(unavailable("Video call (not available)", Icon::Video))
+                let can = self.can_call(&thread.jid);
+                let video = thread.jid.clone();
+                d.child(if can {
+                    action("video-call", Icon::Video, "Video call").on_press(
+                        move |s: &mut Wasabi, _: &mut Tx| s.start_call(video.clone(), true),
+                    )
+                } else {
+                    unavailable("Video call (not available)", Icon::Video)
                 })
-                .child(if self.can_call(&thread.jid) {
-                    action("voice-call", Icon::Phone, "Voice call")
-                        .on_press(move |s: &mut Wasabi, _: &mut Tx| s.start_call(chat.clone()))
+                .child(if can {
+                    action("voice-call", Icon::Phone, "Voice call").on_press(
+                        move |s: &mut Wasabi, _: &mut Tx| s.start_call(chat.clone(), false),
+                    )
                 } else {
                     unavailable("Voice call (not available)", Icon::Phone)
                 })

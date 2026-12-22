@@ -147,7 +147,7 @@ fn main() {
                     }
                     AppEvent::AnswerCall(call) => {
                         window.open();
-                        window.update(move |s, tx| s.answer_call(call, tx));
+                        window.update(move |s, tx| s.answer_call(call, false, tx));
                     }
                     // Declining needs no window.
                     AppEvent::DeclineCall(call) => {

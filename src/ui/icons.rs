@@ -39,6 +39,7 @@ icons! {
     CircleUserRound = "circle-user-round",
     Search = "search",
     Video = "video",
+    VideoOff = "video-off",
     EllipsisVertical = "ellipsis-vertical",
     FaceSlightlySmiling = "face-slightly-smiling",
     Mic = "mic",

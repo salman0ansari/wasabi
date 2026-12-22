@@ -113,7 +113,7 @@ fn nobody_answering_ends_after_the_wait() {
 
     // The ring timer of a call that was answered does nothing.
     let (mut calls, seq) = incoming();
-    calls.accept(seq);
+    calls.accept(seq, false);
     assert!(calls.timeout(seq, Wait::Ring).is_empty());
     let out = calls.timeout(seq, Wait::Connect);
     assert_eq!(records(&out)[0].outcome, Outcome::Failed);
@@ -166,7 +166,7 @@ fn a_video_offer_is_answered_like_any_other() {
     calls.offer("X".into(), CHAT.into(), true, 100);
     let seq = calls.current().unwrap().seq;
     assert!(calls.current().unwrap().video);
-    assert!(calls.accept(seq).contains(&Effect::Answer { seq }));
+    assert!(calls.accept(seq, false).contains(&Effect::Answer { seq }));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn late_events_from_an_earlier_call_change_nothing() {
     assert!(calls.broke(old, 103).is_empty());
     assert!(calls.timeout(old, Wait::Ring).is_empty());
     assert!(calls.hang_up(old, 103).is_empty());
-    assert!(calls.accept(old).is_empty());
+    assert!(calls.accept(old, false).is_empty());
     calls.devices(old, false, false);
     assert_eq!(calls.current(), Some(&now));
 }
@@ -198,9 +198,16 @@ enum Step {
     ConnectOut,
     Lost,
     Quit,
+    AcceptWithCamera,
+    CameraOn,
+    CameraOff,
+    Refuse,
+    Video(PeerVideo),
+    CameraFailed,
+    AskOut,
 }
 
-const STEPS: [Step; 16] = [
+const STEPS: [Step; 28] = [
     Step::Placed,
     Step::Accept,
     Step::Decline,
@@ -217,12 +224,24 @@ const STEPS: [Step; 16] = [
     Step::ConnectOut,
     Step::Lost,
     Step::Quit,
+    Step::AcceptWithCamera,
+    Step::CameraOn,
+    Step::CameraOff,
+    Step::Refuse,
+    Step::Video(PeerVideo::Asks),
+    Step::Video(PeerVideo::Accepts),
+    Step::Video(PeerVideo::Refuses),
+    Step::Video(PeerVideo::On),
+    Step::Video(PeerVideo::Off),
+    Step::Video(PeerVideo::Ended),
+    Step::CameraFailed,
+    Step::AskOut,
 ];
 
 fn apply(calls: &mut Calls, seq: u64, step: Step) -> Vec<Effect> {
     match step {
         Step::Placed => calls.placed(seq, "X".into(), 105),
-        Step::Accept => calls.accept(seq),
+        Step::Accept => calls.accept(seq, false),
         Step::Decline => calls.decline(seq),
         Step::HangUp => calls.hang_up(seq, 110),
         Step::Peer(signal) => calls.signal("X", signal, 110),
@@ -232,19 +251,40 @@ fn apply(calls: &mut Calls, seq: u64, step: Step) -> Vec<Effect> {
         Step::ConnectOut => calls.timeout(seq, Wait::Connect),
         Step::Lost => calls.lost(110),
         Step::Quit => calls.shut_down(110),
+        Step::AcceptWithCamera => calls.accept(seq, true),
+        Step::CameraOn => calls.camera(seq, true),
+        Step::CameraOff => calls.camera(seq, false),
+        Step::Refuse => {
+            calls.refuse(seq);
+            Vec::new()
+        }
+        Step::Video(what) => calls.peer_video(seq, what),
+        Step::CameraFailed => calls.camera_failed(seq, Some("broken")),
+        Step::AskOut => {
+            let asks = calls.current().unwrap().asks;
+            calls.timeout(seq, Wait::Ask(asks))
+        }
     }
 }
 
 /// Every run of up to four events, on a call either way round.
 #[test]
 fn no_order_of_events_breaks_the_rules() {
-    for start in [Direction::Outgoing, Direction::Incoming] {
+    let ways = [Direction::Outgoing, Direction::Incoming];
+    for (start, video) in ways.into_iter().flat_map(|d| [(d, false), (d, true)]) {
         for code in 0..STEPS.len().pow(4) {
             let mut calls = Calls::default();
-            match start {
-                Direction::Outgoing => calls.start(CHAT.into(), false, 100),
-                Direction::Incoming => calls.offer("X".into(), CHAT.into(), false, 100),
+            let first = match start {
+                Direction::Outgoing => calls.start(CHAT.into(), video, 100),
+                Direction::Incoming => calls.offer("X".into(), CHAT.into(), video, 100),
             };
+            // Ringing here never touches the camera.
+            assert_eq!(
+                first
+                    .iter()
+                    .any(|e| matches!(e, Effect::Camera { on: true, .. })),
+                video && start == Direction::Outgoing
+            );
             let seq = calls.current().unwrap().seq;
             let (mut lines, mut run) = (0, Vec::new());
             let mut rest = code;
@@ -274,9 +314,153 @@ fn no_order_of_events_breaks_the_rules() {
                 if after.phase == Phase::Connected {
                     assert!(after.connected.is_some(), "{run:?}");
                 }
+                if !after.active() || after.phase == Phase::Incoming {
+                    assert!(!after.camera && after.ask.is_none(), "{run:?}");
+                }
+                // The camera is opened by a press and nothing else.
+                if out
+                    .iter()
+                    .any(|e| matches!(e, Effect::Camera { on: true, .. }))
+                {
+                    assert!(
+                        matches!(step, Step::CameraOn | Step::AcceptWithCamera),
+                        "{run:?}: {out:?}"
+                    );
+                    assert!(after.camera, "{run:?}");
+                }
+                // And whenever it goes off in a live call, that is said.
+                if before.camera && !after.camera && after.active() {
+                    assert!(
+                        out.iter()
+                            .any(|e| matches!(e, Effect::Camera { on: false, .. })),
+                        "{run:?}: {out:?}"
+                    );
+                }
+                if after.ask == Some(Ask::Ours) {
+                    assert!(after.camera && !after.video_on, "{run:?}");
+                }
             }
         }
     }
+}
+
+fn connected_voice_call() -> (Calls, u64) {
+    let (mut calls, seq) = incoming();
+    calls.accept(seq, false);
+    calls.connected(seq, 100);
+    (calls, seq)
+}
+
+const ON: Effect = Effect::Camera {
+    seq: 1,
+    on: true,
+    ask: false,
+};
+const ASK: Effect = Effect::Camera {
+    seq: 1,
+    on: true,
+    ask: true,
+};
+const OFF: Effect = Effect::Camera {
+    seq: 1,
+    on: false,
+    ask: false,
+};
+
+#[test]
+fn a_video_call_of_ours_opens_the_camera_before_the_offer() {
+    let mut calls = Calls::default();
+    let out = calls.start(CHAT.into(), true, 100);
+    assert_eq!(out[0], ON);
+    assert!(matches!(out[1], Effect::Place { video: true, .. }));
+    // Turned off while it rings: said again once they can hear it.
+    assert_eq!(calls.camera(1, false), [OFF]);
+    assert_eq!(calls.placed(1, "X".into(), 101), [OFF]);
+    calls.signal("X", Signal::Accepted, 102);
+    assert_eq!(calls.connected(1, 103), [OFF]);
+    assert_eq!(calls.camera(1, true), [ON]);
+}
+
+#[test]
+fn a_video_offer_is_answered_with_or_without_the_camera() {
+    for camera in [false, true] {
+        let mut calls = Calls::default();
+        calls.offer("X".into(), CHAT.into(), true, 100);
+        assert!(calls.camera(1, true).is_empty(), "opened while ringing");
+        let out = calls.accept(1, camera);
+        assert_eq!(out.contains(&ON), camera);
+        let call = calls.current().unwrap();
+        assert!(call.video_on && call.their_camera);
+        assert_eq!(call.camera, camera);
+        assert_eq!(calls.connected(1, 101).contains(&OFF), !camera);
+    }
+    // A voice call can't be answered with a camera.
+    let (mut calls, seq) = incoming();
+    assert!(!calls.accept(seq, true).contains(&ON));
+    assert!(!calls.current().unwrap().camera);
+}
+
+#[test]
+fn turning_the_camera_on_in_a_voice_call_asks_them() {
+    let (mut calls, seq) = connected_voice_call();
+    let timer = |n| Effect::Timer {
+        seq,
+        wait: Wait::Ask(n),
+    };
+    assert_eq!(calls.camera(seq, true), [ASK, timer(1)]);
+    assert_eq!(calls.current().unwrap().ask, Some(Ask::Ours));
+    assert!(calls.peer_video(seq, PeerVideo::Accepts).is_empty());
+    let call = calls.current().unwrap();
+    assert!(call.video_on && call.camera && call.their_camera && call.ask.is_none());
+    // Its timer is late now.
+    assert!(calls.timeout(seq, Wait::Ask(1)).is_empty());
+
+    // No answer, then a second asking that the first timer must not end.
+    let (mut calls, seq) = connected_voice_call();
+    calls.camera(seq, true);
+    assert_eq!(calls.camera(seq, false), [OFF]);
+    calls.camera(seq, true);
+    assert!(calls.timeout(seq, Wait::Ask(1)).is_empty());
+    assert_eq!(calls.timeout(seq, Wait::Ask(2)), [OFF]);
+    let call = calls.current().unwrap();
+    assert_eq!(call.problem, Some("They didn't switch to video"));
+    assert!(call.ask.is_none() && !call.camera && !call.video_on);
+}
+
+#[test]
+fn their_asking_is_answered_by_a_press_or_not_at_all() {
+    let (mut calls, seq) = connected_voice_call();
+    calls.peer_video(seq, PeerVideo::Asks);
+    assert_eq!(calls.current().unwrap().ask, Some(Ask::Theirs));
+    assert!(!calls.current().unwrap().camera);
+    calls.refuse(seq);
+    assert_eq!(calls.current().unwrap().ask, None);
+    calls.peer_video(seq, PeerVideo::Asks);
+    assert_eq!(calls.camera(seq, true), [ON]);
+    assert!(calls.current().unwrap().video_on);
+
+    // They give up.
+    let (mut calls, seq) = connected_voice_call();
+    calls.peer_video(seq, PeerVideo::Asks);
+    assert!(calls.peer_video(seq, PeerVideo::Ended).is_empty());
+    assert_eq!(calls.current().unwrap().ask, None);
+}
+
+#[test]
+fn a_failed_camera_leaves_the_call_and_their_picture() {
+    let mut calls = Calls::default();
+    calls.offer("X".into(), CHAT.into(), true, 100);
+    calls.accept(1, true);
+    calls.connected(1, 101);
+    assert_eq!(calls.camera_failed(1, Some("No camera found")), [OFF]);
+    let call = calls.current().unwrap();
+    assert!(call.active() && call.video_on && call.their_camera);
+    assert_eq!(call.problem, Some("No camera found"));
+    // Theirs goes off and on.
+    calls.peer_video(1, PeerVideo::Off);
+    assert!(!calls.current().unwrap().their_camera);
+    calls.peer_video(1, PeerVideo::On);
+    assert!(calls.current().unwrap().their_camera);
 }
 
 #[test]

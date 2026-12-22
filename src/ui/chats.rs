@@ -39,6 +39,7 @@ impl Wasabi {
                 }
                 Update::OnceAvailable(keys) => self.once = Rc::new(keys),
                 Update::Call(call) => self.show_call(call, tx),
+                Update::CallScreens(seq, screens) => self.show_call_screens(seq, screens),
                 Update::MissedCall { chat, name, video } => self.notify_missed(chat, &name, video),
                 Update::HistoryStored => {
                     if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {

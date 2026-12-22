@@ -21,7 +21,7 @@ mod twins;
 mod upload;
 mod vcard;
 
-pub use call::CallCommand;
+pub use call::{CallCommand, Screens};
 pub use details::{business_body, details};
 pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
@@ -307,6 +307,8 @@ pub enum Update {
     OnceAvailable(std::collections::HashSet<MediaKey>),
     /// The current call, or the one just over.
     Call(Option<crate::calls::Call>),
+    /// Where the pictures of the call with this number are drawn.
+    CallScreens(u64, Screens),
     /// A call rang and nobody here took it.
     MissedCall {
         chat: String,

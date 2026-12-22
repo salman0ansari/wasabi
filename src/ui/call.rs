@@ -1,20 +1,23 @@
 //! The call screens: the card while someone rings, the full screen of a call,
 //! and the bar that keeps it in reach while chatting.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rune::{Cursor, El, Tx, col, el, row, text};
+use rune::{Cursor, El, SurfaceFit, Transition, Tx, col, el, row, text};
 
 use super::rt::{BODY, SMALL, Task, When, color, pill_button, style};
 use super::{Icon, Wasabi, frame, icon, theme};
 use crate::calls::audio::{self, Tone};
-use crate::calls::{Call, Direction, End, Phase, clock};
+use crate::calls::{Ask, Call, Direction, End, Phase, clock};
 use crate::model::{Kind, Link};
 use crate::notify;
-use crate::wa::{CallCommand, Command};
+use crate::wa::{CallCommand, Command, Screens};
 
 /// The height of the bar above the app during a call.
 pub(super) const BAR: f32 = 40.;
+
+/// How long the pointer rests before the controls leave a picture.
+const REST: Duration = Duration::from_millis(2500);
 
 /// How long why a call ended stays up.
 const LINGER: Duration = Duration::from_secs(3);
@@ -31,6 +34,10 @@ pub(super) struct State {
     tick: Option<Task>,
     /// Takes an ended call off the screen.
     clear: Option<Task>,
+    /// Where the pictures of the call with this number are drawn.
+    screens: Option<(u64, Screens)>,
+    /// When the pointer last moved over the call.
+    moved: Option<Instant>,
 }
 
 fn kind_name(video: bool) -> &'static str {
@@ -89,14 +96,32 @@ impl Wasabi {
         let _ = self.commands.send(Command::Call(command));
     }
 
-    pub(super) fn start_call(&mut self, chat: String) {
+    /// Say which camera, ahead of anything that may open it.
+    fn choose_camera(&self) {
+        self.call_command(CallCommand::ChooseCamera(self.settings.camera.clone()));
+    }
+
+    pub(super) fn start_call(&mut self, chat: String, video: bool) {
         if self.can_call(&chat) {
-            self.call_command(CallCommand::Start { chat, video: false });
+            self.choose_camera();
+            self.call_command(CallCommand::Start { chat, video });
         }
     }
 
+    fn turn_camera(&mut self, seq: u64, on: bool) {
+        if on {
+            self.choose_camera();
+        }
+        self.call_command(CallCommand::Camera { seq, on });
+    }
+
+    /// Where the pictures of a call are drawn, told once there is one.
+    pub(super) fn show_call_screens(&mut self, seq: u64, screens: Screens) {
+        self.calls.screens = Some((seq, screens));
+    }
+
     /// Answer the call ringing, from its card or notification.
-    pub(crate) fn answer_call(&mut self, seq: u64, tx: &mut Tx) {
+    pub(crate) fn answer_call(&mut self, seq: u64, camera: bool, tx: &mut Tx) {
         let ringing = |c: &Call| c.seq == seq && c.phase == Phase::Incoming;
         if !self.calls.call.as_ref().is_some_and(ringing) {
             return;
@@ -107,7 +132,10 @@ impl Wasabi {
         self.calls.open = true;
         self.make_way_for_call();
         tx.blur();
-        self.call_command(CallCommand::Accept(seq));
+        if camera {
+            self.choose_camera();
+        }
+        self.call_command(CallCommand::Accept { seq, camera });
     }
 
     pub(crate) fn decline_call(&mut self, seq: u64) {
@@ -131,7 +159,11 @@ impl Wasabi {
         };
         let fresh = self.calls.call.as_ref().is_none_or(|c| c.seq != call.seq);
         if fresh {
-            self.calls = State::default();
+            self.calls = State {
+                // They may be told just ahead of the call itself.
+                screens: self.calls.screens.take(),
+                ..State::default()
+            };
             if call.active() {
                 self.pause_media();
                 if call.direction == Direction::Outgoing {
@@ -288,7 +320,12 @@ impl Wasabi {
         }
         let call = self.calls.call.as_ref()?;
         let on = color(theme::panel());
-        let label = format!("{} · {}", self.call_name(&call.chat), status(call, now()));
+        let name = self.call_name(&call.chat);
+        let label = if call.ask == Some(Ask::Theirs) {
+            format!("{name} wants to switch to video")
+        } else {
+            format!("{name} · {}", status(call, now()))
+        };
         Some(
             row()
                 .key("call-bar")
@@ -326,6 +363,138 @@ impl Wasabi {
         )
     }
 
+    /// The camera button, for calls that show video or could.
+    fn camera_button(&self, call: &Call) -> Option<El> {
+        let usable =
+            call.phase != Phase::Incoming && (call.video_on || call.phase == Phase::Connected);
+        if !usable {
+            return None;
+        }
+        let (seq, on) = (call.seq, call.camera);
+        // Off stands out in a video call; in a voice call it is how it is.
+        let off = call.video_on && !on;
+        let button = round_action(
+            "call-camera",
+            if on {
+                "Turn camera off"
+            } else {
+                "Turn camera on"
+            },
+            if off { Icon::VideoOff } else { Icon::Video },
+            56.,
+            if off { theme::text() } else { theme::raised() },
+            if off { theme::panel() } else { theme::text() },
+        );
+        Some(button.on_press(move |s: &mut Wasabi| s.turn_camera(seq, !on)))
+    }
+
+    /// Their picture, or who they are, with ours in a corner.
+    fn call_stage(&self, call: &Call, name: &str, width: f32) -> (El, bool, bool) {
+        let screens = self
+            .calls
+            .screens
+            .as_ref()
+            .filter(|s| s.0 == call.seq)
+            .map(|s| &s.1);
+        let drawn = |p: &&rune::Pixels| p.size().0 > 0;
+        let theirs = screens
+            .map(|s| &s.theirs)
+            .filter(drawn)
+            .filter(|_| call.active() && call.their_camera);
+        let ours = screens
+            .map(|s| &s.ours)
+            .filter(drawn)
+            .filter(|_| call.camera);
+        // A video call is black behind, so that pictures stand by themselves.
+        let dark = call.active() && (call.video_on || call.camera);
+        let (strong, quiet) = if dark {
+            (0xffffff, color(0xffffff).alpha(0.7))
+        } else {
+            (theme::text(), color(theme::muted()))
+        };
+        let body = match theirs {
+            Some(pixels) => el()
+                .key("call-theirs")
+                .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .label(format!("Video of {name}"))
+                .pixels_fit(pixels, SurfaceFit::Fit),
+            None => {
+                let off = call.active() && call.video_on && !call.their_camera;
+                let line = if off && call.phase == Phase::Connected {
+                    format!("Camera off · {}", status(call, now()))
+                } else {
+                    status(call, now())
+                };
+                col()
+                    .key("call-who")
+                    .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .center()
+                    .gap(12.)
+                    .child(self.portrait(&call.chat, name, 160.))
+                    .child(
+                        text(name.to_owned())
+                            .font(style(24., 600.))
+                            .color(color(strong))
+                            .truncate(),
+                    )
+                    .child(text(line).font(style(16., 400.)).color(quiet))
+            }
+        };
+        let corner = (width * 0.24).clamp(128., 240.);
+        let stage = el()
+            .key("call-stage")
+            .grow(1.)
+            .min_h(0.)
+            .when(dark, |d| d.fill(color(0x000000)))
+            .child(body)
+            .when_some(ours, |d, pixels| {
+                d.child(
+                    el().key("call-ours")
+                        .pin(None, Some(16.), Some(16.), None)
+                        .size(corner, corner * 9. / 16.)
+                        .radius(12.)
+                        .border(1., color(0xffffff).alpha(0.3))
+                        .label("Your camera")
+                        .pixels_fit(pixels, SurfaceFit::Fill),
+                )
+            });
+        (stage, theirs.is_some(), theirs.is_some() || ours.is_some())
+    }
+
+    /// Their asking to switch to video, or ours.
+    fn video_question(&self, call: &Call, name: &str) -> Option<El> {
+        let seq = call.seq;
+        let ask = call.ask?;
+        let line = match ask {
+            Ask::Ours => "Asking to switch to video…".to_owned(),
+            Ask::Theirs => format!("{name} wants to switch to video"),
+        };
+        Some(
+            row()
+                .key("call-ask")
+                .gap(12.)
+                .center_y()
+                .justify_center()
+                .flex_wrap()
+                .px(16.)
+                .py(8.)
+                .radius(20.)
+                .fill(color(theme::raised()))
+                .child(text(line).font(BODY).color(color(theme::text())))
+                .when(ask == Ask::Theirs, |d| {
+                    d.child(pill_button("call-video-no", "Not now", None).on_press(
+                        move |s: &mut Wasabi, _: &mut Tx| {
+                            s.call_command(CallCommand::RefuseVideo(seq));
+                        },
+                    ))
+                    .child(
+                        pill_button("call-video-yes", "Accept", Some(theme::accent()))
+                            .on_press(move |s: &mut Wasabi, _: &mut Tx| s.turn_camera(seq, true)),
+                    )
+                }),
+        )
+    }
+
     /// The call over the whole window.
     pub(super) fn call_screen(&self, width: f32, height: f32) -> Option<El> {
         if !self.calls.open {
@@ -340,11 +509,20 @@ impl Wasabi {
             (false, true) => Some("No speaker: you can't hear them."),
             (false, false) => None,
         };
+        let (stage, watching, picture) = self.call_stage(call, &name, width);
+        // Over a picture the controls leave while the pointer rests.
+        let resting = picture
+            && call.phase == Phase::Connected
+            && self.calls.moved.is_none_or(|at| at.elapsed() >= REST);
+        let shown = if resting { 0. } else { 1. };
         let top = row()
+            .key("call-top")
             .h(64.)
             .px(12.)
             .gap(8.)
             .center_y()
+            .opacity(shown)
+            .transition(Transition::opacity())
             .child(
                 super::rt::round_button("call-back", "Back to chats", Icon::ArrowLeft).on_press(
                     |s: &mut Wasabi, tx: &mut Tx| {
@@ -352,26 +530,16 @@ impl Wasabi {
                     },
                 ),
             )
+            // Under their picture nothing else says who and how long.
+            .when(watching, |d| {
+                d.child(
+                    text(format!("{name} · {}", status(call, now())))
+                        .font(style(16., 600.))
+                        .color(color(theme::text()))
+                        .truncate(),
+                )
+            })
             .child(frame::drag(el().grow(1.).h_full()));
-        // Where the pictures of a video call go.
-        let stage = col()
-            .key("call-stage")
-            .grow(1.)
-            .min_h(0.)
-            .center()
-            .gap(12.)
-            .child(self.portrait(&call.chat, &name, 160.))
-            .child(
-                text(name)
-                    .font(style(24., 600.))
-                    .color(color(theme::text()))
-                    .truncate(),
-            )
-            .child(
-                text(status(call, now()))
-                    .font(style(16., 400.))
-                    .color(color(theme::muted())),
-            );
         let note = (!self.settings.headphones_noted && call.active()).then(|| {
             row()
                 .key("call-headphones")
@@ -393,14 +561,18 @@ impl Wasabi {
                     },
                 ))
         });
+        let danger = |line: &'static str| text(line).font(BODY).color(color(theme::danger()));
         let controls = row()
             .key("call-controls")
             .h(96.)
             .justify_center()
             .center_y()
             .gap(32.)
+            .opacity(shown)
+            .transition(Transition::opacity())
             .when(call.active(), |d| {
                 d.child(self.mute_button(call, 56.))
+                    .children(self.camera_button(call))
                     .child(self.hang_up_button(call.seq, 56.))
             });
         Some(
@@ -409,14 +581,18 @@ impl Wasabi {
                 .size(width, height)
                 .hit()
                 .fill(color(theme::chrome()))
+                .on_pointer_move(|s: &mut Wasabi, _| s.calls.moved = Some(Instant::now()))
                 .child(top)
                 .child(stage)
                 .child(
                     col()
                         .key("call-notes")
                         .gap(8.)
+                        .pt(8.)
                         .items_center()
-                        .children(problem.map(|p| text(p).font(BODY).color(color(theme::danger()))))
+                        .children(self.video_question(call, &name))
+                        .children(problem.map(danger))
+                        .children(call.problem.map(danger))
                         .children(note),
                 )
                 .child(controls),
@@ -439,6 +615,22 @@ impl Wasabi {
                 .items_center()
                 .child(button)
                 .child(text(label).font(SMALL).color(color(theme::muted())))
+        };
+        let decline = action(
+            round_action(
+                "call-decline",
+                "Decline",
+                Icon::PhoneOff,
+                56.,
+                theme::danger(),
+                0xffffff,
+            )
+            .on_press(move |s: &mut Wasabi| s.decline_call(seq)),
+            "Decline",
+        );
+        let accept = |key, label, name, camera: bool| {
+            round_action(key, label, name, 56., theme::accent(), theme::panel())
+                .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.answer_call(seq, camera, tx))
         };
         let card = col()
             .key("call-card")
@@ -466,35 +658,33 @@ impl Wasabi {
                     .color(color(theme::muted())),
             )
             .when(call.active(), |d| {
-                d.child(
-                    row()
-                        .gap(56.)
-                        .pl(0.)
+                let answers = row().gap(if call.video { 36. } else { 56. }).child(decline);
+                d.child(if call.video {
+                    answers
                         .child(action(
                             round_action(
-                                "call-decline",
-                                "Decline",
-                                Icon::PhoneOff,
+                                "call-accept-quiet",
+                                "Answer with camera off",
+                                Icon::VideoOff,
                                 56.,
-                                theme::danger(),
-                                0xffffff,
+                                theme::raised(),
+                                theme::text(),
                             )
-                            .on_press(move |s: &mut Wasabi| s.decline_call(seq)),
-                            "Decline",
+                            .on_press(
+                                move |s: &mut Wasabi, tx: &mut Tx| s.answer_call(seq, false, tx),
+                            ),
+                            "Camera off",
                         ))
                         .child(action(
-                            round_action(
-                                "call-accept",
-                                "Accept",
-                                Icon::Phone,
-                                56.,
-                                theme::accent(),
-                                theme::panel(),
-                            )
-                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.answer_call(seq, tx)),
+                            accept("call-accept", "Answer with video", Icon::Video, true),
                             "Accept",
-                        )),
-                )
+                        ))
+                } else {
+                    answers.child(action(
+                        accept("call-accept", "Accept", Icon::Phone, false),
+                        "Accept",
+                    ))
+                })
             });
         Some(
             col()
