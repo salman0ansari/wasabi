@@ -102,6 +102,9 @@ impl Files {
             let _ = reply.send(Err(LoadError::Unavailable));
             return;
         };
+        // A business message's file is fetched like any other.
+        let message =
+            super::interactive::header_media(message.get_base_message()).map_or(message, Box::new);
         let Some(client) = client else {
             let _ = reply.send(Err(LoadError::Retry));
             return;

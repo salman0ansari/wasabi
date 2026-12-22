@@ -523,6 +523,8 @@ pub struct Outgoing {
     /// A forward: the original as WhatsApp sent it, if stored.
     pub forward: Option<ForwardBody>,
     pub media: Option<Vec<u8>>,
+    /// An answer to a business message, encoded, sent in place of the text.
+    pub response: Option<Vec<u8>>,
     /// Group members the text mentions, by the id the group uses.
     pub mentions: Vec<String>,
 }
@@ -1034,8 +1036,8 @@ impl Store {
                     m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
                     m.reply_id, m.reply_sender, m.reply_preview,
                     COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL,
-                    CASE WHEN m.kind IN ('image','video','audio','voice','document')
-                         OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.')))
+                    CASE WHEN m.kind IN ('image','video','audio','voice','document',
+                                         'text','unsupported')
                          OR m.chat_jid = 'status@broadcast'
                          THEN m.raw END,
                     EXISTS (SELECT 1 FROM stars s WHERE s.chat_jid = m.chat_jid AND s.msg_id = m.msg_id),
@@ -1057,10 +1059,16 @@ impl Store {
         )?;
         let mut out = stmt
             .query_map(params![chat, ts, row, limit as i64, shared], |r| {
-                let kind = Kind::parse(&r.get::<_, String>(7)?);
-                let body: Option<String> = r.get(8)?;
-                let details =
-                    crate::wa::details(kind, body.as_deref(), r.get_ref(17)?.as_blob().ok());
+                let mut kind = Kind::parse(&r.get::<_, String>(7)?);
+                let mut body: Option<String> = r.get(8)?;
+                let raw = r.get_ref(17)?.as_blob().ok();
+                // Stored before wasabi could read business messages.
+                if kind == Kind::Unsupported
+                    && let Some(text) = raw.and_then(crate::wa::business_body)
+                {
+                    (kind, body) = (Kind::Text, Some(text));
+                }
+                let details = crate::wa::details(kind, body.as_deref(), raw);
                 Ok(Message {
                     row: r.get(0)?,
                     chat_jid: r.get(1)?,
@@ -1559,6 +1567,18 @@ impl Store {
                         Kind::parse(&kind),
                     ))
                 },
+            )
+            .optional()?)
+    }
+
+    /// A message as WhatsApp sent it, and its chat.
+    pub fn raw_message(&self, row: i64) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT chat_jid, raw FROM messages WHERE row = ?1 AND raw IS NOT NULL",
+                [row],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }
@@ -2266,15 +2286,24 @@ impl Writer<'_> {
             Some(row) => self
                 .tx
                 .query_row(
-                    "SELECT msg_id, sender_jid, kind, body FROM messages WHERE row = ?1",
+                    "SELECT msg_id, sender_jid, kind, body, raw FROM messages WHERE row = ?1",
                     [row],
                     |r| {
-                        let kind: String = r.get(2)?;
-                        let body: Option<String> = r.get(3)?;
+                        let mut kind = Kind::parse(&r.get::<_, String>(2)?);
+                        let mut body: Option<String> = r.get(3)?;
+                        // A business message stored before wasabi could read it.
+                        if kind == Kind::Unsupported
+                            && let Some(text) = r
+                                .get_ref(4)?
+                                .as_blob_or_null()?
+                                .and_then(crate::wa::business_body)
+                        {
+                            (kind, body) = (Kind::Text, Some(text));
+                        }
                         Ok(NewQuote {
                             msg_id: r.get(0)?,
                             sender: Some(r.get(1)?),
-                            preview: preview(Kind::parse(&kind), body.as_deref()),
+                            preview: preview(kind, body.as_deref()),
                         })
                     },
                 )
@@ -2299,6 +2328,25 @@ impl Writer<'_> {
             "INSERT INTO outbox (row) SELECT row FROM messages
              WHERE sender_jid = 'me' AND msg_id = ?1",
             [msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Save an answer to the business message at `reply_to`: it shows as the
+    /// chosen text and is sent as `response`.
+    pub fn queue_response(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        label: &str,
+        ts: i64,
+        reply_to: i64,
+        response: &[u8],
+    ) -> Result<()> {
+        self.queue_text(chat, msg_id, label, ts, Some(reply_to))?;
+        self.tx.execute(
+            "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
+            params![msg_id, response],
         )?;
         Ok(())
     }
@@ -2392,12 +2440,13 @@ impl Writer<'_> {
                 }),
                 _ => None,
             };
-            let (forward, media) = match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
-                (false, raw) if r.get::<_, String>(10)? != "text" => (None, raw),
-                (false, _) => (None, None),
-                (true, Some(raw)) => (Some(ForwardBody::Raw(raw)), None),
-                (true, None) => (Some(ForwardBody::Text), None),
-            };
+            let (forward, media, response) =
+                match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
+                    (false, raw) if r.get::<_, String>(10)? != "text" => (None, raw, None),
+                    (false, raw) => (None, None, raw),
+                    (true, Some(raw)) => (Some(ForwardBody::Raw(raw)), None, None),
+                    (true, None) => (Some(ForwardBody::Text), None, None),
+                };
             Ok(Outgoing {
                 row: r.get(0)?,
                 chat_jid: r.get(1)?,
@@ -2406,6 +2455,7 @@ impl Writer<'_> {
                 quote,
                 forward,
                 media,
+                response,
                 mentions: Vec::new(),
             })
         })?;
@@ -3090,7 +3140,11 @@ pub fn preview(kind: Kind, body: Option<&str>) -> String {
 }
 
 fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").chars().take(120).collect()
+    let line = s.lines().next().unwrap_or("");
+    match line.char_indices().nth(120) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
 }
 
 /// Fallback name for a jid with no contact name: the phone number, if it is one.
@@ -3547,6 +3601,27 @@ mod tests {
         let m = s.messages(A, None, 10).unwrap();
         assert_eq!(m[0].status, Status::Sent);
         assert_eq!(m[1].status, Status::Unknown);
+    }
+
+    #[test]
+    fn answers_to_business_messages_go_out_once_and_keep_their_form() {
+        let mut s = store();
+        s.write(|w| w.queue_text(A, "Q", "pick one", 10, None))
+            .unwrap();
+        let question = s.messages(A, None, 10).unwrap()[0].row;
+        s.write(|w| w.queue_response(A, "R", "Yes", 11, question, b"encoded"))
+            .unwrap();
+        let pending = s.write(|w| w.outbox_pending()).unwrap();
+        let answer = pending.iter().find(|m| m.msg_id == "R").unwrap();
+        assert_eq!(answer.body, "Yes");
+        assert_eq!(answer.response.as_deref(), Some(&b"encoded"[..]));
+        assert_eq!(answer.quote.as_ref().unwrap().msg_id, "Q");
+        assert!(answer.media.is_none());
+
+        s.write(|w| w.mark_attempted(answer.row)).unwrap();
+        s.write(|w| w.recover_outbox()).unwrap();
+        let again = s.write(|w| w.outbox_pending()).unwrap();
+        assert!(again.iter().all(|m| m.msg_id != "R"));
     }
 
     #[test]

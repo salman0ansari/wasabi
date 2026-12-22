@@ -6,12 +6,13 @@
 mod channels;
 mod details;
 mod files;
+mod interactive;
 mod media;
 mod portrait;
 mod status;
 mod sticker;
 mod upload;
-pub use details::details;
+pub use details::{business_body, details};
 pub use sticker::{fresh_sticker, sticker_hash};
 
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use crate::media::{LoadError, Preview};
 use crate::model::{Kind, Link, MediaKey, Status};
 use crate::paths::Paths;
 use crate::store::{
-    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, PendingVote,
+    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, OutQuote, Outgoing, PendingVote,
     PollSource, Store, Writer,
 };
 
@@ -204,6 +205,11 @@ pub enum Command {
     /// Ask for a code to link by entering it on the phone, instead of the QR.
     PairPhone {
         number: String,
+    },
+    /// Answer a business message with one of its buttons or list rows.
+    Respond {
+        row: i64,
+        pick: crate::model::ReplyPick,
     },
 }
 
@@ -625,6 +631,19 @@ async fn session(
                         flush_outbox(&mut store, &sender)?;
                     }
                 }
+                Some(Command::Respond { row, pick }) => {
+                    let now = chrono::Utc::now().timestamp();
+                    if queue_response(&mut store, row, pick, &new_message_id(), now)? {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
+                    } else {
+                        let _ = ui.unbounded_send(Update::Problem(
+                            "This button can't be answered from wasabi.".into(),
+                        ));
+                    }
+                }
                 Some(Command::MarkRead { chat }) => {
                     let unread = store.write(|w| w.take_unread(&chat))?;
                     if !unread.is_empty() {
@@ -945,6 +964,8 @@ async fn send_one(
     let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
     let message = if let Some(raw) = &m.media {
         upload::prepare(client, m, raw, steps).await?
+    } else if let Some(response) = m.response.as_deref().and_then(stored_response) {
+        answer(client, &to, m, response)?
     } else {
         match (&m.forward, &m.quote) {
             (Some(ForwardBody::Raw(raw)), _) => {
@@ -952,15 +973,14 @@ async fn send_one(
                 let original = <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
                     .context("stored message is unreadable")?;
                 anyhow::ensure!(!contains_once(&original), "cannot forward view-once media");
-                original.prepare_for_forward()
+                // An answer means nothing elsewhere: forward its text.
+                if interactive::is_response(original.get_base_message()) {
+                    forwarded_text(&m.body)
+                } else {
+                    original.prepare_for_forward()
+                }
             }
-            (Some(ForwardBody::Text), _) => {
-                use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
-                let mut context = wa::ContextInfo::default();
-                context.is_forwarded = Some(true);
-                context.forwarding_score = Some(1);
-                wa::Message::text_with_context(m.body.clone(), context)
-            }
+            (Some(ForwardBody::Text), _) => forwarded_text(&m.body),
             (None, None) if m.mentions.is_empty() => {
                 let mut message = wa::Message::default();
                 message.conversation = Some(m.body.clone());
@@ -973,31 +993,8 @@ async fn send_one(
                 wa::Message::text_with_context(m.body.clone(), context)
             }
             (None, Some(q)) => {
-                use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
-                let mut context = wa::ContextInfo::default();
-                context.mentioned_jid = m.mentions.clone();
-                context.stanza_id = Some(q.msg_id.clone());
-                context.participant = Some(if q.sender == ME {
-                    // Our own message: name us as its author, by the same kind
-                    // of id the chat uses.
-                    let own = if to.server == Server::Group {
-                        client.lid().or_else(|| client.pn())
-                    } else {
-                        client.pn()
-                    };
-                    own.map(|j| jid(&j)).context("own id unknown")?
-                } else {
-                    q.sender.clone()
-                });
-                // Quote the original as it was sent, or failing that its text.
-                let original = q
-                    .raw
-                    .as_deref()
-                    .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
-                    .filter(|m| !contains_once(m))
-                    .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
-                context.quoted_message =
-                    waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
+                use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+                let context = quoting(client, &to, q, &m.mentions)?;
                 wa::Message::text_with_context(m.body.clone(), context)
             }
         }
@@ -1006,6 +1003,97 @@ async fn send_one(
         SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
     client.send(request).await?;
     Ok(())
+}
+
+fn forwarded_text(body: &str) -> wa::Message {
+    use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+    let mut context = wa::ContextInfo::default();
+    context.is_forwarded = Some(true);
+    context.forwarding_score = Some(1);
+    wa::Message::text_with_context(body.to_owned(), context)
+}
+
+/// The context of a reply in `to` that quotes `q`.
+fn quoting(
+    client: &Client,
+    to: &Jid,
+    q: &OutQuote,
+    mentions: &[String],
+) -> Result<wa::ContextInfo> {
+    use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = mentions.to_vec();
+    context.stanza_id = Some(q.msg_id.clone());
+    context.participant = Some(if q.sender == ME {
+        // Our own message: name us as its author, by the same kind of id the
+        // chat uses.
+        let own = if to.server == Server::Group {
+            client.lid().or_else(|| client.pn())
+        } else {
+            client.pn()
+        };
+        own.map(|j| jid(&j)).context("own id unknown")?
+    } else {
+        q.sender.clone()
+    });
+    // Quote the original as it was sent, or failing that its text.
+    let original = q
+        .raw
+        .as_deref()
+        .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
+        .filter(|m| !contains_once(m))
+        .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
+    context.quoted_message =
+        waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
+    Ok(context)
+}
+
+/// Our saved answer to a business message, if that's what these bytes are.
+fn stored_response(raw: &[u8]) -> Option<wa::Message> {
+    <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
+        .ok()
+        .filter(interactive::is_response)
+}
+
+/// A response with the message it answers quoted.
+fn answer(
+    client: &Client,
+    to: &Jid,
+    m: &Outgoing,
+    mut response: wa::Message,
+) -> Result<wa::Message> {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+    let q = m.quote.as_ref().context("answer without its question")?;
+    let context = quoting(client, to, q, &[])?;
+    anyhow::ensure!(response.set_context_info(context), "answer can't quote");
+    Ok(response)
+}
+
+/// Save the answer to a business message with its outbox entry. False if the
+/// message offers no such choice, or can't be answered.
+fn queue_response(
+    store: &mut Store,
+    row: i64,
+    pick: crate::model::ReplyPick,
+    id: &str,
+    now: i64,
+) -> Result<bool> {
+    let Some((chat, raw)) = store.raw_message(row)? else {
+        return Ok(false);
+    };
+    // Channels and Status take no answers.
+    if chat.ends_with("@newsletter") || chat == "status@broadcast" {
+        return Ok(false);
+    }
+    let response = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
+        .ok()
+        .and_then(|original| interactive::response(&original, pick));
+    let Some((label, response)) = response else {
+        return Ok(false);
+    };
+    let bytes = waproto::protobuf::Message::encode_to_vec(&response);
+    store.write(|w| w.queue_response(&chat, id, &label, now, row, &bytes))?;
+    Ok(true)
 }
 
 /// Save this account's own ids, so the store can tell when a reply quotes
@@ -2621,8 +2709,17 @@ fn classify(message: &wa::Message) -> Content {
         let name = m.group_name.as_deref().unwrap_or("a group");
         return Content::Show(Kind::Text, Some(format!("Invitation to join {name}")));
     }
-    // Messages from businesses and bots: show their text.
-    if let Some(text) = business_text(base) {
+    // Messages from businesses and bots, and the answers to them.
+    if let Some(business) = interactive::read(base) {
+        let kind = match interactive::header_media(base) {
+            Some(m) if m.image_message.is_set() => Kind::Image,
+            Some(m) if m.video_message.is_set() => Kind::Video,
+            Some(_) => Kind::Document,
+            None => Kind::Text,
+        };
+        return Content::Show(kind, business.body);
+    }
+    if let Some(text) = interactive::reply_text(base) {
         return Content::Show(Kind::Text, Some(text));
     }
     if let Some(p) = base.pin_in_chat_message.as_option() {
@@ -2741,40 +2838,6 @@ fn top_level_fields(mut bytes: &[u8]) -> Vec<u64> {
         }
     }
     fields
-}
-
-/// The visible text of a business or bot message (buttons, lists, templates
-/// and the replies to them).
-fn business_text(m: &wa::Message) -> Option<String> {
-    let pick = |s: Option<&str>| s.filter(|s| !s.trim().is_empty()).map(str::to_owned);
-    let interactive = m.interactive_message.as_option();
-    let buttons = m.buttons_message.as_option();
-    let list = m.list_message.as_option();
-    let template = m
-        .template_message
-        .as_option()
-        .and_then(|t| t.hydrated_template.as_option());
-    let button_reply = m.template_button_reply_message.as_option();
-    let list_reply = m.list_response_message.as_option();
-    let interactive_reply = m.interactive_response_message.as_option();
-    pick(
-        interactive
-            .and_then(|i| i.body.as_option())
-            .and_then(|b| b.text.as_deref()),
-    )
-    .or_else(|| pick(buttons.and_then(|b| b.content_text.as_deref())))
-    .or_else(|| pick(list.and_then(|l| l.description.as_deref())))
-    .or_else(|| pick(list.and_then(|l| l.title.as_deref())))
-    .or_else(|| pick(template.and_then(|h| h.hydrated_content_text.as_deref())))
-    .or_else(|| pick(button_reply.and_then(|r| r.selected_display_text.as_deref())))
-    .or_else(|| pick(list_reply.and_then(|r| r.title.as_deref())))
-    .or_else(|| {
-        pick(
-            interactive_reply
-                .and_then(|r| r.body.as_option())
-                .and_then(|b| b.text.as_deref()),
-        )
-    })
 }
 
 fn text_of(m: &wa::Message) -> Option<String> {

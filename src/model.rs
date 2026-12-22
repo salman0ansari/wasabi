@@ -373,6 +373,70 @@ pub struct Details {
     pub link: Option<LinkCard>,
     /// A text Status post's background, as 0xAARRGGBB.
     pub background: Option<u32>,
+    /// A business message's title, footer, buttons and list.
+    pub interactive: Option<Interactive>,
+}
+
+/// The parts of a business message around its text.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Interactive {
+    pub header: Option<String>,
+    pub footer: Option<String>,
+    pub buttons: Vec<Button>,
+    pub list: Option<List>,
+}
+
+impl Interactive {
+    pub fn is_empty(&self) -> bool {
+        *self == Interactive::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Button {
+    pub label: String,
+    pub action: ButtonAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ButtonAction {
+    /// Answers the message. `index` is its place among the sender's buttons.
+    Reply {
+        id: String,
+        index: u32,
+    },
+    Url(String),
+    Call(String),
+    Copy(String),
+    /// Something only the phone can do.
+    Other,
+}
+
+/// A menu to choose one row from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct List {
+    pub label: String,
+    pub sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub title: String,
+    pub rows: Vec<ListRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRow {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// What the user picked to answer a business message with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyPick {
+    Button(usize),
+    Row { section: usize, row: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
