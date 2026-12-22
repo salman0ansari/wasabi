@@ -89,8 +89,12 @@ impl Video {
 }
 
 impl Wasabi {
-    /// The video open in the viewer, if it's the one for `key`.
+    /// The video open in the viewer or on a Status post, if it's the one
+    /// for `key`.
     fn video_at(&mut self, key: &MediaKey) -> Option<&mut Video> {
+        if self.status.as_ref().is_some_and(|s| s.shows(key)) {
+            return self.status.as_mut()?.video.as_deref_mut();
+        }
         self.viewer
             .as_mut()
             .filter(|v| v.key == *key)
@@ -98,20 +102,41 @@ impl Wasabi {
     }
 
     pub(super) fn viewed_video(&self) -> Option<&Playback> {
-        self.viewer
-            .as_ref()
-            .and_then(|v| v.video.as_deref())
+        let status = self.status.as_ref().and_then(|s| s.video.as_deref());
+        status
+            .or_else(|| self.viewer.as_ref().and_then(|v| v.video.as_deref()))
             .and_then(Video::playback)
     }
 
     /// Open the viewer on a video and fetch it.
     pub(super) fn open_video(&mut self, message: &Message, tx: &mut Tx) {
         let key = message.media_key();
-        // A voice note and a video never play at once.
-        self.active = None;
         self.problem = None;
         let previous = self.viewer.as_ref().and_then(|v| v.video.as_deref());
         let mut video = Video::new(Some(message), previous);
+        self.fetch_video(&mut video, message);
+        tx.scroll_into_view_in("viewer-strip", super::media::thumb_key(key.row));
+        tx.blur();
+        self.viewer = Some(Viewer::video(key, video));
+    }
+
+    /// A Status post's video, on its way. `previous` is the one before it,
+    /// for its volume.
+    pub(super) fn status_video(
+        &mut self,
+        message: &Message,
+        previous: Option<Box<Video>>,
+    ) -> Box<Video> {
+        let mut video = Video::new(Some(message), previous.as_deref());
+        self.fetch_video(&mut video, message);
+        Box::new(video)
+    }
+
+    /// Download what `video` is to play, then start it.
+    fn fetch_video(&mut self, video: &mut Video, message: &Message) {
+        // A voice note and a video never play at once.
+        self.active = None;
+        let key = message.media_key();
         let (reply, result) = tokio::sync::oneshot::channel();
         let _ = self.commands.send(Command::GetFile {
             key: key.clone(),
@@ -143,9 +168,6 @@ impl Wasabi {
             },
         );
         video.state = State::Loading { _task: Some(task) };
-        tx.scroll_into_view_in("viewer-strip", super::media::thumb_key(key.row));
-        tx.blur();
-        self.viewer = Some(Viewer::video(key, video));
     }
 
     /// The file is here: play it.
@@ -167,18 +189,26 @@ impl Wasabi {
             move |width, height, rgba| pixels.set(width, height, rgba),
             move || {
                 let key = shown.clone();
-                app.update_if(move |this, _| this.video_moved(&key));
+                app.update_if(move |this, tx| this.video_moved(&key, tx));
             },
         );
         video.state = State::Playing(Box::new(playback), file);
         video.moved = Instant::now();
     }
 
-    /// Playback moved on. A view-once video closes at its end.
-    fn video_moved(&mut self, key: &MediaKey) -> bool {
+    /// Playback moved on. At its end a view-once video closes, and a Status
+    /// video makes way for the next post.
+    fn video_moved(&mut self, key: &MediaKey, tx: &mut Tx) -> bool {
+        let status = self.status.as_ref().is_some_and(|s| s.shows(key));
         let Some(video) = self.video_at(key) else {
             return false;
         };
+        if status {
+            if video.playback().is_some_and(|p| p.status().ended) {
+                self.step_status(true, tx);
+            }
+            return true;
+        }
         if video.once && video.playback().is_some_and(|p| p.status().ended) {
             self.viewer = None;
             let _ = self.commands.send(Command::Played(key.clone()));
@@ -220,6 +250,77 @@ impl Wasabi {
         let bytes = message.details.thumbnail.as_ref()?;
         self.thumbnail_pixels(message.media_key(), bytes)
     }
+}
+
+/// A Status post's video in its frame, and how far through it is.
+pub(super) fn on_status(
+    app: &Wasabi,
+    post: &Message,
+    video: &Video,
+    (w, h): (f32, f32),
+) -> (El, f32) {
+    let status = video.playback().map(Playback::status).unwrap_or_default();
+    let paused = video.playback().is_some_and(Playback::paused);
+    let failed = match &video.state {
+        State::Failed(why) => Some(why.clone()),
+        _ => status.error.clone(),
+    };
+    let full = |pixels: &Pixels| {
+        el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+            .pixels_fit(pixels, SurfaceFit::Fit)
+    };
+    let disc = || {
+        el().size(64., 64.)
+            .radius(32.)
+            .center()
+            .fill(color(0x000000).alpha(0.5))
+    };
+    let length = status.info.map_or(0., |i| i.duration);
+    let done = if length > 0. {
+        (status.position / length).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
+    let picture = el()
+        .size(w, h)
+        .radius(8.)
+        .clip_rounded(8.)
+        .center()
+        .fill(color(0x000000))
+        .when_some(
+            app.video_thumbnail(post).filter(|_| !status.ready),
+            |d, thumbnail| d.child(full(&thumbnail)),
+        )
+        .when(status.ready, |d| d.child(full(&video.pixels)))
+        .when(!status.ready && failed.is_none(), |d| {
+            d.child(disc().child(spinner(34., color(0xffffff))))
+        })
+        .when(paused && status.ready, |d| {
+            d.child(disc().child(icon(Icon::Play, 30.).color(color(0xffffff))))
+        })
+        .children(failed.map(badge));
+    (picture, done)
+}
+
+/// Turns a Status video's sound off and on.
+pub(super) fn mute_button(video: &Video) -> El {
+    let (volume, muted) = video.sound();
+    let off = muted || volume <= 0.;
+    el().key("status-mute")
+        .size(32., 32.)
+        .center()
+        .radius(999.)
+        .role("button")
+        .label(if off { "Unmute" } else { "Mute" })
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(color(0xffffff).alpha(0.14))
+        .child(icon(if off { Icon::VolumeX } else { Icon::Volume2 }, 20.).color(color(0xffffff)))
+        .on_press(|s: &mut Wasabi| {
+            if let Some(p) = s.viewed_video() {
+                p.toggle_mute();
+            }
+        })
 }
 
 /// What the viewer shows for a video, between its top bar and `bottom`.

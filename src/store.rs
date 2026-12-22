@@ -733,6 +733,30 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// One person's Status posts after `since`, oldest first, however many
+    /// others have posted meanwhile.
+    pub fn status_posts(&self, sender: &str, since: i64) -> Result<Vec<Message>> {
+        const PAGE: usize = 500;
+        let mut posts = Vec::new();
+        let mut before = None;
+        loop {
+            let page = self.messages(STATUS, before, PAGE)?;
+            let Some(oldest) = page.first() else { break };
+            let last = page.len() < PAGE || oldest.ts <= since;
+            before = Some((oldest.ts, oldest.row));
+            posts.extend(page.into_iter().rev().filter(|m| {
+                m.sender_jid == sender
+                    && m.ts > since
+                    && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
+            }));
+            if last {
+                break;
+            }
+        }
+        posts.reverse();
+        Ok(posts)
+    }
+
     fn summaries(&self, channels: bool) -> Result<Vec<ChatSummary>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT c.jid,
@@ -3301,6 +3325,29 @@ mod tests {
     const A_LID: &str = "999@lid";
     const B: &str = "222@s.whatsapp.net";
     const G: &str = "123-456@g.us";
+
+    #[test]
+    fn a_status_is_found_behind_many_newer_ones() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(STATUS, A, "expired", 10, "gone"))?;
+            w.insert_message(&msg(STATUS, A, "one", 101, "first"))?;
+            w.insert_message(&msg(STATUS, A, "two", 102, "second"))?;
+            for i in 0..1100 {
+                w.insert_message(&msg(STATUS, B, &format!("b{i}"), 200 + i, "other"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = |who: &str| {
+            let posts = s.status_posts(who, 100).unwrap();
+            posts.into_iter().map(|m| m.msg_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(A), ["one", "two"]);
+        let others = ids(B);
+        assert_eq!(others.len(), 1100);
+        assert_eq!((&*others[0], &*others[1099]), ("b0", "b1099"));
+    }
 
     #[test]
     fn stars_and_pins_apply_in_any_order_and_go_with_the_message() {

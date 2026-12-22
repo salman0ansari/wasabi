@@ -7,9 +7,9 @@ use rune::{Align, Cursor, El, Tx, col, el, row, text};
 
 use super::media::Photo;
 use super::rt::{BODY, SMALL, When, color, style};
+use super::video::{self, Video};
 use super::{Wasabi, centered, muted, read, short_time, theme};
-use crate::model::{Kind, Message, Status, StatusPoster};
-use crate::store::STATUS;
+use crate::model::{Kind, MediaKey, Message, Status, StatusPoster};
 use crate::wa::Command;
 
 /// Status posts disappear after a day.
@@ -41,8 +41,18 @@ pub(super) struct StatusView {
     posts: Vec<Message>,
     index: usize,
     photo: Option<Photo>,
+    pub(super) video: Option<Box<Video>>,
     /// First click on Delete arms it; the second deletes.
     delete_armed: bool,
+}
+
+impl StatusView {
+    /// Whether the post showing is the one with this file.
+    pub(super) fn shows(&self, key: &MediaKey) -> bool {
+        self.posts
+            .get(self.index)
+            .is_some_and(|p| p.media_key() == *key)
+    }
 }
 
 /// A pressable word in the status viewer's top bar.
@@ -97,20 +107,7 @@ impl Wasabi {
         let sender = poster.jid.clone();
         let paths = self.paths.clone();
         self.work(
-            move || {
-                read(&paths, |s| {
-                    let since = since();
-                    Ok(s.messages(STATUS, None, 500)?
-                        .into_iter()
-                        .filter(|m| {
-                            m.sender_jid == sender
-                                && m.ts > since
-                                && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
-                        })
-                        .collect::<Vec<_>>())
-                })
-                .unwrap_or_default()
-            },
+            move || read(&paths, |s| s.status_posts(&sender, since())).unwrap_or_default(),
             move |this, posts: Vec<Message>, tx| {
                 if posts.is_empty() {
                     this.status = None;
@@ -126,6 +123,7 @@ impl Wasabi {
                         posts,
                         index,
                         photo: None,
+                        video: None,
                         delete_armed: false,
                     });
                     this.show_post(tx);
@@ -164,11 +162,19 @@ impl Wasabi {
         let post = &view.posts[view.index];
         view.photo = (post.kind == Kind::Image && post.has_original)
             .then(|| Photo::load(post.media_key(), &self.app, &self.commands));
+        let previous = view.video.take();
+        let clip = (post.kind == Kind::Video && post.has_original).then(|| post.clone());
         if !post.from_me && post.status < Status::Read {
             let _ = self.commands.send(Command::StatusSeen {
                 sender: post.sender_jid.clone(),
                 ts: post.ts,
             });
+        }
+        if let Some(post) = clip {
+            let video = self.status_video(&post, previous);
+            if let Some(view) = self.status.as_mut() {
+                view.video = Some(video);
+            }
         }
     }
 
@@ -249,7 +255,13 @@ impl Wasabi {
         let h = (vh - 140.).max(200.);
         let w = (h * 9. / 16.).min(vw - 64.);
         let white = color(0xffffff);
+        let clip = view
+            .video
+            .as_deref()
+            .map(|v| video::on_status(self, post, v, (w, h)));
+        let through = clip.as_ref().map_or(1., |(_, done)| *done);
         let content = match (post.kind, &view.photo) {
+            (Kind::Video, _) if clip.is_some() => el().children(clip.map(|(shown, _)| shown)),
             (Kind::Image, Some(photo)) => photo.render((w, h)),
             (Kind::Text, _) => {
                 let argb = post.details.background.unwrap_or(0xff_1f_6f_5c);
@@ -292,14 +304,22 @@ impl Wasabi {
                 .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.step_status(forward, tx))
         };
         let bars = row().gap(4.).children((0..view.posts.len()).map(|i| {
+            let filled = match i.cmp(&view.index) {
+                std::cmp::Ordering::Less => 1.,
+                // A video's fills as it plays.
+                std::cmp::Ordering::Equal => through,
+                std::cmp::Ordering::Greater => 0.,
+            };
             el().grow(1.)
                 .h(3.)
                 .radius(999.)
-                .fill(white.alpha(if i <= view.index {
-                    0xee as f32 / 255.
-                } else {
-                    0x44 as f32 / 255.
-                }))
+                .fill(white.alpha(0x44 as f32 / 255.))
+                .child(
+                    el().w_frac(filled)
+                        .h(3.)
+                        .radius(999.)
+                        .fill(white.alpha(0xee as f32 / 255.)),
+                )
         }));
         let top = row()
             .center_y()
@@ -341,6 +361,7 @@ impl Wasabi {
                     }),
                 )
             })
+            .children(view.video.as_deref().map(video::mute_button))
             .child(
                 viewer_button("close-status", "Close", 0xffffff)
                     .on_press(|s: &mut Wasabi| s.status = None),
