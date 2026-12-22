@@ -1,9 +1,9 @@
 //! Playing and recording sound. Voice notes play and record in-process
-//! through cpal; other audio goes to ffplay over a pipe, so it never
+//! through cpal; other audio is decoded by ffmpeg as it plays, and never
 //! touches the disk. Playback stops if the owning UI task goes away.
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -22,23 +22,6 @@ impl Control {
 impl Drop for Control {
     fn drop(&mut self) {
         self.stop()
-    }
-}
-
-fn wait(child: &mut Child, stop: mpsc::Receiver<()>) -> Result<bool> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "Media device or format unavailable");
-            return Ok(true);
-        }
-        if !matches!(
-            stop.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            let _ = child.kill();
-            child.wait()?;
-            return Ok(false);
-        }
     }
 }
 
@@ -117,29 +100,7 @@ pub fn play(bytes: Vec<u8>) -> Playing {
     }
     drop(started);
     std::thread::spawn(move || {
-        let _ = done.send((|| {
-            let mut child = Command::new("ffplay")
-                .args([
-                    "-nodisp",
-                    "-autoexit",
-                    "-loglevel",
-                    "error",
-                    "-protocol_whitelist",
-                    "pipe",
-                    "-i",
-                    "pipe:0",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("Install FFmpeg with ffplay for playback")?;
-            let mut stdin = child.stdin.take().unwrap();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-            wait(&mut child, stop)
-        })());
+        let _ = done.send(crate::video::play_sound(&bytes, &stop));
     });
     (Control(tx), player, result)
 }

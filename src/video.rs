@@ -1,4 +1,4 @@
-//! Playing a video in-process. The system `ffmpeg` decodes: one child writes
+//! Playing a video in-process. `ffmpeg` decodes (see [`crate::ffmpeg`]): one child writes
 //! raw frames to a pipe, another the sound for cpal. Sound is the clock;
 //! without it a monotonic clock is. Everything queued is bounded, and
 //! dropping the [`Playback`] kills the children.
@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
@@ -55,6 +55,31 @@ fn demuxer(head: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The same for a file that is only sound.
+fn sound_demuxer(head: &[u8]) -> Option<&'static str> {
+    let starts = |magic: &[u8]| head.starts_with(magic);
+    demuxer(head).or(if starts(b"ID3") {
+        Some("mp3")
+    } else if starts(b"OggS") {
+        Some("ogg")
+    } else if starts(b"fLaC") {
+        Some("flac")
+    } else if starts(b"#!AMR") {
+        Some("amr")
+    } else if starts(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
+        Some("wav")
+    } else if let [0xff, second, ..] = head {
+        // Sync bits, then the layer: none for AAC, some for MP3.
+        match second & 0xf6 {
+            0xf0 => Some("aac"),
+            v if v & 0xe0 == 0xe0 => Some("mp3"),
+            _ => None,
+        }
+    } else {
+        None
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -260,13 +285,13 @@ impl Procs {
     ) -> Result<(ChildStdout, Proc)> {
         let mut children = lock(&self.0);
         ensure!(!children.stopped, "Closed");
-        let mut child = Command::new(program)
+        let mut child = crate::ffmpeg::command(program)
             .args(args)
             .stdin(Stdio::from(file.try_clone()?))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("Install FFmpeg to play videos here")?;
+            .context("This can't be played here")?;
         let out = child.stdout.take().context("No output")?;
         children.next += 1;
         let id = children.next;
@@ -564,6 +589,48 @@ pub fn play(
     Playback { shared, orders }
 }
 
+/// Play a sound file to the end (true) or until told to stop. Decoded as
+/// it plays, so a long one takes no more memory than a short one.
+pub fn play_sound(bytes: &[u8], stop: &mpsc::Receiver<()>) -> Result<bool> {
+    let demuxer = sound_demuxer(bytes).context("This format can't be played here")?;
+    let shared = Arc::new(Shared {
+        file: Arc::new(private_copy(bytes, None)?),
+        procs: Default::default(),
+        gain: Arc::new(Gain {
+            paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            volume: AtomicU64::new(1000),
+        }),
+        status: Default::default(),
+        speed: AtomicU64::new(2),
+    });
+    let mut sound = Sound::start(&shared, demuxer, 0., 1.)?;
+    sound.ring.held.store(false, Relaxed);
+    let began = Instant::now();
+    loop {
+        if sound.finished() {
+            ensure!(
+                sound.ring.taken.load(Relaxed) > 0,
+                "This file couldn't be played"
+            );
+            // Let the device play what it has buffered.
+            std::thread::sleep(Duration::from_millis(250));
+            return Ok(true);
+        }
+        ensure!(!sound.stuck(false), "Sound output stopped working");
+        ensure!(
+            sound.ring.taken.load(Relaxed) > 0 || began.elapsed() < STALL,
+            "This file couldn't be played"
+        );
+        if !matches!(
+            stop.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return Ok(false);
+        }
+    }
+}
+
 impl Playback {
     pub fn status(&self) -> Status {
         lock(&self.shared.status).clone()
@@ -850,6 +917,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     const PROBED: &str = "[STREAM]\ncodec_type=video\nwidth=1920\nheight=1080\n\
         sample_aspect_ratio=1:1\navg_frame_rate=60/1\nDISPOSITION:attached_pic=0\n\
@@ -922,6 +990,26 @@ mod tests {
         assert_eq!(clock.now(at(5000), false, 2.), 4.);
         assert!(!late(1., 0.1, 1.05));
         assert!(late(1., 0.1, 1.2));
+    }
+
+    #[test]
+    fn sound_files_are_told_apart() {
+        for (head, name) in [
+            (&b"ID3\x04"[..], "mp3"),
+            (&[0xff, 0xfb, 0x90, 0], "mp3"),
+            (&[0xff, 0xf3, 0x90, 0], "mp3"),
+            (&[0xff, 0xf1, 0x50, 0x80], "aac"),
+            (&[0xff, 0xf9, 0x50, 0x80], "aac"),
+            (b"fLaC", "flac"),
+            (b"#!AMR\n", "amr"),
+            (b"RIFF\0\0\0\0WAVE", "wav"),
+            (b"\0\0\0\x18ftypM4A ", "mov"),
+        ] {
+            assert_eq!(sound_demuxer(head), Some(name), "{head:?}");
+        }
+        assert_eq!(sound_demuxer(b"RIFF\0\0\0\0AVI "), None);
+        assert_eq!(sound_demuxer(b"#EXTM3U"), None);
+        assert_eq!(sound_demuxer(&[0xff]), None);
     }
 
     fn has_ffmpeg() -> bool {

@@ -1,5 +1,6 @@
 //! wasabi: a fast WhatsApp desktop client.
 
+mod ffmpeg;
 mod format;
 mod icon;
 mod instance;
