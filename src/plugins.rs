@@ -312,6 +312,10 @@ fn compose_entries(
         .collect()
 }
 
+/// The longest note under a message: room for a long one kept after its
+/// deletion.
+const NOTE_TEXT: usize = 4000;
+
 /// The most a panel may hold.
 const PANEL_ITEMS: usize = 200;
 const PANEL_TEXT: usize = 2000;
@@ -1106,7 +1110,7 @@ impl Host {
                 Ok(Display::Hide) => Some(Shown::Hide),
                 Ok(Display::Replace(text)) => Some(Shown::Replace(text)),
                 Ok(Display::Note(text)) => {
-                    Some(Shown::Note(text.chars().take(500).collect()))
+                    Some(Shown::Note(text.chars().take(NOTE_TEXT).collect()))
                 }
                 Err(e) => {
                     failed.push((ix, e));
@@ -1120,6 +1124,7 @@ impl Host {
                     msg_id: m.id.clone(),
                     plugin: r.name.clone(),
                     shown,
+                    deleted: m.kind == "deleted",
                 });
             }
         }

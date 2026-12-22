@@ -260,7 +260,12 @@ impl Wasabi {
 
     fn message_row(&self, m: &Message, prev: Option<&Message>, row_: Row<'_>) -> El {
         let is_group = row_.is_group;
-        let plugin = m.plugin.clone().unwrap_or_default();
+        let mut plugin = m.plugin.clone().unwrap_or_default();
+        // The placeholder of a deleted message keeps its own words, so a
+        // rewrite of the old text never stands in for it. Notes still show.
+        if m.kind == Kind::Deleted {
+            plugin.replaced = None;
+        }
         if let Some(by) = plugin.hidden_by.clone().filter(|_| !row_.revealed) {
             return hidden_line(m, &by);
         }

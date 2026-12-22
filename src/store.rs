@@ -2045,6 +2045,44 @@ impl Writer<'_> {
         Ok(inserted)
     }
 
+    /// The time and text of a message that a deletion would take away. None
+    /// if it never arrived, is already deleted or is view-once.
+    pub fn revocable(
+        &self,
+        chat: &str,
+        sender: &str,
+        from_me: bool,
+        msg_id: &str,
+    ) -> Result<Option<(i64, Option<String>)>> {
+        let chat = self.resolve(chat)?;
+        let sender = if from_me {
+            ME.to_owned()
+        } else {
+            self.resolve(sender)?
+        };
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT ts, body FROM messages
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3
+                   AND kind NOT IN ('deleted', 'view_once')",
+                params![chat, sender, msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn is_deleted(&self, chat: &str, sender: &str, msg_id: &str) -> Result<bool> {
+        let chat = self.resolve(chat)?;
+        let sender = self.resolve(sender)?;
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind = 'deleted')",
+            params![chat, sender, msg_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Delete for everyone. Works whether or not the message has arrived yet.
     pub fn revoke(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
@@ -2055,6 +2093,15 @@ impl Writer<'_> {
         };
         self.tx.execute(
             "INSERT OR IGNORE INTO tombstones (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
+            params![chat, sender, msg_id],
+        )?;
+        // What plugins made of its text goes with the text. Not a second
+        // time: what they say about the deletion stays.
+        self.tx.execute(
+            "DELETE FROM plugin_shown
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND EXISTS (
+                 SELECT 1 FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2
+                   AND msg_id = ?3 AND kind <> 'deleted')",
             params![chat, sender, msg_id],
         )?;
         self.tx.execute(
@@ -2085,6 +2132,7 @@ impl Writer<'_> {
             "DELETE FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2",
             "DELETE FROM stars WHERE chat_jid = ?1 AND msg_id = ?2",
             "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
+            "DELETE FROM plugin_shown WHERE chat_jid = ?1 AND msg_id = ?2",
         ] {
             self.tx.execute(sql, params![chat, msg_id])?;
         }
@@ -3710,6 +3758,28 @@ mod tests {
             (m.kind, m.body.as_deref()),
             (Kind::Text, Some("now readable"))
         );
+    }
+
+    #[test]
+    fn delete_for_me_takes_plugin_notes_too() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "1", 10, "secret"))?;
+            w.plugin_shown(
+                A,
+                A,
+                "1",
+                "Keep",
+                &crate::plugins::Shown::Note("secret".into()),
+            )?;
+            w.hide(A, A, false, "1")
+        })
+        .unwrap();
+        let left: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM plugin_shown", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
