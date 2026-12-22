@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the small ffmpeg that ships with wasabi: it only decodes, and only
-# what people send each other on WhatsApp. LGPL parts only.
+# what people send each other on WhatsApp, files and video calls. LGPL parts
+# only.
 # Leaves ffmpeg, ffprobe, their licence and the source in target/ffmpeg.
 set -eu
 cd "$(dirname "$0")/.."
@@ -25,7 +26,7 @@ set -- \
     --disable-everything --disable-autodetect --disable-network \
     --disable-doc --disable-debug --disable-ffplay --disable-avdevice \
     --enable-protocol=file,pipe \
-    --enable-demuxer=mov,matroska,mp3,aac,wav,flac,ogg,amr \
+    --enable-demuxer=mov,matroska,mp3,aac,wav,flac,ogg,amr,h264 \
     --enable-parser=h264,hevc,h263,mpeg4video,vp8,vp9,aac,amr,mpegaudio,opus,vorbis,flac \
     --enable-decoder=h264,hevc,h263,mpeg4,vp8,vp9 \
     --enable-decoder=aac,mp3float,opus,vorbis,flac,alac,amrnb,amrwb \
@@ -41,7 +42,7 @@ set -- \
 install -m755 "$build/ffmpeg" "$build/ffprobe" "$out/"
 {
     echo "wasabi comes with ffmpeg and ffprobe from FFmpeg $version, unchanged, to play"
-    echo "videos and audio. They are separate programs under the GNU Lesser General"
+    echo "videos, audio and video calls. They are separate programs under the GNU Lesser General"
     echo "Public License, version 2.1 or later, which follows. The source is offered"
     echo "beside wasabi's download as $source, and at"
     echo "https://ffmpeg.org/releases/$source. Built with packaging/ffmpeg.sh:"
