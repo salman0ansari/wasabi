@@ -61,7 +61,9 @@ impl Wasabi {
                 .min_w(0.)
                 .h_full()
                 .fill(color(theme::chrome()))
-                .child(centered(
+                .child(centered(if self.selected.is_some() {
+                    super::rt::spinner(32., color(theme::accent()))
+                } else {
                     col()
                         .center_y()
                         .gap(8.)
@@ -71,13 +73,9 @@ impl Wasabi {
                                 .font(style(20., 600.))
                                 .color(color(theme::text())),
                         )
-                        .child(muted(if self.selected.is_some() {
-                            "Loading…"
-                        } else {
-                            "Select a chat to start messaging"
-                        }))
-                        .when(self.selected.is_none(), |d| d.child(shortcuts())),
-                ))
+                        .child(muted("Select a chat to start messaging"))
+                        .child(shortcuts())
+                }))
                 .child(frame::drag(
                     el().pin(Some(0.), Some(0.), Some(0.), None).h(64.),
                 ));
@@ -241,6 +239,11 @@ impl Wasabi {
             is_group: thread.jid.ends_with("@g.us"),
             once: m.kind == Kind::ViewOnce && self.once.contains(&m.media_key()),
             busy,
+            glide: self
+                .active
+                .as_ref()
+                .filter(|_| busy)
+                .and_then(|a| a.glide.as_ref()),
             player: self
                 .active
                 .as_ref()
@@ -321,198 +324,215 @@ impl Wasabi {
             (false, true) => [7.5, 0., 7.5, 7.5],
             (false, false) => [0., 7.5, 7.5, 7.5],
         };
-        let mut bubble =
-            col()
-                .max_w_full()
-                // As wide as what it shows, so captions wrap under it.
-                .when(inline && !grouped && m.kind != Kind::Sticker, |d| {
-                    d.max_w(294.)
+        let mut bubble = col()
+            .max_w_full()
+            // As wide as what it shows, so captions wrap under it.
+            .when(inline && !grouped && m.kind != Kind::Sticker, |d| {
+                d.max_w(294.)
+            })
+            .when(m.details.link.is_some(), |d| d.max_w(326.))
+            .min_w(0.)
+            .pl(9.)
+            .pr(8.)
+            .pt(6.)
+            .pb(8.)
+            // A sticker stands on the wallpaper by itself.
+            .when(!bare, |d| {
+                d.corners(corners)
+                    .shadow(1., 1., color(0x0b141a).alpha(0.13))
+                    .fill(fill)
+            })
+            // The first of a run points at who sent it.
+            .when(!same_sender && !bare, |d| {
+                d.child(if m.from_me {
+                    icon(Icon::TailOut, 16.)
+                        .color(fill)
+                        .pin(None, Some(0.), Some(-8.), None)
+                } else {
+                    icon(Icon::TailIn, 16.)
+                        .color(fill)
+                        .pin(Some(-8.), Some(0.), None, None)
                 })
-                .when(m.details.link.is_some(), |d| d.max_w(326.))
-                .min_w(0.)
-                .pl(9.)
-                .pr(8.)
-                .pt(6.)
-                .pb(8.)
-                // A sticker stands on the wallpaper by itself.
-                .when(!bare, |d| {
-                    d.corners(corners)
-                        .shadow(1., 1., color(0x0b141a).alpha(0.13))
-                        .fill(fill)
-                })
-                // The first of a run points at who sent it.
-                .when(!same_sender && !bare, |d| {
-                    d.child(if m.from_me {
-                        icon(Icon::TailOut, 16.)
-                            .color(fill)
-                            .pin(None, Some(0.), Some(-8.), None)
-                    } else {
-                        icon(Icon::TailIn, 16.)
-                            .color(fill)
-                            .pin(Some(-8.), Some(0.), None, None)
-                    })
-                })
-                .gap(2.)
-                .when(is_group && !m.from_me && !same_sender, |d| {
-                    d.child(
-                        text(author.clone())
-                            .font(style(13., 500.))
-                            .color(name_color),
-                    )
-                })
-                .when(m.forwarded, |d| {
-                    let label = "Forwarded";
-                    d.child(
-                        row()
-                            .center_y()
-                            .gap(4.)
-                            .child(icon(Icon::Forward, 14.).color(color(theme::muted())))
-                            .child(
-                                text(label)
-                                    .font(TextStyle::new(13., 400.).lh(18.))
-                                    .color(color(theme::muted()))
-                                    .spans(vec![Span::new(0, label.len()).italic()]),
-                            ),
-                    )
-                })
-                .when_some(m.quote.as_ref(), |d, quote| {
-                    let reply = m.row;
-                    // The preview is cut to fit, so it doesn't widen a short
-                    // reply's bubble by itself: ask for about its width.
-                    let chars = quote.preview.chars().count() as f32;
-                    let width = (chars * 6.2 + 30.).min(280.);
-                    d.child(
-                        col()
-                            .key(format!("jump-to-quote-{reply}"))
-                            .cursor(Cursor::Pointer)
-                            .radius(6.)
-                            .hover_fill(inset())
-                            .role("button")
-                            .label("Go to quoted message")
-                            .focusable(true)
-                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.jump_to_quote(reply, tx))
-                            .child(quote_block(quote, self.quote_color(quote)).min_w(width)),
-                    )
-                })
-                .when_some(m.details.link.as_ref(), |d, link| {
-                    d.child(media::link_card(self, m.row, link))
-                })
-                .when(inline || grouped, |d| {
-                    let shown = if grouped {
-                        let width = (row_.width - 130.).clamp(160., 384.);
-                        media::collage(self, row_.album, width)
-                    } else {
-                        media::tile(self, m, None)
-                    };
-                    d.child(
-                        col()
-                            .ml(-6.)
-                            .mr(-5.)
-                            .when(media_first, |d| d.mt(-3.))
-                            .when(on_photo, |d| d.mb(-5.))
-                            .child(shown)
-                            .when(on_photo, |d| d.child(photo_meta(m, &meta))),
-                    )
-                })
-                .when(m.kind == Kind::Document, |d| {
-                    d.child(files::document(m, row_.busy).when(media_first, |d| d.mt(-3.)))
-                })
-                .children(interactive::header(m))
-                .when(compact, |d| d.child(timed_text(m, &body, meta.clone())))
-                .when(
-                    !compact
-                        && (!inline || m.body.is_some())
-                        && !(matches!(m.kind, Kind::Voice | Kind::Document) && m.body.is_none())
-                        && !(row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
-                    |d| {
-                        d.child(if placeholder {
-                            text(body.clone())
-                                .font(prefs::message_style())
-                                .color(color(theme::muted()))
-                                .wrap()
-                                .spans(vec![Span::new(0, body.len()).italic()])
-                        } else {
-                            rich_text(m.row, &body)
+            })
+            .gap(2.)
+            .when(is_group && !m.from_me && !same_sender, |d| {
+                d.child(
+                    // As wide as the name, so the rest of the line isn't a button.
+                    el().key(format!("sender-name-{}", m.row))
+                        .self_start()
+                        .max_w_full()
+                        .role("button")
+                        .label(format!("Contact info for {author}"))
+                        .cursor(Cursor::Pointer)
+                        .hover_brightness(1.2)
+                        .on_press({
+                            let (jid, name) = (m.sender_jid.clone(), author.clone());
+                            move |s: &mut Wasabi| s.show_person(&jid, &name)
                         })
-                    },
-                )
-                .children(interactive::footer(m))
-                .children(m.poll.as_ref().map(|p| poll_block(m.row, p)))
-                .children(plugin.notes.iter().map(|(note, by)| {
-                    col()
-                        .mt(4.)
-                        .pl(8.)
-                        .border_sides([0., 0., 0., 2.], color(theme::border()))
                         .child(
-                            text(format!("{note} — {by}"))
-                                .font(SMALL)
-                                .color(color(theme::muted()))
-                                .wrap(),
-                        )
-                }))
-                .when(m.kind == Kind::Voice, |d| {
-                    let (jid, name) = match (m.from_me, self.own_jid.as_deref()) {
-                        (true, Some(own)) => (own, "You"),
-                        _ => (m.sender_jid.as_str(), author.as_str()),
-                    };
-                    let photo = self.portrait(jid, name, 46.);
-                    d.child(files::voice(m, row_.player, photo))
-                })
-                .when(
-                    (!grouped
-                        && m.has_original
-                        && (m.kind == Kind::Audio
-                            || (row_.busy
-                                && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video))))
-                        || (row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
-                    |d| d.child(files::actions(m, row_.busy)),
+                            text(author.clone())
+                                .font(style(13., 500.))
+                                .color(name_color),
+                        ),
                 )
-                .when(!compact && !on_photo, |d| {
-                    let at = m.row;
-                    d.child(
-                        row()
-                            .mb(-4.)
-                            // A voice note's clock sits close under it.
-                            .when(m.kind == Kind::Voice, |d| d.mt(-6.))
-                            .center_y()
-                            .justify_end()
-                            .gap(4.)
-                            // A voice note's clock sits under its waveform.
-                            .when(m.kind == Kind::Voice, |d| {
-                                d.child(el().grow(1.).pl(if m.from_me { 102. } else { 44. }).child(
-                                    meta_text(files::voice_clock(m, row_.player, row_.busy)),
-                                ))
-                            })
-                            .when(m.starred, |d| d.child(star_mark()))
-                            .child(meta_text(meta))
-                            .when(resend, |d| {
-                                d.child(
-                                    el().key(format!("retry-media-{at}"))
-                                        .cursor(Cursor::Pointer)
-                                        .role("button")
-                                        .label("Send again")
-                                        .focusable(true)
-                                        .on_press(move |s: &mut Wasabi| {
-                                            let _ = s.commands.send(Command::Retry { row: at });
-                                        })
-                                        .child(
-                                            text("Send again")
-                                                .font(style(11., 400.))
-                                                .color(color(theme::accent())),
-                                        ),
-                                )
-                            })
-                            .when(m.from_me, |d| d.children(tick(Some(m.status))))
-                            .when(retryable, |d| {
-                                d.child(
-                                    text("· Tap to retry")
-                                        .font(style(11., 400.))
-                                        .color(color(theme::accent())),
-                                )
-                            }),
+            })
+            .when(m.forwarded, |d| {
+                let label = "Forwarded";
+                d.child(
+                    row()
+                        .center_y()
+                        .gap(4.)
+                        .child(icon(Icon::Forward, 14.).color(color(theme::muted())))
+                        .child(
+                            text(label)
+                                .font(TextStyle::new(13., 400.).lh(18.))
+                                .color(color(theme::muted()))
+                                .spans(vec![Span::new(0, label.len()).italic()]),
+                        ),
+                )
+            })
+            .when_some(m.quote.as_ref(), |d, quote| {
+                let reply = m.row;
+                // The preview is cut to fit, so it doesn't widen a short
+                // reply's bubble by itself: ask for about its width.
+                let chars = quote.preview.chars().count() as f32;
+                let width = (chars * 6.2 + 30.).min(280.);
+                d.child(
+                    col()
+                        .key(format!("jump-to-quote-{reply}"))
+                        .cursor(Cursor::Pointer)
+                        .radius(6.)
+                        .hover_fill(inset())
+                        .role("button")
+                        .label("Go to quoted message")
+                        .focusable(true)
+                        .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.jump_to_quote(reply, tx))
+                        .child(quote_block(quote, self.quote_color(quote)).min_w(width)),
+                )
+            })
+            .when_some(m.details.link.as_ref(), |d, link| {
+                d.child(media::link_card(self, m.row, link))
+            })
+            .when(inline || grouped, |d| {
+                let shown = if grouped {
+                    let width = (row_.width - 130.).clamp(160., 384.);
+                    media::collage(self, row_.album, width)
+                } else {
+                    media::tile(self, m, None)
+                };
+                d.child(
+                    col()
+                        .ml(-6.)
+                        .mr(-5.)
+                        .when(media_first, |d| d.mt(-3.))
+                        .when(on_photo, |d| d.mb(-5.))
+                        .child(shown)
+                        .when(on_photo, |d| d.child(photo_meta(m, &meta))),
+                )
+            })
+            .when(m.kind == Kind::Document, |d| {
+                d.child(files::document(m, row_.busy).when(media_first, |d| d.mt(-3.)))
+            })
+            .children(interactive::header(m))
+            .when(compact, |d| d.child(timed_text(m, &body, meta.clone())))
+            .when(
+                !compact
+                    && (!inline || m.body.is_some())
+                    && !(matches!(m.kind, Kind::Voice | Kind::Document) && m.body.is_none())
+                    && !(row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
+                |d| {
+                    d.child(if placeholder {
+                        text(body.clone())
+                            .font(prefs::message_style())
+                            .color(color(theme::muted()))
+                            .wrap()
+                            .spans(vec![Span::new(0, body.len()).italic()])
+                    } else {
+                        rich_text(m.row, &body)
+                    })
+                },
+            )
+            .children(interactive::footer(m))
+            .children(m.poll.as_ref().map(|p| poll_block(m.row, p)))
+            .children(plugin.notes.iter().map(|(note, by)| {
+                col()
+                    .mt(4.)
+                    .pl(8.)
+                    .border_sides([0., 0., 0., 2.], color(theme::border()))
+                    .child(
+                        text(format!("{note} — {by}"))
+                            .font(SMALL)
+                            .color(color(theme::muted()))
+                            .wrap(),
                     )
-                })
-                .children(self.interactive_buttons(m));
+            }))
+            .when(m.kind == Kind::Voice, |d| {
+                let (jid, name) = match (m.from_me, self.own_jid.as_deref()) {
+                    (true, Some(own)) => (own, "You"),
+                    _ => (m.sender_jid.as_str(), author.as_str()),
+                };
+                let photo = self.portrait(jid, name, 46.);
+                d.child(files::voice(m, row_.player, row_.glide, row_.busy, photo))
+            })
+            .when(
+                (!grouped
+                    && m.has_original
+                    && (m.kind == Kind::Audio
+                        || (row_.busy
+                            && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video))))
+                    || (row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
+                |d| d.child(files::actions(m, row_.busy)),
+            )
+            .when(!compact && !on_photo, |d| {
+                let at = m.row;
+                d.child(
+                    row()
+                        .mb(-4.)
+                        // A voice note's clock sits close under it.
+                        .when(m.kind == Kind::Voice, |d| {
+                            d.mt(-8.).when(!m.from_me, |d| d.pr(files::BESIDE_PHOTO))
+                        })
+                        .center_y()
+                        .justify_end()
+                        .gap(4.)
+                        // A voice note's clock sits under its waveform.
+                        .when(m.kind == Kind::Voice, |d| {
+                            d.child(
+                                el().grow(1.)
+                                    .pl(if m.from_me { 102. } else { 44. })
+                                    .child(meta_text(files::voice_clock(m, row_.player))),
+                            )
+                        })
+                        .when(m.starred, |d| d.child(star_mark()))
+                        .child(meta_text(meta))
+                        .when(resend, |d| {
+                            d.child(
+                                el().key(format!("retry-media-{at}"))
+                                    .cursor(Cursor::Pointer)
+                                    .role("button")
+                                    .label("Send again")
+                                    .focusable(true)
+                                    .on_press(move |s: &mut Wasabi| {
+                                        let _ = s.commands.send(Command::Retry { row: at });
+                                    })
+                                    .child(
+                                        text("Send again")
+                                            .font(style(11., 400.))
+                                            .color(color(theme::accent())),
+                                    ),
+                            )
+                        })
+                        .when(m.from_me, |d| d.children(tick(Some(m.status))))
+                        .when(retryable, |d| {
+                            d.child(
+                                text("· Tap to retry")
+                                    .font(style(11., 400.))
+                                    .color(color(theme::accent())),
+                            )
+                        }),
+                )
+            })
+            .children(self.interactive_buttons(m));
         if retryable {
             let at = m.row;
             bubble = bubble
@@ -951,6 +971,7 @@ struct Row<'a> {
     busy: bool,
     /// The voice note player, on the row that is playing.
     player: Option<&'a crate::playback::Player>,
+    glide: Option<&'a files::Glide>,
     once: bool,
     is_group: bool,
     /// Hidden by a plugin, but the user asked to see it.

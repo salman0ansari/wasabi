@@ -1,6 +1,6 @@
 //! A profile photo, full size over the window. The small picture shows at
-//! once, enlarged, until the full one arrives; that one is fetched on click
-//! and kept only while it's showing.
+//! once, enlarged, until the full one arrives. That one is fetched the first
+//! time and then kept on disk with the small one.
 use rune::{Pixels, SurfaceFit, Transition};
 
 use super::media::{Abort, Image};
@@ -27,8 +27,7 @@ impl Full {
     /// What to say under the picture while it isn't the full one.
     fn note(&self) -> Option<&'static str> {
         match self {
-            Full::Loading { .. } => Some("Loading…"),
-            Full::Ready(_) => None,
+            Full::Loading { .. } | Full::Ready(_) => None,
             Full::Missing(FullPhotoError::Hidden) => {
                 Some("The full photo is private or no longer there.")
             }
@@ -145,7 +144,20 @@ impl Wasabi {
             .label(format!("Photo of {}", view.name))
             .hit()
             .on_press(|_: &mut Wasabi| {})
-            .pixels_fit(pixels, SurfaceFit::Fit);
+            .center()
+            .pixels_fit(pixels, SurfaceFit::Fit)
+            .when(matches!(view.full, Full::Loading { .. }), |d| {
+                d.child(
+                    el().size(64., 64.)
+                        .key("photo-loading")
+                        .radius(32.)
+                        .center()
+                        .fill(color(0x000000).alpha(0.5))
+                        .transition(Transition::opacity())
+                        .enter_delay(0.15)
+                        .child(super::rt::spinner(34., color(0xffffff))),
+                )
+            });
         Some(
             col()
                 .key("photo-view")
@@ -180,8 +192,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_full_photo_needs_no_note() {
-        assert_eq!(Full::Loading { _request: None }.note(), Some("Loading…"));
+    fn only_a_missing_photo_has_a_note() {
+        assert_eq!(Full::Loading { _request: None }.note(), None);
         let hidden = Full::Missing(FullPhotoError::Hidden).note();
         let failed = Full::Missing(FullPhotoError::Failed).note();
         assert!(hidden.is_some() && failed.is_some() && hidden != failed);

@@ -274,7 +274,7 @@ impl Wasabi {
                     .py(10.)
                     .gap(4.)
                     .child(label(Field::About.label()))
-                    .child(muted("Loading…")),
+                    .child(super::rt::loading()),
             })
             .when_some(number, |d, number| {
                 d.child(

@@ -437,13 +437,10 @@ fn dimensions(pixels: &Pixels) -> (f32, f32) {
 }
 
 fn waiting(error: Option<LoadError>) -> El {
-    text(if error.is_some() {
-        "Photo unavailable"
-    } else {
-        "Loading…"
-    })
-    .font(BODY)
-    .color(color(0xffffff))
+    if error.is_none() {
+        return super::rt::spinner(40., color(0xffffff));
+    }
+    text("Photo unavailable").font(BODY).color(color(0xffffff))
 }
 
 pub(super) struct Viewer {
@@ -1073,7 +1070,7 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
                 s.open_photo_over(key.clone(), Some(placeholder.clone()), tx);
             });
     }
-    frame.child(note("Loading…".into()))
+    frame.child(super::rt::spinner(28., color(theme::muted())))
 }
 
 pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCard) -> El {

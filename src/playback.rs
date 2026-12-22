@@ -53,6 +53,12 @@ impl Player {
         (self.0.0.at.load(Relaxed).min(len) as f32 / len as f32).clamp(0., 1.)
     }
 
+    /// How long the whole of it is.
+    pub fn seconds(&self) -> f32 {
+        let per_second = (self.0.0.rate as usize * self.0.0.channels).max(1);
+        self.0.0.samples.len() as f32 / per_second as f32
+    }
+
     pub fn elapsed_secs(&self) -> u32 {
         let per_second = (self.0.0.rate as usize * self.0.0.channels).max(1);
         (self.0.0.at.load(Relaxed).min(self.0.0.samples.len()) / per_second) as u32

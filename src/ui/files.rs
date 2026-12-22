@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use rune::{Color, Cursor, El, FileDialogOptions, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, FileDialogOptions, Live, Tx, col, el, row, text};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::media::{self, Abort};
-use super::rt::{BODY, SMALL, Task, When, color, style};
+use super::rt::{BODY, SMALL, Task, When, color, spinner, style};
 use super::thread::inset;
 use super::{Icon, Wasabi, icon, theme, video};
 use crate::model::{Kind, MediaKey, Message};
@@ -26,6 +26,96 @@ pub(super) struct Active {
     task: Option<Abort>,
     /// The next redraw of a playing voice note.
     tick: Option<Task>,
+    /// Moves its progress between redraws.
+    pub glide: Option<Glide>,
+}
+
+/// Width of a voice note's waveform.
+const TRACK: f32 = 198.;
+/// The room a received voice note's photo takes at the end of the row.
+pub(super) const BESIDE_PHOTO: f32 = 58.;
+
+/// A voice note's progress, moved on every frame without redrawing the
+/// chat.
+pub(super) struct Glide {
+    /// How much of the waveform is filled, in points.
+    fill: Live<f32>,
+    dot: Live<[f32; 2]>,
+    _task: Abort,
+}
+
+impl Glide {
+    fn new(player: playback::Player) -> Self {
+        let (fill, dot) = (Live::new(0.), Live::new([0.; 2]));
+        let (to_fill, to_dot) = (fill.clone(), dot.clone());
+        let task = Abort::spawn(async move {
+            let mut progress = Progress::new(player.fraction());
+            let mut last = std::time::Instant::now();
+            let mut frames = tokio::time::interval(Duration::from_millis(16));
+            frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                frames.tick().await;
+                let step = last.elapsed().as_secs_f32();
+                last = std::time::Instant::now();
+                let length = player.seconds().max(0.1);
+                let moved = if player.paused() {
+                    0.
+                } else {
+                    step * player.speed()
+                };
+                let shown = progress.step(moved / length, player.fraction(), 1. / length);
+                to_fill.set(shown * TRACK);
+                to_dot.set([shown * TRACK, 0.]);
+            }
+        });
+        Self {
+            fill,
+            dot,
+            _task: task,
+        }
+    }
+}
+
+/// Where to show a voice note's progress, as fractions of its length.
+struct Progress {
+    shown: f32,
+    /// Where the clock says playback is.
+    clock: f32,
+    /// How much sound the sound card has taken.
+    taken: f32,
+}
+
+impl Progress {
+    fn new(at: f32) -> Self {
+        Self {
+            shown: at,
+            clock: at,
+            taken: at,
+        }
+    }
+
+    /// Move on by `moved`. The sound card takes sound in lumps and plays
+    /// each until the next, so a new lump starts the clock where the last
+    /// one ended. `second` is one second of the note.
+    fn step(&mut self, moved: f32, taken: f32, second: f32) -> f32 {
+        self.clock += moved;
+        if taken != self.taken {
+            let lump = taken - self.taken;
+            // Anything else is a seek.
+            let played_on = lump > 0. && lump < 1.5 * second;
+            self.clock = if played_on { self.taken } else { taken };
+            self.taken = taken;
+        }
+        self.clock = self.clock.min(taken);
+        self.shown += moved;
+        let off = self.clock - self.shown;
+        self.shown = if off.abs() > 0.3 * second {
+            self.clock
+        } else {
+            (self.shown + off * 0.05).clamp(0., 1.)
+        };
+        self.shown
+    }
 }
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +155,7 @@ impl Wasabi {
             run,
             task: None,
             tick: None,
+            glide: None,
         });
         if !save {
             return self.fetch(run, key, kind, None);
@@ -127,8 +218,8 @@ impl Wasabi {
         }
     }
 
-    /// Redraw a few times a second while a voice note plays, so its
-    /// progress moves.
+    /// Redraw a few times a second while a voice note plays, so its clock
+    /// moves. [`Glide`] moves the rest.
     fn tick_voice(&mut self) {
         let playing = self
             .active
@@ -210,6 +301,7 @@ async fn transfer(
                     let Some(active) = this.active.as_mut().filter(|a| a.run == run) else {
                         return false;
                     };
+                    active.glide = Some(Glide::new(player.clone()));
                     active.player = Some(player);
                     this.tick_voice();
                     true
@@ -298,9 +390,16 @@ pub(super) fn actions(m: &Message, busy: bool) -> El {
 
 /// A voice note, drawn like the phone: who sent it, a play button, and a
 /// waveform that fills as it plays. Clicking the waveform seeks.
-pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -> El {
+pub(super) fn voice(
+    m: &Message,
+    player: Option<&playback::Player>,
+    glide: Option<&Glide>,
+    busy: bool,
+    photo: El,
+) -> El {
     const BARS: usize = 40;
-    let played = player.map_or(0., |p| p.fraction());
+    // Downloading, or being decoded.
+    let waiting = busy && player.is_none();
     let playing = player.is_some_and(|p| !p.paused());
     let bars = bars(&m.details.waveform, BARS);
     // While it plays (or is paused), the photo makes way for the speed.
@@ -348,11 +447,21 @@ pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -
             None => s.get_file(&message, false, tx),
         }
     };
-    let track = row()
-        .grow(1.)
+    let bar = |height: f32, tint: Color| el().size(3., height).radius(1.5).fill(tint);
+    let filled = row()
+        .w(TRACK)
         .h(26.)
-        .children(bars.into_iter().enumerate().map(|(i, height)| {
-            let done = (i as f32 + 0.5) / BARS as f32 <= played;
+        .min_w(TRACK)
+        .children(bars.iter().map(|height| {
+            el().grow(1.)
+                .h(26.)
+                .center()
+                .child(bar(*height, color(theme::accent())))
+        }));
+    let track = row()
+        .w(TRACK)
+        .h(26.)
+        .children(bars.iter().enumerate().map(|(i, height)| {
             el().key(format!("voice-seek-{}-{i}", m.row))
                 .grow(1.)
                 .h(26.)
@@ -362,25 +471,31 @@ pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -
                     d.label("Seek")
                         .on_press(move |_: &mut Wasabi| p.seek(i as f32 / BARS as f32))
                 })
-                .child(
-                    el().size(3., height)
-                        .radius(1.5)
-                        .fill(color(if done {
-                            theme::accent()
-                        } else {
-                            theme::muted()
-                        }))
-                        .opacity(if done { 1. } else { 0.55 }),
-                )
+                .child(bar(*height, color(theme::muted()).alpha(0.55)))
         }))
-        .child(
-            el().pin_frac(Some(played), None, None, None)
-                .mt(7.)
-                .ml(-6.)
+        .when_some(glide, |d, g| {
+            d.child(
+                row()
+                    .key("voice-filled")
+                    .pin(Some(0.), Some(0.), None, None)
+                    .h(26.)
+                    .clip_x()
+                    .live_width(&g.fill)
+                    .child(filled),
+            )
+        })
+        .child({
+            let dot = el()
+                .key("voice-dot")
+                .pin(Some(-6.), Some(7.), None, None)
                 .size(12., 12.)
                 .radius(6.)
-                .fill(color(theme::accent())),
-        );
+                .fill(color(theme::accent()));
+            match glide {
+                Some(g) => dot.live_offset(&g.dot),
+                None => dot,
+            }
+        });
     // Our own notes show our photo first, as on the phone.
     let (lead, trail) = if m.from_me {
         (Some(avatar), None)
@@ -403,12 +518,18 @@ pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -
                 .hover_fill(inset())
                 .role("button")
                 .focusable(true)
-                .label(if playing { "Pause" } else { "Play" })
+                .label(match (waiting, playing) {
+                    (true, _) => "Cancel",
+                    (_, true) => "Pause",
+                    _ => "Play",
+                })
                 .on_press(toggle)
-                .child(
+                .child(if waiting {
+                    spinner(22., color(theme::muted()))
+                } else {
                     icon(if playing { Icon::Pause } else { Icon::Play }, 22.)
-                        .color(color(theme::text())),
-                ),
+                        .color(color(theme::text()))
+                }),
         )
         .child(row().grow(1.).min_w(0.).child(track))
         .children(trail)
@@ -416,10 +537,7 @@ pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -
 
 /// The voice note's clock, shown on the time line: elapsed while it
 /// plays, its length otherwise.
-pub(super) fn voice_clock(m: &Message, player: Option<&playback::Player>, busy: bool) -> String {
-    if busy && player.is_none() {
-        return "Loading…".into();
-    }
+pub(super) fn voice_clock(m: &Message, player: Option<&playback::Player>) -> String {
     let seconds = player.map_or(m.details.seconds.unwrap_or(0), |p| p.elapsed_secs());
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -513,5 +631,48 @@ fn size(bytes: u64) -> String {
         0..1024 => format!("{bytes} B"),
         1024..1048576 => format!("{:.1} KB", bytes as f64 / 1024.),
         _ => format!("{:.1} MB", bytes as f64 / 1048576.),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The smallest and biggest step while a ten second note plays, with
+    /// the sound taken `lump` seconds at a time.
+    fn steps(lump: f32) -> (f32, f32) {
+        let mut progress = Progress::new(0.);
+        let (mut smallest, mut biggest, mut before) = (1f32, 0f32, 0f32);
+        for frame in 1..=500 {
+            let now = frame as f32 * 0.016;
+            let taken = ((now / lump).floor() + 1.) * lump / 10.;
+            let shown = progress.step(0.0016, taken, 0.1);
+            if frame > 150 {
+                smallest = smallest.min(shown - before);
+                biggest = biggest.max(shown - before);
+                assert!((shown - now / 10.).abs() < 0.03, "{shown} at {now}");
+            }
+            before = shown;
+        }
+        (smallest, biggest)
+    }
+
+    #[test]
+    fn progress_moves_evenly_whatever_the_sound_card_takes() {
+        for lump in [0.02, 0.05, 0.1, 0.5, 1.] {
+            let (smallest, biggest) = steps(lump);
+            assert!(
+                smallest > 0.0008 && biggest < 0.0026,
+                "{lump}: {smallest} {biggest}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_follows_a_seek_at_once_and_stays_put_when_paused() {
+        let mut progress = Progress::new(0.1);
+        assert_eq!(progress.step(0.0016, 0.8, 0.1), 0.8);
+        assert_eq!(progress.step(0.0016, 0.2, 0.1), 0.2);
+        assert_eq!(progress.step(0., 0.2, 0.1), 0.2);
     }
 }

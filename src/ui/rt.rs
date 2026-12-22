@@ -11,6 +11,40 @@ use super::{Icon, Wasabi, frame, icon, theme};
 /// Shared text: cheap to clone, and fine to send between threads.
 pub(crate) type SharedString = Arc<str>;
 
+/// The icon that starts a line in a list of settings or actions: the size
+/// of those in the bar on the left, in a place 24 points wide.
+pub(crate) fn line_icon(symbol: Icon, tint: Color) -> El {
+    el().size(24., 24.)
+        .center()
+        .child(icon(symbol, 20.).color(tint))
+}
+
+/// The turning circle shown while something loads. It fades in after a
+/// moment, so quick loads show nothing at all.
+pub(crate) fn spinner(size: f32, tint: Color) -> El {
+    el().key("spinner")
+        .size(size, size)
+        .role("progressbar")
+        .label("Loading")
+        .transition(rune::Transition::opacity())
+        .enter_delay(0.15)
+        .child(
+            icon(Icon::LoaderCircle, size)
+                .color(tint)
+                // It says work is going on, so it turns under Reduce Motion too.
+                .looping(rune::LoopSpec::rotation(0.9).essential(true)),
+        )
+}
+
+/// A [`spinner`] in the middle of a part of a page.
+pub(crate) fn loading() -> El {
+    row()
+        .w_full()
+        .py(16.)
+        .justify_center()
+        .child(spinner(24., color(theme::accent())))
+}
+
 /// Background work whose result is still wanted. Dropping it drops the
 /// result; `detach` lets it finish on its own.
 #[must_use = "dropping a Task cancels it"]

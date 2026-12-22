@@ -229,7 +229,7 @@ impl Wasabi {
         let mut body = col().gap(8.).pt(12.);
         let heading = match &open.view {
             None => {
-                body = body.child(muted("Loading…"));
+                body = body.child(super::rt::loading());
                 "…".to_owned()
             }
             Some(panel) => {
@@ -346,7 +346,7 @@ impl Wasabi {
 
     fn browse_view(&self, b: &Browse) -> El {
         let body: Vec<El> = match &b.entries {
-            Ok(None) => vec![fine("Loading…")],
+            Ok(None) => vec![super::rt::loading()],
             Err(e) => vec![fine(format!("Couldn't load the registry: {e}"))],
             Ok(Some(entries)) if entries.is_empty() => vec![fine("No plugins listed yet.")],
             Ok(Some(entries)) => entries

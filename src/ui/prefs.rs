@@ -369,7 +369,7 @@ impl Wasabi {
                     .label(s.title)
                     .hover_fill(color(theme::raised()))
                     .on_press(move |w: &mut Wasabi, tx: &mut Tx| w.open_settings(sub, tx))
-                    .child(icon(s.icon, 24.))
+                    .child(super::rt::line_icon(s.icon, color(theme::muted())))
                     .child(two_lines(s.title, s.note))
             })))
             .when(nothing, |d| {

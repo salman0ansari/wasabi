@@ -1,9 +1,9 @@
 //! Parts of the info panel about one person or group: About, disappearing
 //! messages, groups in common, blocking, clearing, and the member list.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::media::Abort;
-use super::rt::field_box;
+use super::rt::{field_box, line_icon};
 use super::*;
 use crate::store::{GroupInfo, GroupMember, Member};
 use crate::wa::GroupAct;
@@ -16,6 +16,8 @@ pub(super) struct State {
     /// The chat this is all about.
     chat: Option<String>,
     about: Option<String>,
+    /// What each person's About said last, to show while asking again.
+    abouts: HashMap<String, String>,
     about_request: Option<Abort>,
     /// None until WhatsApp has told us.
     timer: Option<u32>,
@@ -32,6 +34,7 @@ impl Default for State {
         Self {
             chat: None,
             about: None,
+            abouts: HashMap::new(),
             about_request: None,
             timer: None,
             locked: None,
@@ -47,8 +50,10 @@ impl State {
     /// The panel closed or moved on.
     pub(super) fn reset(&mut self) {
         let blocked = std::mem::take(&mut self.blocked);
+        let abouts = std::mem::take(&mut self.abouts);
         *self = State {
             blocked,
+            abouts,
             ..State::default()
         };
     }
@@ -112,7 +117,7 @@ fn action(key: &'static str, symbol: Icon, label: String, danger: bool) -> El {
         .h(56.)
         .center_y()
         .gap(20.)
-        .child(icon(symbol, 24.).color(tint))
+        .child(line_icon(symbol, tint))
         .child(
             text(label)
                 .font(style(16., 400.))
@@ -138,6 +143,8 @@ impl Wasabi {
             self.info.contact.reset();
             self.info.contact.chat = Some(chat.to_owned());
             if !chat.ends_with("@g.us") {
+                let state = &mut self.info.contact;
+                state.about = state.abouts.get(chat).cloned();
                 self.ask_about(chat.to_owned());
             }
         }
@@ -183,6 +190,10 @@ impl Wasabi {
             let Ok(about) = answer.await else { return };
             app.update_if(move |this, _| {
                 let state = &mut this.info.contact;
+                match &about {
+                    Some(about) => state.abouts.insert(jid.clone(), about.clone()),
+                    None => state.abouts.remove(&jid),
+                };
                 let wanted = state.chat.as_deref() == Some(jid.as_str());
                 if wanted {
                     state.about = about;
@@ -273,7 +284,7 @@ impl Wasabi {
             .h(64.)
             .center_y()
             .gap(20.)
-            .child(icon(Icon::Clock, 24.))
+            .child(line_icon(Icon::Clock, color(theme::muted())))
             .child(
                 col()
                     .grow(1.)
@@ -462,6 +473,78 @@ impl Wasabi {
             .children(leave)
             .child(clear)
             .children(delete)
+    }
+
+    /// Show one person from the open group in the panel.
+    pub(super) fn show_person(&mut self, jid: &str, name: &str) {
+        self.info.clear_details();
+        self.info.open = true;
+        self.info.person = Some((jid.to_owned(), name.to_owned()));
+        self.load_info();
+    }
+
+    /// Their photo, name and About, the groups we share, and what we can do.
+    pub(super) fn person_page(&self) -> Option<El> {
+        let (jid, name) = self.info.person.as_ref()?;
+        let me = self
+            .own_jid
+            .as_deref()
+            .is_some_and(|own| same_user(own, jid));
+        let message = {
+            let jid = jid.clone();
+            action(
+                "person-message",
+                Icon::MessageSquare,
+                "Message".into(),
+                false,
+            )
+            .on_press(move |s: &mut Wasabi| s.message_member(jid.clone()))
+        };
+        let block = (!me).then(|| {
+            let blocked = self.is_blocked(jid);
+            let verb = if blocked { "Unblock" } else { "Block" };
+            let (jid, who) = (jid.clone(), name.clone());
+            action("person-block", Icon::Ban, format!("{verb} {name}"), true).on_press(
+                move |s: &mut Wasabi, tx: &mut Tx| {
+                    if blocked {
+                        s.set_blocked(jid.clone(), false);
+                    } else {
+                        s.ask(prompt::Ask::Block(jid.clone(), who.clone().into()), "", tx);
+                    }
+                },
+            )
+        });
+        Some(
+            col()
+                .key(format!("person-{jid}"))
+                .child(
+                    col()
+                        .items_center()
+                        .px(20.)
+                        .pt(24.)
+                        .pb(20.)
+                        .gap(4.)
+                        .child(self.photo_button("person-photo".into(), jid, name, 120.))
+                        .child(
+                            text(name.clone())
+                                .font(style(22., 400.))
+                                .color(color(theme::text()))
+                                .max_w_full()
+                                .mt(12.)
+                                .truncate(),
+                        )
+                        .child(quiet(crate::store::display_jid(jid))),
+                )
+                .children(
+                    self.about_section()
+                        .map(|about| col().child(super::info::band()).child(about)),
+                )
+                .child(super::info::band())
+                .child(message)
+                .children(self.common_groups_section())
+                .child(super::info::band())
+                .children(block),
+        )
     }
 
     /// Close the panel and open this chat.

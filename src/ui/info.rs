@@ -26,6 +26,8 @@ pub(super) struct InfoPanel {
     /// Leaving was asked for once: the next click leaves.
     pub(super) leave_armed: bool,
     pub(super) contact: super::contact::State,
+    /// Someone from a group, shown over the open chat: address and name.
+    pub(super) person: Option<(String, String)>,
 }
 
 impl InfoPanel {
@@ -39,6 +41,7 @@ impl InfoPanel {
         self.receipts = None;
         self.member = None;
         self.leave_armed = false;
+        self.person = None;
         self.contact.reset();
     }
 }
@@ -149,6 +152,9 @@ impl Wasabi {
 
     /// Re-read the open group's info, if the panel is showing.
     pub(super) fn load_info(&mut self) {
+        if let Some((jid, _)) = self.info.person.clone().filter(|_| self.info.open) {
+            return self.load_contact(&jid);
+        }
         if self.info.open
             && let Some((row, _)) = self.info.receipts
         {
@@ -211,6 +217,7 @@ impl Wasabi {
             .map(|(_, info)| info.clone());
         let when = |ts: i64| format!("{} {}", local(ts).format("%-d %b,"), short_clock(ts));
         let body = match (&self.info.receipts, info) {
+            _ if self.info.person.is_some() => col().children(self.person_page()),
             (Some((_, receipts)), _) => {
                 let line = |r: &MemberReceipt, ts: i64| {
                     row()
@@ -391,7 +398,7 @@ impl Wasabi {
                                 "Message info"
                             } else if self.info.gallery {
                                 "Shared items"
-                            } else if chat.ends_with("@g.us") {
+                            } else if self.info.person.is_none() && chat.ends_with("@g.us") {
                                 "Group info"
                             } else {
                                 "Contact info"
@@ -466,12 +473,11 @@ impl Wasabi {
             .iter()
             .take(if all { usize::MAX } else { 6 })
         {
-            if m.kind == Kind::Image {
+            if matches!(m.kind, Kind::Image | Kind::Video) {
                 grid = grid.child(media::tile(self, m, Some((side, side))).radius(10.));
                 continue;
             }
             let (symbol, label) = match m.kind {
-                Kind::Video => (Icon::Play, "Video".to_owned()),
                 Kind::Document => (
                     Icon::FileText,
                     m.details
@@ -564,15 +570,13 @@ impl Wasabi {
                     }),
             )
             .when(empty, |d| {
-                d.child(
-                    text(if loading {
-                        "Loading…"
-                    } else {
-                        "No shared items yet"
-                    })
-                    .font(BODY)
-                    .color(color(theme::muted())),
-                )
+                d.child(if loading {
+                    super::rt::loading()
+                } else {
+                    text("No shared items yet")
+                        .font(BODY)
+                        .color(color(theme::muted()))
+                })
             })
             .child(grid)
             .when(
@@ -655,7 +659,7 @@ impl Wasabi {
                 .h(56.)
                 .center_y()
                 .gap(20.)
-                .child(icon(symbol, 24.))
+                .child(super::rt::line_icon(symbol, color(theme::muted())))
                 .child(
                     text(label)
                         .font(style(16., 400.))

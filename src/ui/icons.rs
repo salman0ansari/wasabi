@@ -24,6 +24,7 @@ macro_rules! icons {
 }
 
 icons! {
+    LoaderCircle = "loader-circle",
     ChevronDown = "chevron-down",
     MessageCircleMore = "message-circle-more",
     CircleDashed = "circle-dashed",

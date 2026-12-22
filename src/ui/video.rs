@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rune::{Cursor, Drag, El, Phase, Pixels, SurfaceFit, Transition, Tx, col, el, row, text};
 
 use super::media::Viewer;
-use super::rt::{BODY, SMALL, Task, When, color, style};
+use super::rt::{BODY, SMALL, Task, When, color, spinner, style};
 use super::{Icon, Wasabi, icon};
 use crate::model::{Kind, MediaKey, Message};
 use crate::video::{self, Playback};
@@ -271,7 +271,13 @@ pub(super) fn stage(app: &Wasabi, viewer: &Viewer, video: &Video, bottom: f32) -
             d.child(full(el()).pixels_fit(&video.pixels, SurfaceFit::Fit))
         })
         .when(!status.ready && failed.is_none(), |d| {
-            d.child(badge("Loading…".into()))
+            d.child(
+                el().size(64., 64.)
+                    .radius(32.)
+                    .center()
+                    .fill(color(0x000000).alpha(0.5))
+                    .child(spinner(34., color(0xffffff))),
+            )
         })
         .when(
             status.ready && failed.is_none() && shown && (!video.gif || paused),

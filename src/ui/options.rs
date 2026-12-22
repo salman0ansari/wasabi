@@ -6,7 +6,7 @@ use super::keys::Shortcut;
 use super::prefs::{Confirm, Load, radio, segmented, setting, switch, two_lines};
 use super::rt::{When, color, list_row, pill_button, style};
 use super::updates::heading;
-use super::{Icon, Wasabi, icon, muted, read, theme};
+use super::{Icon, Wasabi, muted, read, theme};
 use crate::settings::{Preview, TextSize};
 use crate::wa::account::Request;
 
@@ -84,7 +84,7 @@ impl Wasabi {
                         .label("Unlink this device")
                         .hover_fill(color(theme::raised()))
                         .on_press(|s: &mut Wasabi, tx: &mut Tx| s.unlink(tx))
-                        .child(icon(Icon::LogOut, 24.).color(color(theme::danger())))
+                        .child(super::rt::line_icon(Icon::LogOut, color(theme::danger())))
                         .child(
                             col().grow(1.).min_w(0.).child(
                                 text(if armed {
@@ -285,7 +285,7 @@ impl Wasabi {
         let used = match &self.prefs.storage {
             Load::Ready(bytes) => size_label(*bytes),
             Load::Failed(e) => format!("Couldn't load. {e}"),
-            _ => "Loading…".into(),
+            _ => "Counting…".into(),
         };
         let now = self.settings.media_cache_mib;
         let mut limits = LIMITS.to_vec();

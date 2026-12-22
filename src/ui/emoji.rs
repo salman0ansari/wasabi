@@ -274,7 +274,7 @@ impl Wasabi {
                 .child(text(label).font(BODY).color(color(theme::muted())).wrap())
         };
         let Some(stickers) = self.emoji_tabs.stickers.clone() else {
-            return empty("Loading stickers…");
+            return super::rt::loading();
         };
         if stickers.is_empty() {
             return empty("Stickers you send or receive show up here.");

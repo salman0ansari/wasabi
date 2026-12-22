@@ -2,7 +2,8 @@
 //!
 //! Each address has `<address>.jpg` (the picture) or `<address>.none` (no
 //! picture, or it's private), plus `<address>.id`, WhatsApp's id for the
-//! picture. Anything older than a day is checked again in the background;
+//! picture. Once opened, the full-size one is kept too, as `.full` with its
+//! `.full-id`. Anything older than a day is checked again in the background;
 //! an unchanged picture isn't downloaded again. The folder sits in the
 //! account folder, so unlinking removes it.
 use super::*;
@@ -111,7 +112,8 @@ impl Portraits {
         });
     }
 
-    /// Fetch the full-size picture, for the viewer. Never stored.
+    /// The full-size picture, for the viewer: the stored one while it's
+    /// still their picture, or else WhatsApp's, which is then stored.
     pub fn full(
         &self,
         client: &Arc<Client>,
@@ -119,16 +121,28 @@ impl Portraits {
         address: String,
         mut reply: tokio::sync::oneshot::Sender<Result<Preview, FullPhotoError>>,
     ) {
-        if !online || self.base(&address).is_none() {
+        let Some(base) = self.base(&address) else {
             let _ = reply.send(Err(FullPhotoError::Failed));
             return;
-        }
+        };
         let client = client.clone();
         tokio::spawn(async move {
+            let kept = tokio::task::spawn_blocking({
+                let base = base.clone();
+                move || full_preview(&read_full(&base)?).ok()
+            });
+            if let Ok(Some(photo)) = kept.await {
+                let _ = reply.send(Ok(photo));
+                return;
+            }
+            if !online {
+                let _ = reply.send(Err(FullPhotoError::Failed));
+                return;
+            }
             tokio::select! {
                 // The viewer was closed.
                 _ = reply.closed() => {}
-                photo = fetch_full(&client, &address) => {
+                photo = fetch_full(&client, &address, &base) => {
                     let _ = reply.send(photo);
                 }
             }
@@ -236,7 +250,11 @@ fn full_preview(bytes: &[u8]) -> Result<Preview, FullPhotoError> {
         .ok_or(FullPhotoError::Failed)
 }
 
-async fn fetch_full(client: &Client, address: &str) -> Result<Preview, FullPhotoError> {
+async fn fetch_full(
+    client: &Client,
+    address: &str,
+    base: &Path,
+) -> Result<Preview, FullPhotoError> {
     let jid = address.parse::<Jid>().map_err(|_| FullPhotoError::Failed)?;
     let request = ProfilePictureRequest::new(target(&jid), ProfilePictureType::Full)
         .timeout(Some(Duration::from_secs(10)));
@@ -245,17 +263,20 @@ async fn fetch_full(client: &Client, address: &str) -> Result<Preview, FullPhoto
         .lookup(request)
         .await
         .map_err(|_| FullPhotoError::Failed)?;
-    let url = match lookup {
-        ProfilePictureLookup::Found(picture) => picture.url.clone(),
+    let (url, id) = match lookup {
+        ProfilePictureLookup::Found(picture) => (picture.url.clone(), picture.id.clone()),
         ProfilePictureLookup::NotFound | ProfilePictureLookup::NotAuthorized => {
             return Err(FullPhotoError::Hidden);
         }
         _ => return Err(FullPhotoError::Failed),
     };
     let http = client.http_client().clone();
+    let base = base.to_owned();
     tokio::task::spawn_blocking(move || {
         let bytes = download(&*http, url, FULL_LIMIT).ok_or(FullPhotoError::Failed)?;
-        full_preview(&bytes)
+        let photo = full_preview(&bytes)?;
+        store_full(&base, &bytes, &id);
+        Ok(photo)
     })
     .await
     .unwrap_or(Err(FullPhotoError::Failed))
@@ -297,6 +318,22 @@ async fn fetch(client: &Client, address: &str, base: &Path) -> Option<Vec<u8>> {
     .flatten()
 }
 
+/// The stored full-size picture, if it's of the same picture as the small
+/// one. The small one is checked daily, so a new picture replaces both.
+fn read_full(base: &Path) -> Option<Vec<u8>> {
+    let small = std::fs::read(with(base, "id")).ok()?;
+    let full = std::fs::read(with(base, "full-id")).ok()?;
+    (small == full).then(|| std::fs::read(with(base, "full")).ok())?
+}
+
+fn store_full(base: &Path, bytes: &[u8], id: &str) {
+    // The id goes last: without it the picture isn't used.
+    let _ = std::fs::remove_file(with(base, "full-id"));
+    if !(write(&with(base, "full"), bytes) && write(&with(base, "full-id"), id.as_bytes())) {
+        log::warn!("couldn't store a full-size profile picture");
+    }
+}
+
 /// Replace what's stored for an address: a picture and its id, or "none".
 fn store(base: &Path, picture: Option<(&[u8], &str)>) {
     let Some(dir) = base.parent() else { return };
@@ -311,6 +348,8 @@ fn store(base: &Path, picture: Option<(&[u8], &str)>) {
         None => {
             let _ = std::fs::remove_file(with(base, "jpg"));
             let _ = std::fs::remove_file(with(base, "id"));
+            let _ = std::fs::remove_file(with(base, "full"));
+            let _ = std::fs::remove_file(with(base, "full-id"));
             write(&with(base, "none"), b"")
         }
     };
@@ -377,7 +416,15 @@ mod tests {
         assert!(matches!(read(&base), Some((Stored::Picture(b), _)) if b == b"jpeg bytes"));
         assert_eq!(std::fs::read_to_string(with(&base, "id")).unwrap(), "42");
 
+        // The full-size one counts only while it's of the same picture.
+        assert!(read_full(&base).is_none());
+        store_full(&base, b"big jpeg", "42");
+        assert_eq!(read_full(&base).as_deref(), Some(&b"big jpeg"[..]));
+        store(&base, Some((b"new jpeg", "43")));
+        assert!(read_full(&base).is_none());
+
         store(&base, None);
+        assert!(!with(&base, "full").exists());
         assert!(matches!(read(&base), Some((Stored::Nothing, _))));
         assert!(!with(&base, "id").exists());
     }

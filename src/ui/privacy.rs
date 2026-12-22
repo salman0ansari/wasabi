@@ -235,7 +235,7 @@ impl Wasabi {
                         ),
                     ),
             ),
-            _ => page.child(col().px(20.).py(8.).child(muted("Loading…"))),
+            _ => page.child(super::rt::loading()),
         }
     }
 
