@@ -45,6 +45,14 @@ whatsapp-rust = "=0.8.0"
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 
+[features]
+# Live editing with `rune dev`; never in the shipped build.
+hot = ["rune/hot"]
+
+[package.metadata.rune.dev]
+patch = ["src/ui.rs", "src/ui/**/*.rs"]
+features = ["hot"]
+
 # Keep dev builds small on disk: no debug info and no incremental cache
 # (the two largest consumers of space in target/).
 [profile.dev]
