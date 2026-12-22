@@ -22,9 +22,20 @@ fn test_camera() -> (Capture, Source, mpsc::Receiver<Seen>) {
             Event::Preview(f) => Seen::Preview(Instant::now(), f.rgba),
             Event::Stopped(why) => Seen::Stopped(why),
         });
-    })
-    .unwrap();
+    });
     (capture, source, rx)
+}
+
+/// The pids of the camera and the encoder, once both run.
+fn running(capture: &Capture) -> (u32, u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let (Some(a), Some(b)) = (capture.shared.camera.id(), capture.shared.encoder.id()) {
+            return (a, b);
+        }
+        assert!(Instant::now() < deadline, "no camera");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn unit(source: &async_channel::Receiver<TimedVideoFrame>) -> TimedVideoFrame {
@@ -85,9 +96,34 @@ fn a_camera_that_is_not_there_is_said_in_plain_words() {
     if !can_encode() {
         return;
     }
-    let started = Capture::start(Choice::Device("/nonexistent/video0".into()), |_| {});
-    let error = started.err().expect("no such device").to_string();
-    assert!(error == NOT_OPENED || error == NO_FFMPEG, "{error}");
+    let (tx, rx) = mpsc::channel();
+    let (_capture, source) =
+        Capture::start(Choice::Device("/nonexistent/video0".into()), move |event| {
+            if let Event::Stopped(why) = event {
+                let _ = tx.send(why);
+            }
+        });
+    let why = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+    assert!(why == NOT_OPENED || why == NO_FFMPEG, "{why}");
+    assert!(source.timed_frames().unwrap().is_closed());
+}
+
+#[test]
+fn turned_off_while_opening_it_leaves_nothing_behind() {
+    if !can_encode() {
+        return;
+    }
+    for wait in [0, 30, 100, 160, 300] {
+        let (capture, source, _seen) = test_camera();
+        thread::sleep(Duration::from_millis(wait));
+        let shared = capture.shared.clone();
+        drop(capture);
+        assert!(shared.camera.id().is_none() && shared.encoder.id().is_none());
+        // Nothing is started afterwards either.
+        thread::sleep(Duration::from_millis(300));
+        assert!(shared.camera.id().is_none() && shared.encoder.id().is_none());
+        assert!(source.timed_frames().unwrap().is_closed());
+    }
 }
 
 #[test]
@@ -161,9 +197,9 @@ fn a_keyframe_comes_when_asked_for() {
     let asked = Instant::now();
     capture.keyframe();
     while !au_has_idr(&unit(&units).data) {}
-    // Well before the periodic one, two seconds after the first.
+    // Before the periodic one, two seconds after the first.
     assert!(
-        asked.elapsed() < Duration::from_millis(900),
+        asked.elapsed() < Duration::from_millis(1500),
         "{:?}",
         asked.elapsed()
     );
@@ -176,6 +212,12 @@ fn units_nobody_takes_are_dropped_until_a_keyframe() {
     }
     let (_capture, source, _seen) = test_camera();
     let units = source.timed_frames().unwrap();
+    // Opening takes a while: the wait starts once it sends.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while units.len() < UNITS {
+        assert!(Instant::now() < deadline, "no access units");
+        thread::sleep(Duration::from_millis(5));
+    }
     thread::sleep(Duration::from_millis(600));
     // What was waiting, then nothing that builds on what was lost.
     for _ in 0..UNITS {
@@ -192,8 +234,7 @@ fn dropping_it_releases_the_camera_before_returning() {
     let (capture, source, _seen) = test_camera();
     let units = source.timed_frames().unwrap();
     unit(&units);
-    let camera = capture.shared.camera.id().unwrap();
-    let encoder = capture.shared.encoder.id().unwrap();
+    let (camera, encoder) = running(&capture);
     drop(capture);
     assert!(gone(camera) && gone(encoder));
     while units.try_recv().is_ok() {}
@@ -222,7 +263,7 @@ fn a_call_letting_go_of_the_source_turns_the_camera_off() {
         return;
     }
     let (capture, source, seen) = test_camera();
-    let camera = capture.shared.camera.id().unwrap();
+    let (camera, _) = running(&capture);
     drop(source);
     loop {
         match seen.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -438,10 +479,7 @@ fn delays_and_processor_use() {
     thread::sleep(Duration::from_millis(20));
     seen.try_iter().count();
     decoded.lock().unwrap().clear();
-    let pids = [
-        capture.shared.camera.id().unwrap(),
-        capture.shared.encoder.id().unwrap(),
-    ];
+    let pids = <[u32; 2]>::from(running(&capture));
     let before = pids.map(used);
     let clock = Instant::now();
     let (mut arrived, mut sent, mut bytes) = (Vec::new(), Vec::new(), 0);

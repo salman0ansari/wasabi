@@ -16,7 +16,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use wacore::voip::h264::{au_has_idr, nal_unit_type, split_annexb};
 use whatsapp_rust::async_channel;
 use whatsapp_rust::voip::{TimedVideoFrame, VideoSource};
@@ -79,12 +79,21 @@ fn cameras_in(system: &Path, devices: &Path) -> Vec<Camera> {
     found.into_iter().map(|(_, camera)| camera).collect()
 }
 
+/// The camera by this name, or whichever works if it isn't there.
+pub fn choice(name: &str) -> Choice {
+    cameras()
+        .into_iter()
+        .find(|c| c.name == name)
+        .map_or(Choice::Default, |c| Choice::Device(c.path))
+}
+
 /// Which camera to open.
 pub enum Choice {
     /// The first that works.
     Default,
     Device(PathBuf),
     /// A test picture in place of a camera.
+    #[cfg_attr(not(test), allow(dead_code))]
     Test,
 }
 
@@ -97,6 +106,14 @@ pub enum Event {
 
 /// The access units, as the library takes them.
 pub struct Source(async_channel::Receiver<TimedVideoFrame>);
+
+impl Source {
+    /// A source that never sends: what a video call is given when our camera
+    /// is off, so theirs still arrives.
+    pub fn silent() -> Source {
+        Source(async_channel::bounded(1).1)
+    }
+}
 
 impl VideoSource for Source {
     fn frames(&self) -> async_channel::Receiver<Vec<u8>> {
@@ -183,59 +200,64 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    /// Open the camera and start encoding. Takes a moment (it asks `ffmpeg`
-    /// what it can do and waits for a first frame), so not on the UI thread.
-    /// The error is written to be shown; the call goes on without our picture.
+    /// Open the camera and start encoding. Returns at once: opening takes a
+    /// moment (`ffmpeg` is asked what it can do, and a first frame waited
+    /// for), and a failure comes as [`Event::Stopped`] with words to show.
+    /// Dropping the [`Capture`] turns the camera off even while it opens.
     /// `on_event` is called from other threads.
     pub fn start(
         choice: Choice,
         on_event: impl Fn(Event) + Send + Sync + 'static,
-    ) -> Result<(Capture, Source)> {
-        let inputs: Vec<Option<PathBuf>> = match choice {
-            Choice::Default => cameras().into_iter().map(|c| Some(c.path)).collect(),
-            Choice::Device(path) => vec![Some(path)],
-            Choice::Test => vec![None],
-        };
-        if inputs.is_empty() {
-            bail!(NO_CAMERA);
-        }
-        let real = inputs[0].is_some();
-        let (program, encoder) = tools(real).context(NO_FFMPEG)?;
-        let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
-        for input in inputs {
-            let (units, taken) = async_channel::bounded(UNITS);
-            let callback = on_event.clone();
-            let shared = Arc::new(Shared {
-                camera: Proc::default(),
-                encoder: Proc::default(),
-                raw: Latest::default(),
-                units,
-                keyframe: AtomicBool::new(false),
-                closed: AtomicBool::new(false),
-                epoch: AtomicU64::new(0),
-                broken: AtomicBool::new(false),
-                failures: AtomicU32::new(0),
-                started: Instant::now(),
-                on_event: Box::new(move |event| callback(event)),
-            });
-            // Owns the children from here: an early return turns them off.
-            let capture = Capture { shared };
-            match open(&capture.shared, &program, input.as_deref()) {
-                Ok(()) => {
-                    let shared = capture.shared.clone();
-                    thread::spawn(move || encode(&shared, &program, encoder));
-                    return Ok((capture, Source(taken)));
-                }
-                Err(e) => log::warn!("call camera: {e:#}"),
-            }
-        }
-        bail!(NOT_OPENED);
+    ) -> (Capture, Source) {
+        let (units, taken) = async_channel::bounded(UNITS);
+        let shared = Arc::new(Shared {
+            camera: Proc::default(),
+            encoder: Proc::default(),
+            raw: Latest::default(),
+            units,
+            keyframe: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            broken: AtomicBool::new(false),
+            failures: AtomicU32::new(0),
+            started: Instant::now(),
+            on_event: Box::new(on_event),
+        });
+        let opening = shared.clone();
+        thread::spawn(move || match ready(&opening, choice) {
+            Ok((program, encoder)) => encode(&opening, &program, encoder),
+            Err(why) => opening.give_up(Some(why)),
+        });
+        (Capture { shared }, Source(taken))
     }
 
     /// The other side asked for a keyframe.
     pub fn keyframe(&self) {
         self.shared.keyframe.store(true, Relaxed);
     }
+}
+
+/// Open the camera and find what encodes for it.
+fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'static str> {
+    let inputs: Vec<Option<PathBuf>> = match choice {
+        Choice::Default => cameras().into_iter().map(|c| Some(c.path)).collect(),
+        Choice::Device(path) => vec![Some(path)],
+        Choice::Test => vec![None],
+    };
+    let real = inputs.first().ok_or(NO_CAMERA)?.is_some();
+    let (program, encoder) = tools(real).ok_or(NO_FFMPEG)?;
+    for input in inputs {
+        match open(shared, &program, input.as_deref()) {
+            Ok(()) => return Ok((program, encoder)),
+            // Turned off meanwhile: no other camera may be opened.
+            Err(_) if shared.closed.load(Relaxed) => break,
+            Err(e) => {
+                log::warn!("call camera: {e:#}");
+                shared.camera.kill();
+            }
+        }
+    }
+    Err(NOT_OPENED)
 }
 
 fn camera_args(input: Option<&Path>) -> Vec<OsString> {
