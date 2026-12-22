@@ -1605,6 +1605,40 @@ impl Store {
             .optional()?)
     }
 
+    /// How many bytes of downloaded media are kept.
+    pub fn media_bytes(&self) -> Result<u64> {
+        let bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(length(data)), 0) FROM media_cache",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// The names we know people by, under every jid they go by: WhatsApp
+    /// lists blocked people by linked id.
+    pub fn blocked_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT jid, COALESCE(full_name, push_name, jid) FROM contacts
+             UNION ALL
+             SELECT a.alias, COALESCE(ct.full_name, ct.push_name, a.canonical)
+             FROM aliases a LEFT JOIN contacts ct ON ct.jid = a.canonical",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut names = std::collections::HashMap::new();
+        for row in rows {
+            let (jid, name) = row?;
+            // A name that is only a jid reads as its phone number.
+            let name = if name.contains('@') {
+                display_jid(&name)
+            } else {
+                name
+            };
+            names.insert(jid, name);
+        }
+        Ok(names)
+    }
+
     pub fn chat_name(&self, jid: &str) -> Result<String> {
         let name: Option<String> = self
             .conn

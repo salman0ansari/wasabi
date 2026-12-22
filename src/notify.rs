@@ -20,6 +20,11 @@ pub struct Shown {
     pub open_chat: Option<String>,
 }
 
+/// Drop what the settings say not to notify about.
+pub fn wanted(notices: &mut Vec<Notice>, on: bool, groups: bool) {
+    notices.retain(|n| on && (groups || !n.chat_jid.ends_with("@g.us")));
+}
+
 /// Turn new messages into the notifications to show, following the
 /// preview setting.
 pub fn compose(notices: &[Notice], preview: Preview) -> Vec<Shown> {
@@ -121,6 +126,18 @@ mod tests {
             sender_name: sender.map(Into::into),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn switched_off_notifications_are_dropped() {
+        let both = || vec![notice("1@g.us", None, "x"), notice("2@lid", None, "y")];
+        let mut n = both();
+        wanted(&mut n, true, false);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].chat_jid, "2@lid");
+        let mut n = both();
+        wanted(&mut n, false, true);
+        assert!(n.is_empty());
     }
 
     #[test]

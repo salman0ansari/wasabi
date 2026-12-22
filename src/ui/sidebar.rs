@@ -139,7 +139,7 @@ impl Wasabi {
                     .grow(1.)
                     .min_h(0.)
                     .transition(enter(-14., 0.))
-                    .child(self.preferences()),
+                    .child(self.settings_panel()),
             );
         }
         let searching = !self.search.query.trim().is_empty();

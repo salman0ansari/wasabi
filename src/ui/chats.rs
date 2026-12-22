@@ -71,6 +71,8 @@ impl Wasabi {
                     self.own_jid = None;
                     self.chats.clear();
                     self.info = Default::default();
+                    // Nothing read for the old account stays up.
+                    self.prefs = Default::default();
                     self.rebuild_inbox();
                     self.selected = None;
                     self.popup = None;
@@ -722,7 +724,9 @@ impl Wasabi {
         if self.focused {
             notices.retain(|n| self.selected.as_deref() != Some(n.chat_jid.as_str()));
         }
-        let shown = notify::compose(&notices, self.settings.notification_preview);
+        let s = &self.settings;
+        notify::wanted(&mut notices, s.notifications, s.notify_groups);
+        let shown = notify::compose(&notices, s.notification_preview);
         log::debug!(
             "{} new message(s) to notify about, {} notification(s)",
             notices.len(),
@@ -790,6 +794,7 @@ impl Wasabi {
             self.back_from_info(tx);
         } else if self.plugins.open {
             self.close_plugins(tx);
+        } else if self.settings_back(tx) {
         } else if self.page != nav::Page::Chats {
             self.navigate(nav::Page::Chats, false, tx);
         } else if self.attachment.take().is_some() {
@@ -841,7 +846,7 @@ impl Wasabi {
                 let plugins_changed = paths.iter().any(|p| p.starts_with(&plugins));
                 app.update(move |this, _tx| {
                     if theme_changed {
-                        this.set_theme(theme::load(this.settings.dark_mode));
+                        this.set_theme(theme::load(this.dark()));
                     }
                     if plugins_changed {
                         crate::plugins::request(crate::plugins::Request::Reload);

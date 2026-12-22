@@ -1,7 +1,6 @@
 //! Navigation stays independent of the current conversation.
-use rune::{ScrollSpec, Transition};
+use rune::Transition;
 
-use super::rt::header;
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -145,55 +144,9 @@ impl Wasabi {
         self.more_filters = false;
         self.unlink_armed = false;
         self.popup = None;
+        self.reset_settings();
         self.rebuild_inbox();
         tx.blur();
-    }
-
-    pub(super) fn preferences(&self) -> El {
-        let profile = self.page == Page::Profile;
-        let body = if profile {
-            self.profile_card()
-        } else {
-            self.settings_list()
-        };
-        col()
-            .grow(1.)
-            .min_h(0.)
-            .child(header(None, if profile { "Profile" } else { "Settings" }))
-            .child(
-                col()
-                    .key("preferences-body")
-                    .grow(1.)
-                    .min_h(0.)
-                    .scroll(ScrollSpec::default())
-                    .child(body),
-            )
-    }
-
-    /// Who we are, as others see it: photo, name and number.
-    fn profile_card(&self) -> El {
-        col()
-            .items_center()
-            .px(20.)
-            .py(20.)
-            .gap(4.)
-            .child(self.own_photo(120.))
-            .child(
-                text(self.own_name.clone().unwrap_or_else(|| "You".into()))
-                    .font(style(22., 400.))
-                    .color(color(theme::text()))
-                    .truncate()
-                    .max_w_full()
-                    .mt(12.),
-            )
-            .when_some(self.own_jid.as_deref(), |d, jid| {
-                d.child(
-                    text(crate::store::display_jid(jid))
-                        .font(style(16., 400.))
-                        .color(color(theme::muted())),
-                )
-            })
-            .child(muted("Manage your profile on your phone.").wrap().mt(16.))
     }
 
     pub(super) fn filters(&self) -> El {

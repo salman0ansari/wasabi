@@ -423,7 +423,7 @@ impl Wasabi {
                     |d| {
                         d.child(if placeholder {
                             text(body.clone())
-                                .font(BODY)
+                                .font(prefs::message_style())
                                 .color(color(theme::muted()))
                                 .wrap()
                                 .spans(vec![Span::new(0, body.len()).italic()])
@@ -1080,7 +1080,7 @@ fn formatted(source: &str, room: usize) -> El {
         spans.push(span);
     }
     let mut shown = text(f.text)
-        .font(BODY)
+        .font(prefs::message_style())
         .color(color(theme::text()))
         .wrap_anywhere()
         .selectable(true)
@@ -1118,7 +1118,11 @@ fn timed_text(m: &Message, body: &str, meta: String) -> El {
             .child(row().justify_end().mb(-4.).child(time));
     }
     col()
-        .child(formatted(body, (width / 3.4).ceil() as usize))
+        .child(formatted(
+            body,
+            // A space is wider in larger text.
+            (width / (3.4 * prefs::message_scale())).ceil() as usize,
+        ))
         .child(time.pin(None, None, Some(0.), Some(-4.)))
 }
 

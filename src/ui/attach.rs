@@ -419,6 +419,7 @@ impl Wasabi {
         let field = self
             .composer
             .view(|s| Some(&mut s.composer))
+            .return_inserts_newline(self.settings.ctrl_enter_sends)
             .font(rune::TextStyle::new(15., 400.).lh(22.))
             .on_input_paste(|s: &mut Wasabi, content, tx| {
                 // Anything with text pastes as text.
