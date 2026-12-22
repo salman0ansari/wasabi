@@ -14,6 +14,10 @@ pub(super) enum Target {
     Attach,
     Message(i64),
     Reactions(i64),
+    /// The viewer's menu: what its bar has no button for.
+    Viewer(i64),
+    /// How long to pin what the viewer shows.
+    ViewerPin(i64),
 }
 
 pub(super) struct Popup {
@@ -38,6 +42,8 @@ enum Action {
     Pick(Pick),
     Poll,
     Compose(ComposeKind),
+    /// Open the chat with whoever sent it.
+    MessagePrivately,
     Reply,
     React,
     Copy,
@@ -94,14 +100,17 @@ impl Popup {
                 }));
                 return rows;
             }
-            Target::Message(_) if self.pin_choices => {
+            Target::Viewer(row) => return app.viewer_options(*row),
+            Target::Message(_) | Target::ViewerPin(_)
+                if self.pin_choices || matches!(self.target, Target::ViewerPin(_)) =>
+            {
                 return PIN_CHOICES
                     .map(|(label, secs)| (Icon::Pin, label, Pin(Some(secs))))
                     .into();
             }
             Target::Main => return app.main_options(),
             Target::Message(row) => return app.message_options(*row),
-            Target::Reactions(_) => return vec![],
+            Target::Reactions(_) | Target::ViewerPin(_) => return vec![],
             Target::Header => app.selected_chat(),
             Target::Chat(jid) => app.chats.iter().find(|c| &c.jid == jid),
         };
@@ -175,7 +184,10 @@ impl Popup {
 
 impl Wasabi {
     fn popup_message(&self, row: i64) -> Option<&Message> {
-        self.thread.as_ref()?.messages.iter().find(|m| {
+        // The viewer also shows what the chat's media page lists.
+        let listed = self.viewer.iter().flat_map(|_| self.info.items.iter());
+        let thread = self.thread.iter().flat_map(|t| t.messages.iter());
+        thread.chain(listed).find(|m| {
             m.row == row
                 && (self.revealed.contains(&row)
                     || !m.plugin.as_ref().is_some_and(|p| p.hidden_by.is_some()))
@@ -283,6 +295,31 @@ impl Wasabi {
             rows.push((Icon::Trash, "Delete for everyone", Action::Delete(true)));
         }
         rows
+    }
+
+    fn viewer_options(&self, row: i64) -> Vec<(Icon, &'static str, Action)> {
+        let mut rows: Vec<_> = self
+            .message_options(row)
+            .into_iter()
+            .filter(|(_, _, a)| matches!(a, Action::Receipts | Action::Delete(_)))
+            .collect();
+        let theirs = |m: &Message| !m.from_me && m.chat_jid.ends_with("@g.us");
+        if self.popup_message(row).is_some_and(theirs) {
+            let private = (
+                Icon::MessageSquare,
+                "Message privately",
+                Action::MessagePrivately,
+            );
+            rows.insert(0, private);
+        }
+        rows
+    }
+
+    /// Whether this message could be pinned, or unpinned.
+    pub(super) fn can_pin(&self, row: i64) -> bool {
+        self.message_options(row)
+            .iter()
+            .any(|(_, _, a)| matches!(a, Action::PinChoices | Action::Pin(_)))
     }
 
     /// Open a menu at a point in the window.
@@ -398,7 +435,7 @@ impl Wasabi {
             _ => self.selected.clone(),
         };
         let row = match popup.target {
-            Target::Message(row) => Some(row),
+            Target::Message(row) | Target::Viewer(row) | Target::ViewerPin(row) => Some(row),
             _ => None,
         };
         let (x, y) = (popup.x, popup.y);
@@ -418,7 +455,14 @@ impl Wasabi {
                     }
                 }
                 Action::Download => self.get_file(&m, true, tx),
-                Action::Receipts => self.show_receipts(row, tx),
+                Action::Receipts => {
+                    self.viewer = None;
+                    self.show_receipts(row, tx);
+                }
+                Action::MessagePrivately => {
+                    self.viewer = None;
+                    self.message_member(m.sender_jid);
+                }
                 Action::Star(starred) => {
                     let _ = self.commands.send(Command::Star { row, starred });
                 }
@@ -717,6 +761,7 @@ fn menu_frame(popup: &Popup, count: usize, extra: f32, view: (f32, f32)) -> (f32
     let (x, y) = (popup.x, popup.y);
     let (left, top) = match popup.target {
         Target::Header => (x + 16. - width, 54.),
+        Target::Viewer(_) | Target::ViewerPin(_) => (x + 16. - width, 60.),
         Target::Main => (x + 16. - width, y + 18.),
         Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y),
         // Opens up from the attach button, its left edge on the button's.

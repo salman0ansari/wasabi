@@ -570,13 +570,42 @@ const SLOW: Duration = Duration::from_millis(700);
 /// Height of the thumbnail strip along the bottom of the viewer.
 const STRIP: f32 = 100.;
 /// Side of a thumbnail in the strip.
-const THUMB: f32 = 56.;
+const THUMB: f32 = 66.;
 
-#[derive(Default)]
 struct Zoom {
-    active: bool,
+    /// How many times larger than fitted in the window: 1 or more.
+    scale: f32,
     // Focal point in photo coordinates, relative to the centre.
     focus: (f32, f32),
+}
+
+/// The most a photo is enlarged, and by how much each press of the zoom
+/// buttons does.
+const MOST_ZOOM: f32 = 5.;
+const ZOOM_STEP: f32 = 1.5;
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self {
+            scale: 1.,
+            focus: (0., 0.),
+        }
+    }
+}
+
+impl Zoom {
+    fn active(&self) -> bool {
+        self.scale > 1.
+    }
+
+    /// Enlarge by `times`, or shrink if it's less than 1. Back at the size
+    /// that fits, the photo is centred again.
+    fn by(&mut self, times: f32) {
+        self.scale = (self.scale * times).clamp(1., MOST_ZOOM);
+        if self.scale < 1.05 {
+            *self = Self::default();
+        }
+    }
 }
 
 pub(super) fn thumb_key(row: i64) -> String {
@@ -603,11 +632,15 @@ impl Wasabi {
         if n < 2 {
             return;
         }
+        // The ends are ends, as on WhatsApp.
         let next = if forward {
-            (index + 1) % n
+            index + 1
         } else {
-            (index + n - 1) % n
+            index.wrapping_sub(1)
         };
+        if next >= n {
+            return;
+        }
         let key = photos[next].media_key();
         self.open_photo(key, tx);
     }
@@ -651,8 +684,9 @@ impl Wasabi {
     }
 }
 
-/// What the viewer steps through: every photo, sticker and video of the
-/// open chat that has its original, in chat order.
+/// What the viewer steps through: every photo, GIF and video of the open
+/// chat that has its original, in chat order. Stickers aren't among them,
+/// except one that is open.
 ///
 /// A thread includes rows retained as placeholders by plugins. Do not
 /// expose their originals through the previous and next photo controls.
@@ -661,7 +695,8 @@ fn chat_media<'a>(messages: &'a [Message], key: &MediaKey) -> Vec<&'a Message> {
         .iter()
         .filter(|m| {
             m.chat_jid == key.chat
-                && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video)
+                && (matches!(m.kind, Kind::Image | Kind::Video)
+                    || m.kind == Kind::Sticker && m.row == key.row)
                 && m.has_original
                 && !m
                     .plugin
@@ -735,7 +770,7 @@ impl Viewer {
             let most = if loading_hd { f32::INFINITY } else { 1. };
             let scale = (room_w / w).min(room_h / h).min(most);
             let (w, h) = (w * scale, h * scale);
-            let t = if self.zoom.active { 1. } else { 0. };
+            let t = self.zoom.scale - 1.;
             let (x, y) = self.zoom.focus;
             // The middle of the room between the bar and the strip.
             let cy = (vh + 64. - strip_h) * 0.5;
@@ -763,11 +798,12 @@ impl Viewer {
                             d.set_data_xy([x, y]);
                         }
                         Phase::Move => {
-                            if viewer.zoom.active && moved {
+                            if viewer.zoom.active() && moved {
                                 let [x, y] = d.data_xy();
+                                let past = viewer.zoom.scale - 1.;
                                 viewer.zoom.focus = (
-                                    (x - d.dx / w).clamp(-0.5, 0.5),
-                                    (y - d.dy / h).clamp(-0.5, 0.5),
+                                    (x - d.dx / (w * past)).clamp(-0.5, 0.5),
+                                    (y - d.dy / (h * past)).clamp(-0.5, 0.5),
                                 );
                             }
                         }
@@ -775,14 +811,16 @@ impl Viewer {
                             if moved || d.cancelled() {
                                 return;
                             }
-                            if !viewer.zoom.active {
+                            if viewer.zoom.active() {
+                                viewer.zoom = Zoom::default();
+                            } else {
                                 let [px, py] = d.window_point();
                                 viewer.zoom.focus = (
                                     ((px - vw * 0.5) / w).clamp(-0.5, 0.5),
                                     ((py - cy) / h).clamp(-0.5, 0.5),
                                 );
+                                viewer.zoom.scale = 2.;
                             }
-                            viewer.zoom.active = !viewer.zoom.active;
                         }
                     }
                 })
@@ -812,19 +850,21 @@ impl Viewer {
                     return false;
                 }
                 let zoom = &mut viewer.zoom;
-                if e.precise && zoom.active {
+                if e.precise && zoom.active() {
                     zoom.focus = (
                         (zoom.focus.0 - e.dx / vw).clamp(-0.5, 0.5),
                         (zoom.focus.1 - e.dy / vh).clamp(-0.5, 0.5),
                     );
-                } else if e.dy > 0. && !zoom.active {
-                    zoom.focus = (
-                        (e.x / vw - 0.5).clamp(-0.5, 0.5),
-                        (e.y / vh - 0.5).clamp(-0.5, 0.5),
-                    );
-                    zoom.active = true;
+                } else if e.dy > 0. {
+                    if !zoom.active() {
+                        zoom.focus = (
+                            (e.x / vw - 0.5).clamp(-0.5, 0.5),
+                            (e.y / vh - 0.5).clamp(-0.5, 0.5),
+                        );
+                    }
+                    zoom.by(1.25);
                 } else if e.dy < 0. {
-                    zoom.active = false;
+                    zoom.by(1. / 1.25);
                 }
                 true
             })
@@ -860,13 +900,17 @@ impl Viewer {
                 },
             )
             .children(stage.into_iter().flatten())
-            .when(photos.len() > 1 && index.is_some(), |d| {
-                d.child(step_button(false, (vw, vh)))
-                    .child(step_button(true, (vw, vh)))
+            .when_some(index.filter(|_| photos.len() > 1), |d, index| {
+                d.child(step_button(false, index > 0, (vw, vh)))
+                    .child(step_button(true, index + 1 < photos.len(), (vw, vh)))
             })
             // Slides up from below the window, as on WhatsApp.
             .children(strip)
-            .child(top_bar(current))
+            .child(top_bar(
+                app,
+                current,
+                (!is_video).then_some(self.zoom.scale),
+            ))
     }
 }
 
@@ -913,7 +957,7 @@ fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
         .radius(6.)
         .fill(color(0xffffff).alpha(0.08))
         .border(
-            2.,
+            3.,
             if current {
                 color(theme::accent())
             } else {
@@ -938,10 +982,26 @@ fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
                     .when(!current, |d| d.group_opacity(0.7, 1.)),
             )
         })
-        .when(is_video, |d| {
-            let play = icon(Icon::Play, 18.).color(color(0xffffff));
-            d.center().child(play)
-        })
+        .children(is_video.then(|| {
+            let white = color(0xffffff);
+            let mark = row()
+                .pin(Some(4.), None, None, Some(4.))
+                .h(16.)
+                .px(4.)
+                .gap(3.)
+                .center_y()
+                .radius(4.)
+                .fill(color(0x000000).alpha(0.55));
+            if message.details.gif {
+                return mark.child(text("GIF").font(style(10., 700.)).color(white));
+            }
+            let length = message.details.seconds.unwrap_or(0);
+            mark.child(icon(Icon::Video, 12.).color(white)).child(
+                text(video::clock(f64::from(length)))
+                    .font(style(10., 500.))
+                    .color(white),
+            )
+        }))
 }
 
 fn round_button(id: &'static str, name: &'static str, side: f32, glyph: El) -> El {
@@ -956,22 +1016,28 @@ fn round_button(id: &'static str, name: &'static str, side: f32, glyph: El) -> E
 }
 
 /// The viewer's top bar: who sent the photo and when, and what can be
-/// done with it.
-fn top_bar(m: Option<Message>) -> El {
+/// done with it. `zoom` is how far a photo is enlarged.
+fn top_bar(app: &Wasabi, m: Option<Message>, zoom: Option<f32>) -> El {
+    let white = color(0xffffff);
     let bar = row()
         .key("viewer-bar")
         .pin(Some(0.), Some(0.), Some(0.), None)
         .h(64.)
         .px(20.)
+        .gap(12.)
         .center_y()
         .justify_between()
+        // Between the buttons isn't outside the photo.
+        .hit()
+        .on_press(|_: &mut Wasabi| {})
         .transition(Transition::move_edge(Edge::Top));
-    let action = |id: &'static str, name: &'static str, glyph: Icon, size: f32| {
-        let glyph = icon(glyph, size).color(color(0xffffff));
-        round_button(id, name, 40., glyph).hover_fill(color(0xffffff).alpha(0.12))
+    let action = |id: &'static str, name: &'static str, glyph: Icon| {
+        round_button(id, name, 40., icon(glyph, 21.).color(white)).hover_fill(white.alpha(0.12))
     };
-    let close = action("viewer-close", "Close", Icon::X, 22.)
-        .on_press(|s: &mut Wasabi, tx: &mut Tx| s.cancel(tx));
+    let close = action("viewer-close", "Close", Icon::X).on_press(|s: &mut Wasabi, tx: &mut Tx| {
+        s.popup = None;
+        s.cancel(tx);
+    });
     let Some(m) = m else {
         return bar.child(el()).child(close);
     };
@@ -980,51 +1046,163 @@ fn top_bar(m: Option<Message>) -> El {
     } else {
         m.sender_name
             .clone()
+            .or_else(|| app.thread.as_ref().map(|t| t.name.to_string()))
+            .filter(|name| !name.is_empty())
             .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid))
     };
-    let when = format!(
-        "{} at {}",
-        super::local(m.ts).format("%d/%m/%Y"),
-        super::short_clock(m.ts)
-    );
+    let when = format!("{} at {}", super::day_label(m.ts), super::short_clock(m.ts));
+    let who = row()
+        .gap(14.)
+        .center_y()
+        .min_w(0.)
+        .shrink()
+        .child(app.portrait(&m.sender_jid, &author, 40.))
+        .child(
+            col()
+                .min_w(0.)
+                .child(text(author).font(style(14., 600.)).color(white).truncate())
+                .child(text(when).font(SMALL).color(white.alpha(0.65)).truncate()),
+        );
     // View-once photos are only looked at.
     let kept = matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video);
-    let (reply, forward, save) = (m.clone(), m.clone(), m);
-    bar.child(
-        col()
-            .child(text(author).font(style(14., 600.)).color(color(0xffffff)))
-            .child(text(when).font(SMALL).color(color(0xffffff).alpha(0.65))),
-    )
-    .child(
-        row()
-            .gap(4.)
-            .when(kept, |d| {
-                d.child(action("viewer-reply", "Reply", Icon::Reply, 21.).on_press(
+    let row_id = m.row;
+    let starred = m.starred;
+    let pinned = m.pinned;
+    let at = |tx: &mut Tx| {
+        tx.press_point()
+            .map_or((0., 0.), |p| (p.window_x, p.window_y))
+    };
+    // In a narrow window the least used go first: they're in the chat too.
+    let (roomy, wide) = (app.window.get().0 >= 640., app.window.get().0 >= 860.);
+    let mut buttons = Vec::new();
+    if let Some(scale) = zoom {
+        let step = |id, name, glyph, times: f32, on: bool| {
+            round_button(
+                id,
+                name,
+                40.,
+                icon(glyph, 21.).color(white.alpha(if on { 1. } else { 0.3 })),
+            )
+            .when(on, |d| d.hover_fill(white.alpha(0.12)))
+            .on_press(move |s: &mut Wasabi| {
+                if let Some(viewer) = s.viewer.as_mut() {
+                    viewer.zoom.by(times);
+                }
+            })
+        };
+        if roomy {
+            let out = step(
+                "viewer-zoom-out",
+                "Zoom out",
+                Icon::ZoomOut,
+                1. / ZOOM_STEP,
+                scale > 1.,
+            );
+            let more = scale < MOST_ZOOM;
+            buttons.push(out);
+            buttons.push(step(
+                "viewer-zoom-in",
+                "Zoom in",
+                Icon::ZoomIn,
+                ZOOM_STEP,
+                more,
+            ));
+        }
+    }
+    if kept {
+        if wide {
+            let (chat, ts) = (m.chat_jid.clone(), m.ts);
+            buttons.push(
+                action("viewer-go", "Go to message", Icon::MessageSquareText).on_press(
                     move |s: &mut Wasabi, tx: &mut Tx| {
                         s.viewer = None;
-                        s.start_reply(reply.clone(), tx);
+                        s.open_chat_at(chat.clone(), Some((row_id, ts)), tx);
                     },
-                ))
-                .child(
-                    action("viewer-forward", "Forward", Icon::Forward, 21.).on_press(
-                        move |s: &mut Wasabi, tx: &mut Tx| {
-                            s.viewer = None;
-                            s.start_forward(forward.clone(), tx);
-                        },
-                    ),
-                )
-                .child(
-                    action("viewer-save", "Save", Icon::Download, 21.)
-                        .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&save, true, tx)),
-                )
-            })
-            .child(close),
-    )
+                ),
+            );
+        }
+        let reply = m.clone();
+        buttons.push(action("viewer-reply", "Reply", Icon::Reply).on_press(
+            move |s: &mut Wasabi, tx: &mut Tx| {
+                s.viewer = None;
+                s.start_reply(reply.clone(), tx);
+            },
+        ));
+        if roomy {
+            let (name, tint) = if starred {
+                ("Unstar", color(0xffc83d))
+            } else {
+                ("Star", white)
+            };
+            buttons.push(
+                round_button("viewer-star", name, 40., icon(Icon::Star, 21.).color(tint))
+                    .hover_fill(white.alpha(0.12))
+                    .on_press(move |s: &mut Wasabi| {
+                        let starred = !starred;
+                        let row = row_id;
+                        let _ = s.commands.send(Command::Star { row, starred });
+                    }),
+            );
+        }
+        if wide && app.can_pin(row_id) {
+            let (name, tint) = if pinned {
+                ("Unpin", color(theme::accent()))
+            } else {
+                ("Pin", white)
+            };
+            buttons.push(
+                round_button("viewer-pin", name, 40., icon(Icon::Pin, 21.).color(tint))
+                    .hover_fill(white.alpha(0.12))
+                    .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                        if pinned {
+                            let (row, secs) = (row_id, None);
+                            let _ = s.commands.send(Command::Pin { row, secs });
+                        } else {
+                            let (x, y) = at(tx);
+                            s.show_popup(super::popup::Target::ViewerPin(row_id), x, y, tx);
+                        }
+                    }),
+            );
+        }
+        if roomy {
+            buttons.push(
+                action("viewer-react", "React", Icon::FaceSlightlySmiling).on_press(
+                    move |s: &mut Wasabi, tx: &mut Tx| {
+                        let (x, _) = at(tx);
+                        // Under the bar.
+                        s.show_popup(super::popup::Target::Reactions(row_id), x, 50., tx);
+                    },
+                ),
+            );
+        }
+        let (forward, save) = (m.clone(), m);
+        buttons.push(action("viewer-forward", "Forward", Icon::Forward).on_press(
+            move |s: &mut Wasabi, tx: &mut Tx| {
+                s.viewer = None;
+                s.start_forward(forward.clone(), tx);
+            },
+        ));
+        buttons.push(
+            action("viewer-save", "Save", Icon::Download)
+                .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&save, true, tx)),
+        );
+        buttons.push(
+            action("viewer-menu", "More", Icon::EllipsisVertical).on_press(
+                move |s: &mut Wasabi, tx: &mut Tx| {
+                    let (x, y) = at(tx);
+                    s.show_popup(super::popup::Target::Viewer(row_id), x, y, tx);
+                },
+            ),
+        );
+    }
+    buttons.push(close);
+    bar.child(who).child(row().gap(4.).children(buttons))
 }
 
 /// A round arrow on the side of the viewer, to the previous or next photo.
-fn step_button(forward: bool, (vw, vh): (f32, f32)) -> El {
-    let arrow = icon(Icon::ChevronRight, 24.).color(color(0xffffff));
+fn step_button(forward: bool, more: bool, (vw, vh): (f32, f32)) -> El {
+    let white = color(0xffffff).alpha(if more { 1. } else { 0.3 });
+    let arrow = icon(Icon::ChevronRight, 24.).color(white);
     let arrow = if forward {
         arrow
     } else {
@@ -1037,8 +1215,9 @@ fn step_button(forward: bool, (vw, vh): (f32, f32)) -> El {
     };
     round_button(id, name, 44., arrow)
         .absolute(left, vh * 0.5 - 22.)
-        .fill(color(0xffffff).alpha(0.08))
-        .hover_fill(color(0xffffff).alpha(0.18))
+        .fill(color(0xffffff).alpha(if more { 0.08 } else { 0.04 }))
+        .when(more, |d| d.hover_fill(color(0xffffff).alpha(0.18)))
+        // At the end it does nothing, rather than close the viewer.
         .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.step_photo(forward, tx))
 }
 
@@ -1158,7 +1337,7 @@ pub(super) fn hd_badge() -> El {
 
 pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) -> El {
     if message.kind == Kind::Video {
-        return video::tile(app, message, bounds.unwrap_or((288., 208.)));
+        return video::tile(app, message, bounds);
     }
     let key = message.media_key();
     let slot = Slot::Bubble(key.clone(), message.details.hd && app.settings.hd_photos);
@@ -1396,7 +1575,7 @@ mod tests {
             ..Default::default()
         });
         messages[3].kind = Kind::ViewOnce;
-        // Other senders' photos, stickers and photos outside an album count.
+        // Stickers aren't stepped through.
         messages[4].sender_jid = "other".into();
         messages[4].kind = Kind::Sticker;
         messages[4].details.album = None;
@@ -1408,9 +1587,13 @@ mod tests {
         let key = messages[0].media_key();
         for _ in 0..2 {
             let visible = chat_media(&messages, &key);
-            assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 5, 7]);
+            assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 7]);
             messages.reverse();
         }
+        // An open sticker keeps its place among them.
+        let key = messages[4].media_key();
+        let visible = chat_media(&messages, &key);
+        assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 5, 7]);
     }
 
     #[test]

@@ -871,6 +871,8 @@ impl Wasabi {
             self.close_compose(tx);
         } else if self.picker.mode.is_some() {
             self.close_picker(tx);
+        } else if self.viewer.is_some() && self.popup.is_some() {
+            self.dismiss_popup(tx);
         } else if self.status.take().is_some() || self.viewer.take().is_some() {
             self.focus_main(tx);
         } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
