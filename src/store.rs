@@ -404,6 +404,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_waiting ON messages (chat_jid, sender_jid, twin_of)
         WHERE twin_of IS NOT NULL;
     ",
+    // 26: when a contact's security code changed, for the line in their
+    // chat. Apart from messages, so it never counts as one.
+    "
+    CREATE TABLE security_changes (
+        chat_jid TEXT NOT NULL,
+        ts INTEGER NOT NULL
+    );
+    CREATE INDEX security_changes_chat ON security_changes (chat_jid, ts);
+    CREATE TRIGGER security_changes_ins_version AFTER INSERT ON security_changes BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    ",
 ];
 
 /// The migration after which saved HD pairs are joined.
@@ -535,12 +547,25 @@ pub struct NewQuote {
     pub preview: String,
 }
 
-/// A new incoming message worth telling the user about.
+/// What a [`Notice`] tells of.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum About {
+    #[default]
+    Message,
+    /// Someone put this emoji on a message of ours; the notice's text is
+    /// that message.
+    Reaction(String),
+    /// A contact posted a Status.
+    Status,
+}
+
+/// Something new worth telling the user about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    pub about: About,
     pub chat_jid: String,
     pub chat_name: String,
-    /// Who wrote it, in groups.
+    /// Who wrote it, in groups; who reacted, for a reaction.
     pub sender_name: Option<String>,
     pub text: String,
 }
@@ -1554,6 +1579,23 @@ impl Store {
         kind: Kind,
         body: Option<&str>,
     ) -> Result<Option<Notice>> {
+        if self.is_muted(chat)? {
+            return Ok(None);
+        }
+        let sender_name = chat
+            .ends_with("@g.us")
+            .then(|| self.chat_name(sender))
+            .transpose()?;
+        Ok(Some(Notice {
+            about: About::Message,
+            chat_jid: chat.to_owned(),
+            chat_name: self.chat_name(chat)?,
+            sender_name,
+            text: self.with_names(&preview(kind, body)),
+        }))
+    }
+
+    fn is_muted(&self, chat: &str) -> Result<bool> {
         let muted_until: i64 = self
             .conn
             .query_row(
@@ -1563,20 +1605,79 @@ impl Store {
             )
             .optional()?
             .unwrap_or(0);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        if muted_until == -1 || muted_until > now_ms {
+        Ok(muted_until == -1 || muted_until > chrono::Utc::now().timestamp_millis())
+    }
+
+    /// What to show for `reactor`'s reaction, if it is on a message of ours
+    /// in a chat that isn't muted, and still there.
+    pub fn reaction_notice(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        reactor: &str,
+        emoji: &str,
+    ) -> Result<Option<Notice>> {
+        let ours: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT m.kind, m.body FROM messages m
+                 JOIN reactions r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
+                 WHERE m.chat_jid = ?1 AND m.msg_id = ?2 AND m.from_me AND m.kind != 'deleted'
+                     AND r.reactor = ?3 AND r.emoji = ?4",
+                params![chat, msg_id, reactor, emoji],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, body)) = ours else {
+            return Ok(None);
+        };
+        if self.is_muted(chat)? {
             return Ok(None);
         }
-        let sender_name = chat
-            .ends_with("@g.us")
-            .then(|| self.chat_name(sender))
-            .transpose()?;
         Ok(Some(Notice {
+            about: About::Reaction(emoji.to_owned()),
             chat_jid: chat.to_owned(),
             chat_name: self.chat_name(chat)?,
-            sender_name,
-            text: self.with_names(&preview(kind, body)),
+            sender_name: Some(self.chat_name(reactor)?),
+            text: self.with_names(&preview(Kind::parse(&kind), body.as_deref())),
         }))
+    }
+
+    /// What to show for a contact's new Status post, unless it's gone
+    /// already or they are muted.
+    pub fn status_notice(&self, sender: &str, msg_id: &str) -> Result<Option<Notice>> {
+        let post: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT kind, body FROM messages
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3
+                     AND NOT from_me AND kind NOT IN ('deleted', 'unsupported')",
+                params![STATUS, sender, msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, body)) = post else {
+            return Ok(None);
+        };
+        if self.is_muted(sender)? || self.meta(&status_muted_key(sender))?.as_deref() == Some("1") {
+            return Ok(None);
+        }
+        Ok(Some(Notice {
+            about: About::Status,
+            chat_jid: STATUS.to_owned(),
+            chat_name: self.chat_name(sender)?,
+            sender_name: None,
+            text: self.with_names(&preview(Kind::parse(&kind), body.as_deref())),
+        }))
+    }
+
+    /// When the security code changed in a chat (unix seconds), oldest first.
+    pub fn security_changes(&self, chat: &str) -> Result<Vec<i64>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT ts FROM security_changes WHERE chat_jid = ?1 ORDER BY ts")?;
+        let rows = st.query_map([chat], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Everyone saved in the phone's contacts, by name.
@@ -1977,6 +2078,10 @@ impl Writer<'_> {
         )?;
         self.tx
             .execute("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
+        self.tx.execute(
+            "UPDATE security_changes SET chat_jid = ?2 WHERE chat_jid = ?1",
+            params![from, to],
+        )?;
         self.tx
             .execute("DELETE FROM chats WHERE jid = ?1", [from])?;
         // Each side may have known about reading the other didn't.
@@ -2574,9 +2679,40 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Keep whether a contact's Status is muted on the phone.
+    pub fn set_status_muted(&self, jid: &str, muted: bool) -> Result<()> {
+        let jid = self.resolve(jid)?;
+        self.set_meta(&status_muted_key(&jid), if muted { "1" } else { "0" })
+    }
+
+    /// Note that a contact's security code changed, for the line in their
+    /// chat. False if we have no chat with them, or it was just noted: the
+    /// server and our own decrypting both report one change.
+    pub fn security_changed(&self, user: &str, lid: Option<&str>, ts: i64) -> Result<bool> {
+        for id in std::iter::once(user).chain(lid) {
+            let chat = self.resolve(id)?;
+            let known: bool = self.tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND last_ts > 0)",
+                [&chat],
+                |r| r.get(0),
+            )?;
+            if !known {
+                continue;
+            }
+            let added = self.tx.execute(
+                "INSERT INTO security_changes (chat_jid, ts)
+                 SELECT ?1, ?2 WHERE NOT EXISTS (
+                     SELECT 1 FROM security_changes WHERE chat_jid = ?1 AND ts > ?2 - 600)",
+                params![chat, ts],
+            )?;
+            return Ok(added == 1);
+        }
+        Ok(false)
+    }
+
     /// Record someone's reaction to a message. An empty emoji removes it.
     /// Only the newest reaction per person counts, whatever order they
-    /// arrive in.
+    /// arrive in. True if it is one they didn't already have there.
     pub fn react(
         &self,
         chat: &str,
@@ -2585,14 +2721,22 @@ impl Writer<'_> {
         reactor_is_me: bool,
         emoji: &str,
         ts_ms: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let chat = self.resolve(chat)?;
         let reactor = if reactor_is_me || reactor == ME || self.is_me(reactor)? {
             ME.to_owned()
         } else {
             self.resolve(reactor)?
         };
-        self.tx.execute(
+        let before: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT emoji FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2 AND reactor = ?3",
+                params![chat, msg_id, reactor],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let kept = self.tx.execute(
             "INSERT INTO reactions (chat_jid, msg_id, reactor, emoji, ts)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (chat_jid, msg_id, reactor) DO UPDATE
@@ -2600,7 +2744,7 @@ impl Writer<'_> {
              WHERE excluded.ts >= reactions.ts",
             params![chat, msg_id, reactor, emoji, ts_ms],
         )?;
-        Ok(())
+        Ok(kept == 1 && !emoji.is_empty() && before.as_deref() != Some(emoji))
     }
 
     /// Save a text message we're about to send, with its outbox entry.
@@ -3064,8 +3208,9 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// The server accepted (`ok`) or rejected one of our messages.
-    pub fn server_ack(&self, msg_id: &str, ok: bool) -> Result<()> {
+    /// The server accepted (`ok`) or rejected one of our messages. True if
+    /// one that was waiting here has now gone out.
+    pub fn server_ack(&self, msg_id: &str, ok: bool) -> Result<bool> {
         let row: Option<i64> = self
             .tx
             .query_row(
@@ -3078,7 +3223,7 @@ impl Writer<'_> {
         if let Some(row) = row {
             self.finish(row, if ok { Status::Sent } else { Status::Failed })?;
         }
-        Ok(())
+        Ok(ok && row.is_some())
     }
 
     /// Take a message out of the outbox with its final status.
@@ -3291,6 +3436,10 @@ impl Writer<'_> {
         )?;
         self.tx.execute(
             "DELETE FROM messages WHERE chat_jid = ?1 AND ts <= ?2",
+            params![chat, upto],
+        )?;
+        self.tx.execute(
+            "DELETE FROM security_changes WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
         )?;
         // What hung off those messages goes with them.
@@ -3681,6 +3830,10 @@ pub fn replace_mentions(text: &str, mut name_of: impl FnMut(&str) -> Option<Stri
     }
     out.push_str(rest);
     out
+}
+
+fn status_muted_key(jid: &str) -> String {
+    format!("status_muted:{jid}")
 }
 
 /// Text shown in the inbox under a chat name.

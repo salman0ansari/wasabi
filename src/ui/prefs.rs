@@ -21,6 +21,8 @@ thread_local! {
 pub(super) fn apply(settings: &Settings) {
     CLOCK_24H.set(settings.clock_24h);
     TEXT_SIZE.set(settings.text_size);
+    crate::media::set_hd_uploads(settings.hd_uploads);
+    super::media::set_animate(settings.animate_stickers);
 }
 
 pub(super) fn clock_24h() -> bool {
@@ -75,7 +77,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Key,
         title: "Account",
         note: "Linked number, unlink this device",
-        also: "phone log out",
+        also: "phone log out security code notifications",
     },
     Section {
         sub: Sub::Privacy,
@@ -83,7 +85,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Lock,
         title: "Privacy",
         note: "Last seen, profile photo, blocked contacts",
-        also: "online about status read receipts groups disappearing messages timer unblock",
+        also: "online about status read receipts groups disappearing messages timer unblock calls unknown accounts advanced",
     },
     Section {
         sub: Sub::Chats,
@@ -91,7 +93,8 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::MessageSquare,
         title: "Chats",
         note: "Theme, wallpaper, text size",
-        also: "dark light system appearance enter send clock time 12 24 hour",
+        also: "dark light system appearance enter send clock time 12 24 hour photo upload \
+               quality hd standard replace text emoji smiley animate stickers",
     },
     Section {
         sub: Sub::Notifications,
@@ -99,15 +102,15 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Bell,
         title: "Notifications",
         note: "Messages, groups and what they show",
-        also: "preview close to tray window call ring ringtone",
+        also: "preview close to tray window sound outgoing reaction status test call ring ringtone",
     },
     Section {
         sub: Sub::Storage,
         key: "settings-storage",
         icon: Icon::Database,
         title: "Storage",
-        note: "Downloaded media, HD photos",
-        also: "cache clear limit disk space quality download",
+        note: "Downloaded media, auto-download",
+        also: "cache clear limit disk space quality download hd photos audio videos documents",
     },
     Section {
         sub: Sub::Shortcuts,

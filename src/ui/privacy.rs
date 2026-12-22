@@ -59,6 +59,8 @@ fn name(item: Item) -> &'static str {
         Item::About => "About",
         Item::Groups => "Groups",
         Item::ReadReceipts => "Read receipts",
+        Item::Calls => "Calls",
+        Item::BlockUnknown => "Block unknown account messages",
     }
 }
 
@@ -69,7 +71,8 @@ fn question(item: Item) -> &'static str {
         Item::Photo => "Who can see your profile photo",
         Item::About => "Who can see your About",
         Item::Groups => "Who can add you to groups",
-        Item::ReadReceipts => "",
+        Item::Calls => "Who can call me",
+        Item::ReadReceipts | Item::BlockUnknown => "",
     }
 }
 
@@ -80,6 +83,9 @@ fn choice(who: Who) -> &'static str {
         Who::Except => "My contacts except…",
         Who::Nobody => "Nobody",
         Who::SameAsLastSeen => "Same as last seen",
+        Who::Known => "People you know",
+        Who::On => "On",
+        Who::Off => "Off",
     }
 }
 
@@ -307,6 +313,7 @@ impl Wasabi {
                         Choosing::Timer,
                     ))
                     .child(item(Item::Groups))
+                    .child(item(Item::Calls))
                     .child(opens(
                         "privacy-blocked".into(),
                         "Blocked contacts",
@@ -314,6 +321,28 @@ impl Wasabi {
                         Choosing::Blocked,
                     )),
             )
+            .child(heading("Advanced"))
+            .child(self.block_unknown(data.values.get(&Item::BlockUnknown).copied()))
+    }
+
+    fn block_unknown(&self, now: Option<Who>) -> El {
+        let line = row().px(20.).py(10.).gap(16.).center_y().child(two_lines(
+            name(Item::BlockUnknown),
+            "Blocks messages from unknown accounts if they send too many.",
+        ));
+        // With no answer there is nothing to switch from.
+        let Some(now) = now else {
+            return line.child(muted("Unknown"));
+        };
+        let on = now == Who::On;
+        line.child(
+            switch("block-unknown", name(Item::BlockUnknown), on).on_press(
+                move |s: &mut Wasabi| {
+                    let to = if on { Who::Off } else { Who::On };
+                    s.set_privacy(Item::BlockUnknown, to);
+                },
+            ),
+        )
     }
 
     fn blocked_list(&self, blocked: Option<&[Blocked]>) -> El {

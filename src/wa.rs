@@ -73,6 +73,13 @@ pub enum Command {
         reply: files::Reply,
     },
     Played(MediaKey),
+    /// Download this into the cache when there's time, so it opens at once.
+    Prefetch {
+        key: MediaKey,
+        kind: Kind,
+    },
+    /// Auto-download of this kind was turned off.
+    StopPrefetch(Kind),
     Older {
         chat: String,
         id: String,
@@ -86,6 +93,8 @@ pub enum Command {
         fit: crate::media::Fit,
         /// The HD copy, where there is one and it loads.
         hd: bool,
+        /// Download it if it isn't here; else show its small preview.
+        fetch: bool,
         reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
     },
     /// Fetch a full-size profile picture to show, keeping it in memory only.
@@ -314,8 +323,12 @@ pub enum Update {
     PairCode(Result<String, String>),
     /// Something the user asked for went wrong; say so.
     Problem(String),
-    /// New incoming messages in chats that aren't muted.
+    /// New messages, reactions and Status posts from chats that aren't muted.
     Notify(Vec<Notice>),
+    /// A message written here has gone out.
+    Sent,
+    /// A contact's security code changed: their number, and linked id.
+    SecurityChanged(String, Option<String>),
     /// A group's invite link.
     Invite(String, String),
     /// A group we just made or joined: open it.
@@ -348,6 +361,8 @@ struct Fresh {
     ts: i64,
     kind: Kind,
     body: Option<String>,
+    /// Not a message but someone's new reaction to the message `id`.
+    reaction: Option<String>,
 }
 
 /// Start the WhatsApp thread. It runs until the command sender is dropped.
@@ -496,6 +511,7 @@ async fn session(
             let _ = ui.unbounded_send(Update::OnceAvailable(available.clone()));
         }
         media.start(&mut store, &client, online);
+        files.pump(&mut store, online.then(|| client.clone()), cache_cap);
         tokio::select! {
             Some(step) = uploads.recv() => step.run(&mut store,cache_cap),
             result = files.next() => {
@@ -674,7 +690,9 @@ async fn session(
                         portraits.request(&client, online, address, reply);
                     }
                 }
-                Some(Command::LoadMedia { key, fit, hd, reply }) => media.request(key, (fit, hd), reply),
+                Some(Command::LoadMedia { key, fit, hd, fetch, reply }) => media.request(key, (fit, hd, fetch), reply),
+                Some(Command::Prefetch { key, kind }) => files.want(key, kind),
+                Some(Command::StopPrefetch(kind)) => files.unwant(kind),
                 Some(Command::FullPhoto { address, reply }) => {
                     portraits.full(&client, online, address, reply);
                 }
@@ -2066,6 +2084,18 @@ fn on_event(
             changed();
             let mut notices = Vec::new();
             for f in fresh {
+                if let Some(emoji) = &f.reaction {
+                    notices.extend(store.reaction_notice(&f.chat, &f.id, &f.sender, emoji)?);
+                    continue;
+                }
+                // Status posts tell only the notifications, and only while
+                // they are still up.
+                if f.chat == crate::store::STATUS {
+                    if !f.from_me && chrono::Utc::now().timestamp() - f.ts < 86_400 {
+                        notices.extend(store.status_notice(&f.sender, &f.id)?);
+                    }
+                    continue;
+                }
                 if let Some((key, message)) = f.once {
                     files.remember(key, message);
                 }
@@ -2255,8 +2285,20 @@ fn on_event(
             if let Some(code) = &a.error {
                 log::warn!("server rejected a message (code {code})");
             }
-            store.write(|w| w.server_ack(&a.id, a.error.is_none()))?;
+            if store.write(|w| w.server_ack(&a.id, a.error.is_none()))? {
+                let _ = ui.unbounded_send(Update::Sent);
+            }
             changed();
+        }
+        // Whether to say so is a setting, which the window knows.
+        Event::IdentityChange(c) => {
+            let _ = ui.unbounded_send(Update::SecurityChanged(
+                jid(&c.user),
+                c.lid_user.as_ref().map(jid),
+            ));
+        }
+        Event::UserStatusMuteUpdate(m) => {
+            store.write(|w| w.set_status_muted(&jid(&m.jid), m.muted))?;
         }
         _ => {}
     }
@@ -2342,8 +2384,12 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
         },
         true,
     )?;
-    // Status and Channel posts don't notify and don't reach plugins.
-    Ok(fresh.filter(|_| !crate::store::is_update(&chat)))
+    // Channel posts don't notify and don't reach plugins. Status only tells
+    // of new posts, for the notification.
+    Ok(fresh.filter(|f| {
+        !crate::store::is_update(&chat)
+            || (chat == crate::store::STATUS && f.kind != Kind::Deleted && f.reaction.is_none())
+    }))
 }
 
 fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
@@ -2585,6 +2631,7 @@ fn apply_content(
                     ts,
                     kind,
                     body,
+                    reaction: None,
                 }));
             }
         }
@@ -2614,6 +2661,7 @@ fn apply_content(
                     ts,
                     kind: Kind::Deleted,
                     body,
+                    reaction: None,
                 }));
             }
         }
@@ -2629,7 +2677,20 @@ fn apply_content(
         Content::React { id, emoji, ts_ms } => {
             // Reactions without a time sort by when the message was sent.
             let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
-            w.react(chat, &id, sender, from_me, &emoji, ts_ms)?;
+            let new = w.react(chat, &id, sender, from_me, &emoji, ts_ms)?;
+            if new && live && !from_me {
+                return Ok(Some(Fresh {
+                    from_me,
+                    once: None,
+                    chat: w.resolve(chat)?,
+                    sender: w.resolve(sender)?,
+                    id,
+                    ts,
+                    kind: Kind::Text,
+                    body: None,
+                    reaction: Some(emoji),
+                }));
+            }
         }
         Content::Vote {
             poll_id,

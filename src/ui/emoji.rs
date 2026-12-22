@@ -313,6 +313,7 @@ impl Wasabi {
         let row = m.row;
         let side = STICKER_CELL - 12.;
         let picture = self.picture(&m.media_key(), side);
+        let key = m.media_key();
         el().key(format!("send-sticker-{row}"))
             .role("button")
             .label("Send sticker")
@@ -324,6 +325,7 @@ impl Wasabi {
             .hover_fill(color(theme::raised()))
             .press_scale(0.96)
             .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.send_sticker(row, tx))
+            .on_hover_change(move |s: &mut Wasabi, over, _| s.hover_picture(&key, side, over))
             .when_some(picture, |d, pixels| {
                 d.child(el().size(side, side).pixels_fit(&pixels, SurfaceFit::Fit))
             })

@@ -304,6 +304,7 @@ fn an_older_database_gains_the_read_marks() {
          ALTER TABLE messages DROP COLUMN twin_of;
          ALTER TABLE messages DROP COLUMN hd;
          ALTER TABLE media_cache DROP COLUMN hd;
+         DROP TABLE security_changes;
          PRAGMA user_version = 23;",
     )
     .unwrap();

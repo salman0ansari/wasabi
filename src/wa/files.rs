@@ -3,7 +3,7 @@
 use super::*;
 use crate::media::{FILE_LIMIT, FileData};
 use crate::store::MediaSource;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use wacore::download::Downloadable;
@@ -14,6 +14,12 @@ pub(super) type Reply = oneshot::Sender<Result<FileData, LoadError>>;
 pub(super) struct Files {
     once: HashMap<MediaKey, Box<wa::Message>>,
     jobs: JoinSet<Completed>,
+    /// Waiting to be downloaded without being asked for.
+    queue: VecDeque<(MediaKey, Kind)>,
+    /// Everything ever queued, so nothing is tried twice.
+    wanted: HashSet<MediaKey>,
+    /// The one of those being downloaded, and where its copy is sent.
+    prefetching: Option<(MediaKey, oneshot::Receiver<Result<FileData, LoadError>>)>,
 }
 
 pub(super) struct Completed {
@@ -74,7 +80,8 @@ impl Files {
         if reply.is_closed() {
             return;
         }
-        if self.jobs.len() >= 2 {
+        // A download nobody asked for doesn't take a place from one they did.
+        if self.jobs.len() >= 2 + usize::from(self.prefetching.is_some()) {
             let _ = reply.send(Err(LoadError::Retry));
             return;
         }
@@ -176,10 +183,76 @@ impl Files {
     }
 
     pub async fn next(&mut self) -> Option<Completed> {
-        match self.jobs.join_next().await {
+        let done = match self.jobs.join_next().await {
             None => std::future::pending().await,
             Some(r) => r.ok(),
+        };
+        let ours = done.as_ref().map(|c| &c.key);
+        // A job that failed outright has no key; then nothing else is running.
+        if self.jobs.is_empty() || ours == self.prefetching.as_ref().map(|p| &p.0) {
+            self.prefetching = None;
         }
+        done
+    }
+
+    /// Queue a download for when nothing else is being fetched.
+    pub fn want(&mut self, key: MediaKey, kind: Kind) {
+        if kind != Kind::ViewOnce && self.wanted.insert(key.clone()) {
+            self.queue.push_back((key, kind));
+        }
+    }
+
+    /// Forget what's queued of a kind; it can be asked for again.
+    pub fn unwant(&mut self, kind: Kind) {
+        let wanted = &mut self.wanted;
+        self.queue.retain(|(key, k)| {
+            if *k == kind {
+                wanted.remove(key);
+            }
+            *k != kind
+        });
+    }
+
+    /// Start the next queued download, if we're idle and online.
+    pub fn pump(&mut self, store: &mut Store, client: Option<Arc<Client>>, cap: i64) {
+        let Some(client) = client else { return };
+        if !self.jobs.is_empty() {
+            return;
+        }
+        if let Some((key, kind)) = self.next_wanted(store, cap) {
+            let (reply, copy) = oneshot::channel();
+            self.request(store, Some(client), key.clone(), kind, reply);
+            self.prefetching = (!self.jobs.is_empty()).then_some((key, copy));
+        }
+    }
+
+    /// The next queued file that isn't here yet and would be kept.
+    fn next_wanted(&mut self, store: &mut Store, cap: i64) -> Option<(MediaKey, Kind)> {
+        // With no cache there's nowhere to put it.
+        if cap <= 0 {
+            self.queue.clear();
+            self.wanted.clear();
+            return None;
+        }
+        let limit = FILE_LIMIT.min(cap as u64);
+        while let Some((key, kind)) = self.queue.pop_front() {
+            let Ok(Some(MediaSource::Original(raw))) = store.write(|w| w.media_source(&key)) else {
+                continue;
+            };
+            let Ok(message) = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
+            else {
+                continue;
+            };
+            let header = super::interactive::header_media(message.get_base_message());
+            let message = header.as_ref().unwrap_or(&message);
+            let fits = file(message).is_some_and(|(actual, item)| {
+                actual == kind && item.file_length().is_none_or(|n| n <= limit)
+            });
+            if fits && !is_once(message) {
+                return Some((key, kind));
+            }
+        }
+        None
     }
 
     pub fn available(&self) -> std::collections::HashSet<MediaKey> {
@@ -278,6 +351,54 @@ mod tests {
                 _ => panic!("unexpected attachment kind"),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prefetching_takes_each_missing_file_once_and_only_if_it_fits() -> Result<()> {
+        let mut store = Store::open(std::path::Path::new(":memory:"))?;
+        let insert = |store: &mut Store, id: &str, length: u64, once: bool| {
+            let mut video = wa::message::VideoMessage::default();
+            video.file_length = Some(length);
+            video.view_once = once.then_some(true);
+            let mut m = wa::Message::default();
+            m.video_message = MessageField::some(video);
+            store
+                .write(|w| apply_content(w, "a", "a", false, id, 1, &m, Status::Delivered, true))?;
+            let row = store
+                .messages("a", None, 10)?
+                .into_iter()
+                .find(|row| row.msg_id == id)
+                .unwrap();
+            anyhow::Ok(row.media_key())
+        };
+        let small = insert(&mut store, "small", 100, false)?;
+        let big = insert(&mut store, "big", 5000, false)?;
+        let cached = insert(&mut store, "cached", 100, false)?;
+        let once = insert(&mut store, "once", 100, true)?;
+        store.write(|w| w.cache_media(&cached, b"here", 1000))?;
+        let mut files = Files::default();
+        for key in [&big, &cached, &once, &small, &small] {
+            files.want(key.clone(), Kind::Video);
+        }
+        assert_eq!(
+            files.next_wanted(&mut store, 1000),
+            Some((small.clone(), Kind::Video))
+        );
+        // Tried once: asking again, as on the next redraw, does nothing.
+        files.want(small.clone(), Kind::Video);
+        assert_eq!(files.next_wanted(&mut store, 1000), None);
+        // Offline, the queue waits; turned off, it's forgotten.
+        let later = insert(&mut store, "later", 100, false)?;
+        files.want(later.clone(), Kind::Video);
+        files.pump(&mut store, None, 1000);
+        assert_eq!(files.queue.len(), 1);
+        files.unwant(Kind::Video);
+        assert!(files.queue.is_empty() && !files.wanted.contains(&later));
+        // Nothing is queued up while nothing is kept.
+        files.want(later, Kind::Video);
+        assert_eq!(files.next_wanted(&mut store, 0), None);
+        assert!(files.queue.is_empty());
         Ok(())
     }
 

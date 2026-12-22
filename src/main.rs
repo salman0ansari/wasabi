@@ -35,6 +35,8 @@ pub enum AppEvent {
     /// Answer or decline the call ringing, by wasabi's number for it.
     AnswerCall(u64),
     DeclineCall(u64),
+    /// Open the Updates page.
+    Updates,
     Quit,
 }
 
@@ -150,6 +152,10 @@ fn main() {
                     // Declining needs no window.
                     AppEvent::DeclineCall(call) => {
                         window.update(move |s, _| s.decline_call(call));
+                    }
+                    AppEvent::Updates => {
+                        window.open();
+                        window.update(|s, tx| s.show_updates(tx));
                     }
                     AppEvent::Quit => window.quit(),
                 }

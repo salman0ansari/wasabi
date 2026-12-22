@@ -37,6 +37,7 @@ mod prompt;
 mod rt;
 mod select;
 mod sidebar;
+mod smiley;
 mod theme;
 mod thread;
 mod updates;
@@ -111,6 +112,7 @@ pub struct Wasabi {
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     composer: TextField,
+    smileys: smiley::Smileys,
     /// Unsent text per chat, as last saved; ahead of the stored copy.
     drafts: std::collections::HashMap<String, String>,
     /// Bumped per keystroke, so only the last pause saves a draft.
@@ -251,6 +253,8 @@ struct Thread {
     version: Option<(i64, i64)>,
     /// The message pinned in this chat, shown in a bar under the header.
     pinned: Option<crate::store::PinnedMessage>,
+    /// When the security code changed here, oldest first.
+    security: Vec<i64>,
 }
 
 /// The element key of the open chat's scrolling list. It differs per chat,
@@ -339,6 +343,7 @@ impl Wasabi {
             video: None,
             unlink_armed: false,
             composer: TextField::new("composer", "Type a message").multiline(),
+            smileys: Default::default(),
             drafts: Default::default(),
             draft_seq: 0,
             settings,

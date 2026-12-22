@@ -132,7 +132,7 @@ impl Wasabi {
                 }
             }
         }
-        if self.enter_picks_mention(event, tx) {
+        if self.enter_picks_mention(event, tx) || self.smiley_key(event, tx) {
             return true;
         }
         match self.keys.find(event, tx) {

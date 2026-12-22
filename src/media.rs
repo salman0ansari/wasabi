@@ -1,6 +1,7 @@
 //! Decode photos and bounded sticker animations away from the UI thread.
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::{
     AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
@@ -16,6 +17,39 @@ pub struct FileData {
 }
 
 const MAX_PIXELS: u64 = 20_000_000;
+
+/// What a picture may cost to decode.
+struct Bounds {
+    bytes: u64,
+    side: u32,
+    pixels: u64,
+}
+
+/// For pictures that came from others.
+const RECEIVED: Bounds = Bounds {
+    bytes: MAX_BYTES,
+    side: 8192,
+    pixels: MAX_PIXELS,
+};
+
+/// For our own photos being sent: phone cameras make 50 megapixels.
+const SENDING: Bounds = Bounds {
+    bytes: FILE_LIMIT,
+    side: 16384,
+    pixels: 60_000_000,
+};
+
+/// The longer side of a sent photo, in standard quality and in HD.
+const STANDARD_SIDE: u32 = 1600;
+const HD_SIDE: u32 = 4096;
+
+// Read where attachments are made, which includes the plugin thread.
+static HD_UPLOADS: AtomicBool = AtomicBool::new(false);
+
+/// Send photos in HD from now on, or not.
+pub fn set_hd_uploads(on: bool) {
+    HD_UPLOADS.store(on, Ordering::Relaxed);
+}
 
 pub struct Preview {
     /// Straight-alpha RGBA, more than one for an animated sticker.
@@ -120,7 +154,11 @@ pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
 
 /// Decode, then shrink so the longer side is at most `longest`.
 pub fn decode_within(bytes: &[u8], longest: u32) -> Option<RgbaImage> {
-    if bytes.len() as u64 > MAX_BYTES {
+    decode_bounded(bytes, longest, &RECEIVED)
+}
+
+fn decode_bounded(bytes: &[u8], longest: u32, bounds: &Bounds) -> Option<RgbaImage> {
+    if bytes.len() as u64 > bounds.bytes {
         return None;
     }
     let format = image::guess_format(bytes).ok()?;
@@ -132,13 +170,15 @@ pub fn decode_within(bytes: &[u8], longest: u32) -> Option<RgbaImage> {
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(MAX_PIXELS * 4);
+    limits.max_image_width = Some(bounds.side);
+    limits.max_image_height = Some(bounds.side);
+    limits.max_alloc = Some(bounds.pixels * 4);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_PIXELS || decoder.total_bytes() > MAX_PIXELS * 4 {
+    if u64::from(width) * u64::from(height) > bounds.pixels
+        || decoder.total_bytes() > bounds.pixels * 4
+    {
         return None;
     }
     let orientation = decoder.orientation().ok()?;
@@ -310,6 +350,36 @@ pub fn prepare(paths: Vec<std::path::PathBuf>, pick: Pick) -> anyhow::Result<Vec
     Ok(files)
 }
 
+/// A photo to send: a JPEG no longer than `longest` on its longer side, never
+/// enlarged, with what the message says about it.
+fn photo(bytes: &[u8], longest: u32) -> anyhow::Result<(Vec<u8>, Payload)> {
+    use anyhow::{Context, ensure};
+    let pixels = decode_bounded(bytes, longest, &SENDING)
+        .context("Choose a JPEG, PNG, WebP or MP4, or send as a file")?;
+    let (width, height) = pixels.dimensions();
+    let img = DynamicImage::ImageRgba8(pixels);
+    let mut thumb = Cursor::new(Vec::new());
+    img.thumbnail(160, 160)
+        .write_to(&mut thumb, ImageFormat::Jpeg)?;
+    let mut jpeg = Vec::new();
+    // Very noisy photos are squeezed harder, so wasabi can show what it sends.
+    for quality in [90, 80, 65] {
+        jpeg.clear();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(&img)?;
+        if jpeg.len() as u64 <= MAX_BYTES {
+            break;
+        }
+    }
+    ensure!(jpeg.len() as u64 <= MAX_BYTES, "Photo is too large to send");
+    let payload = Payload::Photo {
+        width,
+        height,
+        thumbnail: thumb.into_inner(),
+    };
+    Ok((jpeg, payload))
+}
+
 /// One file's bytes as an attachment of the chosen kind: photos are
 /// re-encoded, stickers fitted to 512 × 512, files sent as they are.
 /// `mp4` says the name ends in .mp4, which marks a video.
@@ -324,21 +394,14 @@ pub fn prepare_bytes(
         Pick::File => Payload::Document(name),
         Pick::Media if bytes.get(4..8) == Some(b"ftyp") && mp4 => Payload::Video,
         Pick::Media => {
-            let pixels =
-                decode(&bytes).context("Choose a JPEG, PNG, WebP or MP4, or send as a file")?;
-            let (width, height) = pixels.dimensions();
-            let img = image::DynamicImage::ImageRgba8(pixels);
-            let mut thumb = Cursor::new(Vec::new());
-            img.thumbnail(160, 160)
-                .write_to(&mut thumb, ImageFormat::Jpeg)?;
-            bytes.clear();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
-                .encode_image(&img)?;
-            Payload::Photo {
-                width,
-                height,
-                thumbnail: thumb.into_inner(),
-            }
+            let longest = if HD_UPLOADS.load(Ordering::Relaxed) {
+                HD_SIDE
+            } else {
+                STANDARD_SIDE
+            };
+            let (jpeg, payload) = photo(&bytes, longest)?;
+            bytes = jpeg;
+            payload
         }
         Pick::Sticker => {
             let animated = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
@@ -395,5 +458,42 @@ mod prepare_tests {
             ImageFormat::WebP
         );
         assert_eq!(decode(&sticker.bytes).unwrap().dimensions(), (512, 512));
+    }
+
+    #[test]
+    fn sent_photos_are_sized_by_quality_and_never_enlarged() {
+        let jpeg = |width, height| {
+            let mut out = Cursor::new(Vec::new());
+            DynamicImage::new_rgb8(width, height)
+                .write_to(&mut out, ImageFormat::Jpeg)
+                .unwrap();
+            out.into_inner()
+        };
+        let sent = |bytes: &[u8], longest| {
+            let (out, payload) = photo(bytes, longest).unwrap();
+            let Payload::Photo {
+                width,
+                height,
+                thumbnail,
+            } = payload
+            else {
+                panic!("not a photo")
+            };
+            // What the message says is what's in it, and we'd show it.
+            assert_eq!(
+                decode_within(&out, u32::MAX).unwrap().dimensions(),
+                (width, height)
+            );
+            assert!(decode(&thumbnail).unwrap().width() <= 160);
+            (width, height)
+        };
+        let large = jpeg(5000, 2500);
+        assert_eq!(sent(&large, STANDARD_SIDE), (1600, 800));
+        assert_eq!(sent(&large, HD_SIDE), (4096, 2048));
+        assert_eq!(sent(&jpeg(800, 600), HD_SIDE), (800, 600));
+        // A 50 megapixel camera photo can be sent, but not received as is.
+        let camera = jpeg(8160, 6120);
+        assert!(decode(&camera).is_none());
+        assert_eq!(sent(&camera, HD_SIDE), (4096, 3072));
     }
 }

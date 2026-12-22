@@ -287,7 +287,8 @@ impl Wasabi {
         };
         let caption = caption
             .then(|| text.unwrap_or_else(|| self.composer.text().trim().to_owned()))
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(|text| self.outgoing(text));
         if caption.is_some() {
             self.draft_seq += 1;
             self.drafts.insert(chat.clone(), String::new());
