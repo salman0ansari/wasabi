@@ -37,6 +37,10 @@ pub(super) struct Loaded {
 }
 
 impl Loader {
+    pub fn set_cap(&mut self, cap: i64) {
+        self.cap = cap;
+    }
+
     pub fn new(cap: i64) -> Self {
         Self {
             cap,
@@ -197,6 +201,9 @@ async fn load(
         MediaSource::Original(raw) => {
             let message = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
                 .map_err(|_| LoadError::Unavailable)?;
+            // A business message's picture loads like a photo.
+            let message =
+                super::interactive::header_media(message.get_base_message()).unwrap_or(message);
             let (item, thumbnail) = attachment(&message).ok_or(LoadError::Unavailable)?;
             let bytes = tokio::select! {
                 biased;
@@ -310,7 +317,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!preview.thumbnail);
-        assert_eq!(preview.frames[0].buffer().as_raw(), &[3, 2, 1, 255]);
+        assert_eq!(preview.frames[0].buffer().as_raw(), &[1, 2, 3, 255]);
         assert!(download.is_none());
 
         let mut sticker = wa::message::StickerMessage::default();

@@ -1,4 +1,6 @@
 //! Navigation stays independent of the current conversation.
+use rune::Transition;
+
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -38,95 +40,102 @@ impl Filter {
     }
 }
 
+/// One button of the rail.
+fn item(key: &'static str, label: &'static str, name: Icon, selected: bool) -> El {
+    el().key(key)
+        .size(40., 40.)
+        .radius(20.)
+        .center()
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .press_scale(0.96)
+        .when(selected, |d| d.fill(color(theme::selected())))
+        .when(!selected, |d| d.hover_fill(color(theme::raised())))
+        .child(icon(name, 20.).color(color(if selected {
+            theme::text()
+        } else {
+            theme::muted()
+        })))
+}
+
 impl Wasabi {
-    pub(super) fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn rail(&self) -> El {
         let standard = !self.plugins.open && self.page == Page::Chats;
-        let item = |id: &'static str, name: Icon, selected: bool| {
-            motion::button(id, cx)
-                .size(px(46.))
-                .flex_none()
-                .rounded(px(13.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(selected, |d| {
-                    d.bg(rgb(theme::selected()))
-                        .text_color(rgb(theme::accent()))
-                })
-                .when(!selected, |d| {
-                    d.hover(|s| s.bg(rgb(theme::raised())).text_color(rgb(theme::text())))
-                })
-                .child(self.motion.icon(id, name, 23.).text_color(rgb(if selected {
-                    theme::accent()
-                } else {
-                    theme::muted()
-                })))
-        };
-        div()
-            .w(px(80.))
+        col()
+            .w(layout::RAIL)
             .h_full()
-            .flex_none()
-            .bg(rgb(theme::panel()))
-            .flex()
-            .flex_col()
+            .fill(color(theme::chrome()))
             .items_center()
-            .py_4()
-            .gap(px(13.))
-            .text_color(rgb(theme::muted()))
+            // Level with the title beside it.
+            .pt(12.)
+            .pb(10.)
+            .gap(4.)
             .child(
                 item(
-                    "chats",
+                    "chats-rail",
+                    "Chats",
                     Icon::MessageCircleMore,
                     standard && !self.show_archived,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Chats, false, cx))),
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Chats, false, tx)),
             )
             .child(
                 item(
                     "updates-rail",
+                    "Updates",
                     Icon::CircleDashed,
                     !self.plugins.open && self.page == Page::Updates,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Updates, false, cx))),
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Updates, false, tx)),
             )
             .child(
-                item("archive", Icon::Archive, standard && self.show_archived)
-                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Chats, true, cx))),
+                item(
+                    "archive-rail",
+                    "Archived chats",
+                    Icon::Archive,
+                    standard && self.show_archived,
+                )
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Chats, true, tx)),
             )
-            .child(frame::drag().flex_1().w_full())
+            .child(frame::drag(el().grow(1.).w_full()))
             .child(
-                item("plugins-rail", Icon::Puzzle, self.plugins.open)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins(cx))),
+                item("plugins-rail", "Plugins", Icon::Puzzle, self.plugins.open)
+                    .on_press(|s: &mut Wasabi, tx: &mut Tx| s.open_plugins(tx)),
             )
             .child(
                 item(
                     "settings-rail",
+                    "Settings",
                     Icon::Settings,
                     !self.plugins.open && self.page == Page::Settings,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Settings, false, cx))),
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Settings, false, tx)),
             )
             .child(
-                div()
-                    .id("profile-rail")
-                    .cursor_pointer()
-                    .rounded_full()
-                    .p_1()
-                    .hover(|s| s.bg(rgb(theme::raised())))
-                    .child(self.own_photo(36., cx))
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.navigate(Page::Profile, false, cx)),
-                    ),
+                el().key("profile-rail")
+                    .role("button")
+                    .label("Profile")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .radius(999.)
+                    .padding(4.)
+                    .when(!self.plugins.open && self.page == Page::Profile, |d| {
+                        d.fill(color(theme::selected()))
+                    })
+                    .hover_fill(color(theme::raised()))
+                    .child(self.own_photo(28.))
+                    .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Profile, false, tx)),
             )
     }
 
-    pub(super) fn navigate(&mut self, page: Page, archive: bool, cx: &mut Context<Self>) {
+    pub(super) fn navigate(&mut self, page: Page, archive: bool, tx: &mut Tx) {
         if page == Page::Updates {
             self.refresh_updates();
         }
         if page == Page::Starred {
-            self.load_starred(cx);
+            self.load_starred();
         }
         self.page = page;
         self.plugins.open = false;
@@ -135,134 +144,123 @@ impl Wasabi {
         self.more_filters = false;
         self.unlink_armed = false;
         self.popup = None;
+        self.reset_settings();
         self.rebuild_inbox();
-        self.focus_window = true;
-        cx.notify();
+        tx.blur();
     }
 
-    pub(super) fn preferences(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profile = self.page == Page::Profile;
-        div()
-            .flex()
-            .flex_col()
-            .p_4()
-            .gap_3()
-            .child(
-                frame::drag()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if profile { "Profile" } else { "Settings" }),
-            )
-            .when(profile, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .py_5()
-                        .gap_3()
-                        .child(self.own_photo(94., cx))
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(self.own_name.clone().unwrap_or_else(|| "You".into())),
-                        )
-                        .when_some(self.own_jid.as_deref(), |d, jid| {
-                            d.child(
-                                div()
-                                    .text_color(rgb(theme::muted()))
-                                    .child(crate::store::display_jid(jid)),
-                            )
-                        }),
-                )
-                .child(muted("Manage your profile on your phone."))
-            })
-            .when(!profile, |d| d.child(self.settings_list(cx)))
-    }
-
-    pub(super) fn filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn filters(&self) -> El {
         use Filter::*;
-        let chip = |label: &'static str, filter: Option<Filter>| {
-            let selected = filter == Some(self.chat_filter);
-            let pressure = self.motion.pressure(label);
-            if filter.is_some() {
-                motion::button(label, cx)
-            } else {
-                div().id(label)
-            }
-            .h(px(32.))
-            .px(px(12. + label.len() as f32 * pressure * 0.25))
-            .flex()
-            .items_center()
-            .rounded_full()
-            .text_size(px(13. - pressure))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .bg(rgb(if selected {
-                theme::bubble_out()
-            } else {
-                theme::raised()
-            }))
-            .when(filter.is_none(), |d| d.opacity(0.53))
-            .when_some(filter, |d, f| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::selected())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.chat_filter = f;
-                        this.more_filters = false;
-                        this.rebuild_inbox();
-                        cx.notify();
-                    }))
-            })
-            .child(label)
+        // How many chats wait there, where that says something.
+        let waiting = |filter: Filter| match filter {
+            Unread | Favourites => self
+                .chats
+                .iter()
+                .filter(|c| !c.archived && c.unread > 0 && filter.matches(c))
+                .count(),
+            _ => 0,
         };
-        let extra = matches!(self.chat_filter, Pinned | Muted | Direct);
-        let progress = self.motion.filters.value;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8. * progress))
-            .border_b_1()
-            .border_color(rgb(theme::border()))
-            .pb(px(14.))
+        let chip = |label: &'static str, filter: Filter| {
+            let selected = filter == self.chat_filter;
+            let count = waiting(filter);
+            let tint = color(if selected {
+                theme::on_chosen()
+            } else {
+                theme::muted()
+            });
+            row()
+                .key(format!("filter-{label}"))
+                .h(32.)
+                .px(12.)
+                .gap(4.)
+                .center()
+                .radius(999.)
+                .border(1., color(theme::border()))
+                .when(selected, |d| d.fill(color(theme::chosen())))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .when(!selected, |d| d.hover_fill(color(theme::raised())))
+                .press_scale(0.96)
+                .on_press(move |s: &mut Wasabi| {
+                    s.chat_filter = filter;
+                    s.more_filters = false;
+                    s.rebuild_inbox();
+                })
+                .child(text(label).font(style(14., 600.)).color(tint))
+                .when(count > 0, |d| {
+                    d.child(
+                        text(count.to_string())
+                            .font(style(12., 600.))
+                            .color(tint)
+                            .pt(1.),
+                    )
+                })
+        };
+        // A narrow list has no room for the fourth chip: it joins the others.
+        let width = self.window.get().0;
+        let list = layout::Layout::new(width, self.placement.inbox, self.placement.info).inbox;
+        // The counts take room too: a gap and about 7 px a digit.
+        let counts: f32 = [Unread, Favourites]
+            .map(waiting)
+            .into_iter()
+            .filter(|&n| n > 0)
+            .map(|n| 4. + 7. * n.to_string().len() as f32)
+            .sum();
+        let narrow = list < 384. + counts;
+        let extra = matches!(self.chat_filter, Pinned | Muted | Direct)
+            || (narrow && self.chat_filter == Groups);
+        let more = extra || self.more_filters;
+        col()
+            .gap(8.)
+            .pb(8.)
             .child(
-                div()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(chip("All", Some(All)))
-                    .child(chip("Unread", Some(Unread)))
-                    .child(chip("Favourites", Some(Favourites)))
-                    .child(chip("Groups", Some(Groups)))
-                    .child(div().flex_1())
+                row()
+                    .px(20.)
+                    .center_y()
+                    .gap(8.)
                     .child(
-                        motion::button("more-filters", cx)
-                            .p_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(extra || self.more_filters, |d| {
-                                d.bg(rgb(theme::bubble_out()))
-                            })
-                            .child(self.motion.icon("more-filters", Icon::ListFilter, 18.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.more_filters = !this.more_filters;
-                                cx.notify();
-                            })),
+                        // A narrow list scrolls them sideways.
+                        row()
+                            .key("filters")
+                            .min_w(0.)
+                            .shrink()
+                            .gap(8.)
+                            .scroll_x()
+                            .child(chip("All", All))
+                            .child(chip("Unread", Unread))
+                            .child(chip("Favourites", Favourites))
+                            .when(!narrow, |d| d.child(chip("Groups", Groups))),
+                    )
+                    .child(
+                        el().key("more-filters")
+                            .size(36., 32.)
+                            .center()
+                            .radius(999.)
+                            .border(1., color(theme::border()))
+                            .role("button")
+                            .label("More filters")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .press_scale(0.96)
+                            .when(more, |d| d.fill(color(theme::chosen())))
+                            .child(icon(Icon::ChevronDown, 16.))
+                            .on_press(|s: &mut Wasabi| s.more_filters = !s.more_filters),
                     ),
             )
-            .when(progress > 0., |d| {
+            .when(more, |d| {
                 d.child(
-                    div()
-                        .h(px(32. * progress))
-                        .overflow_hidden()
-                        .opacity(progress)
-                        .px_3()
-                        .flex()
-                        .gap_2()
-                        .child(chip("Pinned", Some(Pinned)))
-                        .child(chip("Muted", Some(Muted)))
-                        .child(chip("Direct", Some(Direct))),
+                    row()
+                        .key("extra-filters")
+                        .h(32.)
+                        .px(20.)
+                        .gap(8.)
+                        .transition(Transition::opacity())
+                        .when(narrow, |d| d.child(chip("Groups", Groups)))
+                        .child(chip("Pinned", Pinned))
+                        .child(chip("Muted", Muted))
+                        .child(chip("Direct", Direct)),
                 )
             })
     }

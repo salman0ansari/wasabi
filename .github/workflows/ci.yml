@@ -48,10 +48,15 @@ jobs:
           workspaces: |
             . -> target
             plugins/echo -> ../../target/plugins
+            plugins/compose -> ../../target/plugins
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # The plugin host's tests are skipped unless the example plugin is built.
+      # The plugin host's tests are skipped unless the plugins are built.
       - run: cargo build --locked --release --target wasm32-wasip2
         working-directory: plugins/echo
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
+      - run: cargo build --locked --release --target wasm32-wasip2
+        working-directory: plugins/compose
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
       - run: cargo test --locked

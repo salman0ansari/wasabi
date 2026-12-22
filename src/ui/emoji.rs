@@ -4,8 +4,11 @@
 //! history, sent again as they are. There's no GIF tab: WhatsApp's GIF search
 //! goes through outside services, and wasabi keeps no GIF flag to list local
 //! ones.
+use super::rt::{field_box, round_button};
+use super::thread::toggle_reaction;
 use super::*;
 use emojis::Group;
+use rune::{SurfaceFit, Transition};
 
 /// Where a picked emoji goes.
 pub(super) enum EmojiTarget {
@@ -20,10 +23,10 @@ pub(super) enum EmojiTarget {
 pub(super) struct EmojiTabs {
     /// The Stickers tab was chosen last; it's kept for the next open.
     stickers_tab: bool,
-    /// The panel is open (or closing) for the composer, so it has tabs.
+    /// The panel is open for the composer, so it has tabs.
     composer: bool,
     stickers: Option<Rc<Vec<Message>>>,
-    _load: Option<gpui::Task<()>>,
+    _load: Option<Task>,
 }
 
 /// Emojis per grid row.
@@ -98,17 +101,12 @@ fn lines(query: &str) -> Vec<Line> {
 }
 
 impl Wasabi {
-    pub(super) fn open_emoji(
-        &mut self,
-        target: EmojiTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_emoji(&mut self, target: EmojiTarget, tx: &mut Tx) {
         self.emoji_tabs.composer = matches!(target, EmojiTarget::Composer);
         if self.emoji_tabs.composer && self.emoji_tabs.stickers_tab {
-            self.load_stickers(cx);
+            self.load_stickers(tx);
         }
-        self.open_picker(PickerMode::Emoji(target), window, cx);
+        self.open_picker(PickerMode::Emoji(target), tx);
     }
 
     /// The Stickers tab is showing: typing a search goes back to emoji.
@@ -116,37 +114,28 @@ impl Wasabi {
         self.emoji_tabs.composer && self.emoji_tabs.stickers_tab && self.picker.query.is_empty()
     }
 
-    fn show_stickers(&mut self, on: bool, cx: &mut Context<Self>) {
+    fn show_stickers(&mut self, on: bool, tx: &mut Tx) {
         if on {
-            self.load_stickers(cx);
+            self.load_stickers(tx);
         }
         self.emoji_tabs.stickers_tab = on;
-        cx.notify();
     }
 
-    fn load_stickers(&mut self, cx: &mut Context<Self>) {
+    fn load_stickers(&mut self, _tx: &mut Tx) {
         let paths = self.paths.clone();
-        self.emoji_tabs._load = Some(cx.spawn(async move |this, cx| {
-            let stickers = cx
-                .background_executor()
-                .spawn(async move { read(&paths, |s| s.recent_stickers(STICKER_LIMIT)) })
-                .await
-                .unwrap_or_default();
-            this.update(cx, |this, cx| {
-                this.emoji_tabs.stickers = Some(Rc::new(stickers));
-                cx.notify();
-            })
-            .ok();
-        }));
+        self.emoji_tabs._load = Some(self.work(
+            move || read(&paths, |s| s.recent_stickers(STICKER_LIMIT)).unwrap_or_default(),
+            |this, stickers, _tx| this.emoji_tabs.stickers = Some(Rc::new(stickers)),
+        ));
     }
 
     /// Send a sticker from history to the open chat.
-    fn send_sticker(&mut self, row: i64, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_sticker(&mut self, row: i64, tx: &mut Tx) {
         let Some(chat) = self.selected.clone() else {
             return;
         };
         let _ = self.commands.send(Command::SendSticker { row, chat });
-        self.close_picker(window, cx);
+        self.close_picker(tx);
     }
 
     /// The first emoji for the filter, for Enter.
@@ -162,294 +151,247 @@ impl Wasabi {
             })
     }
 
-    pub(super) fn choose_emoji(&mut self, emoji: &str, cx: &mut Context<Self>) {
+    pub(super) fn choose_emoji(&mut self, emoji: &str, tx: &mut Tx) {
         match self.picker.mode.take() {
             Some(PickerMode::Emoji(EmojiTarget::React(m))) => {
                 toggle_reaction(&m, emoji, &self.commands);
             }
             Some(PickerMode::Emoji(EmojiTarget::Composer)) => {
-                self.composer.update(cx, |c, cx| c.insert(emoji, cx));
+                self.composer.insert(emoji);
             }
             _ => {}
         }
-        self.focus_composer = true;
-        cx.notify();
+        self.focus_main(tx);
     }
 
-    pub(super) fn emoji_panel(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
+    pub(super) fn emoji_panel(&self) -> El {
+        let (width, window_height) = self.window.get();
         let layout = layout::Layout::new(width, self.placement.inbox, self.placement.info);
-        let progress = self.motion.emoji.value;
-        // Grows from nothing and fades in, as WhatsApp's does; a floor keeps
-        // the grid's rows from being zero high.
-        let scale = progress.max(0.05);
-        let center = (80. + layout.inbox + 41.).clamp(292., (width - 292.).max(292.));
-        let height = (f32::from(viewport.height) - 104.).clamp(180., 549.);
-        let open = self.picker.mode.is_some();
-        div()
-            .absolute()
-            .inset_0()
-            .when(open, |d| {
-                d.child(div().absolute().inset_0().occlude().on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_picker(window, cx);
-                    }),
-                ))
-            })
+        let center = (layout::RAIL + layout.inbox + 41.).clamp(292., (width - 292.).max(292.));
+        let height = (window_height - 104.).clamp(180., 549.);
+        let panel = col()
+            .key("emoji-panel")
+            .absolute(center - 280., window_height - 80. - height)
+            .size(560., height)
+            .radius(16.)
+            .clip_rounded(16.)
+            .shadow(10., 24., color(0).alpha(0.3))
+            .fill(color(theme::panel()))
+            .border(1., color(theme::border()))
+            .py(8.)
+            .hit()
+            .on_press(|_: &mut Wasabi| {})
+            .transition(Transition::opacity().combined(Transition::offset(0., 8.)))
             .child(
-                div()
-                    .absolute()
-                    .bottom(px(80.))
-                    .left(px(center - 280. * scale))
-                    .w(px(560. * scale))
-                    .h(px(height * scale))
-                    .opacity((progress * 1.6).min(1.))
-                    .occlude()
-                    .overflow_hidden()
-                    .rounded(px(16.))
-                    .shadow_lg()
-                    .bg(rgb(theme::panel()))
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .flex()
-                    .flex_col()
-                    .py_2()
+                row()
+                    .px(12.)
+                    .py(4.)
+                    .gap(8.)
+                    .center_y()
                     .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(rgb(theme::raised()))
-                                    .child(self.picker.filter.clone()),
-                            )
-                            .child(
-                                motion::button("close-emoji", cx)
-                                    .cursor_pointer()
-                                    .p_1()
-                                    .rounded_full()
-                                    .hover(|s| s.bg(rgb(theme::raised())))
-                                    .child(self.motion.icon("close-emoji", Icon::X, 18.))
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| this.close_picker(w, cx)),
-                                    ),
-                            ),
+                        field_box(self.picker.filter.view(|s| Some(&mut s.picker.filter)))
+                            .grow(1.)
+                            .min_w(0.),
                     )
-                    .child(if self.showing_stickers() {
-                        self.sticker_grid(scale, cx)
-                    } else {
-                        self.emoji_grid(scale, cx)
-                    })
-                    .when(self.emoji_tabs.composer, |d| {
-                        d.child(self.emoji_tab_bar(cx))
-                    })
-                    .when(!open, |d| d.child(div().absolute().inset_0().occlude())),
+                    .child(
+                        round_button("close-emoji", "Close", Icon::X)
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_picker(tx)),
+                    ),
             )
-            .into_any_element()
+            .child(if self.showing_stickers() {
+                self.sticker_grid()
+            } else {
+                self.emoji_grid()
+            })
+            .when(self.emoji_tabs.composer, |d| d.child(self.emoji_tab_bar()));
+        el().key("emoji-overlay")
+            .size(width, window_height)
+            .child(
+                el().key("emoji-backdrop")
+                    .absolute(0., 0.)
+                    .size(width, window_height)
+                    .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_picker(tx)),
+            )
+            .child(panel)
     }
 
     /// Emoji | Stickers, along the bottom as in WhatsApp.
-    fn emoji_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn emoji_tab_bar(&self) -> El {
         let stickers = self.showing_stickers();
         let tab = |id: &'static str, name: Icon, label: &'static str, active: bool| {
-            motion::button(id, cx)
-                .cursor_pointer()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_sm()
-                .when(active, |d| {
-                    d.bg(rgb(theme::raised())).text_color(rgb(theme::accent()))
-                })
-                .when(!active, |d| {
-                    d.text_color(rgb(theme::muted()))
-                        .hover(|s| s.bg(rgb(theme::raised())))
-                })
-                .child(icon(name, 18.).text_color(if active {
-                    rgb(theme::accent())
-                } else {
-                    rgb(theme::muted())
-                }))
-                .child(label)
+            let tint = color(if active {
+                theme::accent()
+            } else {
+                theme::muted()
+            });
+            row()
+                .key(id)
+                .role("tab")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(32.)
+                .px(12.)
+                .radius(999.)
+                .center_y()
+                .gap(4.)
+                .press_scale(0.96)
+                .when(active, |d| d.fill(color(theme::raised())))
+                .when(!active, |d| d.hover_fill(color(theme::raised())))
+                .child(icon(name, 18.).color(tint))
+                .child(text(label).font(BODY).color(tint))
         };
-        div()
-            .flex()
+        row()
             .justify_center()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(rgb(theme::border()))
+            .gap(8.)
+            .pt(8.)
+            .border_sides([1., 0., 0., 0.], color(theme::border()))
             .child(
                 tab("emoji-tab", Icon::FaceSlightlySmiling, "Emoji", !stickers)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_stickers(false, cx))),
+                    .on_press(|s: &mut Wasabi, tx: &mut Tx| s.show_stickers(false, tx)),
             )
             .child(
-                tab("sticker-tab", Icon::Sticker, "Stickers", stickers).on_click(cx.listener(
-                    |this, _, window, cx| {
+                tab("sticker-tab", Icon::Sticker, "Stickers", stickers).on_press(
+                    |s: &mut Wasabi, tx: &mut Tx| {
                         // A search shows emoji; picking Stickers clears it.
-                        if !this.picker.query.is_empty() {
-                            this.picker
-                                .filter
-                                .update(cx, |input, cx| input.set_text("", window, cx));
-                            this.picker.query.clear();
+                        if !s.picker.query.is_empty() {
+                            s.picker.filter.set("");
+                            s.picker.query.clear();
                         }
-                        this.show_stickers(true, cx)
+                        s.show_stickers(true, tx)
                     },
-                )),
+                ),
             )
     }
 
-    fn sticker_grid(&self, scale: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let empty = |text: &'static str| {
-            div()
-                .flex_1()
-                .px_4()
-                .py_6()
-                .text_color(rgb(theme::muted()))
-                .child(text)
-                .into_any_element()
+    fn sticker_grid(&self) -> El {
+        let empty = |label: &'static str| {
+            col()
+                .grow(1.)
+                .min_h(0.)
+                .px(16.)
+                .py(24.)
+                .child(text(label).font(BODY).color(color(theme::muted())).wrap())
         };
         let Some(stickers) = self.emoji_tabs.stickers.clone() else {
-            return empty("Loading stickers…");
+            return super::rt::loading();
         };
         if stickers.is_empty() {
             return empty("Stickers you send or receive show up here.");
         }
         let rows = stickers.len().div_ceil(STICKERS_PER_ROW);
-        let cell = STICKER_CELL * scale;
-        let commands = self.commands.clone();
-        let view = cx.weak_entity();
-        uniform_list(
-            "sticker-grid",
-            rows,
-            cx.processor(move |_, range: std::ops::Range<usize>, window, cx| {
-                range
-                    .map(|ix| {
-                        let start = ix * STICKERS_PER_ROW;
-                        let end = (start + STICKERS_PER_ROW).min(stickers.len());
-                        div()
-                            .h(px(cell))
-                            .px(px(16. * scale))
-                            .flex()
-                            .children(stickers[start..end].iter().map(|m| {
-                                let row = m.row;
-                                let side = (cell - 12.).max(1.);
-                                div()
-                                    .relative()
-                                    .size(px(cell))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .hover(|s| s.bg(rgb(theme::raised())))
-                                    .child(media::tile(
-                                        m,
-                                        Some((side, side)),
-                                        &commands,
-                                        &view,
-                                        window,
-                                        cx,
-                                    ))
-                                    // Above the tile, so a click sends instead
-                                    // of opening the photo viewer.
-                                    .child(
-                                        div()
-                                            .id(("send-sticker", row as u64))
-                                            .absolute()
-                                            .inset_0()
-                                            .occlude()
-                                            .cursor_pointer()
-                                            .on_click({
-                                                let view = view.clone();
-                                                move |_, window, cx| {
-                                                    cx.stop_propagation();
-                                                    view.update(cx, |this, cx| {
-                                                        this.send_sticker(row, window, cx)
-                                                    })
-                                                    .ok();
-                                                }
-                                            }),
-                                    )
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .into_any_element()
+        let keys = stickers.clone();
+        col()
+            .key("sticker-grid")
+            .scroll(ScrollSpec::default())
+            .grow(1.)
+            .min_h(0.)
+            .child(
+                col()
+                    .key("sticker-rows")
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        rows,
+                        STICKER_CELL,
+                        move |_: &Wasabi, ix| {
+                            format!("stickers-{}", keys[ix * STICKERS_PER_ROW].row).into()
+                        },
+                        move |s: &Wasabi, ix| {
+                            let start = ix * STICKERS_PER_ROW;
+                            let end = (start + STICKERS_PER_ROW).min(stickers.len());
+                            row()
+                                .h(STICKER_CELL)
+                                .px(16.)
+                                .children(stickers[start..end].iter().map(|m| s.sticker_cell(m)))
+                        },
+                    ),
+            )
     }
 
-    fn emoji_grid(&self, scale: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// One sticker in the grid; pressing it sends it.
+    fn sticker_cell(&self, m: &Message) -> El {
+        let row = m.row;
+        let side = STICKER_CELL - 12.;
+        let picture = self.picture(&m.media_key(), side);
+        el().key(format!("send-sticker-{row}"))
+            .role("button")
+            .label("Send sticker")
+            .focusable(true)
+            .size(STICKER_CELL, STICKER_CELL)
+            .center()
+            .radius(6.)
+            .cursor(Cursor::Pointer)
+            .hover_fill(color(theme::raised()))
+            .press_scale(0.96)
+            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.send_sticker(row, tx))
+            .when_some(picture, |d, pixels| {
+                d.child(el().size(side, side).pixels_fit(&pixels, SurfaceFit::Fit))
+            })
+    }
+
+    fn emoji_grid(&self) -> El {
         let lines = Rc::new(lines(&self.picker.query));
         if lines.is_empty() {
-            return div()
-                .px_4()
-                .py_6()
-                .text_color(rgb(theme::muted()))
-                .child("No emoji found")
-                .into_any_element();
+            return col().grow(1.).min_h(0.).px(16.).py(24.).child(
+                text("No emoji found")
+                    .font(BODY)
+                    .color(color(theme::muted())),
+            );
         }
         let count = lines.len();
-        uniform_list(
-            "emoji-grid",
-            count,
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|ix| match &lines[ix] {
-                        Line::Heading(name) => div()
-                            .h(px(ROW_HEIGHT * scale))
-                            .px_4()
-                            .flex()
-                            .items_end()
-                            .pb_1()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::accent()))
-                            .child(*name)
-                            .into_any_element(),
-                        Line::Emojis(row) => div()
-                            .h(px(ROW_HEIGHT * scale))
-                            .px(px(16. * scale))
-                            .flex()
-                            .children(row.iter().map(|emoji| {
-                                let emoji: &'static str = emoji;
-                                div()
-                                    .id(SharedString::from(format!("emoji-{emoji}")))
-                                    .size(px(ROW_HEIGHT * scale))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .text_size(px(23. * scale))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(theme::raised())))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.choose_emoji(emoji, cx)
+        let keys = lines.clone();
+        col()
+            .key("emoji-grid")
+            .scroll(ScrollSpec::default())
+            .grow(1.)
+            .min_h(0.)
+            .child(
+                col()
+                    .key("emoji-rows")
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        count,
+                        ROW_HEIGHT,
+                        move |_: &Wasabi, ix| match &keys[ix] {
+                            Line::Heading(name) => (*name).into(),
+                            Line::Emojis(row) => row[0].into(),
+                        },
+                        move |_: &Wasabi, ix| match &lines[ix] {
+                            Line::Heading(name) => {
+                                col().h(ROW_HEIGHT).px(16.).pb(4.).justify_end().child(
+                                    text(*name)
+                                        .font(style(12., 600.))
+                                        .color(color(theme::accent())),
+                                )
+                            }
+                            Line::Emojis(emojis) => {
+                                row()
+                                    .h(ROW_HEIGHT)
+                                    .px(16.)
+                                    .children(emojis.iter().map(|emoji| {
+                                        let emoji: &'static str = emoji;
+                                        el().key(format!("emoji-{emoji}"))
+                                            .role("button")
+                                            .label(emoji)
+                                            .focusable(true)
+                                            .size(ROW_HEIGHT, ROW_HEIGHT)
+                                            .center()
+                                            .radius(6.)
+                                            .cursor(Cursor::Pointer)
+                                            .hover_fill(color(theme::raised()))
+                                            .child(
+                                                text(emoji)
+                                                    .font(style(23., 400.))
+                                                    .color(color(theme::text())),
+                                            )
+                                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                                                s.choose_emoji(emoji, tx)
+                                            })
                                     }))
-                                    .child(emoji)
-                            }))
-                            .into_any_element(),
-                    })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .into_any_element()
+                            }
+                        },
+                    ),
+            )
     }
 }
 

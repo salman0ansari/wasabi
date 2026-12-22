@@ -1,0 +1,921 @@
+//! What the app does: applying changes from WhatsApp, opening chats, loading
+//! messages, search, drafts and sending.
+use super::*;
+
+/// What the chat list and the Updates page show.
+#[derive(Default)]
+pub(super) struct Loaded {
+    chats: Vec<ChatSummary>,
+    own_jid: Option<String>,
+    own_name: Option<String>,
+    channels: Vec<ChatSummary>,
+    posters: Vec<crate::model::StatusPoster>,
+    blocked: std::collections::HashSet<String>,
+}
+
+pub(super) fn load(paths: &Paths) -> Loaded {
+    read(paths, |s| {
+        Ok(Loaded {
+            chats: s.chats()?,
+            own_jid: s.meta("own_pn")?.or(s.meta("own_lid")?),
+            own_name: s.meta("own_name")?,
+            channels: s.channels()?,
+            posters: s.status_posters(updates::since())?,
+            blocked: s.blocked()?,
+        })
+    })
+    .unwrap_or_default()
+}
+
+impl Wasabi {
+    pub(super) fn apply(&mut self, batch: Vec<Update>, tx: &mut Tx) {
+        let mut data_changed = false;
+        for update in batch {
+            match update {
+                Update::Link(link) => {
+                    self.portraits.set_online(link == Link::Online);
+                    self.link = link;
+                }
+                Update::OnceAvailable(keys) => self.once = Rc::new(keys),
+                Update::HistoryStored => {
+                    if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
+                        t.reached_start = false;
+                        self.load_older();
+                    }
+                }
+                Update::DataChanged => data_changed = true,
+                Update::Notify(notices) => self.notify(notices, tx),
+                Update::Problem(problem) => self.problem = Some(problem.into()),
+                Update::Invite(chat, link) => {
+                    tx.copy(link.clone());
+                    self.show_invite(chat, link, tx);
+                }
+                Update::Open(chat) => self.open_chat(chat, tx),
+                Update::PluginCommands(commands, panels) => {
+                    self.keys = keys::Keys::load(&commands);
+                    self.plugins.commands = commands;
+                    self.plugins.panels = panels;
+                }
+                Update::PluginCompose(entries) => self.set_compose_entries(entries, tx),
+                Update::PluginPanel { plugin, panel } => self.show_plugin_panel(plugin, panel, tx),
+                Update::PluginDraft(text) => {
+                    if self.selected.is_some() && self.editing.is_none() {
+                        self.set_by_us = Some(text.clone());
+                        self.composer.set(&text);
+                        tx.focus_when_shown(self.composer.key, false);
+                    }
+                }
+                Update::PairCode(result) => {
+                    self.phone.waiting = false;
+                    self.phone.result = Some(result);
+                }
+                Update::Wiped => {
+                    self.compose_form = None;
+                    self.portraits.clear();
+                    self.photo = None;
+                    self.own_jid = None;
+                    self.chats.clear();
+                    self.info = Default::default();
+                    // Nothing read for the old account stays up.
+                    self.prefs = Default::default();
+                    self.rebuild_inbox();
+                    self.selected = None;
+                    self.popup = None;
+                    self.thread = None;
+                    self.close_media();
+                    self.unlink_armed = false;
+                }
+            }
+        }
+        if data_changed {
+            if self.page == nav::Page::Starred {
+                self.load_starred();
+            }
+            self.reload_chats();
+            self.refresh_thread();
+            self.mentions_refresh();
+            self.load_info();
+        }
+    }
+
+    pub(super) fn reload_chats(&mut self) {
+        let paths = self.paths.clone();
+        self.work(
+            move || load(&paths),
+            |this, chats, _tx| this.show_chats(chats),
+        )
+        .detach();
+    }
+
+    pub(super) fn show_chats(&mut self, loaded: Loaded) {
+        self.chats = loaded.chats;
+        self.own_jid = loaded.own_jid;
+        self.own_name = loaded.own_name;
+        self.channels = loaded.channels;
+        self.updates.posters = loaded.posters;
+        self.info.contact.blocked = Rc::new(loaded.blocked);
+        // The open chat may have been renamed, or named at last.
+        if let Some(thread) = self.thread.as_mut()
+            && let Some(chat) = self
+                .chats
+                .iter()
+                .chain(&self.channels)
+                .find(|c| c.jid == thread.jid)
+            && *thread.name != *chat.name
+        {
+            thread.name = chat.name.clone().into();
+        }
+        self.rebuild_inbox();
+    }
+
+    pub(super) fn rebuild_inbox(&mut self) {
+        if self.page == nav::Page::Updates {
+            self.inbox = Rc::new(self.channels.clone());
+            return;
+        }
+        let archived = self.show_archived;
+        let inbox: Vec<ChatSummary> = self
+            .chats
+            .iter()
+            .filter(|c| c.archived == archived && self.chat_filter.matches(c))
+            .cloned()
+            .collect();
+        self.inbox = Rc::new(inbox);
+    }
+
+    pub(super) fn toggle_archive(&mut self, tx: &mut Tx) {
+        self.navigate(nav::Page::Chats, !self.show_archived, tx);
+    }
+
+    pub fn open_chat(&mut self, jid: String, tx: &mut Tx) {
+        if self.selected.as_deref() == Some(jid.as_str()) {
+            return;
+        }
+        if updates::is_channel(&jid) {
+            let _ = self
+                .commands
+                .send(Command::OpenChannel { chat: jid.clone() });
+        }
+        self.open_chat_at(jid, None, tx);
+    }
+
+    pub(super) fn close_chat(&mut self, tx: &mut Tx) {
+        self.leave_chat();
+        tx.blur();
+    }
+
+    /// Put away the open chat, keeping the keyboard where it is.
+    fn leave_chat(&mut self) {
+        // Keep what was typed in the chat we're leaving.
+        if let Some(previous) = self.selected.clone()
+            && self.editing.is_none()
+        {
+            let text = self.composer.text().to_owned();
+            self.save_draft(&previous, &text);
+        }
+        self.selected = None;
+        self.thread = None;
+        self.selecting = None;
+        self.popup = None;
+        self.mentions = Default::default();
+        // Who's blocked belongs to the account, not to this chat.
+        let blocked = std::mem::take(&mut self.info.contact.blocked);
+        self.info = Default::default();
+        self.info.contact.blocked = blocked;
+        self.close_media();
+        self.replying_to = None;
+        self.editing = None;
+        self.problem = None;
+        self.highlight = None;
+        self.draft_seq += 1;
+    }
+
+    /// Open a chat at its newest message, or around `at` (row, time).
+    pub(super) fn open_chat_at(&mut self, jid: String, at: Option<(i64, i64)>, tx: &mut Tx) {
+        if self.selected.as_deref() != Some(jid.as_str()) {
+            self.stop_typing();
+        }
+        if let Some((row, _)) = at
+            && let Some(thread) = self.thread.as_mut().filter(|t| t.jid == jid)
+            && media::visible_row(&thread.messages, row).is_some()
+        {
+            thread.quote_jump = None;
+            self.highlight = Some(row);
+            self.scroll_to_message(row, tx);
+            return;
+        }
+        self.leave_chat();
+        self.highlight = at.map(|(row, _)| row);
+        self.selected = Some(jid.clone());
+        self.mentions_open(&jid);
+        self.restore_draft(&jid, tx);
+        if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
+            let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
+        }
+        let paths = self.paths.clone();
+        let chat = jid.clone();
+        self.work(
+            move || {
+                read(&paths, |s| {
+                    // Read before the messages, so a change in between
+                    // only means one more reload.
+                    let version = s.thread_version(&chat).ok();
+                    let messages = match at {
+                        None => s.messages(&chat, None, PAGE)?,
+                        // Some context above the target, then on to the newest.
+                        Some((row, ts)) => {
+                            let mut m = s.messages(&chat, Some((ts, row)), 20)?;
+                            m.extend(s.messages_from(&chat, (ts, row))?);
+                            m
+                        }
+                    };
+                    let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
+                    Ok((s.chat_name(&chat)?, messages, version, pinned))
+                })
+            },
+            move |this, loaded, tx| {
+                // The user may have moved on while this loaded.
+                if this.selected.as_deref() != Some(jid.as_str()) {
+                    return;
+                }
+                let (name, messages, version, pinned) = loaded.unwrap_or_default();
+                this.thread = Some(Thread {
+                    reached_start: at.is_none() && messages.len() < PAGE,
+                    jid,
+                    name: name.into(),
+                    messages: Rc::new(messages),
+                    at_bottom: true,
+                    quote_jump: None,
+                    loading_older: false,
+                    phone: None,
+                    asked: false,
+                    version,
+                    pinned,
+                });
+                if let Some((row, _)) = at {
+                    this.scroll_to_message(row, tx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Bring a message of the open chat to the top and tint it for a moment.
+    pub(super) fn scroll_to_message(&mut self, row: i64, tx: &mut Tx) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        let Some(ix) = media::visible_row(&thread.messages, row) else {
+            return;
+        };
+        let row = thread.messages[ix].row;
+        thread.at_bottom = false;
+        tx.release_stick_bottom(thread_key(&thread.jid));
+        tx.scroll_key_to(message_key(row), 0.);
+        self.flash = Some(row);
+        self.after(Duration::from_millis(1600), move |this, _| {
+            if this.flash == Some(row) {
+                this.flash = None;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn jump_to_quote(&mut self, reply: i64, _tx: &mut Tx) {
+        let Some(thread) = &self.thread else {
+            return;
+        };
+        let Some(first) = thread.messages.first() else {
+            return;
+        };
+        let mut before = (first.ts, first.row);
+        let jid = thread.jid.clone();
+        let paths = self.paths.clone();
+        let task = self.work(
+            move || {
+                read(&paths, |s| {
+                    let Some((row, ts)) = s.quoted_location(&jid, reply)? else {
+                        return Ok(None);
+                    };
+                    let mut pages = Vec::new();
+                    while (ts, row) < before {
+                        let page = s.messages(&jid, Some(before), PAGE)?;
+                        let Some(first) = page.first() else { break };
+                        before = (first.ts, first.row);
+                        pages.push(page);
+                    }
+                    Ok(Some((row, pages)))
+                })
+            },
+            |this, result, tx| {
+                let Some(thread) = &mut this.thread else {
+                    return;
+                };
+                let Ok(Some((row, pages))) = result else {
+                    this.problem = Some("Original message unavailable".into());
+                    return;
+                };
+                if let Some(first) = thread.messages.first() {
+                    // Scrolling may have loaded part of this range meanwhile.
+                    let boundary = (first.ts, first.row);
+                    let older: Vec<_> = pages
+                        .into_iter()
+                        .rev()
+                        .flatten()
+                        .take_while(|m| (m.ts, m.row) < boundary)
+                        .collect();
+                    if !older.is_empty() {
+                        Rc::make_mut(&mut thread.messages).splice(0..0, older);
+                    }
+                }
+                if media::visible_row(&thread.messages, row).is_some() {
+                    this.scroll_to_message(row, tx);
+                } else {
+                    this.problem = Some("Original message unavailable".into());
+                }
+            },
+        );
+        // A new jump or a chat switch drops this task. Keep the current
+        // thread, including unsent text, attachments and the info panel.
+        if let Some(thread) = &mut self.thread {
+            thread.quote_jump = Some(task);
+        }
+    }
+
+    /// Load the page before the oldest loaded message and insert it above,
+    /// keeping the reader's position.
+    pub(super) fn load_older(&mut self) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        if thread.loading_older {
+            return;
+        }
+        if thread.reached_start {
+            if !thread.asked && self.link == Link::Online {
+                self.request_history();
+            }
+            return;
+        }
+        let Some(first) = thread.messages.first() else {
+            return;
+        };
+        thread.loading_older = true;
+        let before = (first.ts, first.row);
+        let jid = thread.jid.clone();
+        let chat = jid.clone();
+        let paths = self.paths.clone();
+        self.work(
+            move || read(&paths, |s| s.messages(&chat, Some(before), PAGE)).unwrap_or_default(),
+            move |this, older, _tx| {
+                let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
+                    return;
+                };
+                thread.loading_older = false;
+                if thread.messages.first().map(|m| (m.ts, m.row)) != Some(before) {
+                    return;
+                }
+                if !older.is_empty() {
+                    thread.phone = None;
+                    thread.asked = false;
+                }
+                thread.reached_start = older.len() < PAGE;
+                let n = older.len();
+                log::debug!(
+                    "loaded {n} older messages ({} in view)",
+                    thread.messages.len() + n
+                );
+                Rc::make_mut(&mut thread.messages).splice(0..0, older);
+            },
+        )
+        .detach();
+    }
+
+    /// Ask the phone for messages older than the ones stored.
+    pub(super) fn ask_phone(&mut self, _tx: &mut Tx) {
+        self.request_history();
+    }
+
+    /// A successful request only means the phone was asked. The page
+    /// arrives later in a normal history sync. Never poll the phone.
+    fn request_history(&mut self) {
+        let Some(t) = self.thread.as_mut() else {
+            return;
+        };
+        if t.phone.is_some() || !t.reached_start || t.loading_older {
+            return;
+        }
+        let Some(m) = t.messages.first() else { return };
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        let _ = self.commands.send(Command::Older {
+            chat: t.jid.clone(),
+            id: m.msg_id.clone(),
+            from_me: m.from_me,
+            ts: m.ts,
+            reply,
+        });
+        t.asked = true;
+        let task = self.wait(
+            async move {
+                let timer = tokio::time::sleep(Duration::from_secs(30));
+                let sent = async {
+                    if ack.await == Ok(true) {
+                        std::future::pending::<()>().await
+                    }
+                };
+                let _ = futures::future::select(Box::pin(sent), Box::pin(timer)).await;
+            },
+            |this, (), _tx| {
+                if let Some(t) = &mut this.thread {
+                    t.phone = None;
+                }
+            },
+        );
+        if let Some(t) = self.thread.as_mut() {
+            t.phone = Some(task);
+        }
+    }
+
+    /// Reload the open thread's loaded range plus anything newer.
+    pub(super) fn refresh_thread(&mut self) {
+        let Some(thread) = self.thread.as_ref() else {
+            return;
+        };
+        let jid = thread.jid.clone();
+        let chat = jid.clone();
+        let from = thread.messages.first().map(|m| (m.ts, m.row));
+        let known = thread.version;
+        let paths = self.paths.clone();
+        self.work(
+            move || {
+                read(&paths, |s| {
+                    // Most changes are to other chats: skip the reload.
+                    let version = s.thread_version(&chat).ok();
+                    if version.is_some() && version == known {
+                        return Ok(None);
+                    }
+                    let messages = match from {
+                        Some(from) => s.messages_from(&chat, from)?,
+                        None => s.messages(&chat, None, PAGE)?,
+                    };
+                    let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
+                    Ok(Some((messages, version, pinned)))
+                })
+            },
+            move |this, fresh, tx| {
+                let Ok(Some((fresh, version, pinned))) = fresh else {
+                    return;
+                };
+                let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
+                    return;
+                };
+                if thread.messages.first().map(|m| (m.ts, m.row)) != from {
+                    this.refresh_thread();
+                    return;
+                }
+                thread.version = version;
+                thread.pinned = pinned;
+                if *thread.messages == fresh {
+                    return;
+                }
+                if this.viewer.as_ref().is_some_and(|viewer| {
+                    viewer.still_present(&thread.messages) && !viewer.still_present(&fresh)
+                }) {
+                    this.viewer = None;
+                    tx.focus_when_shown(this.composer.key, false);
+                }
+                let removed = |key: &MediaKey| {
+                    if !thread.messages.iter().any(|m| m.row == key.row) {
+                        return false;
+                    }
+                    !fresh.iter().any(|m| {
+                        m.row == key.row && m.kind != Kind::Deleted && m.media_key() == *key
+                    })
+                };
+                if this.active.as_ref().is_some_and(|a| removed(&a.key)) {
+                    this.active = None;
+                }
+                if this.video.as_ref().is_some_and(|(key, _)| removed(key)) {
+                    this.video = None;
+                }
+                thread.messages = Rc::new(fresh);
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn send(&mut self, text: String, tx: &mut Tx) {
+        if let Some(chat) = self.selected.clone() {
+            if matches!(self.attachment, Some(attach::Draft::Ready { .. })) {
+                self.send_attachment(Some(text), tx);
+                return;
+            }
+            self.attachment = None;
+            // The message itself ends "typing" on the other side.
+            self.typing = None;
+            // Replying means the chat has been read.
+            let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
+            self.problem = None;
+            let text = self.mentions_encode(text);
+            if let Some(m) = self.editing.take() {
+                if Some(text.as_str()) != m.body.as_deref() {
+                    let _ = self.commands.send(Command::Edit { row: m.row, text });
+                }
+                self.restore_draft(&chat, tx);
+                return;
+            }
+            self.save_draft(&chat, "");
+            let reply_to = self.replying_to.take().map(|m| m.row);
+            let _ = self.commands.send(Command::SendText {
+                chat,
+                text,
+                reply_to,
+            });
+        }
+    }
+
+    pub(super) fn start_reply(&mut self, message: Message, tx: &mut Tx) {
+        if self.attachment.is_some() {
+            return;
+        }
+        self.leave_edit(tx);
+        self.replying_to = Some(message);
+        tx.focus_when_shown(self.composer.key, false);
+    }
+
+    pub(super) fn run_search(&mut self, query: SharedString) {
+        self.search.seq += 1;
+        let seq = self.search.seq;
+        self.search.query = query.clone();
+        self.search.contacts.clear();
+        if query.trim().is_empty() {
+            self.search.hits = Rc::default();
+            return;
+        }
+        let paths = self.paths.clone();
+        let scope = self.search.scope.as_ref().map(|(jid, _)| jid.clone());
+        self.work(
+            move || {
+                read(&paths, |s| {
+                    let contacts = if scope.is_none() {
+                        s.new_contacts(&query, 20)?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((s.search(&query, scope.as_deref(), 100)?, contacts))
+                })
+            },
+            move |this, hits, _tx| {
+                if this.search.seq != seq {
+                    return;
+                }
+                match hits {
+                    Ok((hits, contacts)) => {
+                        this.search.hits = Rc::new(hits);
+                        this.search.contacts = contacts;
+                    }
+                    Err(e) => log::warn!("search failed: {e:#}"),
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub(super) fn clear_search(&mut self, _tx: &mut Tx) {
+        self.search.scope = None;
+        self.search.input.set("");
+    }
+
+    /// Search only the open chat (or with `None`, every chat again).
+    pub(super) fn scope_search(&mut self, chat: Option<(String, SharedString)>, tx: &mut Tx) {
+        self.plugins.open = false;
+        self.page = nav::Page::Chats;
+        self.search.scope = chat;
+        tx.focus_when_shown(self.search.input.key, false);
+        let query = self.search.query.clone();
+        self.run_search(query);
+    }
+
+    pub(super) fn search_open_chat(&mut self, tx: &mut Tx) {
+        let chat = self
+            .selected_chat()
+            .map(|c| (c.jid.clone(), SharedString::from(c.name.clone())));
+        self.scope_search(chat, tx);
+    }
+
+    /// Save a chat's unsent text, if it changed.
+    pub(super) fn save_draft(&mut self, chat: &str, text: &str) {
+        let text = text.trim_end();
+        if self.draft_of(chat) == text {
+            return;
+        }
+        self.drafts.insert(chat.to_owned(), text.to_owned());
+        let _ = self.commands.send(Command::SaveDraft {
+            chat: chat.to_owned(),
+            text: text.to_owned(),
+        });
+    }
+
+    pub(super) fn draft_of(&self, chat: &str) -> &str {
+        match self.drafts.get(chat) {
+            Some(text) => text,
+            None => self
+                .chats
+                .iter()
+                .find(|c| c.jid == chat)
+                .and_then(|c| c.draft.as_deref())
+                .unwrap_or(""),
+        }
+    }
+
+    /// Put a chat's draft (or nothing) in the message box.
+    pub(super) fn restore_draft(&mut self, chat: &str, _tx: &mut Tx) {
+        let text = self.draft_of(chat).to_owned();
+        self.set_by_us = Some(text.clone());
+        self.composer.set(&text);
+    }
+
+    /// Save the draft once typing pauses, so it survives closing wasabi.
+    pub(super) fn composer_changed(&mut self, text: String, tx: &mut Tx) {
+        self.mentions_typed(&text, tx);
+        let ours = self.set_by_us.take().is_some_and(|t| t == text);
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        if self.editing.is_some() {
+            return;
+        }
+        if !ours {
+            self.typed(&chat, !text.trim().is_empty(), tx);
+        }
+        self.draft_seq += 1;
+        let seq = self.draft_seq;
+        self.after(Duration::from_millis(1500), move |this, _| {
+            if this.draft_seq == seq && this.selected.as_deref() == Some(chat.as_str()) {
+                this.save_draft(&chat, &text);
+            }
+        })
+        .detach();
+    }
+
+    /// Tell the chat we're typing, and that we stopped once the keys go
+    /// quiet or the box is emptied.
+    fn typed(&mut self, chat: &str, has_text: bool, _tx: &mut Tx) {
+        if !has_text {
+            self.stop_typing();
+            return;
+        }
+        if self.typing.as_ref().is_some_and(|(c, _)| c != chat) {
+            self.stop_typing();
+        }
+        // WhatsApp forgets "typing" after a while; say it again now and then.
+        let fresh = self
+            .typing
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(10));
+        if !fresh {
+            let _ = self.commands.send(Command::Typing {
+                chat: chat.to_owned(),
+                on: true,
+            });
+            self.typing = Some((chat.to_owned(), std::time::Instant::now()));
+        }
+        self.typing_seq += 1;
+        let seq = self.typing_seq;
+        self.after(Duration::from_secs(3), move |this, _| {
+            if this.typing_seq == seq {
+                this.stop_typing();
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop_typing(&mut self) {
+        if let Some((chat, _)) = self.typing.take() {
+            let _ = self.commands.send(Command::Typing { chat, on: false });
+        }
+    }
+
+    pub(super) fn start_edit(&mut self, message: Message, tx: &mut Tx) {
+        if self.attachment.is_some() {
+            return;
+        }
+        // Whatever was being typed comes back after the edit.
+        if self.editing.is_none()
+            && let Some(chat) = self.selected.clone()
+        {
+            let text = self.composer.text().to_owned();
+            self.save_draft(&chat, &text);
+        }
+        let text = message.body.clone().unwrap_or_default();
+        self.composer.set(&text);
+        self.replying_to = None;
+        self.editing = Some(message);
+        tx.focus_when_shown(self.composer.key, false);
+    }
+
+    /// Leave replying or editing; after an edit the draft comes back.
+    pub(super) fn cancel_compose(&mut self, tx: &mut Tx) {
+        self.replying_to = None;
+        self.leave_edit(tx);
+    }
+
+    pub(super) fn leave_edit(&mut self, tx: &mut Tx) {
+        if self.editing.take().is_some()
+            && let Some(chat) = self.selected.clone()
+        {
+            self.restore_draft(&chat, tx);
+        }
+    }
+
+    /// Show notifications for new messages, except in the chat being read.
+    fn notify(&mut self, mut notices: Vec<crate::store::Notice>, _tx: &mut Tx) {
+        if self.focused {
+            notices.retain(|n| self.selected.as_deref() != Some(n.chat_jid.as_str()));
+        }
+        let s = &self.settings;
+        notify::wanted(&mut notices, s.notifications, s.notify_groups);
+        let shown = notify::compose(&notices, s.notification_preview);
+        log::debug!(
+            "{} new message(s) to notify about, {} notification(s)",
+            notices.len(),
+            shown.len()
+        );
+        for shown in shown {
+            notify::show(shown, self.opener.clone());
+        }
+    }
+
+    pub(super) fn request_pair_code(&mut self, text: &str) {
+        match phone_digits(text) {
+            Some(number) => {
+                self.phone.waiting = true;
+                self.phone.result = None;
+                let _ = self.commands.send(Command::PairPhone { number });
+            }
+            None => {
+                self.phone.result = Some(Err(
+                    "That doesn't look like a phone number. Include the country code, \
+                     like +91 98765 43210."
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Whether closing the window leaves wasabi running in the tray.
+    pub fn keeps_running_when_closed(&self) -> bool {
+        self.has_tray && self.settings.close_to_tray
+    }
+
+    pub(super) fn toggle_close_to_tray(&mut self, _tx: &mut Tx) {
+        self.settings.close_to_tray = !self.settings.close_to_tray;
+        if let Err(e) = self.settings.save() {
+            log::warn!("could not save settings: {e:#}");
+        }
+    }
+
+    pub(super) fn unlink(&mut self, _tx: &mut Tx) {
+        if !self.unlink_armed {
+            self.unlink_armed = true;
+        } else {
+            self.unlink_armed = false;
+            let _ = self.commands.send(Command::Logout);
+        }
+    }
+
+    pub(super) fn cancel(&mut self, tx: &mut Tx) {
+        if self.photo.is_some() {
+            self.close_photo(tx);
+        } else if self.interactive.choosing() {
+            self.close_list(tx);
+        } else if self.prompt.is_some() {
+            self.close_prompt(tx);
+        } else if self.poll_form.is_some() {
+            self.close_poll(tx);
+        } else if self.composing() {
+            self.close_compose(tx);
+        } else if self.picker.mode.is_some() {
+            self.close_picker(tx);
+        } else if self.status.take().is_some() || self.viewer.take().is_some() {
+            self.focus_main(tx);
+        } else if self.popup.as_ref().is_some_and(popup::Popup::active) {
+            self.dismiss_popup(tx);
+        } else if self.selecting.is_some() {
+            self.stop_selecting(tx);
+        } else if self.info.open {
+            self.back_from_info(tx);
+        } else if self.plugins.open {
+            self.close_plugins(tx);
+        } else if self.settings_back(tx) {
+        } else if self.page != nav::Page::Chats {
+            self.navigate(nav::Page::Chats, false, tx);
+        } else if self.attachment.take().is_some() {
+            self.focus_main(tx);
+        } else if self.replying_to.is_some() || self.editing.is_some() {
+            self.cancel_compose(tx);
+        } else if !self.search.query.is_empty() || self.search.scope.is_some() {
+            self.clear_search(tx);
+        } else if self.more_filters {
+            self.more_filters = false;
+        } else if self.selected.is_some() {
+            self.close_chat(tx);
+        }
+    }
+
+    /// Reapply the theme when its file changes, and restart plugins when
+    /// one is added, changed or removed.
+    pub(super) fn watch_config(&self) {
+        let (mut watcher, mut changes) = match crate::watch::watch(&crate::plugins::config_dir()) {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!("config changes won't show until restart: {e}");
+                return;
+            }
+        };
+        let theme_file = theme::path();
+        // A theme kept elsewhere and linked in: watch where it really is.
+        let theme_real = theme_file.canonicalize().ok().filter(|r| *r != theme_file);
+        if let Some(dir) = theme_real.as_deref().and_then(std::path::Path::parent) {
+            use ::notify::Watcher as _;
+            if let Err(e) = watcher.watch(dir, ::notify::RecursiveMode::NonRecursive) {
+                log::warn!("watching the linked theme: {e}");
+            }
+        }
+        let plugins = crate::plugins::plugins_dir();
+        let app = self.app.clone();
+        background().spawn(async move {
+            let _watcher = watcher;
+            while let Some(first) = changes.next().await {
+                // Saves and copies come in bursts: let them finish first.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut paths = vec![first];
+                while let Ok(path) = changes.try_recv() {
+                    paths.push(path);
+                }
+                let theme_changed = paths
+                    .iter()
+                    .any(|p| *p == theme_file || theme_real.as_ref() == Some(p));
+                let plugins_changed = paths.iter().any(|p| p.starts_with(&plugins));
+                app.update(move |this, _tx| {
+                    if theme_changed {
+                        this.set_theme(theme::load(this.dark()));
+                    }
+                    if plugins_changed {
+                        crate::plugins::request(crate::plugins::Request::Reload);
+                        this.refresh_plugins();
+                    }
+                });
+            }
+        });
+    }
+
+    pub(super) fn set_theme(&mut self, palette: theme::Palette) {
+        if palette != theme::current() {
+            theme::apply(palette);
+        }
+    }
+
+    /// Open a chat ready to type, as from a notification's Reply.
+    pub fn reply_to_chat(&mut self, chat: String, tx: &mut Tx) {
+        self.open_chat(chat, tx);
+        tx.focus_when_shown(self.composer.key, false);
+    }
+
+    /// Open the chat `by` places down (or up) the list from the open one.
+    pub(super) fn step_chat(&mut self, by: isize, tx: &mut Tx) {
+        let here = self
+            .selected
+            .as_deref()
+            .and_then(|jid| self.inbox.iter().position(|c| c.jid == jid));
+        let next = match here {
+            Some(ix) => ix
+                .checked_add_signed(by)
+                .filter(|&ix| ix < self.inbox.len()),
+            None => (!self.inbox.is_empty()).then_some(0),
+        };
+        if let Some(chat) = next.map(|ix| self.inbox[ix].jid.clone()) {
+            self.open_chat(chat, tx);
+            tx.focus_when_shown(self.composer.key, false);
+        }
+    }
+
+    /// Pin, mute, archive or mark unread the open chat.
+    pub(super) fn act_on_open_chat(
+        &mut self,
+        action: impl FnOnce(&ChatSummary) -> crate::wa::ChatAction,
+    ) {
+        if let Some(chat) = self.selected_chat() {
+            let command = Command::ChatAction {
+                chat: chat.jid.clone(),
+                action: action(chat),
+            };
+            let _ = self.commands.send(command);
+        }
+    }
+
+    pub(super) fn selected_chat(&self) -> Option<&ChatSummary> {
+        let jid = self.selected.as_deref()?;
+        self.chats.iter().find(|c| c.jid == jid)
+    }
+}

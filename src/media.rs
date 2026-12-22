@@ -18,7 +18,7 @@ pub struct FileData {
 const MAX_PIXELS: u64 = 20_000_000;
 
 pub struct Preview {
-    /// GPUI expects blue and red swapped, including on transparent pixels.
+    /// Straight-alpha RGBA, more than one for an animated sticker.
     pub frames: Vec<image::Frame>,
     pub thumbnail: bool,
 }
@@ -74,7 +74,7 @@ impl Preview {
                     } else {
                         frame.delay()
                     };
-                    let mut pixels = image::imageops::thumbnail(
+                    let pixels = image::imageops::thumbnail(
                         frame.buffer(),
                         frame.buffer().width().div_ceil(2),
                         frame.buffer().height().div_ceil(2),
@@ -83,9 +83,6 @@ impl Preview {
                         break;
                     }
                     budget -= pixels.len();
-                    for p in pixels.pixels_mut() {
-                        p.0.swap(0, 2);
-                    }
                     frames.push(image::Frame::from_parts(pixels, 0, 0, delay));
                 }
                 return (!frames.is_empty()).then_some(Self {
@@ -97,10 +94,7 @@ impl Preview {
         decode_within(bytes, fit.longest()).map(|pixels| Self::new(pixels, false))
     }
 
-    pub fn new(mut pixels: RgbaImage, thumbnail: bool) -> Self {
-        for pixel in pixels.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
+    pub fn new(pixels: RgbaImage, thumbnail: bool) -> Self {
         Self {
             frames: vec![image::Frame::new(pixels)],
             thumbnail,
@@ -108,7 +102,7 @@ impl Preview {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
     Unavailable,
     Retry,

@@ -12,6 +12,17 @@ pub struct Settings {
     /// receiving messages. When false, closing the window quits.
     pub close_to_tray: bool,
     pub dark_mode: bool,
+    /// Follow the desktop's light or dark choice instead of `dark_mode`.
+    pub follow_system: bool,
+    /// The doodles behind an open chat.
+    pub wallpaper: bool,
+    /// Ctrl+Enter sends and Enter starts a new line, instead of Enter sending.
+    pub ctrl_enter_sends: bool,
+    /// The size of message text.
+    pub text_size: TextSize,
+    pub clock_24h: bool,
+    pub notifications: bool,
+    pub notify_groups: bool,
     /// How much of a new message its notification shows.
     pub notification_preview: Preview,
     /// Maximum downloaded media kept per account. Zero disables caching.
@@ -30,11 +41,27 @@ pub enum Preview {
     Hidden,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             close_to_tray: true,
             dark_mode: false,
+            follow_system: false,
+            wallpaper: true,
+            ctrl_enter_sends: false,
+            text_size: TextSize::Normal,
+            clock_24h: false,
+            notifications: true,
+            notify_groups: true,
             notification_preview: Preview::Full,
             media_cache_mib: 256,
         }
@@ -92,5 +119,10 @@ mod tests {
         assert_eq!(s.notification_preview, Preview::Full);
         let s: Settings = toml::from_str("notification_preview = \"sender_only\"").unwrap();
         assert_eq!(s.notification_preview, Preview::SenderOnly);
+        // A file from before these settings keeps how wasabi behaved.
+        let s: Settings = toml::from_str("dark_mode = true").unwrap();
+        assert!(s.wallpaper && s.notifications && s.notify_groups);
+        assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
+        assert_eq!(s.text_size, TextSize::Normal);
     }
 }

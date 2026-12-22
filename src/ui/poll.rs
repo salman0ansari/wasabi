@@ -1,6 +1,7 @@
 //! Asking a question as a poll: a form over the chat, from the palette.
+use super::rt::{field_box, pill_button};
 use super::*;
-use gpui::AnimationExt;
+use rune::Transition;
 
 /// WhatsApp's limits on a poll's options.
 const MIN_OPTIONS: usize = 2;
@@ -8,76 +9,64 @@ const MAX_OPTIONS: usize = 12;
 
 pub(super) struct PollForm {
     chat: String,
-    question: Entity<TextInput>,
-    options: Entity<TextInput>,
+    question: TextField,
+    options: TextField,
     multiple: bool,
     problem: Option<&'static str>,
-    _subs: [Subscription; 2],
+}
+
+impl PollForm {
+    pub(super) fn fields(&mut self) -> Vec<&mut TextField> {
+        vec![&mut self.question, &mut self.options]
+    }
 }
 
 impl Wasabi {
     /// Open the form for the open chat.
-    pub(super) fn start_poll(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_poll(&mut self, tx: &mut Tx) {
         let Some(chat) = self.selected.clone() else {
             return;
         };
-        let question =
-            cx.new(|cx| TextInput::new("Question", input_colors(), cx).keep_text_on_submit());
-        let options = cx.new(|cx| {
-            TextInput::new("Options, one per line", input_colors(), cx)
-                .multiline()
-                .keep_text_on_submit()
-        });
-        let subs = [
-            // Enter in the question moves on to the options.
-            cx.subscribe(&question, |this: &mut Self, _, Submitted(_), cx| {
-                this.focus_poll = Some(1);
-                cx.notify();
-            }),
-            // Enter in the options starts the next one.
-            cx.subscribe(&options, |_: &mut Self, input, Submitted(text), cx| {
-                let text = format!("{}\n", text.trim_end());
-                input.update(cx, |input, cx| input.replace(&text, cx));
-            }),
-        ];
+        let question = TextField::new("poll-question", "Question");
+        let options = TextField::new("poll-options", "Options, one per line").multiline();
+        tx.focus_when_shown(question.key, false);
         self.poll_form = Some(PollForm {
             chat,
             question,
             options,
             multiple: false,
             problem: None,
-            _subs: subs,
         });
-        self.focus_poll = Some(0);
-        cx.notify();
     }
 
-    pub(super) fn close_poll(&mut self, cx: &mut Context<Self>) {
-        self.poll_form = None;
-        self.focus_composer = true;
-        cx.notify();
-    }
-
-    /// Focus the form's field asked for, now that a window is at hand.
-    pub(super) fn focus_poll_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(field), Some(form)) = (self.focus_poll.take(), self.poll_form.as_ref()) else {
-            return;
-        };
-        let input = if field == 0 {
-            &form.question
-        } else {
-            &form.options
-        };
-        input.focus_handle(cx).focus(window, cx);
-    }
-
-    fn send_poll(&mut self, cx: &mut Context<Self>) {
+    /// Enter in one of the form's fields.
+    pub(super) fn poll_submitted(&mut self, key: &'static str, tx: &mut Tx) {
         let Some(form) = self.poll_form.as_mut() else {
             return;
         };
-        let question = form.question.read(cx).text().trim().to_owned();
-        let options = form.options.read(cx).text();
-        match parse_options(&options) {
+        match key {
+            // Enter in the question moves on to the options.
+            "poll-question" => tx.focus_when_shown(form.options.key, false),
+            // Enter in the options starts the next one.
+            "poll-options" => {
+                let text = format!("{}\n", form.options.text().trim_end());
+                form.options.set(&text);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn close_poll(&mut self, tx: &mut Tx) {
+        self.poll_form = None;
+        self.focus_main(tx);
+    }
+
+    fn send_poll(&mut self, tx: &mut Tx) {
+        let Some(form) = self.poll_form.as_mut() else {
+            return;
+        };
+        let question = form.question.text().trim().to_owned();
+        match parse_options(form.options.text()) {
             _ if question.is_empty() => form.problem = Some("Write a question."),
             Err(problem) => form.problem = Some(problem),
             Ok(options) => {
@@ -87,115 +76,104 @@ impl Wasabi {
                     options,
                     multiple: form.multiple,
                 });
-                self.close_poll(cx);
-                return;
+                self.close_poll(tx);
             }
         }
-        cx.notify();
     }
 
     /// The form, over everything else, while it's open.
-    pub(super) fn poll_form_view(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn poll_form_view(&self) -> Option<El> {
         let form = self.poll_form.as_ref()?;
-        let field = |input: &Entity<TextInput>| {
-            div()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .bg(rgb(theme::raised()))
-                .child(input.clone())
-        };
-        let button = |id: &'static str, label: &'static str, primary: bool| {
-            div()
-                .id(id)
-                .px_4()
-                .py_1p5()
-                .rounded_lg()
-                .cursor_pointer()
-                .when(primary, |d| {
-                    d.bg(rgb(theme::accent())).text_color(rgb(theme::bg()))
-                })
-                .when(!primary, |d| d.hover(|s| s.bg(rgb(theme::raised()))))
-                .child(label)
-        };
+        let (width, height) = self.window.get();
+        let card = col()
+            .key("poll-form")
+            .w(420.)
+            .max_w_full()
+            .padding(24.)
+            .radius(16.)
+            .shadow(10., 24., color(0).alpha(0.3))
+            .fill(color(theme::panel()))
+            .border(1., color(theme::border()))
+            .gap(16.)
+            .hit()
+            .on_press(|_: &mut Wasabi| {})
+            .transition(Transition::offset(0., 8.))
+            .child(
+                text("New poll")
+                    .font(style(18., 600.))
+                    .color(color(theme::text())),
+            )
+            .child(field_box(
+                form.question
+                    .view(|s| s.poll_form.as_mut().map(|f| &mut f.question)),
+            ))
+            .child(field_box(
+                form.options
+                    .view(|s| s.poll_form.as_mut().map(|f| &mut f.options)),
+            ))
+            .child(
+                row()
+                    .key("poll-multiple")
+                    .role("checkbox")
+                    .label("Allow more than one answer")
+                    .checked(form.multiple)
+                    .focusable(true)
+                    .h(40.)
+                    .px(8.)
+                    .radius(12.)
+                    .center_y()
+                    .gap(12.)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(color(theme::raised()))
+                    .on_press(|s: &mut Wasabi| {
+                        if let Some(form) = s.poll_form.as_mut() {
+                            form.multiple = !form.multiple;
+                        }
+                    })
+                    .child(checkbox(form.multiple))
+                    .child(
+                        text("Allow more than one answer")
+                            .font(BODY)
+                            .color(color(theme::text())),
+                    ),
+            )
+            .when_some(form.problem, |d, p| {
+                d.child(text(p).font(BODY).color(color(theme::danger())).wrap())
+            })
+            .child(
+                row()
+                    .justify_end()
+                    .gap(8.)
+                    .child(
+                        pill_button("poll-cancel", "Cancel", None)
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_poll(tx)),
+                    )
+                    .child(
+                        pill_button("poll-send", "Send poll", Some(theme::accent()))
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.send_poll(tx)),
+                    ),
+            );
         Some(
-            div()
-                .id("poll-overlay")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000099))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| this.close_poll(cx)))
-                .child(
-                    div()
-                        .id("poll-form")
-                        .w(px(420.))
-                        .p_4()
-                        .rounded(px(16.))
-                        .shadow_lg()
-                        .bg(rgb(theme::panel()))
-                        .border_1()
-                        .border_color(rgb(theme::border()))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("New poll"),
-                        )
-                        .child(field(&form.question))
-                        .child(field(&form.options))
-                        .child(
-                            div()
-                                .id("poll-multiple")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .text_sm()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(form) = this.poll_form.as_mut() {
-                                        form.multiple = !form.multiple;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme::accent()))
-                                        .child(if form.multiple { "☑" } else { "☐" }),
-                                )
-                                .child("Allow more than one answer"),
-                        )
-                        .children(
-                            form.problem
-                                .map(|p| div().text_sm().text_color(rgb(theme::danger())).child(p)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    button("poll-cancel", "Cancel", false).on_click(
-                                        cx.listener(|this, _, _, cx| this.close_poll(cx)),
-                                    ),
-                                )
-                                .child(
-                                    button("poll-send", "Send poll", true)
-                                        .on_click(cx.listener(|this, _, _, cx| this.send_poll(cx))),
-                                ),
-                        )
-                        .with_animation("poll-enter", motion::BUTTON.animation(), motion::rise),
-                )
-                .with_animation("poll-fade", motion::BUTTON.animation(), |d, t| d.opacity(t))
-                .into_any_element(),
+            el().key("poll-overlay")
+                .size(width, height)
+                .fill(color(0).alpha(0.6))
+                .center()
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_poll(tx))
+                .transition(Transition::opacity())
+                .child(card),
         )
     }
+}
+
+fn checkbox(on: bool) -> El {
+    el().size(20., 20.)
+        .center()
+        .radius(4.)
+        .when(on, |d| {
+            d.fill(color(theme::accent()))
+                .child(icon(Icon::Check, 16.).color(color(theme::panel())))
+        })
+        .when(!on, |d| d.border(2., color(theme::muted())))
 }
 
 /// The options typed, one per line: blank lines dropped, repeats refused.

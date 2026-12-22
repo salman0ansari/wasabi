@@ -3,12 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{Context, SharedString, div, prelude::*, px, rgb, rgba};
+use rune::{Align, Cursor, El, Tx, col, el, row, text};
 
 use super::media::Photo;
-use super::{Wasabi, centered, read, short_time, theme};
-use crate::model::{Kind, Message, Status, StatusPoster};
-use crate::store::STATUS;
+use super::rt::{BODY, SMALL, When, color, style};
+use super::video::{self, Video};
+use super::{Wasabi, centered, muted, read, short_time, theme};
+use crate::model::{Kind, MediaKey, Message, Status, StatusPoster};
 use crate::wa::Command;
 
 /// Status posts disappear after a day.
@@ -40,8 +41,52 @@ pub(super) struct StatusView {
     posts: Vec<Message>,
     index: usize,
     photo: Option<Photo>,
+    pub(super) video: Option<Box<Video>>,
     /// First click on Delete arms it; the second deletes.
     delete_armed: bool,
+}
+
+impl StatusView {
+    /// Whether the post showing is the one with this file.
+    pub(super) fn shows(&self, key: &MediaKey) -> bool {
+        self.posts
+            .get(self.index)
+            .is_some_and(|p| p.media_key() == *key)
+    }
+}
+
+/// A pressable word in the status viewer's top bar.
+fn viewer_button(key: &'static str, label: &'static str, rgb: u32) -> El {
+    el().key(key)
+        .h(32.)
+        .px(12.)
+        .center()
+        .radius(999.)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(color(0xffffff).alpha(0x23 as f32 / 255.))
+        .child(text(label).font(BODY).color(color(rgb)))
+}
+
+/// A small accent link beside a heading.
+fn heading_link(key: &'static str, label: &'static str) -> El {
+    el().key(key)
+        .h(32.)
+        .px(12.)
+        .center()
+        .radius(999.)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(color(theme::raised()))
+        .child(
+            text(label)
+                .font(style(14., 600.))
+                .color(color(theme::accent())),
+        )
 }
 
 impl Wasabi {
@@ -53,34 +98,17 @@ impl Wasabi {
         }
     }
 
-    pub(super) fn open_status(&mut self, at: usize, cx: &mut Context<Self>) {
+    pub(super) fn open_status(&mut self, at: usize, _tx: &mut Tx) {
         let posters = self.updates.posters.clone();
         let Some(poster) = posters.get(at) else {
             self.status = None;
-            cx.notify();
             return;
         };
         let sender = poster.jid.clone();
         let paths = self.paths.clone();
-        cx.spawn(async move |this, cx| {
-            let posts = cx
-                .background_executor()
-                .spawn(async move {
-                    read(&paths, |s| {
-                        let since = since();
-                        Ok(s.messages(STATUS, None, 500)?
-                            .into_iter()
-                            .filter(|m| {
-                                m.sender_jid == sender
-                                    && m.ts > since
-                                    && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
-                            })
-                            .collect::<Vec<_>>())
-                    })
-                })
-                .await
-                .unwrap_or_default();
-            this.update(cx, |this, cx| {
+        self.work(
+            move || read(&paths, |s| s.status_posts(&sender, since())).unwrap_or_default(),
+            move |this, posts: Vec<Message>, tx| {
                 if posts.is_empty() {
                     this.status = None;
                 } else {
@@ -95,19 +123,18 @@ impl Wasabi {
                         posts,
                         index,
                         photo: None,
+                        video: None,
                         delete_armed: false,
                     });
-                    this.show_post(cx);
+                    this.show_post(tx);
                 }
-                cx.notify();
-            })
-            .ok();
-        })
+            },
+        )
         .detach();
     }
 
     /// Step through posts, then on to the next or previous person.
-    pub(super) fn step_status(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(super) fn step_status(&mut self, forward: bool, tx: &mut Tx) {
         let Some(view) = self.status.as_mut() else {
             return;
         };
@@ -116,378 +143,317 @@ impl Wasabi {
             (false, i) if i > 0 => view.index -= 1,
             (true, _) => {
                 let next = view.at + 1;
-                return self.open_status(next, cx);
+                return self.open_status(next, tx);
             }
             (false, _) if view.at > 0 => {
                 let previous = view.at - 1;
-                return self.open_status(previous, cx);
+                return self.open_status(previous, tx);
             }
             (false, _) => {}
         }
-        self.show_post(cx);
-        cx.notify();
+        self.show_post(tx);
     }
 
-    fn show_post(&mut self, cx: &mut Context<Self>) {
+    fn show_post(&mut self, _tx: &mut Tx) {
         let Some(view) = self.status.as_mut() else {
             return;
         };
         view.delete_armed = false;
         let post = &view.posts[view.index];
         view.photo = (post.kind == Kind::Image && post.has_original)
-            .then(|| Photo::load(post.media_key(), &self.commands, cx));
-        if let Some(photo) = &view.photo {
-            photo.observe(cx);
-        }
+            .then(|| Photo::load(post.media_key(), &self.app, &self.commands));
+        let previous = view.video.take();
+        let clip = (post.kind == Kind::Video && post.has_original).then(|| post.clone());
         if !post.from_me && post.status < Status::Read {
             let _ = self.commands.send(Command::StatusSeen {
                 sender: post.sender_jid.clone(),
                 ts: post.ts,
             });
         }
+        if let Some(post) = clip {
+            let video = self.status_video(&post, previous);
+            if let Some(view) = self.status.as_mut() {
+                view.video = Some(video);
+            }
+        }
     }
 
     /// The top of the Updates page: everyone with Status posts.
-    pub(super) fn status_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn status_strip(&self) -> El {
         let posters = &self.updates.posters;
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pb_3()
+        col()
+            .pb(8.)
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                row()
+                    .center_y()
                     .justify_between()
-                    .pr_4()
+                    .pr(8.)
                     .child(heading("Status"))
-                    .child(
-                        div()
-                            .id("new-status")
-                            .px_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(theme::accent()))
-                            .hover(|s| s.bg(rgb(theme::raised())))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ask(super::prompt::Ask::Status, "", cx)
-                            }))
-                            .child("+ New status"),
-                    ),
+                    .child(heading_link("new-status", "+ New status").on_press(
+                        |s: &mut Wasabi, tx: &mut Tx| s.ask(super::prompt::Ask::Status, "", tx),
+                    )),
             )
             .child(if posters.is_empty() {
-                div()
-                    .px_5()
-                    .h(px(40.))
-                    .text_sm()
-                    .text_color(rgb(theme::muted()))
-                    .child("No updates in the last day")
-                    .into_any_element()
+                col()
+                    .px(20.)
+                    .h(40.)
+                    .child(muted("No updates in the last day"))
             } else {
-                div()
-                    .id("status-strip")
-                    .px_3()
-                    .flex()
-                    .gap_1()
-                    .overflow_x_scroll()
+                row()
+                    .key("status-strip")
+                    .px(10.)
+                    .gap(4.)
+                    .scroll_x()
                     .children(posters.iter().enumerate().map(|(i, p)| {
                         let ring = if p.unseen > 0 {
                             theme::accent()
                         } else {
                             theme::border()
                         };
-                        div()
-                            .id(SharedString::from(format!("status-{i}")))
-                            .w(px(76.))
-                            .flex_none()
-                            .p_1()
-                            .rounded(px(11.))
-                            .flex()
-                            .flex_col()
+                        col()
+                            .key(format!("status-{i}"))
+                            .w(80.)
+                            .py(8.)
+                            .px(4.)
+                            .radius(12.)
                             .items_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::raised())))
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_status(i, cx)))
+                            .gap(4.)
+                            .role("button")
+                            .label(p.name.clone())
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(color(theme::raised()))
+                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.open_status(i, tx))
                             .child(
-                                div()
-                                    .p(px(2.))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(rgb(ring))
-                                    .child(if p.jid == crate::store::ME {
-                                        self.own_photo(50., cx)
+                                // 2 px of border and 2 px of space around the photo.
+                                el().padding(4.).radius(999.).border(2., color(ring)).child(
+                                    if p.jid == crate::store::ME {
+                                        self.own_photo(50.)
                                     } else {
-                                        self.portrait(&p.jid, &p.name, 50., cx)
-                                    }),
+                                        self.portrait(&p.jid, &p.name, 50.)
+                                    },
+                                ),
                             )
                             .child(
-                                div()
-                                    .w_full()
-                                    .text_center()
-                                    .text_xs()
+                                text(p.name.clone())
+                                    .font(SMALL)
+                                    .color(color(theme::text()))
+                                    .align(Align::Center)
                                     .truncate()
-                                    .child(p.name.clone()),
+                                    .w_full(),
                             )
                     }))
-                    .into_any_element()
             })
     }
 
-    pub(super) fn render_status(
-        &self,
-        viewport: gpui::Size<gpui::Pixels>,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    pub(super) fn render_status(&self) -> Option<El> {
         let view = self.status.as_ref()?;
         let poster = view.posters.get(view.at)?;
         let post = view.posts.get(view.index)?;
-        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let (vw, vh) = self.window.get();
         // A phone-shaped frame, as Status is made on phones.
         let h = (vh - 140.).max(200.);
         let w = (h * 9. / 16.).min(vw - 64.);
+        let white = color(0xffffff);
+        let clip = view
+            .video
+            .as_deref()
+            .map(|v| video::on_status(self, post, v, (w, h)));
+        let through = clip.as_ref().map_or(1., |(_, done)| *done);
         let content = match (post.kind, &view.photo) {
-            (Kind::Image, Some(photo)) => photo.render((w, h), cx),
+            (Kind::Video, _) if clip.is_some() => el().children(clip.map(|(shown, _)| shown)),
+            (Kind::Image, Some(photo)) => photo.render((w, h)),
             (Kind::Text, _) => {
                 let argb = post.details.background.unwrap_or(0xff_1f_6f_5c);
-                div()
-                    .size_full()
-                    .rounded_lg()
-                    .bg(rgba((argb << 8) | 0xff))
-                    .p_8()
-                    .flex()
-                    .items_center()
+                col()
+                    .size(w, h)
+                    .radius(8.)
+                    .fill(color(argb & 0xff_ff_ff))
+                    .padding(32.)
                     .justify_center()
-                    .text_center()
-                    .text_size(px(22.))
-                    .text_color(rgb(0xffffff))
-                    .child(post.body.clone().unwrap_or_default())
-                    .into_any_element()
+                    .child(
+                        text(post.body.clone().unwrap_or_default())
+                            .font(style(22., 400.))
+                            .color(white)
+                            .align(Align::Center)
+                            .wrap(),
+                    )
             }
-            _ => centered(div().text_color(rgb(0xffffff)).child(format!(
-                "{}: open on your phone to view",
-                crate::store::preview(post.kind, None)
-            )))
-            .into_any_element(),
+            _ => centered(
+                text(format!(
+                    "{}: open on your phone to view",
+                    crate::store::preview(post.kind, None)
+                ))
+                .font(BODY)
+                .color(white)
+                .align(Align::Center)
+                .wrap(),
+            ),
         };
         let caption = (post.kind != Kind::Text)
             .then(|| post.body.clone())
             .flatten()
             .filter(|c| !c.is_empty());
-        let side = |id: &'static str, forward: bool| {
-            div()
-                .id(id)
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(w / 2.))
-                .when(forward, |d| d.right_0())
-                .when(!forward, |d| d.left_0())
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.step_status(forward, cx);
-                }))
+        let side = |key: &'static str, label: &'static str, forward: bool| {
+            el().key(key)
+                .absolute(if forward { w / 2. } else { 0. }, 0.)
+                .size(w / 2., h)
+                .role("button")
+                .label(label)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.step_status(forward, tx))
         };
+        let bars = row().gap(4.).children((0..view.posts.len()).map(|i| {
+            let filled = match i.cmp(&view.index) {
+                std::cmp::Ordering::Less => 1.,
+                // A video's fills as it plays.
+                std::cmp::Ordering::Equal => through,
+                std::cmp::Ordering::Greater => 0.,
+            };
+            el().grow(1.)
+                .h(3.)
+                .radius(999.)
+                .fill(white.alpha(0x44 as f32 / 255.))
+                .child(
+                    el().w_frac(filled)
+                        .h(3.)
+                        .radius(999.)
+                        .fill(white.alpha(0xee as f32 / 255.)),
+                )
+        }));
+        let top = row()
+            .center_y()
+            .gap(8.)
+            .child(
+                text(poster.name.clone())
+                    .font(style(14., 600.))
+                    .color(white),
+            )
+            .child(
+                text(short_time(post.ts))
+                    .font(SMALL)
+                    .color(white.alpha(0xaa as f32 / 255.)),
+            )
+            .child(el().grow(1.))
+            .when(post.from_me, |d| {
+                let armed = view.delete_armed;
+                let id = post.msg_id.clone();
+                d.child(
+                    viewer_button(
+                        "delete-status",
+                        if armed {
+                            "Delete for everyone?"
+                        } else {
+                            "Delete"
+                        },
+                        if armed { theme::danger() } else { 0xffffff },
+                    )
+                    .on_press(move |s: &mut Wasabi| {
+                        let Some(view) = s.status.as_mut() else {
+                            return;
+                        };
+                        if view.delete_armed {
+                            let _ = s.commands.send(Command::DeleteStatus { id: id.clone() });
+                            s.status = None;
+                        } else {
+                            view.delete_armed = true;
+                        }
+                    }),
+                )
+            })
+            .children(view.video.as_deref().map(video::mute_button))
+            .child(
+                viewer_button("close-status", "Close", 0xffffff)
+                    .on_press(|s: &mut Wasabi| s.status = None),
+            );
         Some(
-            div()
-                .id("status-viewer")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x08090bf4))
-                .text_color(rgb(0xffffff))
-                .flex()
-                .flex_col()
+            col()
+                .key("status-viewer")
+                .size(vw, vh)
+                .fill(color(0x08090b).alpha(0xf4 as f32 / 255.))
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.status = None;
-                    cx.notify();
-                }))
+                .gap(12.)
+                .on_background_press(|s: &mut Wasabi| s.status = None)
+                .child(col().w(w).gap(8.).child(bars).child(top))
                 .child(
-                    div()
-                        .w(px(w))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .children((0..view.posts.len()).map(|i| {
-                                    div().flex_1().h(px(3.)).rounded_full().bg(rgba(
-                                        if i <= view.index {
-                                            0xffffffee
-                                        } else {
-                                            0xffffff44
-                                        },
-                                    ))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(poster.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgba(0xffffffaa))
-                                        .child(short_time(post.ts)),
-                                )
-                                .child(div().flex_1())
-                                .when(post.from_me, |d| {
-                                    let armed = view.delete_armed;
-                                    let id = post.msg_id.clone();
-                                    d.child(
-                                        div()
-                                            .id("delete-status")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .rounded_md()
-                                            .text_color(rgb(if armed {
-                                                theme::danger()
-                                            } else {
-                                                0xffffff
-                                            }))
-                                            .hover(|s| s.bg(rgba(0xffffff23)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let Some(view) = this.status.as_mut() else {
-                                                    return;
-                                                };
-                                                if view.delete_armed {
-                                                    let _ =
-                                                        this.commands.send(Command::DeleteStatus {
-                                                            id: id.clone(),
-                                                        });
-                                                    this.status = None;
-                                                } else {
-                                                    view.delete_armed = true;
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(if armed {
-                                                "Delete for everyone?"
-                                            } else {
-                                                "Delete"
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("close-status")
-                                        .cursor_pointer()
-                                        .px_2()
-                                        .rounded_md()
-                                        .hover(|s| s.bg(rgba(0xffffff23)))
-                                        .child("Close ✕"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .w(px(w))
-                        .h(px(h))
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                    el().size(w, h)
+                        .center()
                         .child(content)
-                        .child(side("status-back", false))
-                        .child(side("status-next", true)),
+                        .child(side("status-back", "Previous status", false))
+                        .child(side("status-next", "Next status", true)),
                 )
-                .children(caption.map(|c| div().max_w(px(w)).text_center().text_sm().child(c))),
+                .when_some(caption, |d, c| {
+                    d.child(
+                        text(c)
+                            .font(BODY)
+                            .color(white)
+                            .align(Align::Center)
+                            .max_w(w)
+                            .wrap(),
+                    )
+                }),
         )
     }
-}
 
-impl Wasabi {
     /// The Channels heading, with a way to follow one by its link.
-    pub(super) fn channels_heading(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
+    pub(super) fn channels_heading(&self) -> El {
+        row()
+            .center_y()
             .justify_between()
-            .pr_4()
+            .pr(8.)
             .child(heading("Channels"))
-            .child(
-                div()
-                    .id("follow-channel")
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(rgb(theme::accent()))
-                    .hover(|s| s.bg(rgb(theme::raised())))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ask(super::prompt::Ask::FollowChannel, "", cx)
-                    }))
-                    .child("+ Follow"),
-            )
+            .child(heading_link("follow-channel", "+ Follow").on_press(
+                |s: &mut Wasabi, tx: &mut Tx| s.ask(super::prompt::Ask::FollowChannel, "", tx),
+            ))
     }
 
     /// In an open channel's header: two clicks, so a slip doesn't unfollow.
-    pub(super) fn unfollow_button(&self, chat: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn unfollow_button(&self, chat: &str) -> El {
         let armed = self.updates.unfollow_armed.as_deref() == Some(chat);
         let chat = chat.to_owned();
-        div()
-            .id("unfollow")
-            .px_3()
-            .py_1()
-            .rounded_lg()
-            .cursor_pointer()
-            .text_xs()
-            .text_color(rgb(if armed {
+        let label = if armed { "Unfollow?" } else { "Unfollow" };
+        el().key("unfollow")
+            .h(32.)
+            .px(12.)
+            .center()
+            .radius(999.)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(color(theme::raised()))
+            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                if s.updates.unfollow_armed.as_deref() == Some(chat.as_str()) {
+                    s.updates.unfollow_armed = None;
+                    let _ = s
+                        .commands
+                        .send(Command::UnfollowChannel { chat: chat.clone() });
+                    s.close_chat(tx);
+                } else {
+                    s.updates.unfollow_armed = Some(chat.clone());
+                }
+            })
+            .child(text(label).font(BODY).color(color(if armed {
                 theme::danger()
             } else {
                 theme::muted()
-            }))
-            .hover(|s| s.bg(rgb(theme::raised())))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.updates.unfollow_armed.as_deref() == Some(chat.as_str()) {
-                    this.updates.unfollow_armed = None;
-                    let _ = this
-                        .commands
-                        .send(Command::UnfollowChannel { chat: chat.clone() });
-                    this.close_chat(cx);
-                } else {
-                    this.updates.unfollow_armed = Some(chat.clone());
-                }
-                cx.notify();
-            }))
-            .child(if armed { "Unfollow?" } else { "Unfollow" })
+            })))
     }
 }
 
-pub(super) fn heading(text: &'static str) -> impl IntoElement {
-    div()
-        .px_5()
-        .pt_1()
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::muted()))
-        .child(text)
+pub(super) fn heading(label: &'static str) -> El {
+    col().px(20.).h(40.).justify_center().child(
+        text(label)
+            .font(style(14., 600.))
+            .color(color(theme::muted())),
+    )
 }
 
 /// Shown where the composer would be: Channels are read-only here.
-pub(super) fn read_only() -> impl IntoElement {
-    div()
-        .h(px(40.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_sm()
-        .text_color(rgb(theme::muted()))
-        .child("Channel posts are read-only in wasabi")
+pub(super) fn read_only() -> El {
+    row()
+        .h(40.)
+        .center()
+        .child(muted("Channel posts are read-only in wasabi"))
 }

@@ -3,15 +3,21 @@
 //!
 //! This is the only module that sees whatsapp-rust types.
 
+pub mod account;
 mod channels;
+pub mod compose;
+mod contact;
 mod details;
 mod files;
+mod interactive;
 mod media;
 mod portrait;
 mod status;
 mod sticker;
 mod upload;
-pub use details::details;
+
+pub use details::{business_body, details};
+pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
 
 use std::sync::Arc;
@@ -29,7 +35,7 @@ use crate::media::{LoadError, Preview};
 use crate::model::{Kind, Link, MediaKey, Status};
 use crate::paths::Paths;
 use crate::store::{
-    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, Outgoing, PendingVote,
+    ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, OutQuote, Outgoing, PendingVote,
     PollSource, Store, Writer,
 };
 
@@ -71,6 +77,29 @@ pub enum Command {
         fit: crate::media::Fit,
         reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
     },
+    /// Fetch a full-size profile picture to show, keeping it in memory only.
+    FullPhoto {
+        address: String,
+        reply: tokio::sync::oneshot::Sender<Result<Preview, FullPhotoError>>,
+    },
+    /// A contact's info is showing: reply with their About text, and read
+    /// who is blocked again.
+    ContactInfo {
+        jid: String,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+    /// Block or unblock a contact.
+    Block {
+        jid: String,
+        blocked: bool,
+    },
+    /// Set a chat's disappearing messages to this many seconds; 0 is off.
+    SetTimer {
+        chat: String,
+        secs: u32,
+    },
+    /// Something the Settings page asks about our own account.
+    Account(account::Request),
     /// Unlink this device and delete all local data.
     Logout,
     /// Send a text message to a chat, optionally as a reply to a stored message.
@@ -78,6 +107,13 @@ pub enum Command {
         chat: String,
         text: String,
         reply_to: Option<i64>,
+    },
+    /// Send a business message written in wasabi. `reply` says whether it
+    /// was queued, so the form can keep what was typed if not.
+    SendComposed {
+        chat: String,
+        draft: Box<crate::model::Composed>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// React to a stored message. An empty emoji takes our reaction back.
     React {
@@ -205,6 +241,11 @@ pub enum Command {
     PairPhone {
         number: String,
     },
+    /// Answer a business message with one of its buttons or list rows.
+    Respond {
+        row: i64,
+        pick: crate::model::ReplyPick,
+    },
 }
 
 /// Something to do to a whole chat.
@@ -262,6 +303,8 @@ pub enum Update {
     PluginDraft(String),
     /// The palette commands running plugins offer.
     /// The running plugins' palette commands, and the panels they offer.
+    /// What running plugins add to the + menu.
+    PluginCompose(Vec<crate::plugins::ComposeEntry>),
     PluginCommands(
         Vec<crate::plugins::PluginCommand>,
         Vec<crate::plugins::PanelEntry>,
@@ -322,10 +365,10 @@ async fn supervise(
     paths: Paths,
     mut commands: UnboundedReceiver<Command>,
     ui: UiSender<Update>,
-    cache_cap: i64,
+    mut cache_cap: i64,
 ) {
     loop {
-        let end = session(&paths, &mut commands, &ui, cache_cap).await;
+        let end = session(&paths, &mut commands, &ui, &mut cache_cap).await;
         match end {
             Ok(End::Quit) => return,
             Ok(End::LoggedOut) => {
@@ -360,8 +403,10 @@ async fn session(
     paths: &Paths,
     commands: &mut UnboundedReceiver<Command>,
     ui: &UiSender<Update>,
-    cache_cap: i64,
+    cap: &mut i64,
 ) -> Result<End> {
+    // Changed from Settings while the session runs, and kept for the next.
+    let mut cache_cap = *cap;
     paths.create_private()?;
     let mut store = Store::open(&paths.app_db)?;
     store.write(|w| w.trim_media(cache_cap))?;
@@ -412,6 +457,14 @@ async fn session(
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
     // Changes to stored messages, once WhatsApp has its answer.
     let (done_tx, mut done) = unbounded_channel::<Done>();
+    // Changes to chats and contacts are sent one after another, so two quick
+    // clicks on a switch can't arrive the wrong way round.
+    let (in_order, mut waiting) = unbounded_channel::<futures::future::BoxFuture<'static, ()>>();
+    tokio::spawn(async move {
+        while let Some(change) = waiting.recv().await {
+            change.await;
+        }
+    });
     let mut resync_running = false;
 
     loop {
@@ -469,6 +522,7 @@ async fn session(
                     // Our name and number show on the Profile page.
                     let _ = ui.unbounded_send(Update::DataChanged);
                     flush_outbox(&mut store, &sender)?;
+                    tokio::spawn(contact::load_blocklist(client.clone(), done_tx.clone()));
                     if !resync_running && store.meta(CHAT_STATE_SNAPSHOT)?.is_none() {
                         resync_running = true;
                         tokio::spawn(resync_chat_state(client.clone(), resynced_tx.clone()));
@@ -489,16 +543,12 @@ async fn session(
                     Done::Revoked(t) => w.revoke(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id),
                     Done::Starred(t, on) => w.set_starred(&t.chat_jid, &t.msg_id, *on),
                     Done::Pinned(t, ts_ms, until) => w.set_pin(&t.chat_jid, &t.msg_id, *ts_ms, *until),
-                    Done::ChatChanged(chat, action) => match *action {
-                        ChatAction::Pin(on) => w.upsert_chat(chat, None, None, Some(on), None),
-                        ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
-                        ChatAction::Mute(until) => w.set_muted(chat, until),
-                        ChatAction::MarkUnread => w.set_read(chat, false),
-                        ChatAction::Favorite(on) => w.set_favorites(&w.favorites_with(chat, on)?),
-                        ChatAction::Clear | ChatAction::Delete => Ok(()),
-                    },
+                    Done::ChatRestored(chat, before) => restore_chat(w, chat, *before),
                     Done::Cleared(chat, upto, remove) => w.clear_chat(chat, *upto, *remove),
                     Done::Group(chat, facts) => w.set_group(chat, facts),
+                    Done::Blocklist(ids) => w.set_blocklist(ids),
+                    Done::Block(ids, blocked) => w.set_blocked(ids, *blocked),
+                    Done::Timer(chat, secs) => w.set_timer(chat, *secs),
                     Done::Joined(chat) => w.joined(chat, chrono::Utc::now().timestamp()),
                     Done::Voted(v, choices) => w.poll_vote(&v.chat_jid, &v.poll_id, &v.voter, v.ts_ms, choices),
                     Done::PollSent(chat, message, id) => apply_content(
@@ -597,6 +647,37 @@ async fn session(
                     }
                 }
                 Some(Command::LoadMedia { key, fit, reply }) => media.request(key, fit, reply),
+                Some(Command::FullPhoto { address, reply }) => {
+                    portraits.full(&client, online, address, reply);
+                }
+                Some(Command::ContactInfo { jid, reply }) => {
+                    if online {
+                        tokio::spawn(contact::about(client.clone(), jid, reply));
+                        tokio::spawn(contact::load_blocklist(client.clone(), done_tx.clone()));
+                    }
+                }
+                Some(Command::Block { jid, blocked }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    // Shown at once; set back if WhatsApp doesn't take it.
+                    store.write(|w| w.set_blocked(std::slice::from_ref(&jid), blocked))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    let _ = in_order.send(Box::pin(contact::set_blocked(client.clone(), jid, blocked, done_tx.clone())));
+                }
+                Some(Command::SetTimer { chat, secs }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    let before = store.timer(&chat)?;
+                    if before.is_some() {
+                        store.write(|w| w.set_timer(&chat, secs))?;
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                    }
+                    let _ = in_order.send(Box::pin(contact::set_timer(client.clone(), chat, secs, before, done_tx.clone())));
+                }
                 Some(Command::Presence(now)) => {
                     if now != looking {
                         looking = now;
@@ -609,6 +690,19 @@ async fn session(
                     if online && looking {
                         tokio::spawn(send_typing(client.clone(), chat, on));
                     }
+                }
+                Some(Command::Account(request)) => {
+                    account::handle(request, account::Session {
+                        store: &mut store,
+                        media: &mut media,
+                        cache_cap: &mut cache_cap,
+                        client: &client,
+                        online,
+                        ui,
+                        paths,
+                        done: &done_tx,
+                    })?;
+                    *cap = cache_cap;
                 }
                 Some(Command::Logout) => {
                     let report = client.logout().await;
@@ -623,6 +717,31 @@ async fn session(
                     let _ = ui.unbounded_send(Update::DataChanged);
                     if online {
                         flush_outbox(&mut store, &sender)?;
+                    }
+                }
+                Some(Command::SendComposed { chat, draft, reply }) => {
+                    let now = chrono::Utc::now().timestamp();
+                    let queued = compose::queue(&mut store, &chat, &draft, &new_message_id(), now);
+                    let saved = queued.is_ok();
+                    let _ = reply.send(queued);
+                    if saved {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
+                    }
+                }
+                Some(Command::Respond { row, pick }) => {
+                    let now = chrono::Utc::now().timestamp();
+                    if queue_response(&mut store, row, pick, &new_message_id(), now)? {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
+                    } else {
+                        let _ = ui.unbounded_send(Update::Problem(
+                            "This button can't be answered from wasabi.".into(),
+                        ));
                     }
                 }
                 Some(Command::MarkRead { chat }) => {
@@ -742,7 +861,11 @@ async fn session(
                         ChatAction::Favorite(on) => store.write(|w| w.favorites_with(&chat, on))?,
                         _ => Vec::new(),
                     };
-                    tokio::spawn(chat_action(client.clone(), chat, action, last, favorites, done_tx.clone()));
+                    let before = store.write(|w| change_chat(w, &chat, action))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    let _ = in_order.send(Box::pin(chat_action(
+                        client.clone(), chat, action, last, favorites, before, done_tx.clone(),
+                    )));
                 }
                 Some(Command::CreatePoll { chat, question, options, multiple }) => {
                     if !online {
@@ -945,6 +1068,12 @@ async fn send_one(
     let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
     let message = if let Some(raw) = &m.media {
         upload::prepare(client, m, raw, steps).await?
+    } else if let Some(stored) = m.response.as_deref().and_then(stored_ready) {
+        if interactive::is_response(&stored) {
+            answer(client, &to, m, stored)?
+        } else {
+            stored
+        }
     } else {
         match (&m.forward, &m.quote) {
             (Some(ForwardBody::Raw(raw)), _) => {
@@ -952,15 +1081,14 @@ async fn send_one(
                 let original = <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
                     .context("stored message is unreadable")?;
                 anyhow::ensure!(!contains_once(&original), "cannot forward view-once media");
-                original.prepare_for_forward()
+                // An answer means nothing elsewhere: forward its text.
+                if interactive::is_response(original.get_base_message()) {
+                    forwarded_text(&m.body)
+                } else {
+                    original.prepare_for_forward()
+                }
             }
-            (Some(ForwardBody::Text), _) => {
-                use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
-                let mut context = wa::ContextInfo::default();
-                context.is_forwarded = Some(true);
-                context.forwarding_score = Some(1);
-                wa::Message::text_with_context(m.body.clone(), context)
-            }
+            (Some(ForwardBody::Text), _) => forwarded_text(&m.body),
             (None, None) if m.mentions.is_empty() => {
                 let mut message = wa::Message::default();
                 message.conversation = Some(m.body.clone());
@@ -973,39 +1101,113 @@ async fn send_one(
                 wa::Message::text_with_context(m.body.clone(), context)
             }
             (None, Some(q)) => {
-                use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
-                let mut context = wa::ContextInfo::default();
-                context.mentioned_jid = m.mentions.clone();
-                context.stanza_id = Some(q.msg_id.clone());
-                context.participant = Some(if q.sender == ME {
-                    // Our own message: name us as its author, by the same kind
-                    // of id the chat uses.
-                    let own = if to.server == Server::Group {
-                        client.lid().or_else(|| client.pn())
-                    } else {
-                        client.pn()
-                    };
-                    own.map(|j| jid(&j)).context("own id unknown")?
-                } else {
-                    q.sender.clone()
-                });
-                // Quote the original as it was sent, or failing that its text.
-                let original = q
-                    .raw
-                    .as_deref()
-                    .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
-                    .filter(|m| !contains_once(m))
-                    .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
-                context.quoted_message =
-                    waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
+                use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+                let context = quoting(client, &to, q, &m.mentions)?;
                 wa::Message::text_with_context(m.body.clone(), context)
             }
         }
     };
-    let request =
-        SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
-    client.send(request).await?;
+    let message = contact::with_timer(message, m.expiration);
+    let mut options = SendOptions::default().with_message_id(id);
+    if m.expiration > 0 {
+        options = options.with_ephemeral_expiration(m.expiration);
+    }
+    client
+        .send(SendRequest::new(&to, message).with_options(options))
+        .await?;
     Ok(())
+}
+
+fn forwarded_text(body: &str) -> wa::Message {
+    use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+    let mut context = wa::ContextInfo::default();
+    context.is_forwarded = Some(true);
+    context.forwarding_score = Some(1);
+    wa::Message::text_with_context(body.to_owned(), context)
+}
+
+/// The context of a reply in `to` that quotes `q`.
+fn quoting(
+    client: &Client,
+    to: &Jid,
+    q: &OutQuote,
+    mentions: &[String],
+) -> Result<wa::ContextInfo> {
+    use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = mentions.to_vec();
+    context.stanza_id = Some(q.msg_id.clone());
+    context.participant = Some(if q.sender == ME {
+        // Our own message: name us as its author, by the same kind of id the
+        // chat uses.
+        let own = if to.server == Server::Group {
+            client.lid().or_else(|| client.pn())
+        } else {
+            client.pn()
+        };
+        own.map(|j| jid(&j)).context("own id unknown")?
+    } else {
+        q.sender.clone()
+    });
+    // Quote the original as it was sent, or failing that its text.
+    let original = q
+        .raw
+        .as_deref()
+        .and_then(|raw| waproto::protobuf::Message::decode_from_slice(raw).ok())
+        .filter(|m| !contains_once(m))
+        .unwrap_or_else(|| wa::Message::text(q.preview.clone()));
+    context.quoted_message =
+        waproto::protobuf::MessageField::from_box(original.prepare_for_quote());
+    Ok(context)
+}
+
+/// A message saved ready to send, if that's what these bytes are: our answer
+/// to a business message, or one written in wasabi.
+fn stored_ready(raw: &[u8]) -> Option<wa::Message> {
+    <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
+        .ok()
+        .filter(|m| interactive::is_response(m) || m.interactive_message.is_set())
+}
+
+/// A response with the message it answers quoted.
+fn answer(
+    client: &Client,
+    to: &Jid,
+    m: &Outgoing,
+    mut response: wa::Message,
+) -> Result<wa::Message> {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt;
+    let q = m.quote.as_ref().context("answer without its question")?;
+    let context = quoting(client, to, q, &[])?;
+    anyhow::ensure!(response.set_context_info(context), "answer can't quote");
+    Ok(response)
+}
+
+/// Save the answer to a business message with its outbox entry. False if the
+/// message offers no such choice, or can't be answered.
+fn queue_response(
+    store: &mut Store,
+    row: i64,
+    pick: crate::model::ReplyPick,
+    id: &str,
+    now: i64,
+) -> Result<bool> {
+    let Some((chat, raw)) = store.raw_message(row)? else {
+        return Ok(false);
+    };
+    // Channels and Status take no answers.
+    if chat.ends_with("@newsletter") || chat == "status@broadcast" {
+        return Ok(false);
+    }
+    let response = <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
+        .ok()
+        .and_then(|original| interactive::response(&original, pick));
+    let Some((label, response)) = response else {
+        return Ok(false);
+    };
+    let bytes = waproto::protobuf::Message::encode_to_vec(&response);
+    store.write(|w| w.queue_response(&chat, id, &label, now, row, &bytes))?;
+    Ok(true)
 }
 
 /// Save this account's own ids, so the store can tell when a reply quotes
@@ -1154,11 +1356,18 @@ enum Done {
     Starred(MessageTarget, bool),
     /// We pinned this message until then (Unix seconds), or unpinned it.
     Pinned(MessageTarget, i64, Option<i64>),
-    ChatChanged(String, ChatAction),
+    /// A chat as it was before a change WhatsApp didn't take.
+    ChatRestored(String, ChatState),
     /// A chat's messages up to this time (unix seconds) went; with true,
     /// the chat too.
     Cleared(String, i64, bool),
     Group(String, crate::store::GroupFacts),
+    /// Everyone blocked now.
+    Blocklist(Vec<String>),
+    /// We blocked or unblocked this contact.
+    Block(Vec<String>, bool),
+    /// We set this chat's disappearing-message timer.
+    Timer(String, u32),
     /// We made or joined this group.
     Joined(String),
     /// A vote opened: the options chosen, by number.
@@ -1275,6 +1484,13 @@ async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<D
             description: meta.description.clone().filter(|d| !d.trim().is_empty()),
             created: meta.creation_time.and_then(|t| i64::try_from(t).ok()),
             creator: meta.creator.as_ref().map(self::jid),
+            settings: Some((
+                meta.ephemeral
+                    .as_ref()
+                    .and_then(|e| e.expiration)
+                    .unwrap_or(0),
+                meta.is_locked,
+            )),
         })
     }
     .await;
@@ -1568,12 +1784,67 @@ async fn send_pin(
     });
 }
 
+/// What a change to a chat may have to put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatState {
+    Pinned(bool),
+    Archived(bool),
+    Muted(i64),
+    Read,
+    Favorite(bool),
+}
+
+/// Store a change to a chat before WhatsApp has taken it, so it shows at
+/// once. Returns what to put back if it isn't taken. Clearing and deleting
+/// can't be put back, so they wait.
+fn change_chat(w: &Writer<'_>, chat: &str, action: ChatAction) -> Result<Option<ChatState>> {
+    let flags = w.chat_flags(chat)?;
+    let before = match action {
+        ChatAction::Pin(on) => {
+            w.upsert_chat(chat, None, None, Some(on), None)?;
+            ChatState::Pinned(flags.pinned)
+        }
+        ChatAction::Archive(on) => {
+            w.upsert_chat(chat, None, None, None, Some(on))?;
+            ChatState::Archived(flags.archived)
+        }
+        ChatAction::Mute(until) => {
+            w.set_muted(chat, until)?;
+            ChatState::Muted(flags.muted_until)
+        }
+        ChatAction::MarkUnread => {
+            w.set_read(chat, false)?;
+            if flags.unread > 0 {
+                return Ok(None);
+            }
+            ChatState::Read
+        }
+        ChatAction::Favorite(on) => {
+            w.set_favorites(&w.favorites_with(chat, on)?)?;
+            ChatState::Favorite(flags.favorite)
+        }
+        ChatAction::Clear | ChatAction::Delete => return Ok(None),
+    };
+    Ok(Some(before))
+}
+
+fn restore_chat(w: &Writer<'_>, chat: &str, before: ChatState) -> Result<()> {
+    match before {
+        ChatState::Pinned(on) => w.upsert_chat(chat, None, None, Some(on), None),
+        ChatState::Archived(on) => w.upsert_chat(chat, None, None, None, Some(on)),
+        ChatState::Muted(until) => w.set_muted(chat, until),
+        ChatState::Read => w.set_read(chat, true),
+        ChatState::Favorite(on) => w.set_favorites(&w.favorites_with(chat, on)?),
+    }
+}
+
 async fn chat_action(
     client: Arc<Client>,
     chat: String,
     action: ChatAction,
     last: Option<MessageTarget>,
     favorites: Vec<String>,
+    before: Option<ChatState>,
     done: UnboundedSender<Done>,
 ) {
     let result = async {
@@ -1636,11 +1907,15 @@ async fn chat_action(
             match action {
                 ChatAction::Clear => Done::Cleared(chat, upto, false),
                 ChatAction::Delete => Done::Cleared(chat, upto, true),
-                _ => Done::ChatChanged(chat, action),
+                // Already stored.
+                _ => return,
             }
         }
         Err(e) => {
             log::warn!("chat action {action:?} failed: {e:#}");
+            if let Some(before) = before {
+                let _ = done.send(Done::ChatRestored(chat, before));
+            }
             Done::Failed(format!("Couldn't change the chat: {e}"))
         }
     });
@@ -1971,6 +2246,7 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
     if !src.is_from_me && !info.push_name.is_empty() {
         w.set_contact(&sender, None, Some(&info.push_name))?;
     }
+    contact::note_timer(w, &chat, message)?;
     let fresh = apply_content(
         w,
         &chat,
@@ -2015,6 +2291,9 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 conv.pinned.map(|p| p > 0),
                 conv.archived,
             )?;
+            if let Some(secs) = conv.ephemeral_expiration {
+                w.set_timer(&chat, secs)?;
+            }
         }
         for hm in &conv.messages {
             let Some(info) = hm.message.as_option() else {
@@ -2621,8 +2900,17 @@ fn classify(message: &wa::Message) -> Content {
         let name = m.group_name.as_deref().unwrap_or("a group");
         return Content::Show(Kind::Text, Some(format!("Invitation to join {name}")));
     }
-    // Messages from businesses and bots: show their text.
-    if let Some(text) = business_text(base) {
+    // Messages from businesses and bots, and the answers to them.
+    if let Some(business) = interactive::read(base) {
+        let kind = match interactive::header_media(base) {
+            Some(m) if m.image_message.is_set() => Kind::Image,
+            Some(m) if m.video_message.is_set() => Kind::Video,
+            Some(_) => Kind::Document,
+            None => Kind::Text,
+        };
+        return Content::Show(kind, business.body);
+    }
+    if let Some(text) = interactive::reply_text(base) {
         return Content::Show(Kind::Text, Some(text));
     }
     if let Some(p) = base.pin_in_chat_message.as_option() {
@@ -2743,40 +3031,6 @@ fn top_level_fields(mut bytes: &[u8]) -> Vec<u64> {
     fields
 }
 
-/// The visible text of a business or bot message (buttons, lists, templates
-/// and the replies to them).
-fn business_text(m: &wa::Message) -> Option<String> {
-    let pick = |s: Option<&str>| s.filter(|s| !s.trim().is_empty()).map(str::to_owned);
-    let interactive = m.interactive_message.as_option();
-    let buttons = m.buttons_message.as_option();
-    let list = m.list_message.as_option();
-    let template = m
-        .template_message
-        .as_option()
-        .and_then(|t| t.hydrated_template.as_option());
-    let button_reply = m.template_button_reply_message.as_option();
-    let list_reply = m.list_response_message.as_option();
-    let interactive_reply = m.interactive_response_message.as_option();
-    pick(
-        interactive
-            .and_then(|i| i.body.as_option())
-            .and_then(|b| b.text.as_deref()),
-    )
-    .or_else(|| pick(buttons.and_then(|b| b.content_text.as_deref())))
-    .or_else(|| pick(list.and_then(|l| l.description.as_deref())))
-    .or_else(|| pick(list.and_then(|l| l.title.as_deref())))
-    .or_else(|| pick(template.and_then(|h| h.hydrated_content_text.as_deref())))
-    .or_else(|| pick(button_reply.and_then(|r| r.selected_display_text.as_deref())))
-    .or_else(|| pick(list_reply.and_then(|r| r.title.as_deref())))
-    .or_else(|| {
-        pick(
-            interactive_reply
-                .and_then(|r| r.body.as_option())
-                .and_then(|b| b.text.as_deref()),
-        )
-    })
-}
-
 fn text_of(m: &wa::Message) -> Option<String> {
     m.text_content()
         .or_else(|| m.get_caption())
@@ -2794,6 +3048,38 @@ fn is_only_noise(m: &wa::Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_changes_show_at_once_and_can_be_put_back() {
+        let chat = "123@s.whatsapp.net";
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        db.write(|w| {
+            w.upsert_chat(chat, Some("Asha"), Some(0), None, Some(true))?;
+            w.set_muted(chat, 5_000)?;
+            let start = w.chat_flags(chat)?;
+            for action in [
+                ChatAction::Mute(-1),
+                ChatAction::Mute(0),
+                ChatAction::Pin(true),
+                ChatAction::Archive(false),
+                ChatAction::Favorite(true),
+                ChatAction::MarkUnread,
+            ] {
+                let before = change_chat(w, chat, action)?.unwrap();
+                assert_ne!(w.chat_flags(chat)?, start, "{action:?} shows");
+                restore_chat(w, chat, before)?;
+                assert_eq!(w.chat_flags(chat)?, start, "{action:?} is undone");
+            }
+            // Marking an unread chat unread changes nothing, so a failure
+            // mustn't mark it read. What can't be undone waits.
+            w.upsert_chat(chat, None, Some(3), None, None)?;
+            assert_eq!(change_chat(w, chat, ChatAction::MarkUnread)?, None);
+            assert_eq!(change_chat(w, chat, ChatAction::Clear)?, None);
+            assert_eq!(w.chat_flags(chat)?.unread, 3);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn older_pages_preserve_current_chat_settings_and_do_not_duplicate_messages() {

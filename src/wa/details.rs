@@ -2,6 +2,19 @@
 use super::*;
 use crate::model::{Details, LinkCard};
 
+/// The text of a business message or an answer to one, for rows stored
+/// before wasabi could read them.
+pub fn business_body(raw: &[u8]) -> Option<String> {
+    let message = <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw).ok()?;
+    if is_once(&message) {
+        return None;
+    }
+    let base = message.get_base_message();
+    interactive::read(base)
+        .and_then(|b| b.body)
+        .or_else(|| interactive::reply_text(base))
+}
+
 pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
     let mut out = Details::default();
     let link = if kind == Kind::Text {
@@ -58,6 +71,9 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
         });
     }
     let Some(base) = base else { return out };
+    out.interactive = interactive::read(base)
+        .map(|b| b.ui)
+        .filter(|ui| !ui.is_empty());
     if kind == Kind::Text {
         out.background = base
             .extended_text_message
@@ -82,6 +98,8 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
             .and_then(|k| k.id.clone())
             .filter(|id| !id.is_empty());
     }
+    let header = interactive::header_media(base);
+    let base = header.as_ref().unwrap_or(base);
     if let Some(doc) = base.document_message.as_option() {
         out.filename = doc.file_name.clone().or_else(|| doc.title.clone());
         out.size = doc.file_length;
@@ -102,6 +120,12 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
     {
         out.seconds = video.seconds;
         out.size = video.file_length;
+        out.gif = video.gif_playback == Some(true);
+        out.thumbnail = video
+            .jpeg_thumbnail
+            .as_deref()
+            .filter(|t| !t.is_empty() && t.len() <= 128 * 1024)
+            .map(Arc::from);
     }
     out
 }

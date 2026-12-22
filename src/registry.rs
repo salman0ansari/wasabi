@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::model::ComposeKind;
 use crate::plugins::{Manifest, Permission, plugins_dir};
 
 const DEFAULT_INDEX: &str =
@@ -39,6 +40,8 @@ pub struct Entry {
     pub network: Vec<String>,
     #[serde(default)]
     pub panel: Option<String>,
+    #[serde(default)]
+    pub compose: Vec<ComposeKind>,
     /// Where the component is: an https URL, or a path beside the index.
     pub wasm: String,
     /// Its SHA-256, in hex.
@@ -57,6 +60,8 @@ struct ManifestFile<'a> {
     network: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     panel: &'a Option<String>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    compose: &'a [ComposeKind],
 }
 
 #[derive(Deserialize)]
@@ -106,6 +111,7 @@ fn manifest_text(e: &Entry) -> Result<String> {
         permissions: &e.permissions,
         network: &e.network,
         panel: &e.panel,
+        compose: &e.compose,
     })?)
 }
 
@@ -217,8 +223,9 @@ mod tests {
             id = "demo"
             name = "Demo"
             version = "1.0.0"
-            permissions = ["ui"]
+            permissions = ["ui", "send"]
             panel = "Demo"
+            compose = ["list"]
             wasm = "demo.wasm"
             sha256 = "{sha}"
 
@@ -253,6 +260,7 @@ mod tests {
             Manifest::parse(&std::fs::read_to_string(root.join("demo/plugin.toml")).unwrap())
                 .unwrap();
         assert_eq!(manifest.panel.as_deref(), Some("Demo"));
+        assert_eq!(manifest.compose, [ComposeKind::List]);
 
         // A tampered download is refused and the installed copy stays.
         let mut tampered = entries[0].clone();

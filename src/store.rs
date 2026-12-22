@@ -9,6 +9,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+mod contact;
+
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
 
 /// Sender key used for our own messages, so the unique key stays stable no
@@ -420,6 +422,9 @@ pub struct GroupFacts {
     /// Unix seconds.
     pub created: Option<i64>,
     pub creator: Option<String>,
+    /// The disappearing-message timer in seconds, and whether only admins
+    /// may change settings; None leaves what's stored.
+    pub settings: Option<(u32, bool)>,
 }
 
 /// A group, for its info panel.
@@ -523,8 +528,12 @@ pub struct Outgoing {
     /// A forward: the original as WhatsApp sent it, if stored.
     pub forward: Option<ForwardBody>,
     pub media: Option<Vec<u8>>,
+    /// An answer to a business message, encoded, sent in place of the text.
+    pub response: Option<Vec<u8>>,
     /// Group members the text mentions, by the id the group uses.
     pub mentions: Vec<String>,
+    /// Seconds until the message disappears; 0 keeps it.
+    pub expiration: u32,
 }
 
 /// What a forward sends.
@@ -565,6 +574,17 @@ pub struct OutQuote {
     pub preview: String,
     /// The quoted message as WhatsApp sent it, when stored.
     pub raw: Option<Vec<u8>>,
+}
+
+/// The parts of a chat the user can switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatFlags {
+    pub pinned: bool,
+    pub archived: bool,
+    /// Unix ms; -1 is always, 0 is not muted.
+    pub muted_until: i64,
+    pub unread: u32,
+    pub favorite: bool,
 }
 
 /// A message about to be stored, in canonical form.
@@ -711,6 +731,30 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One person's Status posts after `since`, oldest first, however many
+    /// others have posted meanwhile.
+    pub fn status_posts(&self, sender: &str, since: i64) -> Result<Vec<Message>> {
+        const PAGE: usize = 500;
+        let mut posts = Vec::new();
+        let mut before = None;
+        loop {
+            let page = self.messages(STATUS, before, PAGE)?;
+            let Some(oldest) = page.first() else { break };
+            let last = page.len() < PAGE || oldest.ts <= since;
+            before = Some((oldest.ts, oldest.row));
+            posts.extend(page.into_iter().rev().filter(|m| {
+                m.sender_jid == sender
+                    && m.ts > since
+                    && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
+            }));
+            if last {
+                break;
+            }
+        }
+        posts.reverse();
+        Ok(posts)
     }
 
     fn summaries(&self, channels: bool) -> Result<Vec<ChatSummary>> {
@@ -1034,8 +1078,8 @@ impl Store {
                     m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
                     m.reply_id, m.reply_sender, m.reply_preview,
                     COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL,
-                    CASE WHEN m.kind IN ('image','video','audio','voice','document')
-                         OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.')))
+                    CASE WHEN m.kind IN ('image','video','audio','voice','document',
+                                         'text','unsupported')
                          OR m.chat_jid = 'status@broadcast'
                          THEN m.raw END,
                     EXISTS (SELECT 1 FROM stars s WHERE s.chat_jid = m.chat_jid AND s.msg_id = m.msg_id),
@@ -1057,10 +1101,16 @@ impl Store {
         )?;
         let mut out = stmt
             .query_map(params![chat, ts, row, limit as i64, shared], |r| {
-                let kind = Kind::parse(&r.get::<_, String>(7)?);
-                let body: Option<String> = r.get(8)?;
-                let details =
-                    crate::wa::details(kind, body.as_deref(), r.get_ref(17)?.as_blob().ok());
+                let mut kind = Kind::parse(&r.get::<_, String>(7)?);
+                let mut body: Option<String> = r.get(8)?;
+                let raw = r.get_ref(17)?.as_blob().ok();
+                // Stored before wasabi could read business messages.
+                if kind == Kind::Unsupported
+                    && let Some(text) = raw.and_then(crate::wa::business_body)
+                {
+                    (kind, body) = (Kind::Text, Some(text));
+                }
+                let details = crate::wa::details(kind, body.as_deref(), raw);
                 Ok(Message {
                     row: r.get(0)?,
                     chat_jid: r.get(1)?,
@@ -1563,6 +1613,18 @@ impl Store {
             .optional()?)
     }
 
+    /// A message as WhatsApp sent it, and its chat.
+    pub fn raw_message(&self, row: i64) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT chat_jid, raw FROM messages WHERE row = ?1 AND raw IS NOT NULL",
+                [row],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// One of our own messages, as plugins see it.
     pub fn sent_message(&self, row: i64) -> Result<Option<SentMessage>> {
         Ok(self
@@ -1583,6 +1645,40 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    /// How many bytes of downloaded media are kept.
+    pub fn media_bytes(&self) -> Result<u64> {
+        let bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(length(data)), 0) FROM media_cache",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    /// The names we know people by, under every jid they go by: WhatsApp
+    /// lists blocked people by linked id.
+    pub fn blocked_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT jid, COALESCE(full_name, push_name, jid) FROM contacts
+             UNION ALL
+             SELECT a.alias, COALESCE(ct.full_name, ct.push_name, a.canonical)
+             FROM aliases a LEFT JOIN contacts ct ON ct.jid = a.canonical",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut names = std::collections::HashMap::new();
+        for row in rows {
+            let (jid, name) = row?;
+            // A name that is only a jid reads as its phone number.
+            let name = if name.contains('@') {
+                display_jid(&name)
+            } else {
+                name
+            };
+            names.insert(jid, name);
+        }
+        Ok(names)
     }
 
     pub fn chat_name(&self, jid: &str) -> Result<String> {
@@ -2266,15 +2362,24 @@ impl Writer<'_> {
             Some(row) => self
                 .tx
                 .query_row(
-                    "SELECT msg_id, sender_jid, kind, body FROM messages WHERE row = ?1",
+                    "SELECT msg_id, sender_jid, kind, body, raw FROM messages WHERE row = ?1",
                     [row],
                     |r| {
-                        let kind: String = r.get(2)?;
-                        let body: Option<String> = r.get(3)?;
+                        let mut kind = Kind::parse(&r.get::<_, String>(2)?);
+                        let mut body: Option<String> = r.get(3)?;
+                        // A business message stored before wasabi could read it.
+                        if kind == Kind::Unsupported
+                            && let Some(text) = r
+                                .get_ref(4)?
+                                .as_blob_or_null()?
+                                .and_then(crate::wa::business_body)
+                        {
+                            (kind, body) = (Kind::Text, Some(text));
+                        }
                         Ok(NewQuote {
                             msg_id: r.get(0)?,
                             sender: Some(r.get(1)?),
-                            preview: preview(Kind::parse(&kind), body.as_deref()),
+                            preview: preview(kind, body.as_deref()),
                         })
                     },
                 )
@@ -2299,6 +2404,43 @@ impl Writer<'_> {
             "INSERT INTO outbox (row) SELECT row FROM messages
              WHERE sender_jid = 'me' AND msg_id = ?1",
             [msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Save an answer to the business message at `reply_to`: it shows as the
+    /// chosen text and is sent as `response`.
+    pub fn queue_response(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        label: &str,
+        ts: i64,
+        reply_to: i64,
+        response: &[u8],
+    ) -> Result<()> {
+        self.queue_text(chat, msg_id, label, ts, Some(reply_to))?;
+        self.tx.execute(
+            "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
+            params![msg_id, response],
+        )?;
+        Ok(())
+    }
+
+    /// Save a business message written here: it shows as `body` and is sent
+    /// as `raw`.
+    pub fn queue_composed(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        body: &str,
+        ts: i64,
+        raw: &[u8],
+    ) -> Result<()> {
+        self.queue_text(chat, msg_id, body, ts, None)?;
+        self.tx.execute(
+            "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
+            params![msg_id, raw],
         )?;
         Ok(())
     }
@@ -2373,7 +2515,8 @@ impl Writer<'_> {
     pub fn outbox_pending(&self) -> Result<Vec<Outgoing>> {
         let mut st = self.tx.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, ''),
-                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind
+                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind,
+                    (SELECT value FROM meta WHERE key = 'timer:' || m.chat_jid)
              FROM outbox o
              JOIN messages m ON m.row = o.row
              LEFT JOIN messages q ON q.chat_jid = m.chat_jid
@@ -2392,12 +2535,13 @@ impl Writer<'_> {
                 }),
                 _ => None,
             };
-            let (forward, media) = match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
-                (false, raw) if r.get::<_, String>(10)? != "text" => (None, raw),
-                (false, _) => (None, None),
-                (true, Some(raw)) => (Some(ForwardBody::Raw(raw)), None),
-                (true, None) => (Some(ForwardBody::Text), None),
-            };
+            let (forward, media, response) =
+                match (r.get::<_, bool>(8)?, r.get::<_, Option<Vec<u8>>>(9)?) {
+                    (false, raw) if r.get::<_, String>(10)? != "text" => (None, raw, None),
+                    (false, raw) => (None, None, raw),
+                    (true, Some(raw)) => (Some(ForwardBody::Raw(raw)), None, None),
+                    (true, None) => (Some(ForwardBody::Text), None, None),
+                };
             Ok(Outgoing {
                 row: r.get(0)?,
                 chat_jid: r.get(1)?,
@@ -2406,7 +2550,12 @@ impl Writer<'_> {
                 quote,
                 forward,
                 media,
+                response,
                 mentions: Vec::new(),
+                expiration: r
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
             })
         })?;
         let mut out: Vec<Outgoing> = rows.collect::<rusqlite::Result<_>>()?;
@@ -2596,6 +2745,10 @@ impl Writer<'_> {
         )?;
         if let Some(subject) = &facts.subject {
             self.upsert_chat(chat, Some(subject), None, None, None)?;
+        }
+        if let Some((timer, locked)) = facts.settings {
+            self.set_timer(chat, timer)?;
+            self.set_group_locked(chat, locked)?;
         }
         self.set_members(chat, &facts.members)
     }
@@ -2846,6 +2999,38 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// How a chat stands now, in case a change has to be undone.
+    pub fn chat_flags(&self, chat: &str) -> Result<ChatFlags> {
+        let jid = self.resolve(chat)?;
+        let mut flags = self
+            .tx
+            .query_row(
+                "SELECT pinned, archived, muted_until, unread FROM chats WHERE jid = ?1",
+                [&jid],
+                |r| {
+                    Ok(ChatFlags {
+                        pinned: r.get(0)?,
+                        archived: r.get(1)?,
+                        muted_until: r.get(2)?,
+                        unread: r.get(3)?,
+                        favorite: false,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        let favorites: Option<String> = self
+            .tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        for id in favorite_ids(favorites.as_deref()) {
+            flags.favorite |= self.resolve(id)? == jid;
+        }
+        Ok(flags)
+    }
+
     /// Mute a chat until `until_ms` (unix ms, -1 = always), or unmute (0).
     pub fn set_muted(&self, chat: &str, until_ms: i64) -> Result<()> {
         let chat = self.resolve(chat)?;
@@ -3090,7 +3275,11 @@ pub fn preview(kind: Kind, body: Option<&str>) -> String {
 }
 
 fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").chars().take(120).collect()
+    let line = s.lines().next().unwrap_or("");
+    match line.char_indices().nth(120) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_owned(),
+    }
 }
 
 /// Fallback name for a jid with no contact name: the phone number, if it is one.
@@ -3136,6 +3325,29 @@ mod tests {
     const A_LID: &str = "999@lid";
     const B: &str = "222@s.whatsapp.net";
     const G: &str = "123-456@g.us";
+
+    #[test]
+    fn a_status_is_found_behind_many_newer_ones() {
+        let mut s = store();
+        s.write(|w| {
+            w.insert_message(&msg(STATUS, A, "expired", 10, "gone"))?;
+            w.insert_message(&msg(STATUS, A, "one", 101, "first"))?;
+            w.insert_message(&msg(STATUS, A, "two", 102, "second"))?;
+            for i in 0..1100 {
+                w.insert_message(&msg(STATUS, B, &format!("b{i}"), 200 + i, "other"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = |who: &str| {
+            let posts = s.status_posts(who, 100).unwrap();
+            posts.into_iter().map(|m| m.msg_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(A), ["one", "two"]);
+        let others = ids(B);
+        assert_eq!(others.len(), 1100);
+        assert_eq!((&*others[0], &*others[1099]), ("b0", "b1099"));
+    }
 
     #[test]
     fn stars_and_pins_apply_in_any_order_and_go_with_the_message() {
@@ -3550,6 +3762,27 @@ mod tests {
     }
 
     #[test]
+    fn answers_to_business_messages_go_out_once_and_keep_their_form() {
+        let mut s = store();
+        s.write(|w| w.queue_text(A, "Q", "pick one", 10, None))
+            .unwrap();
+        let question = s.messages(A, None, 10).unwrap()[0].row;
+        s.write(|w| w.queue_response(A, "R", "Yes", 11, question, b"encoded"))
+            .unwrap();
+        let pending = s.write(|w| w.outbox_pending()).unwrap();
+        let answer = pending.iter().find(|m| m.msg_id == "R").unwrap();
+        assert_eq!(answer.body, "Yes");
+        assert_eq!(answer.response.as_deref(), Some(&b"encoded"[..]));
+        assert_eq!(answer.quote.as_ref().unwrap().msg_id, "Q");
+        assert!(answer.media.is_none());
+
+        s.write(|w| w.mark_attempted(answer.row)).unwrap();
+        s.write(|w| w.recover_outbox()).unwrap();
+        let again = s.write(|w| w.outbox_pending()).unwrap();
+        assert!(again.iter().all(|m| m.msg_id != "R"));
+    }
+
+    #[test]
     fn only_failed_or_unknown_messages_can_be_retried() {
         let mut s = store();
         s.write(|w| w.queue_text(A, "X1", "hi", 10, None)).unwrap();
@@ -3774,6 +4007,7 @@ mod tests {
                     description: Some("weekend plans".into()),
                     created: Some(1_700_000_000),
                     creator: Some("11111111@s.whatsapp.net".into()),
+                    settings: None,
                 },
             )
         })

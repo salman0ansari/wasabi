@@ -1,4 +1,4 @@
-//! Plain data types shared by every module. No GPUI, SQL or SDK types here.
+//! Plain data types shared by every module. No Rune, SQL or SDK types here.
 
 /// Someone with Status posts from the last day.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,10 +369,126 @@ pub struct Details {
     pub filename: Option<String>,
     pub size: Option<u64>,
     pub seconds: Option<u32>,
+    /// A video's own small picture, and whether it's a GIF.
+    pub thumbnail: Option<std::sync::Arc<[u8]>>,
+    pub gif: bool,
     pub waveform: Vec<u8>,
     pub link: Option<LinkCard>,
     /// A text Status post's background, as 0xAARRGGBB.
     pub background: Option<u32>,
+    /// A business message's title, footer, buttons and list.
+    pub interactive: Option<Interactive>,
+}
+
+/// The parts of a business message around its text.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Interactive {
+    pub header: Option<String>,
+    pub footer: Option<String>,
+    pub buttons: Vec<Button>,
+    pub list: Option<List>,
+}
+
+impl Interactive {
+    pub fn is_empty(&self) -> bool {
+        *self == Interactive::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Button {
+    pub label: String,
+    pub action: ButtonAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ButtonAction {
+    /// Answers the message. `index` is its place among the sender's buttons.
+    Reply {
+        id: String,
+        index: u32,
+    },
+    Url(String),
+    Call(String),
+    Copy(String),
+    /// Something only the phone can do.
+    Other,
+}
+
+/// A menu to choose one row from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct List {
+    pub label: String,
+    pub sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub title: String,
+    pub rows: Vec<ListRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRow {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// A kind of business message a plugin can add to the + menu.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposeKind {
+    Template,
+    List,
+    Buttons,
+}
+
+/// A business message being written: what the form holds. A kind ignores the
+/// parts it doesn't have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composed {
+    pub kind: ComposeKind,
+    /// A template's header or a list's title.
+    pub header: String,
+    pub body: String,
+    pub footer: String,
+    pub buttons: Vec<ComposedButton>,
+    /// The text of the button that opens a list.
+    pub list_label: String,
+    pub sections: Vec<ComposedSection>,
+}
+
+/// What pressing a button being written will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposedAction {
+    Reply,
+    Link,
+    Call,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedButton {
+    pub action: ComposedAction,
+    pub label: String,
+    /// The link or phone number; unused for a reply.
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedSection {
+    pub title: String,
+    /// Each row's title and description.
+    pub rows: Vec<(String, String)>,
+}
+
+/// What the user picked to answer a business message with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyPick {
+    Button(usize),
+    Row { section: usize, row: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
