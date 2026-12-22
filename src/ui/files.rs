@@ -126,6 +126,7 @@ impl Wasabi {
         self.active = None;
         self.video = None;
         self.viewer = None;
+        self.gifs.clear();
     }
 
     /// Downloads a message's file once it's drawn on screen, if that's

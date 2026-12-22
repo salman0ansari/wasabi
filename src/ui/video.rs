@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use rune::{Cursor, Drag, El, Phase, Pixels, SurfaceFit, Transition, Tx, col, el, row, text};
 
+use super::gif::{self, Look};
 use super::media::Viewer;
 use super::rt::{BODY, SMALL, Task, When, color, spinner, style};
 use super::{Icon, Wasabi, icon};
@@ -47,7 +48,7 @@ enum State {
 }
 
 /// "0:05", "12:00", "1:02:03".
-fn clock(seconds: f64) -> String {
+pub(super) fn clock(seconds: f64) -> String {
     let s = seconds.max(0.) as u64;
     match s / 3600 {
         0 => format!("{}:{:02}", s / 60, s % 60),
@@ -182,6 +183,7 @@ impl Wasabi {
             looped: video.gif,
             volume: video.volume,
             muted: video.muted || video.gif,
+            longest: video::MAX_LONG,
         };
         let playback = video::play(
             file.clone(),
@@ -625,12 +627,25 @@ pub(super) fn pointer_moved(app: &mut Wasabi) {
 }
 
 /// A video in a bubble or an album: its picture, a play button, and how
-/// long it is.
-pub(super) fn tile(app: &Wasabi, message: &Message, (width, height): (f32, f32)) -> El {
+/// long it is. A GIF plays in it instead.
+pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) -> El {
+    let is_gif = message.details.gif;
+    let (width, height) = bounds.unwrap_or_else(|| {
+        let shape = message.details.shape.filter(|_| is_gif);
+        gif::size(shape, 288., 208.)
+    });
+    // Small tiles in an album or the media page stay still.
+    let plays = is_gif && bounds.is_none();
+    let look = if plays { app.gif(message) } else { Look::Still };
+    let (still, loading) = (matches!(look, Look::Still), matches!(look, Look::Loading));
+    let moving = match look {
+        Look::Moving(pixels) => Some(pixels),
+        _ => None,
+    };
     let white = color(0xffffff);
     let button = if width.min(height) < 120. { 36. } else { 52. };
     let pixels = app.video_thumbnail(message);
-    let length = if message.details.gif {
+    let length = if is_gif {
         "GIF".to_owned()
     } else {
         message
@@ -639,7 +654,7 @@ pub(super) fn tile(app: &Wasabi, message: &Message, (width, height): (f32, f32))
             .map(|s| clock(f64::from(s)))
             .unwrap_or_default()
     };
-    let open = message.clone();
+    let (open, key) = (message.clone(), message.media_key());
     el().key(format!("video-tile-{}", message.row))
         .size(width, height)
         .max_w_full()
@@ -648,10 +663,13 @@ pub(super) fn tile(app: &Wasabi, message: &Message, (width, height): (f32, f32))
         .clip_rounded(6.)
         .fill(color(0x1c1f20))
         .cursor(Cursor::Pointer)
-        .label("Play video")
+        .label(if is_gif { "Open GIF" } else { "Play video" })
         .focusable(true)
         .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.open_video(&open, tx))
-        .children(app.auto_fetch(message))
+        .when(!plays, |d| d.children(app.auto_fetch(message)))
+        .when(plays, |d| {
+            d.on_visible(move |s: &mut Wasabi, visible, _| s.gif_seen(key.clone(), visible))
+        })
         .when_some(pixels, |d, pixels| {
             d.child(
                 el().key(format!("video-in-{}", message.row))
@@ -661,31 +679,46 @@ pub(super) fn tile(app: &Wasabi, message: &Message, (width, height): (f32, f32))
                     .transition(Transition::opacity()),
             )
         })
-        .child(
-            el().size(button, button)
+        .when_some(moving, |d, pixels| {
+            d.child(
+                el().key(format!("gif-in-{}", message.row))
+                    .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .radius(6.)
+                    .pixels_fit(&pixels, SurfaceFit::Fill),
+            )
+        })
+        .when(still || loading, |d| {
+            let middle = el()
+                .size(button, button)
                 .radius(button / 2.)
                 .center()
-                .fill(color(0x000000).alpha(0.5))
-                .child(icon(Icon::Play, button * 0.46).color(white)),
-        )
-        .child(
-            row()
-                .pin(Some(5.), None, None, Some(5.))
-                .h(18.)
-                .px(6.)
-                .gap(4.)
-                .center_y()
-                .radius(9.)
-                .fill(color(0x000000).alpha(0.45))
-                .child(icon(Icon::Video, 14.).color(white))
-                // A small album tile has room for the time sent only.
-                .when(width >= 120., |d| {
-                    d.child(text(length).font(style(11., 400.)).color(white))
-                })
-                .when(message.details.hd, |d| {
-                    d.child(text("HD").font(style(11., 700.)).color(white))
-                }),
-        )
+                .fill(color(0x000000).alpha(0.5));
+            d.child(if loading {
+                middle.child(spinner(button * 0.5, white))
+            } else {
+                middle.child(icon(Icon::Play, button * 0.46).color(white))
+            })
+        })
+        .when(still || loading, |d| {
+            d.child(
+                row()
+                    .pin(Some(5.), None, None, Some(5.))
+                    .h(18.)
+                    .px(6.)
+                    .gap(4.)
+                    .center_y()
+                    .radius(9.)
+                    .fill(color(0x000000).alpha(0.45))
+                    .child(icon(Icon::Video, 14.).color(white))
+                    // A small album tile has room for the time sent only.
+                    .when(width >= 120., |d| {
+                        d.child(text(length).font(style(11., 400.)).color(white))
+                    })
+                    .when(message.details.hd, |d| {
+                        d.child(text("HD").font(style(11., 700.)).color(white))
+                    }),
+            )
+        })
 }
 
 #[cfg(test)]

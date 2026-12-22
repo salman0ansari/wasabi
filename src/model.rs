@@ -372,6 +372,8 @@ pub struct Details {
     /// A video's own small picture, and whether it's a GIF.
     pub thumbnail: Option<std::sync::Arc<[u8]>>,
     pub gif: bool,
+    /// Its width and height, as the message claims.
+    pub shape: Option<(u32, u32)>,
     /// There's an HD copy, loaded when it's opened.
     pub hd: bool,
     pub waveform: Vec<u8>,

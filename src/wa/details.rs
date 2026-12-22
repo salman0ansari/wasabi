@@ -126,6 +126,10 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
         out.seconds = video.seconds;
         out.size = video.file_length;
         out.gif = video.gif_playback == Some(true);
+        out.shape = video
+            .width
+            .zip(video.height)
+            .filter(|(w, h)| *w > 0 && *h > 0);
         out.thumbnail = video
             .jpeg_thumbnail
             .as_deref()

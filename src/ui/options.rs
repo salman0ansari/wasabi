@@ -194,9 +194,9 @@ impl Wasabi {
             )))
             .child(
                 setting(
-                    "Animate stickers",
+                    "Animate stickers and GIFs",
                     Some(if s.animate_stickers {
-                        "Stickers move by themselves"
+                        "They move by themselves"
                     } else {
                         "Stickers move under the pointer"
                     }),
@@ -206,6 +206,7 @@ impl Wasabi {
                         |w: &mut Wasabi| {
                             w.settings.animate_stickers = !w.settings.animate_stickers;
                             w.save_settings();
+                            w.start_gifs();
                         },
                     ),
                 ),
@@ -455,6 +456,7 @@ impl Wasabi {
         if what == Auto::Photos {
             // Drawn again, previews load or wait as now chosen.
             self.pictures.reload();
+            self.start_gifs();
         }
         self.save_settings();
     }

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 
 /// Frames are never bigger than this, long side by short side.
-const MAX_LONG: u32 = 1280;
+pub const MAX_LONG: u32 = 1280;
 const MAX_SHORT: u32 = 720;
 const MAX_FPS: f64 = 30.;
 /// Decoded frames waiting to be shown.
@@ -91,6 +91,16 @@ pub struct Info {
     pub duration: f64,
     pub fps: f64,
     pub audio: bool,
+}
+
+impl Info {
+    /// Decoded no larger than `longest`.
+    fn within(mut self, longest: u32) -> Self {
+        let scale = (f64::from(longest) / f64::from(self.width.max(self.height))).min(1.);
+        let side = |v: u32| (f64::from(v) * scale).round().max(2.) as u32;
+        (self.width, self.height) = (side(self.width), side(self.height));
+        self
+    }
 }
 
 /// Fit inside the largest frame, keeping the shape and never enlarging.
@@ -552,6 +562,8 @@ pub struct Options {
     pub looped: bool,
     pub volume: f32,
     pub muted: bool,
+    /// The longer side is decoded no larger than this.
+    pub longest: u32,
 }
 
 /// Play `file`, giving each frame as RGBA to `show`. `changed` is called
@@ -576,7 +588,7 @@ pub fn play(
     let (orders, inbox) = mpsc::channel();
     let running = shared.clone();
     std::thread::spawn(move || {
-        if let Err(error) = run(&running, &inbox, options.looped, show, &changed)
+        if let Err(error) = run(&running, &inbox, &options, show, &changed)
             && !lock(&running.procs.0).stopped
         {
             log::warn!("video: {error:#}");
@@ -638,6 +650,12 @@ impl Playback {
 
     pub fn paused(&self) -> bool {
         self.shared.gain.paused.load(Relaxed)
+    }
+
+    pub fn set_paused(&self, on: bool) {
+        if self.shared.gain.paused.swap(on, Relaxed) != on {
+            let _ = self.orders.send(Order::Wake);
+        }
     }
 
     /// Pause or go on; at the end, start again.
@@ -817,14 +835,15 @@ impl Run {
 fn run(
     shared: &Arc<Shared>,
     orders: &mpsc::Receiver<Order>,
-    looped: bool,
+    options: &Options,
     mut show: impl FnMut(u32, u32, Vec<u8>),
     changed: &dyn Fn(),
 ) -> Result<()> {
     let mut head = [0; 12];
     let read = shared.file.read_at(&mut head, 0)?;
     let demuxer = demuxer(&head[..read]).context("This format can't be played here")?;
-    let info = probe(&shared.procs, &shared.file, demuxer)?;
+    let looped = options.looped;
+    let info = probe(&shared.procs, &shared.file, demuxer)?.within(options.longest);
     lock(&shared.status).info = Some(info);
     changed();
     let mut at = 0.;
@@ -947,6 +966,10 @@ mod tests {
         assert_eq!(fit(1080., 1920.), (720, 1280));
         assert_eq!(fit(320., 240.), (320, 240));
         assert_eq!(fit(4000., 100.), (1280, 32));
+        let info = parse_probe(PROBED).unwrap();
+        let small = info.within(576);
+        assert_eq!((small.width, small.height), (324, 576));
+        assert_eq!(info.within(MAX_LONG), info);
     }
 
     #[test]
@@ -1045,6 +1068,7 @@ mod tests {
                 looped: false,
                 volume: 1.,
                 muted: true,
+                longest: MAX_LONG,
             },
             move |w, h, rgba| {
                 let _ = tx.send((w, h, rgba));
@@ -1077,6 +1101,7 @@ mod tests {
             looped: false,
             volume: 1.,
             muted: true,
+            longest: MAX_LONG,
         };
         let playing = play(Arc::new(file), options, |_, _, _| {}, || {});
         let began = Instant::now();
