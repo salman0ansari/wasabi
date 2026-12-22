@@ -94,7 +94,7 @@ const SECTIONS: [Section; 7] = [
         title: "Chats",
         note: "Theme, wallpaper, text size",
         also: "dark light system appearance enter send clock time 12 24 hour photo upload \
-               quality hd standard replace text emoji smiley animate stickers",
+               quality hd standard replace text emoji smiley animate stickers calls camera video",
     },
     Section {
         sub: Sub::Notifications,
@@ -166,6 +166,8 @@ pub(super) struct State {
     pub profile: profile::State,
     pub privacy: privacy::State,
     pub storage: options::Storage,
+    /// The names of the cameras plugged in, as of opening the page.
+    pub cameras: Vec<String>,
     /// The desktop's choice, known once drawn.
     system_dark: Cell<Option<bool>>,
 }
@@ -179,6 +181,7 @@ impl Default for State {
             profile: Default::default(),
             privacy: Default::default(),
             storage: Default::default(),
+            cameras: Vec::new(),
             system_dark: Default::default(),
         }
     }
@@ -205,6 +208,12 @@ impl Wasabi {
             Sub::Profile => self.load_about(),
             Sub::Privacy => self.load_privacy(),
             Sub::Storage => self.load_storage(),
+            Sub::Chats => {
+                self.prefs.cameras = crate::calls::camera::cameras()
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect();
+            }
             _ => {}
         }
     }

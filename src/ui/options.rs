@@ -244,6 +244,26 @@ impl Wasabi {
                     ),
                 ),
             )
+            .when(self.prefs.cameras.len() > 1, |d| {
+                let cameras = &self.prefs.cameras;
+                // The one a call would use: the saved one, or the first.
+                let chosen = cameras.iter().position(|c| *c == s.camera).unwrap_or(0);
+                d.child(heading("Calls"))
+                    .child(setting("Camera", Some("For video calls")))
+                    .child(
+                        col()
+                            .px(10.)
+                            .children(cameras.iter().enumerate().map(|(i, name)| {
+                                let pick = name.clone();
+                                radio(format!("camera-{i}"), name.clone(), i == chosen).on_press(
+                                    move |w: &mut Wasabi| {
+                                        w.settings.camera.clone_from(&pick);
+                                        w.save_settings();
+                                    },
+                                )
+                            })),
+                    )
+            })
     }
 
     /// Light, Dark or System.
