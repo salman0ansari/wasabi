@@ -59,6 +59,7 @@ pub(super) async fn set_blocked(
         Err(e) => {
             log::warn!("blocking failed: {e:#}");
             let verb = if blocked { "block" } else { "unblock" };
+            let _ = done.send(Done::Block(vec![chat], !blocked));
             Done::Failed(format!("Couldn't {verb} this contact: {e}"))
         }
     });
@@ -68,6 +69,7 @@ pub(super) async fn set_timer(
     client: Arc<Client>,
     chat: String,
     secs: u32,
+    before: Option<u32>,
     done: UnboundedSender<Done>,
 ) {
     let result = async {
@@ -84,6 +86,9 @@ pub(super) async fn set_timer(
         Ok(()) => Done::Timer(chat, secs),
         Err(e) => {
             log::warn!("changing disappearing messages failed: {e:#}");
+            if let Some(before) = before {
+                let _ = done.send(Done::Timer(chat, before));
+            }
             Done::Failed(format!("Couldn't change disappearing messages: {e}"))
         }
     });

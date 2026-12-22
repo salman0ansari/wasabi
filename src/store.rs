@@ -576,6 +576,17 @@ pub struct OutQuote {
     pub raw: Option<Vec<u8>>,
 }
 
+/// The parts of a chat the user can switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChatFlags {
+    pub pinned: bool,
+    pub archived: bool,
+    /// Unix ms; -1 is always, 0 is not muted.
+    pub muted_until: i64,
+    pub unread: u32,
+    pub favorite: bool,
+}
+
 /// A message about to be stored, in canonical form.
 #[derive(Clone, Debug)]
 pub struct NewMessage {
@@ -2962,6 +2973,38 @@ impl Writer<'_> {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// How a chat stands now, in case a change has to be undone.
+    pub fn chat_flags(&self, chat: &str) -> Result<ChatFlags> {
+        let jid = self.resolve(chat)?;
+        let mut flags = self
+            .tx
+            .query_row(
+                "SELECT pinned, archived, muted_until, unread FROM chats WHERE jid = ?1",
+                [&jid],
+                |r| {
+                    Ok(ChatFlags {
+                        pinned: r.get(0)?,
+                        archived: r.get(1)?,
+                        muted_until: r.get(2)?,
+                        unread: r.get(3)?,
+                        favorite: false,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        let favorites: Option<String> = self
+            .tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        for id in favorite_ids(favorites.as_deref()) {
+            flags.favorite |= self.resolve(id)? == jid;
+        }
+        Ok(flags)
     }
 
     /// Mute a chat until `until_ms` (unix ms, -1 = always), or unmute (0).

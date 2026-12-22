@@ -457,6 +457,14 @@ async fn session(
     let (resynced_tx, mut resynced) = unbounded_channel::<bool>();
     // Changes to stored messages, once WhatsApp has its answer.
     let (done_tx, mut done) = unbounded_channel::<Done>();
+    // Changes to chats and contacts are sent one after another, so two quick
+    // clicks on a switch can't arrive the wrong way round.
+    let (in_order, mut waiting) = unbounded_channel::<futures::future::BoxFuture<'static, ()>>();
+    tokio::spawn(async move {
+        while let Some(change) = waiting.recv().await {
+            change.await;
+        }
+    });
     let mut resync_running = false;
 
     loop {
@@ -535,14 +543,7 @@ async fn session(
                     Done::Revoked(t) => w.revoke(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id),
                     Done::Starred(t, on) => w.set_starred(&t.chat_jid, &t.msg_id, *on),
                     Done::Pinned(t, ts_ms, until) => w.set_pin(&t.chat_jid, &t.msg_id, *ts_ms, *until),
-                    Done::ChatChanged(chat, action) => match *action {
-                        ChatAction::Pin(on) => w.upsert_chat(chat, None, None, Some(on), None),
-                        ChatAction::Archive(on) => w.upsert_chat(chat, None, None, None, Some(on)),
-                        ChatAction::Mute(until) => w.set_muted(chat, until),
-                        ChatAction::MarkUnread => w.set_read(chat, false),
-                        ChatAction::Favorite(on) => w.set_favorites(&w.favorites_with(chat, on)?),
-                        ChatAction::Clear | ChatAction::Delete => Ok(()),
-                    },
+                    Done::ChatRestored(chat, before) => restore_chat(w, chat, *before),
                     Done::Cleared(chat, upto, remove) => w.clear_chat(chat, *upto, *remove),
                     Done::Group(chat, facts) => w.set_group(chat, facts),
                     Done::Blocklist(ids) => w.set_blocklist(ids),
@@ -660,14 +661,22 @@ async fn session(
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
                         continue;
                     }
-                    tokio::spawn(contact::set_blocked(client.clone(), jid, blocked, done_tx.clone()));
+                    // Shown at once; set back if WhatsApp doesn't take it.
+                    store.write(|w| w.set_blocked(std::slice::from_ref(&jid), blocked))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    let _ = in_order.send(Box::pin(contact::set_blocked(client.clone(), jid, blocked, done_tx.clone())));
                 }
                 Some(Command::SetTimer { chat, secs }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
                         continue;
                     }
-                    tokio::spawn(contact::set_timer(client.clone(), chat, secs, done_tx.clone()));
+                    let before = store.timer(&chat)?;
+                    if before.is_some() {
+                        store.write(|w| w.set_timer(&chat, secs))?;
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                    }
+                    let _ = in_order.send(Box::pin(contact::set_timer(client.clone(), chat, secs, before, done_tx.clone())));
                 }
                 Some(Command::Presence(now)) => {
                     if now != looking {
@@ -852,7 +861,11 @@ async fn session(
                         ChatAction::Favorite(on) => store.write(|w| w.favorites_with(&chat, on))?,
                         _ => Vec::new(),
                     };
-                    tokio::spawn(chat_action(client.clone(), chat, action, last, favorites, done_tx.clone()));
+                    let before = store.write(|w| change_chat(w, &chat, action))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                    let _ = in_order.send(Box::pin(chat_action(
+                        client.clone(), chat, action, last, favorites, before, done_tx.clone(),
+                    )));
                 }
                 Some(Command::CreatePoll { chat, question, options, multiple }) => {
                     if !online {
@@ -1343,7 +1356,8 @@ enum Done {
     Starred(MessageTarget, bool),
     /// We pinned this message until then (Unix seconds), or unpinned it.
     Pinned(MessageTarget, i64, Option<i64>),
-    ChatChanged(String, ChatAction),
+    /// A chat as it was before a change WhatsApp didn't take.
+    ChatRestored(String, ChatState),
     /// A chat's messages up to this time (unix seconds) went; with true,
     /// the chat too.
     Cleared(String, i64, bool),
@@ -1770,12 +1784,67 @@ async fn send_pin(
     });
 }
 
+/// What a change to a chat may have to put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatState {
+    Pinned(bool),
+    Archived(bool),
+    Muted(i64),
+    Read,
+    Favorite(bool),
+}
+
+/// Store a change to a chat before WhatsApp has taken it, so it shows at
+/// once. Returns what to put back if it isn't taken. Clearing and deleting
+/// can't be put back, so they wait.
+fn change_chat(w: &Writer<'_>, chat: &str, action: ChatAction) -> Result<Option<ChatState>> {
+    let flags = w.chat_flags(chat)?;
+    let before = match action {
+        ChatAction::Pin(on) => {
+            w.upsert_chat(chat, None, None, Some(on), None)?;
+            ChatState::Pinned(flags.pinned)
+        }
+        ChatAction::Archive(on) => {
+            w.upsert_chat(chat, None, None, None, Some(on))?;
+            ChatState::Archived(flags.archived)
+        }
+        ChatAction::Mute(until) => {
+            w.set_muted(chat, until)?;
+            ChatState::Muted(flags.muted_until)
+        }
+        ChatAction::MarkUnread => {
+            w.set_read(chat, false)?;
+            if flags.unread > 0 {
+                return Ok(None);
+            }
+            ChatState::Read
+        }
+        ChatAction::Favorite(on) => {
+            w.set_favorites(&w.favorites_with(chat, on)?)?;
+            ChatState::Favorite(flags.favorite)
+        }
+        ChatAction::Clear | ChatAction::Delete => return Ok(None),
+    };
+    Ok(Some(before))
+}
+
+fn restore_chat(w: &Writer<'_>, chat: &str, before: ChatState) -> Result<()> {
+    match before {
+        ChatState::Pinned(on) => w.upsert_chat(chat, None, None, Some(on), None),
+        ChatState::Archived(on) => w.upsert_chat(chat, None, None, None, Some(on)),
+        ChatState::Muted(until) => w.set_muted(chat, until),
+        ChatState::Read => w.set_read(chat, true),
+        ChatState::Favorite(on) => w.set_favorites(&w.favorites_with(chat, on)?),
+    }
+}
+
 async fn chat_action(
     client: Arc<Client>,
     chat: String,
     action: ChatAction,
     last: Option<MessageTarget>,
     favorites: Vec<String>,
+    before: Option<ChatState>,
     done: UnboundedSender<Done>,
 ) {
     let result = async {
@@ -1838,11 +1907,15 @@ async fn chat_action(
             match action {
                 ChatAction::Clear => Done::Cleared(chat, upto, false),
                 ChatAction::Delete => Done::Cleared(chat, upto, true),
-                _ => Done::ChatChanged(chat, action),
+                // Already stored.
+                _ => return,
             }
         }
         Err(e) => {
             log::warn!("chat action {action:?} failed: {e:#}");
+            if let Some(before) = before {
+                let _ = done.send(Done::ChatRestored(chat, before));
+            }
             Done::Failed(format!("Couldn't change the chat: {e}"))
         }
     });
@@ -2975,6 +3048,38 @@ fn is_only_noise(m: &wa::Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_changes_show_at_once_and_can_be_put_back() {
+        let chat = "123@s.whatsapp.net";
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        db.write(|w| {
+            w.upsert_chat(chat, Some("Asha"), Some(0), None, Some(true))?;
+            w.set_muted(chat, 5_000)?;
+            let start = w.chat_flags(chat)?;
+            for action in [
+                ChatAction::Mute(-1),
+                ChatAction::Mute(0),
+                ChatAction::Pin(true),
+                ChatAction::Archive(false),
+                ChatAction::Favorite(true),
+                ChatAction::MarkUnread,
+            ] {
+                let before = change_chat(w, chat, action)?.unwrap();
+                assert_ne!(w.chat_flags(chat)?, start, "{action:?} shows");
+                restore_chat(w, chat, before)?;
+                assert_eq!(w.chat_flags(chat)?, start, "{action:?} is undone");
+            }
+            // Marking an unread chat unread changes nothing, so a failure
+            // mustn't mark it read. What can't be undone waits.
+            w.upsert_chat(chat, None, Some(3), None, None)?;
+            assert_eq!(change_chat(w, chat, ChatAction::MarkUnread)?, None);
+            assert_eq!(change_chat(w, chat, ChatAction::Clear)?, None);
+            assert_eq!(w.chat_flags(chat)?.unread, 3);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn older_pages_preserve_current_chat_settings_and_do_not_duplicate_messages() {
