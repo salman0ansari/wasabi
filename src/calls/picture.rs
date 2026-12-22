@@ -702,3 +702,7 @@ fn read_sps(nal: &[u8]) -> Option<Sps> {
         gaps,
     })
 }
+
+#[cfg(test)]
+#[path = "picture_tests.rs"]
+pub(super) mod tests;
