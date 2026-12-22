@@ -1,0 +1,6 @@
+id = "compose"
+name = "Templates, lists and buttons"
+version = "0.1.0"
+description = "Adds Template, List and Buttons to the + menu. Meant for business accounts: they may not show on every phone."
+permissions = ["ui", "send"]
+compose = ["template", "list", "buttons"]

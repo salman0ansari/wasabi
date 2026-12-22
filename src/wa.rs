@@ -5,6 +5,7 @@
 
 pub mod account;
 mod channels;
+pub mod compose;
 mod contact;
 mod details;
 mod files;
@@ -106,6 +107,13 @@ pub enum Command {
         chat: String,
         text: String,
         reply_to: Option<i64>,
+    },
+    /// Send a business message written in wasabi. `reply` says whether it
+    /// was queued, so the form can keep what was typed if not.
+    SendComposed {
+        chat: String,
+        draft: Box<crate::model::Composed>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// React to a stored message. An empty emoji takes our reaction back.
     React {
@@ -295,6 +303,8 @@ pub enum Update {
     PluginDraft(String),
     /// The palette commands running plugins offer.
     /// The running plugins' palette commands, and the panels they offer.
+    /// What running plugins add to the + menu.
+    PluginCompose(Vec<crate::plugins::ComposeEntry>),
     PluginCommands(
         Vec<crate::plugins::PluginCommand>,
         Vec<crate::plugins::PanelEntry>,
@@ -700,6 +710,18 @@ async fn session(
                         flush_outbox(&mut store, &sender)?;
                     }
                 }
+                Some(Command::SendComposed { chat, draft, reply }) => {
+                    let now = chrono::Utc::now().timestamp();
+                    let queued = compose::queue(&mut store, &chat, &draft, &new_message_id(), now);
+                    let saved = queued.is_ok();
+                    let _ = reply.send(queued);
+                    if saved {
+                        let _ = ui.unbounded_send(Update::DataChanged);
+                        if online {
+                            flush_outbox(&mut store, &sender)?;
+                        }
+                    }
+                }
                 Some(Command::Respond { row, pick }) => {
                     let now = chrono::Utc::now().timestamp();
                     if queue_response(&mut store, row, pick, &new_message_id(), now)? {
@@ -1033,8 +1055,12 @@ async fn send_one(
     let id = MessageId::try_from(m.msg_id.clone()).context("bad message id")?;
     let message = if let Some(raw) = &m.media {
         upload::prepare(client, m, raw, steps).await?
-    } else if let Some(response) = m.response.as_deref().and_then(stored_response) {
-        answer(client, &to, m, response)?
+    } else if let Some(stored) = m.response.as_deref().and_then(stored_ready) {
+        if interactive::is_response(&stored) {
+            answer(client, &to, m, stored)?
+        } else {
+            stored
+        }
     } else {
         match (&m.forward, &m.quote) {
             (Some(ForwardBody::Raw(raw)), _) => {
@@ -1122,11 +1148,12 @@ fn quoting(
     Ok(context)
 }
 
-/// Our saved answer to a business message, if that's what these bytes are.
-fn stored_response(raw: &[u8]) -> Option<wa::Message> {
+/// A message saved ready to send, if that's what these bytes are: our answer
+/// to a business message, or one written in wasabi.
+fn stored_ready(raw: &[u8]) -> Option<wa::Message> {
     <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
         .ok()
-        .filter(interactive::is_response)
+        .filter(|m| interactive::is_response(m) || m.interactive_message.is_set())
 }
 
 /// A response with the message it answers quoted.

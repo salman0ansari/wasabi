@@ -22,6 +22,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use futures::channel::mpsc::UnboundedSender as UiSender;
 
+use crate::model::ComposeKind;
 use crate::wa::{Command, Update};
 
 mod bindings {
@@ -84,11 +85,23 @@ pub struct Manifest {
     /// `*.example.com` for its subdomains.
     #[serde(default)]
     pub network: Vec<String>,
+    /// Business messages it adds to the + menu. wasabi draws the form and
+    /// sends only when the user presses Send.
+    #[serde(default)]
+    pub compose: Vec<ComposeKind>,
 }
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest> {
-        let m: Manifest = toml::from_str(text)?;
+        let mut m: Manifest = toml::from_str(text)?;
+        m.compose.sort();
+        m.compose.dedup();
+        if !m.compose.is_empty()
+            && !(m.permissions.contains(&Permission::Ui)
+                && m.permissions.contains(&Permission::Send))
+        {
+            bail!("compose entries need the ui and send permissions");
+        }
         if m.id.is_empty()
             || !m
                 .id
@@ -262,6 +275,39 @@ pub enum PanelEvent {
 pub struct PanelEntry {
     pub plugin: String,
     pub name: String,
+}
+
+/// A business message a running plugin adds to the + menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeEntry {
+    pub kind: ComposeKind,
+    /// The chats the plugin is limited to; None for all.
+    pub chats: Option<HashSet<String>>,
+}
+
+impl ComposeEntry {
+    pub fn offered_in(&self, chat: &str) -> bool {
+        self.chats.as_ref().is_none_or(|c| c.contains(chat))
+    }
+}
+
+/// What a plugin's `compose` list amounts to, given what it was granted: its
+/// entries need both `ui` and `send`.
+fn compose_entries(
+    listed: &[ComposeKind],
+    granted: &HashSet<Permission>,
+    chats: &Option<HashSet<String>>,
+) -> Vec<ComposeEntry> {
+    if !granted.contains(&Permission::Ui) || !granted.contains(&Permission::Send) {
+        return Vec::new();
+    }
+    listed
+        .iter()
+        .map(|&kind| ComposeEntry {
+            kind,
+            chats: chats.clone(),
+        })
+        .collect()
 }
 
 /// The most a panel may hold.
@@ -443,6 +489,7 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
                 wa,
                 db,
                 running: Vec::new(),
+                composing: Vec::new(),
             };
             host.reload();
             for request in rx {
@@ -839,6 +886,7 @@ struct Running {
     id: String,
     name: String,
     panel: Option<String>,
+    compose: Vec<ComposeKind>,
     store: Store<State>,
     plugin: Plugin,
 }
@@ -849,6 +897,8 @@ struct Host {
     wa: tokio::sync::mpsc::UnboundedSender<Command>,
     db: PathBuf,
     running: Vec<Running>,
+    /// The + menu entries last told to the UI.
+    composing: Vec<ComposeEntry>,
 }
 
 impl Host {
@@ -868,6 +918,24 @@ impl Host {
             }
         }
         self.publish_commands();
+        self.publish_compose();
+    }
+
+    /// Tell the UI what the running plugins add to the + menu, if that
+    /// changed.
+    fn publish_compose(&mut self) {
+        let now: Vec<ComposeEntry> = self
+            .running
+            .iter()
+            .flat_map(|r| {
+                let state = r.store.data();
+                compose_entries(&r.compose, &state.granted, &state.chats)
+            })
+            .collect();
+        if now != self.composing {
+            self.composing = now.clone();
+            let _ = self.ui.unbounded_send(Update::PluginCompose(now));
+        }
     }
 
     fn load(&self, found: &Found, grant: &Grant) -> Result<Running> {
@@ -931,6 +999,7 @@ impl Host {
             id: found.manifest.id.clone(),
             name: found.manifest.name.clone(),
             panel: found.manifest.panel.clone(),
+            compose: found.manifest.compose.clone(),
             store,
             plugin,
         })
@@ -1101,6 +1170,7 @@ impl Host {
             let r = self.running.remove(ix);
             self.problem(&r.name, &why(e));
         }
+        self.publish_compose();
     }
 
     fn problem(&self, name: &str, e: &anyhow::Error) {
@@ -1274,6 +1344,7 @@ mod tests {
             wa,
             db: dir.path().join("wasabi.db"),
             running: Vec::new(),
+            composing: Vec::new(),
         };
         let grant = Grant {
             enabled: true,
@@ -1395,6 +1466,7 @@ mod tests {
             wa,
             db: dir.path().join("wasabi.db"),
             running: Vec::new(),
+            composing: Vec::new(),
         };
         let grant = Grant {
             enabled: true,
@@ -1440,5 +1512,82 @@ mod tests {
         let found = discover(root.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].manifest.id, "good");
+    }
+
+    #[test]
+    fn compose_entries_need_ui_and_send() {
+        let parse = |extra: &str| Manifest::parse(&format!("id = \"x\"\nname = \"x\"\n{extra}"));
+        let m = parse(
+            "permissions = [\"ui\", \"send\"]\ncompose = [\"buttons\", \"template\", \"buttons\"]",
+        )
+        .unwrap();
+        assert_eq!(m.compose, [ComposeKind::Template, ComposeKind::Buttons]);
+        assert!(parse("permissions = [\"ui\"]\ncompose = [\"list\"]").is_err());
+        assert!(parse("permissions = [\"send\"]\ncompose = [\"list\"]").is_err());
+        assert!(parse("permissions = [\"ui\", \"send\"]\ncompose = [\"poll\"]").is_err());
+
+        // What was granted counts, not only what was asked for.
+        let granted = |p: &[Permission]| p.iter().copied().collect::<HashSet<_>>();
+        let kinds = [ComposeKind::List];
+        for partial in [&[][..], &[Permission::Ui], &[Permission::Send]] {
+            assert!(compose_entries(&kinds, &granted(partial), &None).is_empty());
+        }
+        let both = granted(&[Permission::Ui, Permission::Send]);
+        let chats = Some(["1@s.whatsapp.net".to_owned()].into_iter().collect());
+        let entries = compose_entries(&kinds, &both, &chats);
+        assert!(entries[0].offered_in("1@s.whatsapp.net"));
+        assert!(!entries[0].offered_in("2@s.whatsapp.net"));
+    }
+
+    /// The compose plugin, when built, adds its entries and takes them away
+    /// again when it stops.
+    #[test]
+    fn the_compose_plugin_adds_menu_entries() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let wasm = root.join("target/plugins/wasm32-wasip2/release/wasabi_compose.wasm");
+        if !wasm.is_file() {
+            eprintln!("skipped: compose plugin not built");
+            return;
+        }
+        let manifest = Manifest::parse(
+            &std::fs::read_to_string(root.join("plugins/compose/plugin.toml")).unwrap(),
+        )
+        .unwrap();
+        let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
+        let (wa, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = engine().unwrap();
+        start_clock(&engine);
+        let mut host = Host {
+            engine,
+            ui,
+            wa,
+            db: PathBuf::new(),
+            running: Vec::new(),
+            composing: Vec::new(),
+        };
+        let grant = Grant {
+            enabled: true,
+            permissions: manifest.permissions.clone(),
+            chats: vec![],
+            domains: vec![],
+        };
+        let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
+        host.running.push(running);
+        host.publish_compose();
+        let Ok(Update::PluginCompose(entries)) = ui_rx.try_recv() else {
+            panic!("no entries");
+        };
+        assert_eq!(
+            entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [
+                ComposeKind::Template,
+                ComposeKind::List,
+                ComposeKind::Buttons
+            ]
+        );
+        host.running.clear();
+        host.publish_compose();
+        assert!(matches!(ui_rx.try_recv(), Ok(Update::PluginCompose(e)) if e.is_empty()));
+        assert!(wa_rx.try_recv().is_err(), "it sends nothing by itself");
     }
 }

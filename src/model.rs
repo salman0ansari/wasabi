@@ -435,6 +435,55 @@ pub struct ListRow {
     pub description: String,
 }
 
+/// A kind of business message a plugin can add to the + menu.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposeKind {
+    Template,
+    List,
+    Buttons,
+}
+
+/// A business message being written: what the form holds. A kind ignores the
+/// parts it doesn't have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composed {
+    pub kind: ComposeKind,
+    /// A template's header or a list's title.
+    pub header: String,
+    pub body: String,
+    pub footer: String,
+    pub buttons: Vec<ComposedButton>,
+    /// The text of the button that opens a list.
+    pub list_label: String,
+    pub sections: Vec<ComposedSection>,
+}
+
+/// What pressing a button being written will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposedAction {
+    Reply,
+    Link,
+    Call,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedButton {
+    pub action: ComposedAction,
+    pub label: String,
+    /// The link or phone number; unused for a reply.
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedSection {
+    pub title: String,
+    /// Each row's title and description.
+    pub rows: Vec<(String, String)>,
+}
+
 /// What the user picked to answer a business message with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyPick {

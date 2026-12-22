@@ -77,6 +77,8 @@ icons! {
     TailIn = "tail-in",
     TailOut = "tail-out",
     List = "list",
+    LayoutTemplate = "layout-template",
+    RectangleEllipsis = "rectangle-ellipsis",
     Lock = "lock",
     Key = "key",
     Database = "database",
