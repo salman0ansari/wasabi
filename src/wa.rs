@@ -12,6 +12,8 @@ mod files;
 mod interactive;
 mod media;
 mod portrait;
+#[cfg(test)]
+mod read_tests;
 mod status;
 mod sticker;
 mod upload;
@@ -2043,7 +2045,11 @@ fn on_event(
                     files.remember(key, message);
                 }
                 // A deletion is only for plugins: nothing new to announce.
-                if !f.from_me && f.kind != Kind::Deleted {
+                // Nor for what the phone has read while we were away.
+                if !f.from_me
+                    && f.kind != Kind::Deleted
+                    && !store.write(|w| w.is_read(&f.chat, f.ts))?
+                {
                     notices.extend(store.notice(&f.chat, &f.sender, f.kind, f.body.as_deref())?);
                 }
                 // View-once content never reaches plugins.
@@ -2094,6 +2100,31 @@ fn on_event(
             };
             store.write(|w| w.set_muted(&jid(&m.jid), until))?;
         }
+        // Ours, from the phone or another device: the chat was read there.
+        // Nothing is sent back.
+        Event::Receipt(r)
+            if r.source.is_from_me
+                && matches!(
+                    r.r#type,
+                    ReceiptType::Read
+                        | ReceiptType::ReadSelf
+                        | ReceiptType::Played
+                        | ReceiptType::PlayedSelf
+                ) =>
+        {
+            let chat = jid(&r.source.chat);
+            if matches!(r.r#type, ReceiptType::Played | ReceiptType::PlayedSelf) {
+                for id in &r.message_ids {
+                    files.forget(&chat, id.as_ref());
+                }
+            }
+            // Status is seen one post at a time, not up to a point.
+            if !crate::store::is_update(&chat) {
+                let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();
+                store.write(|w| w.read_elsewhere(&chat, &ids, r.timestamp.as_secs()))?;
+                changed();
+            }
+        }
         Event::Receipt(r) => {
             let status = match r.r#type {
                 ReceiptType::Delivered => Status::Delivered,
@@ -2101,11 +2132,6 @@ fn on_event(
                 ReceiptType::Played => Status::Played,
                 _ => return Ok(None),
             };
-            if r.source.is_from_me && status == Status::Played {
-                for id in &r.message_ids {
-                    files.forget(&jid(&r.source.chat), id.as_ref());
-                }
-            }
             if r.source.is_from_me {
                 return Ok(None);
             }
@@ -2178,9 +2204,24 @@ fn on_event(
             changed();
         }
         Event::MarkChatAsReadUpdate(m) => {
-            if let Some(read) = m.action.read {
-                store.write(|w| w.set_read(&jid(&m.jid), read))?;
-                changed();
+            // A full sync replays old marks: each only reaches as far as it
+            // did when it was made.
+            let made = m.action_timestamp.map(|t| t.as_secs());
+            let chat = jid(&m.jid);
+            match m.action.read {
+                Some(true) => {
+                    if let Some(upto) = cleared_upto(&m.action.message_range, m.action_timestamp) {
+                        store.write(|w| w.read_upto(&chat, upto, made.unwrap_or(upto)))?;
+                        changed();
+                    }
+                }
+                Some(false) => {
+                    if let Some(at) = made {
+                        store.write(|w| w.marked_unread(&chat, at))?;
+                        changed();
+                    }
+                }
+                None => {}
             }
         }
         Event::ServerAck(a) if a.class.as_deref() == Some("message") => {
@@ -2201,7 +2242,7 @@ fn jid(j: &Jid) -> String {
 }
 
 /// Same as [`jid`] for jids that arrive as strings.
-/// How far a clear or delete from another device reaches (unix seconds):
+/// How far a clear, delete or read from another device reaches (unix seconds):
 /// the newest message it names, else when it was made. Never a guess, so
 /// an old one replayed by a full sync can't take newer messages.
 fn cleared_upto(
@@ -2296,10 +2337,21 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
         }
         // Older pages must not undo current mute, archive or unread state.
         if h.sync_type != wa::history_sync::HistorySyncType::OnDemand {
+            let newest = conv
+                .messages
+                .iter()
+                .filter_map(|m| m.message.as_option()?.message_timestamp)
+                .max()
+                .or(conv.conversation_timestamp)
+                .map_or(i64::MAX, |t| t as i64);
+            let unread = conv
+                .unread_count
+                .map(|n| w.history_unread(&chat, n, newest))
+                .transpose()?;
             w.upsert_chat(
                 &chat,
                 conv.name.as_deref(),
-                conv.unread_count,
+                unread,
                 conv.pinned.map(|p| p > 0),
                 conv.archived,
             )?;
@@ -2393,6 +2445,8 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 )?;
             }
         }
+        // The snapshot's count may be older than a read we already know of.
+        w.clamp_unread(&w.resolve(&chat)?)?;
     }
     Ok(())
 }
