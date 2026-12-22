@@ -1,0 +1,5 @@
+id = "clean-links"
+name = "Clean links"
+version = "0.1.0"
+description = "Shows links without tracking parameters such as utm_source or fbclid. Only the text shown on this computer changes; the message itself and what others see stay the same."
+permissions = ["messages"]
