@@ -581,7 +581,7 @@ impl Wasabi {
             .absolute(left, top)
             .w(width)
             .radius(16.)
-            .padding(8.)
+            .padding(4.)
             .border(1., color(theme::border()))
             .shadow(4., 12., color(0).alpha(0.25))
             .fill(color(theme::panel()))
@@ -597,8 +597,10 @@ impl Wasabi {
                             || (matches!(action, Action::Logout) && self.unlink_armed);
                         let tint = if matches!(popup.target, Target::Attach) {
                             attach_tint(action)
+                        } else if danger {
+                            theme::danger()
                         } else {
-                            theme::muted()
+                            theme::text()
                         };
                         row()
                             .key(format!("menu-{label}"))
@@ -607,13 +609,13 @@ impl Wasabi {
                             .focusable(true)
                             .when(popup.cursor == Some(ix), |d| d.fill(color(theme::raised())))
                             .h(36.)
-                            .px(8.)
+                            .px(12.)
                             .center_y()
-                            .gap(12.)
-                            .radius(8.)
+                            .gap(10.)
+                            .radius(12.)
                             .cursor(Cursor::Pointer)
                             .hover_fill(color(theme::raised()))
-                            .child(icon(name, 18.).color(color(tint)))
+                            .child(icon(name, 20.).color(color(tint)))
                             .child(text(label).font(BODY).color(color(if danger {
                                 theme::danger()
                             } else {
@@ -655,7 +657,7 @@ fn attach_tint(action: Action) -> u32 {
 /// Where a menu of `count` rows goes: its left, top and width.
 fn menu_frame(popup: &Popup, count: usize, view: (f32, f32)) -> (f32, f32, f32) {
     let width = 216.;
-    let height = 16. + 36. * count as f32 + 2.;
+    let height = 8. + 36. * count as f32 + 2.;
     let (x, y) = (popup.x, popup.y);
     let (left, top) = match popup.target {
         Target::Header => (x + 16. - width, 54.),

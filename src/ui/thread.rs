@@ -13,7 +13,7 @@ impl Wasabi {
                 .grow(1.)
                 .min_w(0.)
                 .h_full()
-                .fill(color(theme::raised()))
+                .fill(color(theme::chrome()))
                 .child(centered(
                     col()
                         .center_y()
@@ -71,12 +71,12 @@ impl Wasabi {
             .child(
                 col()
                     .key("compose-card")
-                    .mx(14.)
+                    .mx(12.)
                     .mb(12.)
-                    .mt(8.)
-                    .padding(10.)
-                    .radius(17.)
-                    .fill(color(theme::panel()))
+                    .mt(4.)
+                    .padding(6.)
+                    .radius(26.)
+                    .fill(color(theme::raised()))
                     .gap(8.)
                     .children(self.problem.clone().map(problem_bar))
                     .children(self.replying_to.as_ref().map(|m| compose_bar(m, false)))
@@ -121,7 +121,7 @@ impl Wasabi {
             .scroll(ScrollSpec::stick_bottom())
             .grow(1.)
             .min_h(0.)
-            .px(20.)
+            .px((width * 0.06).clamp(20., 64.))
             .py(8.)
             .on_at_bottom_if(|s: &mut Wasabi, at| match &mut s.thread {
                 Some(thread) if thread.at_bottom != at => {
@@ -230,24 +230,39 @@ impl Wasabi {
             [0x7738c2, 0x0068a0, 0x007768, 0xc44231, 0x955800, 0xaf316c]
         };
         let name_color = color(colors[hue as usize % colors.len()]);
+        let fill = color(if m.from_me {
+            theme::bubble_out()
+        } else {
+            theme::bubble_in()
+        });
         let mut bubble =
             col()
                 .max_w_full()
                 .min_w(0.)
-                .px(12.)
-                .py(10.)
-                .radius(13.)
-                .shadow(1., 3., color(0x000000).alpha(0.1))
-                .fill(color(if m.from_me {
-                    theme::bubble_out()
-                } else {
-                    theme::bubble_in()
-                }))
+                .pl(9.)
+                .pr(8.)
+                .pt(6.)
+                .pb(7.)
+                .radius(7.5)
+                .shadow(1., 1., color(0x0b141a).alpha(0.13))
+                .fill(fill)
+                // The first of a run points at who sent it.
+                .when(!same_sender, |d| {
+                    d.child(if m.from_me {
+                        icon(Icon::TailOut, 16.)
+                            .color(fill)
+                            .pin(None, Some(0.), Some(-8.), None)
+                    } else {
+                        icon(Icon::TailIn, 16.)
+                            .color(fill)
+                            .pin(Some(-8.), Some(0.), None, None)
+                    })
+                })
                 .gap(2.)
                 .when(is_group && !m.from_me && !same_sender, |d| {
                     d.child(
                         text(author.clone())
-                            .font(style(12., 600.))
+                            .font(style(13., 500.))
                             .color(name_color),
                     )
                 })
@@ -284,7 +299,7 @@ impl Wasabi {
                         row()
                             .items_end()
                             .justify_between()
-                            .gap(12.)
+                            .gap(8.)
                             .child(col().min_w(0.).shrink().child(rich_text(m.row, &body)))
                             .child(
                                 row()
@@ -391,7 +406,7 @@ impl Wasabi {
                     )
                 })
                 .when(grouped, |d| {
-                    d.child(col().mx(-8.).mb(-4.).mt(4.).child(media::collage(
+                    d.child(col().mx(-5.).mb(-3.).mt(4.).child(media::collage(
                         self,
                         row_.album,
                         (row_.width - 130.).clamp(160., 384.),
@@ -465,7 +480,7 @@ impl Wasabi {
             })
             .min_w(0.)
             .shrink()
-            .max_w_frac(if grouped { 0.91 } else { 0.76 })
+            .max_w_frac(if grouped { 0.91 } else { 0.65 })
             .when(m.from_me, |d| d.items_end())
             .when(!m.from_me, |d| d.items_start())
             .child(bubble)
@@ -473,19 +488,19 @@ impl Wasabi {
 
         col()
             .w_full()
-            .pt(if same_sender { 3. } else { 14. })
+            .pt(if same_sender { 2. } else { 12. })
             .when(new_day, |d| {
                 d.child(
                     row().justify_center().py(8.).child(
                         el().px(12.)
                             .py(4.)
-                            .radius(12.)
-                            .shadow(1., 3., color(0x000000).alpha(0.1))
-                            .fill(color(theme::panel()))
+                            .radius(6.)
+                            .shadow(1., 1., color(0x000000).alpha(0.1))
+                            .fill(color(theme::chrome()))
                             .child(
                                 text(day_label(m.ts))
-                                    .font(SMALL)
-                                    .color(color(theme::text())),
+                                    .font(style(12., 600.))
+                                    .color(color(theme::muted())),
                             ),
                     ),
                 )
@@ -935,8 +950,8 @@ pub(super) fn tick(status: Option<Status>) -> Option<El> {
         Status::Unknown => ("? Status unknown", theme::warn()),
     };
     Some(row().center_y().child(match mark {
-        "✓" => icon(Icon::Check, 14.).color(color(tint)),
-        "✓✓" => icon(Icon::CheckCheck, 15.).color(color(tint)),
+        "✓" => icon(Icon::Check, 16.).color(color(tint)),
+        "✓✓" => icon(Icon::CheckCheck, 16.).color(color(tint)),
         "🕓" => icon(Icon::Clock, 13.),
         _ => text(mark).font(style(11., 400.)).color(color(tint)),
     }))

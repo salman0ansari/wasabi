@@ -7,7 +7,10 @@ use super::thread::tick;
 use super::*;
 
 /// Height of a chat in the list.
-const CHAT_ROW: f32 = 86.;
+const CHAT_ROW: f32 = 76.;
+
+/// A name in the list, 16 px.
+const NAME: rune::TextStyle = rune::TextStyle::new(16., 400.).lh(24.);
 
 /// Comes in from `(x, y)` while fading in; leaves with a plain fade.
 fn enter(x: f32, y: f32) -> Transition {
@@ -151,26 +154,25 @@ impl Wasabi {
         panel
             .child(
                 row()
-                    .pl(20.)
-                    .pr(12.)
-                    .pt(16.)
-                    .pb(12.)
+                    .h(64.)
+                    .px(20.)
+                    .gap(8.)
                     .center_y()
                     // The title moves the window; the button beside it can't.
                     .child(frame::drag(
-                        col().grow(1.).min_w(0.).child(
+                        col().grow(1.).min_w(0.).h_full().justify_center().child(
                             text(if self.show_archived {
                                 "Archived"
                             } else {
                                 "Chats"
                             })
-                            .font(style(18., 600.))
+                            .font(style(22., 700.))
                             .color(color(theme::text())),
                         ),
                     ))
                     .child(
                         el().key("main-menu")
-                            .size(34., 34.)
+                            .size(40., 40.)
                             .center()
                             .radius(999.)
                             .role("button")
@@ -179,12 +181,29 @@ impl Wasabi {
                             .cursor(Cursor::Pointer)
                             .hover_fill(color(theme::raised()))
                             .press_scale(0.96)
-                            .child(icon(Icon::EllipsisVertical, 20.))
+                            .child(icon(Icon::EllipsisVertical, 24.).color(color(theme::text())))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                                 let (x, y) = tx
                                     .press_point()
                                     .map_or((0., 0.), |p| (p.window_x, p.window_y));
                                 s.show_popup(popup::Target::Main, x, y, tx)
+                            }),
+                    )
+                    .child(
+                        // Search also finds people there's no chat with yet.
+                        el().key("new-chat")
+                            .size(40., 40.)
+                            .center()
+                            .radius(999.)
+                            .role("button")
+                            .label("New chat")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .fill(color(theme::accent()))
+                            .press_scale(0.96)
+                            .child(icon(Icon::Plus, 24.).color(color(theme::panel())))
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                                tx.focus(s.search.input.key, false)
                             }),
                     ),
             )
@@ -203,14 +222,14 @@ impl Wasabi {
 
     fn search_box(&self) -> El {
         let idle = self.search.query.is_empty() && self.search.scope.is_none();
-        col().px(16.).pb(16.).child(
+        col().px(20.).pt(2.).pb(10.).child(
             row()
                 .px(16.)
                 .h(40.)
-                .radius(13.)
-                .fill(color(theme::raised()))
+                .radius(20.)
+                .fill(color(theme::selected()))
                 .center_y()
-                .gap(12.)
+                .gap(14.)
                 .child(icon(Icon::Search, 18.))
                 .when_some(self.search.scope.as_ref(), |d, (_, name)| {
                     d.child(
@@ -241,9 +260,6 @@ impl Wasabi {
                         .min_w(0.)
                         .child(self.search.input.view(|s| Some(&mut s.search.input))),
                 )
-                .when(idle, |d| {
-                    d.child(text("Ctrl+F").font(SMALL).color(color(theme::muted())))
-                })
                 .when(!idle, |d| {
                     d.child(
                         el().key("clear-search")
@@ -309,14 +325,15 @@ impl Wasabi {
         archived.peek()?;
         let unread = archived.filter(|c| c.unread > 0).count();
         Some(
-            col().px(5.).pt(5.).child(
+            col().px(10.).pb(2.).child(
                 row()
                     .key("archived-row")
-                    .h(52.)
-                    .radius(11.)
-                    .px(16.)
+                    .h(48.)
+                    .radius(12.)
+                    .pl(13.)
+                    .pr(15.)
                     .center_y()
-                    .gap(16.)
+                    .gap(15.)
                     .role("button")
                     .label("Archived")
                     .focusable(true)
@@ -325,22 +342,20 @@ impl Wasabi {
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| s.toggle_archive(tx))
                     .child(
                         row()
-                            .w(56.)
+                            .w(48.)
                             .justify_center()
-                            .child(icon(Icon::Archive, 20.).color(color(theme::accent()))),
+                            .child(icon(Icon::Archive, 20.)),
                     )
                     .child(
-                        col().grow(1.).child(
-                            text("Archived")
-                                .font(style(14.5, 600.))
-                                .color(color(theme::text())),
-                        ),
+                        col()
+                            .grow(1.)
+                            .child(text("Archived").font(NAME).color(color(theme::muted()))),
                     )
                     .when(unread > 0, |d| {
                         d.child(
                             text(unread.to_string())
-                                .font(SMALL)
-                                .color(color(theme::accent())),
+                                .font(style(12., 600.))
+                                .color(color(theme::muted())),
                         )
                     }),
             ),
@@ -360,20 +375,23 @@ impl Wasabi {
             .child(
                 col().grow(1.).min_w(0.).child(
                     text(chat.name.clone())
-                        .font(style(14.5, 600.))
+                        .font(NAME)
                         .color(color(theme::text()))
                         .truncate(),
                 ),
             )
             // A followed channel may have no posts yet.
             .when(chat.last_ts > 0, |d| {
-                d.child(text(short_time(chat.last_ts)).font(SMALL).color(color(
-                    if chat.unread > 0 {
-                        theme::accent()
-                    } else {
-                        theme::muted()
-                    },
-                )))
+                let (weight, tint) = if chat.unread > 0 {
+                    (600., theme::accent())
+                } else {
+                    (400., theme::muted())
+                };
+                d.child(
+                    text(short_time(chat.last_ts))
+                        .font(style(12., weight))
+                        .color(color(tint)),
+                )
             });
 
         let message = row().grow(1.).min_w(0.).gap(4.).center_y();
@@ -417,7 +435,10 @@ impl Wasabi {
             .when(chat.unread > 0, |d| {
                 d.child(
                     row()
-                        .px(6.)
+                        .h(20.)
+                        .min_w(20.)
+                        .px(5.)
+                        .center()
                         .radius(999.)
                         // Muted chats count quietly, as on the phone.
                         .fill(color(if chat.muted {
@@ -427,48 +448,54 @@ impl Wasabi {
                         }))
                         .child(
                             text(chat.unread.to_string())
-                                .font(SMALL)
-                                .color(color(theme::bg())),
+                                .font(style(12., 600.))
+                                .color(color(theme::panel())),
                         ),
                 )
             });
 
         let menu_jid = chat.jid.clone();
-        col().key(chat.jid.clone()).h(CHAT_ROW).padding(5.).child(
-            row()
-                .key(format!("chat-row-{}", chat.jid))
-                .hover_group()
-                .grow(1.)
-                .radius(11.)
-                .px(16.)
-                .center_y()
-                .gap(16.)
-                .role("button")
-                .label(chat.name.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .when(selected, |d| d.fill(color(theme::selected())))
-                .when(!selected, |d| d.hover_fill(color(theme::raised())))
-                .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
-                    s.open_chat(jid.clone(), tx);
-                    tx.focus_when_shown(s.composer.key, false);
-                })
-                // Pin, archive, mute and the rest are for chats, not channels.
-                .on_secondary_press(move |s: &mut Wasabi, p, tx| {
-                    if !updates::is_channel(&menu_jid) {
-                        s.show_popup(popup::Target::Chat(menu_jid.clone()), p.x, p.y, tx);
-                    }
-                })
-                .child(self.portrait(&chat.jid, &chat.name, 56.))
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(2.)
-                        .child(top)
-                        .child(row().justify_between().gap(8.).child(message).child(marks)),
-                ),
-        )
+        col()
+            .key(chat.jid.clone())
+            .h(CHAT_ROW)
+            .px(10.)
+            .py(2.)
+            .child(
+                row()
+                    .key(format!("chat-row-{}", chat.jid))
+                    .hover_group()
+                    .grow(1.)
+                    .radius(12.)
+                    .pl(13.)
+                    .pr(15.)
+                    .center_y()
+                    .gap(15.)
+                    .role("button")
+                    .label(chat.name.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .when(selected, |d| d.fill(color(theme::selected())))
+                    .when(!selected, |d| d.hover_fill(color(theme::raised())))
+                    .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                        s.open_chat(jid.clone(), tx);
+                        tx.focus_when_shown(s.composer.key, false);
+                    })
+                    // Pin, archive, mute and the rest are for chats, not channels.
+                    .on_secondary_press(move |s: &mut Wasabi, p, tx| {
+                        if !updates::is_channel(&menu_jid) {
+                            s.show_popup(popup::Target::Chat(menu_jid.clone()), p.x, p.y, tx);
+                        }
+                    })
+                    .child(self.portrait(&chat.jid, &chat.name, 48.))
+                    .child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(2.)
+                            .child(top)
+                            .child(row().justify_between().gap(8.).child(message).child(marks)),
+                    ),
+            )
     }
 
     pub(super) fn load_starred(&mut self) {

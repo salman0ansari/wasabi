@@ -78,6 +78,9 @@ fn main() {
             include_bytes!("../assets/InterVariable.ttf"),
             include_bytes!("../assets/Inter-SemiBold.ttf"),
         ],
+        // Roboto where it's installed, as WhatsApp has it; else the bundled
+        // Inter, by the name in its file.
+        families: ("Roboto, Inter Variable", "ui-monospace"),
         poll: Some(ui::Wasabi::poll),
         ..rune::AppSpec::without_init("wasabi", placement.size(), |s: &ui::Wasabi, cx| s.view(cx))
     };

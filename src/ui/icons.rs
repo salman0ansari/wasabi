@@ -35,7 +35,6 @@ icons! {
     Settings = "settings",
     CircleUserRound = "circle-user-round",
     Search = "search",
-    ListFilter = "list-filter",
     Video = "video",
     EllipsisVertical = "ellipsis-vertical",
     FaceSlightlySmiling = "face-slightly-smiling",
@@ -71,6 +70,8 @@ icons! {
     Info = "info",
     MessageSquare = "message-square",
     CircleMinus = "circle-minus",
+    TailIn = "tail-in",
+    TailOut = "tail-out",
 }
 
 /// An icon in the muted colour; `.color(..)` changes it.

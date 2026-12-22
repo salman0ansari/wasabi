@@ -38,37 +38,48 @@ macro_rules! palette {
 }
 
 palette! {
-    bg = 0x101517,
-    panel = 0x191f22,
-    raised = 0x252d30,
-    selected = 0x183e33,
-    border = 0x2d3639,
-    text = 0xeff5f3,
-    muted = 0xa2adaa,
-    accent = 0x39d891,
-    bubble_out = 0x104c38,
-    bubble_in = 0x242d31,
+    /// Behind the messages.
+    bg = 0x161717,
+    /// The chat list, headers and menus.
+    panel = 0x161717,
+    /// The icon bar, date labels and the page with no chat open.
+    chrome = 0x1d1f1f,
+    /// The message box, and whatever the pointer is over.
+    raised = 0x242626,
+    selected = 0x2d2e2e,
+    border = 0x2d2e2e,
+    text = 0xfafafa,
+    muted = 0xa2a2a2,
+    accent = 0x21c063,
+    /// A chosen filter, and the text on it.
+    chosen = 0x103529,
+    on_chosen = 0xd9fdd3,
+    bubble_out = 0x144d37,
+    bubble_in = 0x242626,
     warn = 0xf3bb58,
     danger = 0xfa776b,
-    link = 0x6abafe,
-    read = 0x66dac5,
+    link = 0x53bdeb,
+    read = 0x53bdeb,
 }
 
 pub const LIGHT: Palette = Palette {
-    bg: 0xf9f4ef,
+    bg: 0xf5f1eb,
     panel: 0xffffff,
-    raised: 0xf4f4f4,
-    selected: 0xedfaf1,
-    border: 0xe9eaea,
-    text: 0x101113,
-    muted: 0x64686d,
-    accent: 0x008944,
-    bubble_out: 0xddfad5,
+    chrome: 0xf7f5f3,
+    raised: 0xf6f5f4,
+    selected: 0xf0eeec,
+    border: 0xe5e4e2,
+    text: 0x0a0a0a,
+    muted: 0x636261,
+    accent: 0x1b8755,
+    chosen: 0xd9fdd3,
+    on_chosen: 0x15603e,
+    bubble_out: 0xd9fdd3,
     bubble_in: 0xffffff,
     warn: 0xad6200,
     danger: 0xc83732,
     link: 0x0967af,
-    read: 0x007469,
+    read: 0x007bfc,
 };
 
 thread_local! {

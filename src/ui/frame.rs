@@ -28,7 +28,7 @@ impl Default for Placement {
             width: 1360.,
             height: 920.,
             maximized: false,
-            inbox: 376.,
+            inbox: 420.,
             info: 356.,
             scale: 1.,
         }

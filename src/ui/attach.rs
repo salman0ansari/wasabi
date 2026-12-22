@@ -405,8 +405,8 @@ impl Wasabi {
                 .label(label)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .size(34., 34.)
-                .radius(17.)
+                .size(40., 40.)
+                .radius(20.)
                 .center()
                 .press_scale(0.96)
         };
@@ -430,8 +430,8 @@ impl Wasabi {
             .when(normal, |d| {
                 d.child(
                     control("attach", "Attach")
-                        .hover_fill(color(theme::raised()))
-                        .child(icon(Icon::Plus, 22.))
+                        .hover_fill(color(theme::border()))
+                        .child(icon(Icon::Plus, 24.).color(color(theme::text())))
                         .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                             let (x, y) = tx
                                 .press_point()
@@ -442,8 +442,8 @@ impl Wasabi {
             })
             .child(
                 control("emoji", "Emoji")
-                    .hover_fill(color(theme::raised()))
-                    .child(icon(Icon::FaceSlightlySmiling, 21.))
+                    .hover_fill(color(theme::border()))
+                    .child(icon(Icon::FaceSlightlySmiling, 24.).color(color(theme::text())))
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                         s.open_emoji(super::emoji::EmojiTarget::Composer, tx)
                     }),
@@ -453,11 +453,7 @@ impl Wasabi {
                     .key("composer-box")
                     .grow(1.)
                     .min_w(0.)
-                    .mx(4.)
-                    .px(16.)
-                    .py(8.)
-                    .radius(19.)
-                    .border(1., color(theme::border()))
+                    .px(8.)
                     .child(rune::auto_grow(field, 1, 6)),
             )
             .when(normal || (typed && self.attachment.is_none()), |d| {
@@ -469,13 +465,15 @@ impl Wasabi {
                         .hover_group()
                         .child(
                             el().key("send-face")
-                                .size(34., 34.)
-                                .radius(17.)
+                                .size(40., 40.)
+                                .radius(20.)
                                 .center()
                                 .fill(color(theme::accent()))
                                 .group_fill(color(0x047443))
                                 .transition(swap())
-                                .child(icon(Icon::SendHorizontal, 18.).color(color(0xffffff))),
+                                .child(
+                                    icon(Icon::SendHorizontal, 20.).color(color(theme::panel())),
+                                ),
                         )
                         .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                             let text = s.composer.text().trim().to_owned();
@@ -485,11 +483,11 @@ impl Wasabi {
                         })
                 } else {
                     control("composer-action", "Record voice note")
-                        .hover_fill(color(theme::raised()))
+                        .hover_fill(color(theme::border()))
                         .child(
                             el().key("record-face")
                                 .transition(swap())
-                                .child(icon(Icon::Mic, 21.)),
+                                .child(icon(Icon::Mic, 24.).color(color(theme::text()))),
                         )
                         .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                             tx.blur();

@@ -43,8 +43,8 @@ impl Filter {
 /// One button of the rail.
 fn item(key: &'static str, label: &'static str, name: Icon, selected: bool) -> El {
     el().key(key)
-        .size(46., 46.)
-        .radius(13.)
+        .size(40., 40.)
+        .radius(20.)
         .center()
         .role("button")
         .label(label)
@@ -53,8 +53,8 @@ fn item(key: &'static str, label: &'static str, name: Icon, selected: bool) -> E
         .press_scale(0.96)
         .when(selected, |d| d.fill(color(theme::selected())))
         .when(!selected, |d| d.hover_fill(color(theme::raised())))
-        .child(icon(name, 23.).color(color(if selected {
-            theme::accent()
+        .child(icon(name, 24.).color(color(if selected {
+            theme::text()
         } else {
             theme::muted()
         })))
@@ -64,12 +64,12 @@ impl Wasabi {
     pub(super) fn rail(&self) -> El {
         let standard = !self.plugins.open && self.page == Page::Chats;
         col()
-            .w(80.)
+            .w(layout::RAIL)
             .h_full()
-            .fill(color(theme::panel()))
+            .fill(color(theme::chrome()))
             .items_center()
-            .py(16.)
-            .gap(13.)
+            .py(10.)
+            .gap(4.)
             .child(
                 item(
                     "chats-rail",
@@ -120,7 +120,7 @@ impl Wasabi {
                     .radius(999.)
                     .padding(4.)
                     .hover_fill(color(theme::raised()))
-                    .child(self.own_photo(36.))
+                    .child(self.own_photo(28.))
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Profile, false, tx)),
             )
     }
@@ -151,7 +151,7 @@ impl Wasabi {
             .child(frame::drag(
                 col().child(
                     text(if profile { "Profile" } else { "Settings" })
-                        .font(style(18., 600.))
+                        .font(style(20., 600.))
                         .color(color(theme::text())),
                 ),
             ))
@@ -164,7 +164,7 @@ impl Wasabi {
                         .child(self.own_photo(94.))
                         .child(
                             text(self.own_name.clone().unwrap_or_else(|| "You".into()))
-                                .font(style(18., 600.))
+                                .font(style(20., 600.))
                                 .color(color(theme::text())),
                         )
                         .when_some(self.own_jid.as_deref(), |d, jid| {
@@ -180,60 +180,81 @@ impl Wasabi {
         use Filter::*;
         let chip = |label: &'static str, filter: Filter| {
             let selected = filter == self.chat_filter;
-            el().key(format!("filter-{label}"))
+            // How many chats wait there, where that says something.
+            let count = match filter {
+                Unread | Favourites => self
+                    .chats
+                    .iter()
+                    .filter(|c| !c.archived && c.unread > 0 && filter.matches(c))
+                    .count(),
+                _ => 0,
+            };
+            let tint = color(if selected {
+                theme::on_chosen()
+            } else {
+                theme::muted()
+            });
+            row()
+                .key(format!("filter-{label}"))
                 .h(32.)
                 .px(12.)
+                .gap(4.)
                 .center()
                 .radius(999.)
-                .fill(color(if selected {
-                    theme::bubble_out()
-                } else {
-                    theme::raised()
-                }))
+                .border(1., color(theme::border()))
+                .when(selected, |d| d.fill(color(theme::chosen())))
                 .role("button")
                 .label(label)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .hover_fill(color(theme::selected()))
+                .when(!selected, |d| d.hover_fill(color(theme::raised())))
                 .press_scale(0.96)
                 .on_press(move |s: &mut Wasabi| {
                     s.chat_filter = filter;
                     s.more_filters = false;
                     s.rebuild_inbox();
                 })
-                .child(
-                    text(label)
-                        .font(style(13., 500.))
-                        .color(color(theme::text())),
-                )
+                .child(text(label).font(style(14., 600.)).color(tint))
+                .when(count > 0, |d| {
+                    d.child(text(count.to_string()).font(style(12., 600.)).color(tint))
+                })
         };
         let extra = matches!(self.chat_filter, Pinned | Muted | Direct);
         let more = extra || self.more_filters;
         col()
             .gap(8.)
-            .border_sides([0., 0., 1., 0.], color(theme::border()))
-            .pb(15.)
+            .pb(8.)
             .child(
                 row()
-                    .px(16.)
+                    .px(20.)
                     .center_y()
                     .gap(8.)
-                    .child(chip("All", All))
-                    .child(chip("Unread", Unread))
-                    .child(chip("Favourites", Favourites))
-                    .child(chip("Groups", Groups))
-                    .child(el().grow(1.))
+                    .child(
+                        // A narrow list scrolls them sideways.
+                        row()
+                            .key("filters")
+                            .min_w(0.)
+                            .shrink()
+                            .gap(8.)
+                            .scroll_x()
+                            .child(chip("All", All))
+                            .child(chip("Unread", Unread))
+                            .child(chip("Favourites", Favourites))
+                            .child(chip("Groups", Groups)),
+                    )
                     .child(
                         el().key("more-filters")
-                            .padding(4.)
-                            .radius(6.)
+                            .size(36., 32.)
+                            .center()
+                            .radius(999.)
+                            .border(1., color(theme::border()))
                             .role("button")
                             .label("More filters")
                             .focusable(true)
                             .cursor(Cursor::Pointer)
                             .press_scale(0.96)
-                            .when(more, |d| d.fill(color(theme::bubble_out())))
-                            .child(icon(Icon::ListFilter, 18.))
+                            .when(more, |d| d.fill(color(theme::chosen())))
+                            .child(icon(Icon::ChevronDown, 16.))
                             .on_press(|s: &mut Wasabi| s.more_filters = !s.more_filters),
                     ),
             )
@@ -242,7 +263,7 @@ impl Wasabi {
                     row()
                         .key("extra-filters")
                         .h(32.)
-                        .px(12.)
+                        .px(20.)
                         .gap(8.)
                         .transition(Transition::opacity())
                         .child(chip("Pinned", Pinned))

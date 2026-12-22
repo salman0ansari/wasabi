@@ -495,7 +495,7 @@ impl Wasabi {
         let l = layout::Layout::new(width, self.placement.inbox, self.placement.info);
         let panel = self.panel_layer(&l);
         let docked = panel.is_some() && !l.overlay;
-        let space = width - 80. - l.inbox - if docked { l.info } else { 0. };
+        let space = width - layout::RAIL - l.inbox - if docked { l.info } else { 0. };
         let main = el()
             .key("main")
             .size(space, height)
@@ -511,7 +511,7 @@ impl Wasabi {
             .child(self.render_sidebar(l.inbox))
             .child(main)
             .children(panel)
-            .child(self.divider(layout::Divider::Inbox, 80. + l.inbox))
+            .child(self.divider(layout::Divider::Inbox, layout::RAIL + l.inbox))
             .when(docked, |d| {
                 d.child(self.divider(layout::Divider::Info, width - l.info))
             })

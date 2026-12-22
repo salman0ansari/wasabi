@@ -12,6 +12,9 @@ pub(super) enum Divider {
     Info,
 }
 
+/// How wide the icon bar is.
+pub(super) const RAIL: f32 = 64.;
+
 pub(super) struct Layout {
     pub inbox: f32,
     pub info: f32,
@@ -19,12 +22,12 @@ pub(super) struct Layout {
 }
 impl Layout {
     pub fn new(width: f32, inbox: f32, info: f32) -> Self {
-        let inbox = inbox.clamp(328., (width - 80. - 360.).clamp(328., 512.));
-        let info = info.clamp(300., (width - 80. - inbox).clamp(300., 500.));
+        let inbox = inbox.clamp(328., (width - RAIL - 360.).clamp(328., 512.));
+        let info = info.clamp(300., (width - RAIL - inbox).clamp(300., 500.));
         Self {
             inbox,
             info,
-            overlay: width - 80. - inbox - info < 440.,
+            overlay: width - RAIL - inbox - info < 440.,
         }
     }
 }
@@ -146,8 +149,8 @@ impl Wasabi {
         let channel = updates::is_channel(&thread.jid);
         let action = |id: &'static str, name: Icon, label: &'static str| {
             el().key(id)
-                .size(34., 34.)
-                .radius(17.)
+                .size(40., 40.)
+                .radius(20.)
                 .center()
                 .cursor(Cursor::Pointer)
                 .hover_fill(color(theme::raised()))
@@ -155,12 +158,12 @@ impl Wasabi {
                 .role("button")
                 .label(label)
                 .focusable(true)
-                .child(icon(name, 19.).color(color(theme::text())))
+                .child(icon(name, 22.).color(color(theme::text())))
         };
         let names = self.member_line();
         let mut title = col().min_w(0.).shrink().child(
             text(thread.name.to_string())
-                .font(style(15.5, 600.))
+                .font(rune::TextStyle::new(16., 500.).lh(22.))
                 .color(color(theme::text()))
                 .truncate(),
         );
@@ -175,7 +178,7 @@ impl Wasabi {
         let name = row()
             .key("thread-name")
             .center_y()
-            .gap(12.)
+            .gap(15.)
             .min_w(0.)
             .shrink()
             .when(!channel, |d| {
@@ -185,7 +188,7 @@ impl Wasabi {
                     .focusable(true)
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| s.toggle_info(tx))
             })
-            .child(self.portrait(&thread.jid, &thread.name, 43.))
+            .child(self.portrait(&thread.jid, &thread.name, 40.))
             .child(title);
         row()
             .h(64.)
@@ -199,10 +202,10 @@ impl Wasabi {
             .child(frame::drag(el().grow(1.).min_w(15.).h_full()))
             .when(!compact && !channel, |d| {
                 d.children([Icon::Video, Icon::Phone].map(|name| {
-                    el().size(36., 36.)
+                    el().size(40., 40.)
                         .center()
                         .opacity(0.5)
-                        .child(icon(name, 20.))
+                        .child(icon(name, 22.))
                 }))
             })
             .child(
@@ -259,6 +262,6 @@ mod tests {
         assert!(!Layout::new(1360., 376., 356.).overlay);
         assert!(Layout::new(1100., 376., 356.).overlay);
         let narrow = Layout::new(800., 500., 480.);
-        assert!(narrow.info + narrow.inbox + 80. <= 800.);
+        assert!(narrow.info + narrow.inbox + RAIL <= 800.);
     }
 }
