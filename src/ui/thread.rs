@@ -468,7 +468,8 @@ impl Wasabi {
                         text(format!("{note} — {by}"))
                             .font(SMALL)
                             .color(color(theme::muted()))
-                            .wrap(),
+                            // A long link in a kept message must break too.
+                            .wrap_anywhere(),
                     )
             }))
             .when(m.kind == Kind::Voice, |d| {
