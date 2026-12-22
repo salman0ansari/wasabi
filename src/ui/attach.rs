@@ -439,7 +439,7 @@ impl Wasabi {
                 d.child(
                     control("attach", "Attach")
                         .hover_fill(color(theme::border()))
-                        .child(icon(Icon::Plus, 24.).color(color(theme::text())))
+                        .child(icon(Icon::Plus, 20.).color(color(theme::text())))
                         .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                             let (x, y) = tx
                                 .press_point()
@@ -451,7 +451,7 @@ impl Wasabi {
             .child(
                 control("emoji", "Emoji")
                     .hover_fill(color(theme::border()))
-                    .child(icon(Icon::FaceSlightlySmiling, 24.).color(color(theme::text())))
+                    .child(icon(Icon::FaceSlightlySmiling, 20.).color(color(theme::text())))
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                         s.open_emoji(super::emoji::EmojiTarget::Composer, tx)
                     }),
@@ -497,7 +497,7 @@ impl Wasabi {
                         .child(
                             el().key("record-face")
                                 .transition(swap())
-                                .child(icon(Icon::Mic, 24.).color(color(theme::text()))),
+                                .child(icon(Icon::Mic, 20.).color(color(theme::text()))),
                         )
                         .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                             tx.blur();
