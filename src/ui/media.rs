@@ -15,7 +15,7 @@ use rune::{
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::rt::{BODY, SMALL, SharedString, When, color, style};
-use super::{Icon, Wasabi, icon, theme};
+use super::{Icon, Wasabi, icon, theme, video};
 use crate::media::{Fit, LoadError, Preview};
 use crate::model::{Kind, MediaKey, Message};
 use crate::wa::Command;
@@ -240,6 +240,8 @@ enum Slot {
     Thumb(MediaKey, u32),
     /// A link card's thumbnail, by its address.
     Link(SharedString),
+    /// The picture a video message carries.
+    Video(MediaKey),
 }
 
 /// The decoded pictures of bubbles, strips and link cards.
@@ -320,7 +322,7 @@ impl Wasabi {
         let (key, shrink) = match &slot {
             Slot::Bubble(key) => (key.clone(), None),
             Slot::Thumb(key, side) => (key.clone(), Some(*side)),
-            Slot::Link(_) => return,
+            Slot::Link(_) | Slot::Video(_) => return,
         };
         let at = slot.clone();
         let request = request(
@@ -352,6 +354,18 @@ impl Wasabi {
         });
         let mut cache = self.pictures.cache.borrow_mut();
         cache.insert(slot, Picture::loading(request), 0);
+    }
+
+    /// Decode a video's embedded picture, once.
+    pub(super) fn thumbnail_pixels(&self, key: MediaKey, bytes: &Arc<[u8]>) -> Option<Pixels> {
+        let slot = Slot::Video(key);
+        match self.look(&slot) {
+            Some(seen) => seen.pixels,
+            None => {
+                self.load_link(slot, bytes.clone());
+                None
+            }
+        }
     }
 
     fn picture_arrived(&mut self, slot: Slot, result: Result<Preview, LoadError>) -> bool {
@@ -433,8 +447,10 @@ fn waiting(error: Option<LoadError>) -> El {
 }
 
 pub(super) struct Viewer {
-    key: MediaKey,
+    pub(super) key: MediaKey,
     photo: Photo,
+    /// Set instead of a photo when it's a video.
+    pub(super) video: Option<Box<video::Video>>,
     /// The smaller copy from the chat, shown until the full one is ready.
     placeholder: Option<Pixels>,
     zoom: Zoom,
@@ -452,7 +468,7 @@ struct Zoom {
     focus: (f32, f32),
 }
 
-fn thumb_key(row: i64) -> String {
+pub(super) fn thumb_key(row: i64) -> String {
     format!("viewer-thumb-{row}")
 }
 
@@ -468,7 +484,7 @@ impl Wasabi {
         let Some(viewer) = self.viewer.as_ref() else {
             return;
         };
-        let photos = chat_photos(self.viewer_messages(viewer), &viewer.key);
+        let photos = chat_media(self.viewer_messages(viewer), &viewer.key);
         let Some(index) = photos.iter().position(|m| m.row == viewer.key.row) else {
             return;
         };
@@ -492,6 +508,14 @@ impl Wasabi {
     /// Open the viewer on a photo at full size, showing `placeholder` while
     /// it loads.
     fn open_photo_over(&mut self, key: MediaKey, placeholder: Option<Pixels>, tx: &mut Tx) {
+        let shown = self.thread.iter().flat_map(|t| t.messages.iter());
+        let video = shown
+            .chain(self.info.items.iter())
+            .find(|m| m.kind == Kind::Video && m.media_key() == key)
+            .cloned();
+        if let Some(video) = video {
+            return self.open_video(&video, tx);
+        }
         let photo = Photo::load(key.clone(), &self.app, &self.commands);
         // The strip keeps its place while stepping; only bring this one in.
         tx.scroll_into_view_in("viewer-strip", thumb_key(key.row));
@@ -500,23 +524,24 @@ impl Wasabi {
         self.viewer = Some(Viewer {
             key,
             photo,
+            video: None,
             placeholder,
             zoom: Zoom::default(),
         });
     }
 }
 
-/// The photos the viewer steps through: every photo and sticker of the
+/// What the viewer steps through: every photo, sticker and video of the
 /// open chat that has its original, in chat order.
 ///
 /// A thread includes rows retained as placeholders by plugins. Do not
 /// expose their originals through the previous and next photo controls.
-fn chat_photos<'a>(messages: &'a [Message], key: &MediaKey) -> Vec<&'a Message> {
+fn chat_media<'a>(messages: &'a [Message], key: &MediaKey) -> Vec<&'a Message> {
     let mut photos: Vec<_> = messages
         .iter()
         .filter(|m| {
             m.chat_jid == key.chat
-                && matches!(m.kind, Kind::Image | Kind::Sticker)
+                && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video)
                 && m.has_original
                 && !m
                     .plugin
@@ -534,6 +559,17 @@ impl Viewer {
         Self {
             key,
             photo: Photo::ready(preview),
+            video: None,
+            placeholder: None,
+            zoom: Zoom::default(),
+        }
+    }
+
+    pub fn video(key: MediaKey, video: video::Video) -> Self {
+        Self {
+            key,
+            photo: Photo(Default::default()),
+            video: Some(Box::new(video)),
             placeholder: None,
             zoom: Zoom::default(),
         }
@@ -542,7 +578,10 @@ impl Viewer {
     pub fn still_present(&self, messages: &[Message]) -> bool {
         messages.iter().any(|m| {
             m.row == self.key.row
-                && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::ViewOnce)
+                && matches!(
+                    m.kind,
+                    Kind::Image | Kind::Sticker | Kind::Video | Kind::ViewOnce
+                )
                 && m.media_key() == self.key
         })
     }
@@ -550,7 +589,7 @@ impl Viewer {
     pub fn render(&self, app: &Wasabi) -> El {
         let (vw, vh) = app.window.get();
         let messages = app.viewer_messages(self);
-        let photos = chat_photos(messages, &self.key);
+        let photos = chat_media(messages, &self.key);
         // View-once photos aren't in the list, so they get no strip.
         let index = photos.iter().position(|m| m.row == self.key.row);
         let strip = index.map(|index| strip(app, &photos, index));
@@ -619,12 +658,20 @@ impl Viewer {
                     }
                 })
         });
+        let stage = self
+            .video
+            .as_deref()
+            .map(|v| video::stage(app, self, v, strip_h));
+        let is_video = stage.is_some();
         el().key("photo-viewer")
             .size(vw, vh)
             .fill(color(0x0b0c0e))
             .hit()
             .cursor(Cursor::Pointer)
-            .label("Close photo")
+            .label("Close viewer")
+            .when(is_video, |d| {
+                d.on_pointer_move(|s: &mut Wasabi, _| video::pointer_moved(s))
+            })
             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.cancel(tx))
             // The wheel zooms; a trackpad moves around a zoomed photo.
             .on_wheel(move |s: &mut Wasabi, e: WheelEvent, _| {
@@ -653,7 +700,7 @@ impl Viewer {
                 true
             })
             .transition(Transition::opacity())
-            .when(image.is_none(), |d| {
+            .when(image.is_none() && !is_video, |d| {
                 d.child(
                     el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
                         .center()
@@ -661,6 +708,7 @@ impl Viewer {
                 )
             })
             .children(photo)
+            .children(stage.into_iter().flatten())
             .when(photos.len() > 1 && index.is_some(), |d| {
                 d.child(step_button(false, (vw, vh)))
                     .child(step_button(true, (vw, vh)))
@@ -701,7 +749,12 @@ fn strip(app: &Wasabi, photos: &[&Message], index: usize) -> El {
 /// One photo in the viewer's strip. Loads only once on screen.
 fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
     let key = message.media_key();
-    let image = app.look(&small(key.clone(), THUMB)).and_then(|s| s.pixels);
+    let is_video = message.kind == Kind::Video;
+    let image = if is_video {
+        app.video_thumbnail(message)
+    } else {
+        app.look(&small(key.clone(), THUMB)).and_then(|s| s.pixels)
+    };
     let (seen, open) = (key.clone(), key.clone());
     el().key(thumb_key(key.row))
         .size(THUMB, THUMB)
@@ -717,10 +770,10 @@ fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
         )
         .hover_group()
         .cursor(Cursor::Pointer)
-        .label("Show photo")
+        .label(if is_video { "Show video" } else { "Show photo" })
         .focusable(true)
         .on_visible(move |s: &mut Wasabi, visible, _| {
-            if visible {
+            if visible && !is_video {
                 s.load_picture(small(seen.clone(), THUMB));
             }
         })
@@ -732,6 +785,10 @@ fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
                     .pixels_fit(&image, SurfaceFit::Fill)
                     .when(!current, |d| d.group_opacity(0.7, 1.)),
             )
+        })
+        .when(is_video, |d| {
+            let play = icon(Icon::Play, 18.).color(color(0xffffff));
+            d.center().child(play)
         })
 }
 
@@ -779,7 +836,7 @@ fn top_bar(m: Option<Message>) -> El {
         super::short_clock(m.ts)
     );
     // View-once photos are only looked at.
-    let kept = matches!(m.kind, Kind::Image | Kind::Sticker);
+    let kept = matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video);
     let (reply, forward, save) = (m.clone(), m.clone(), m);
     bar.child(
         col()
@@ -822,9 +879,9 @@ fn step_button(forward: bool, (vw, vh): (f32, f32)) -> El {
         arrow.rotate(std::f32::consts::PI)
     };
     let (id, name, left) = if forward {
-        ("viewer-next", "Next photo", vw - 20. - 44.)
+        ("viewer-next", "Next", vw - 20. - 44.)
     } else {
-        ("viewer-previous", "Previous photo", 20.)
+        ("viewer-previous", "Previous", 20.)
     };
     round_button(id, name, 44., arrow)
         .absolute(left, vh * 0.5 - 22.)
@@ -850,7 +907,7 @@ pub(super) fn visible_row(messages: &[Message], row: i64) -> Option<usize> {
 pub(super) fn album_run(messages: &[Message], at: usize) -> Option<&[Message]> {
     let m = &messages[at];
     let eligible = |m: &Message| {
-        m.kind == Kind::Image
+        matches!(m.kind, Kind::Image | Kind::Video)
             && m.has_original
             && m.details.album.is_some()
             && m.plugin.is_none()
@@ -937,6 +994,9 @@ pub(super) fn collage(app: &Wasabi, items: &[Message], width: f32) -> El {
 }
 
 pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) -> El {
+    if message.kind == Kind::Video {
+        return video::tile(app, message, bounds.unwrap_or((288., 208.)));
+    }
     let key = message.media_key();
     let slot = Slot::Bubble(key.clone());
     // Only drawing a photo starts its download.
@@ -1114,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn steps_through_the_chat_photos_in_order_from_both_sources() {
+    fn steps_through_photos_and_videos_in_order_from_both_sources() {
         let mut messages: Vec<_> = (1..=7).map(photo).collect();
         messages[1].plugin = Some(PluginView {
             hidden_by: Some("Hide".into()),
@@ -1130,11 +1190,13 @@ mod tests {
         messages[4].kind = Kind::Sticker;
         messages[4].details.album = None;
         messages[5].has_original = false;
+        // Videos are stepped through with the photos.
+        messages[6].kind = Kind::Video;
         messages.push(photo(8));
         messages[7].chat_jid = "elsewhere".into();
         let key = messages[0].media_key();
         for _ in 0..2 {
-            let visible = chat_photos(&messages, &key);
+            let visible = chat_media(&messages, &key);
             assert_eq!(visible.iter().map(|m| m.row).collect::<Vec<_>>(), [1, 5, 7]);
             messages.reverse();
         }

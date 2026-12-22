@@ -253,7 +253,7 @@ impl Wasabi {
             }
             _ => return,
         };
-        let (control, _, done) = playback::play(bytes, false);
+        let (control, _, done) = playback::play(bytes);
         let task = self.wait(done, |this, result, _| {
             if let Some(Draft::Ready { preview, .. }) = &mut this.attachment {
                 *preview = None;

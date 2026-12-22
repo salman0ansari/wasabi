@@ -269,7 +269,7 @@ impl Wasabi {
             && prev.is_some_and(|p| {
                 p.kind != Kind::Album && p.from_me == m.from_me && p.sender_jid == m.sender_jid
             });
-        let inline = m.has_original && matches!(m.kind, Kind::Image | Kind::Sticker);
+        let inline = m.has_original && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video);
         // No text of its own: show the type label as a muted placeholder.
         let placeholder = m.kind != Kind::Text && m.body.is_none();
         let body: String = match (&m.body, m.kind) {
@@ -325,7 +325,7 @@ impl Wasabi {
             col()
                 .max_w_full()
                 // As wide as what it shows, so captions wrap under it.
-                .when(inline && !grouped && m.kind == Kind::Image, |d| {
+                .when(inline && !grouped && m.kind != Kind::Sticker, |d| {
                     d.max_w(294.)
                 })
                 .when(m.details.link.is_some(), |d| d.max_w(326.))
@@ -461,8 +461,9 @@ impl Wasabi {
                 .when(
                     (!grouped
                         && m.has_original
-                        && (matches!(m.kind, Kind::Video | Kind::Audio)
-                            || (row_.busy && matches!(m.kind, Kind::Image | Kind::Sticker))))
+                        && (m.kind == Kind::Audio
+                            || (row_.busy
+                                && matches!(m.kind, Kind::Image | Kind::Sticker | Kind::Video))))
                         || (row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
                     |d| d.child(files::actions(m, row_.busy)),
                 )

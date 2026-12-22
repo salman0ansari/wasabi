@@ -1,7 +1,6 @@
 //! Attachment actions belong to the open chat. Dropping the waiting task
 //! cancels a download or stops the player.
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -12,9 +11,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::media::{self, Abort};
 use super::rt::{BODY, SMALL, Task, When, color, style};
 use super::thread::inset;
-use super::{Icon, Wasabi, icon, theme};
+use super::{Icon, Wasabi, icon, theme, video};
 use crate::model::{Kind, MediaKey, Message};
-use crate::paths::Paths;
 use crate::playback;
 use crate::wa::Command;
 
@@ -43,6 +41,16 @@ impl Wasabi {
     pub(super) fn get_file(&mut self, message: &Message, save: bool, tx: &mut Tx) {
         let key = message.media_key();
         let kind = message.kind;
+        if !save {
+            // Videos play in the viewer.
+            if kind == Kind::Video {
+                return self.open_video(message, tx);
+            }
+            // A voice note and a video never play at once.
+            if self.viewer.as_ref().is_some_and(|v| v.video.is_some()) {
+                self.viewer = None;
+            }
+        }
         if self.active.take().is_some_and(|a| a.key == key) {
             return;
         }
@@ -101,9 +109,8 @@ impl Wasabi {
     fn fetch(&mut self, run: u64, key: MediaKey, kind: Kind, dest: Option<PathBuf>) {
         let app = self.app.clone();
         let commands = self.commands.clone();
-        let paths = self.paths.clone();
         let task = Abort::spawn(async move {
-            let done = transfer(&app, run, commands, paths, key, kind, dest).await;
+            let done = transfer(&app, run, commands, key, kind, dest).await;
             app.update_if(move |this, _| {
                 if !this.is_running(run) {
                     return false;
@@ -140,7 +147,6 @@ async fn transfer(
     app: &rune::AppHandle<Wasabi>,
     run: u64,
     commands: UnboundedSender<Command>,
-    paths: Arc<Paths>,
     key: MediaKey,
     kind: Kind,
     dest: Option<PathBuf>,
@@ -180,22 +186,25 @@ async fn transfer(
                 true
             });
         }
-        Kind::Video if !once => {
-            let temp = tokio::task::spawn_blocking(move || {
-                playback::system_video(&paths.account, &file.bytes)
-            })
-            .await??;
+        Kind::Video if once => {
+            let copy =
+                tokio::task::spawn_blocking(move || crate::video::private_copy(&file.bytes, None))
+                    .await??;
+            let shown = key.clone();
             app.update_if(move |this, _| {
                 if !this.is_running(run) {
                     return false;
                 }
-                this.video = Some((key, temp));
+                let video = video::Video::new(None, None);
+                this.viewer = Some(media::Viewer::video(shown.clone(), video));
+                this.start_video(&shown, copy);
                 true
             });
+            // Marked as played only once it has been watched to the end.
             return Ok(());
         }
-        Kind::Audio | Kind::Voice | Kind::Video => {
-            let (_control, started, done) = playback::play(file.bytes, file.kind == Kind::Video);
+        Kind::Audio | Kind::Voice => {
+            let (_control, started, done) = playback::play(file.bytes);
             if let Ok(player) = started.await {
                 app.update_if(move |this, _| {
                     let Some(active) = this.active.as_mut().filter(|a| a.run == run) else {
@@ -248,10 +257,7 @@ pub(super) fn actions(m: &Message, busy: bool) -> El {
             .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&message, save, tx))
     };
     let fact = |label: String| text(label).font(SMALL).color(color(theme::muted()));
-    let play = matches!(
-        m.kind,
-        Kind::Video | Kind::Voice | Kind::Audio | Kind::ViewOnce
-    );
+    let play = matches!(m.kind, Kind::Voice | Kind::Audio | Kind::ViewOnce);
     row()
         .flex_wrap()
         .center_y()
@@ -263,7 +269,6 @@ pub(super) fn actions(m: &Message, busy: bool) -> El {
                     "■ Stop"
                 } else {
                     match m.kind {
-                        Kind::Video => "▶ Open video",
                         Kind::ViewOnce => "① Open once",
                         _ => "▶ Play",
                     }

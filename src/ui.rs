@@ -37,6 +37,7 @@ mod sidebar;
 mod theme;
 mod thread;
 mod updates;
+mod video;
 
 use std::cell::Cell;
 use std::rc::Rc;
