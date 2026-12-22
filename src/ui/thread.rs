@@ -6,6 +6,53 @@ use rune::{Link, Span, TextStyle, Transition};
 
 use super::*;
 
+/// What to do with no chat open.
+fn shortcuts() -> El {
+    let tile = |id: &'static str, label: &'static str, name: Icon| {
+        col()
+            .key(id)
+            .w(80.)
+            .center_y()
+            .gap(10.)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .press_scale(0.96)
+            .child(
+                el().size(64., 64.)
+                    .center()
+                    .radius(16.)
+                    .fill(color(theme::panel()))
+                    .border(1., color(theme::border()))
+                    .hover_fill(color(theme::raised()))
+                    .child(icon(name, 24.).color(color(theme::muted()))),
+            )
+            .child(muted(label))
+    };
+    row()
+        .pt(24.)
+        .gap(4.)
+        .child(tile("empty-new-chat", "New chat", Icon::Plus).on_press(
+            |s: &mut Wasabi, tx: &mut Tx| {
+                s.navigate(nav::Page::Chats, false, tx);
+                tx.focus_when_shown(s.search.input.key, false);
+            },
+        ))
+        .child(
+            tile("empty-new-group", "New group", Icon::Users)
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.ask(prompt::Ask::NewGroup, "", tx)),
+        )
+        .child(
+            tile("empty-starred", "Starred", Icon::Star)
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(nav::Page::Starred, false, tx)),
+        )
+        .child(
+            tile("empty-settings", "Settings", Icon::Settings)
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(nav::Page::Settings, false, tx)),
+        )
+}
+
 impl Wasabi {
     pub(super) fn render_thread(&self, width: f32) -> El {
         let Some(thread) = &self.thread else {
@@ -28,7 +75,8 @@ impl Wasabi {
                             "Loading…"
                         } else {
                             "Select a chat to start messaging"
-                        })),
+                        }))
+                        .when(self.selected.is_none(), |d| d.child(shortcuts())),
                 ))
                 .child(frame::drag(
                     el().pin(Some(0.), Some(0.), Some(0.), None).h(64.),
