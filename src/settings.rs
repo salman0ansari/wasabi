@@ -25,11 +25,34 @@ pub struct Settings {
     pub notify_groups: bool,
     /// How much of a new message its notification shows.
     pub notification_preview: Preview,
+    /// Whether a new message's notification asks the desktop for a sound.
+    pub notification_sound: bool,
+    /// A tick when a message sent from here goes out.
+    pub sent_sound: bool,
+    /// Say when someone reacts to one of our messages.
+    pub notify_reactions: bool,
+    /// Say when a contact posts a Status.
+    pub notify_status: bool,
+    /// Note in a chat that the contact's security code changed.
+    pub security_notifications: bool,
     /// Maximum downloaded media kept per account. Zero disables caching.
     pub media_cache_mib: u32,
     /// Chats show photos in HD where there is an HD copy, instead of loading
     /// it when the photo is opened.
     pub hd_photos: bool,
+    /// The note about headphones, on the first call, has been read.
+    pub headphones_noted: bool,
+    /// Photos we send keep more detail.
+    pub hd_uploads: bool,
+    /// Download media as it comes on screen, without being asked.
+    pub auto_photos: bool,
+    pub auto_audio: bool,
+    pub auto_videos: bool,
+    pub auto_documents: bool,
+    /// A typed smiley such as ":)" turns into its emoji.
+    pub emoji_text: bool,
+    /// Animated stickers move by themselves, not only under the pointer.
+    pub animate_stickers: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,8 +89,21 @@ impl Default for Settings {
             notifications: true,
             notify_groups: true,
             notification_preview: Preview::Full,
+            notification_sound: true,
+            sent_sound: false,
+            notify_reactions: false,
+            notify_status: false,
+            security_notifications: false,
             media_cache_mib: 256,
             hd_photos: false,
+            headphones_noted: false,
+            hd_uploads: false,
+            auto_photos: true,
+            auto_audio: false,
+            auto_videos: false,
+            auto_documents: false,
+            emoji_text: true,
+            animate_stickers: true,
         }
     }
 }
@@ -128,6 +164,12 @@ mod tests {
         assert!(s.wallpaper && s.notifications && s.notify_groups);
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
-        assert!(!s.hd_photos);
+        assert!(!s.headphones_noted);
+        assert!(s.notification_sound);
+        assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
+        assert!(!s.security_notifications);
+        assert!(!s.hd_photos && !s.hd_uploads);
+        assert!(s.auto_photos && !s.auto_audio && !s.auto_videos && !s.auto_documents);
+        assert!(s.emoji_text && s.animate_stickers);
     }
 }

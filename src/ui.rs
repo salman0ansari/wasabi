@@ -5,6 +5,7 @@
 //! their results are applied on the UI thread.
 
 mod attach;
+mod call;
 mod chats;
 mod compose;
 mod contact;
@@ -36,6 +37,7 @@ mod prompt;
 mod rt;
 mod select;
 mod sidebar;
+mod smiley;
 mod theme;
 mod thread;
 mod updates;
@@ -75,6 +77,7 @@ pub struct Wasabi {
     /// The window has the keyboard.
     focused: bool,
     keys: keys::Keys,
+    calls: call::State,
     portraits: portrait::Portraits,
     /// Decoded photos and stickers, loaded the first time they're drawn.
     pictures: media::Pictures,
@@ -109,6 +112,7 @@ pub struct Wasabi {
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     composer: TextField,
+    smileys: smiley::Smileys,
     /// Unsent text per chat, as last saved; ahead of the stored copy.
     drafts: std::collections::HashMap<String, String>,
     /// Bumped per keystroke, so only the last pause saves a draft.
@@ -249,6 +253,8 @@ struct Thread {
     version: Option<(i64, i64)>,
     /// The message pinned in this chat, shown in a bar under the header.
     pinned: Option<crate::store::PinnedMessage>,
+    /// When the security code changed here, oldest first.
+    security: Vec<i64>,
 }
 
 /// The element key of the open chat's scrolling list. It differs per chat,
@@ -308,6 +314,7 @@ impl Wasabi {
             maximized: Cell::new(false),
             focused: false,
             keys: keys::Keys::load(&[]),
+            calls: Default::default(),
             portraits: Default::default(),
             pictures: Default::default(),
             own_jid: None,
@@ -336,6 +343,7 @@ impl Wasabi {
             video: None,
             unlink_armed: false,
             composer: TextField::new("composer", "Type a message").multiline(),
+            smileys: Default::default(),
             drafts: Default::default(),
             draft_seq: 0,
             settings,
@@ -493,12 +501,21 @@ impl Wasabi {
         self.maximized.set(cx.is_maximized());
         self.follow_system(cx.system_dark());
         // Named, or Rune takes one screen for another and slides its parts over.
+        // A call put away sits above the app, which gets what is left.
+        let bar = self.call_bar(width);
+        let under = self.call_bar_height();
+        self.window.set((width, height - under));
         let body = match &self.link {
             Link::Pairing { qr } => self.render_link(qr.clone()).key("link"),
             Link::Starting if self.chats.is_empty() => {
                 centered(muted("Connecting to WhatsApp…")).key("connecting")
             }
             _ => self.render_main().key("home"),
+        };
+        self.window.set((width, height));
+        let body = match bar {
+            Some(bar) => col().key("with-call").child(bar).child(body),
+            None => body,
         };
         let overlay = match &self.picker.mode {
             Some(PickerMode::Emoji(_)) => Some(self.emoji_panel()),
@@ -516,6 +533,7 @@ impl Wasabi {
             self.list_dialog_view(),
             self.contacts_dialog_view(),
             self.photo_layer(),
+            self.call_card(width, height),
         ];
         el().key("root")
             .size(width, height)
@@ -524,6 +542,10 @@ impl Wasabi {
                 d.border(1., color(theme::border()))
             })
             .child(body)
+            .children(
+                self.call_screen(width, height)
+                    .map(|screen| screen.absolute(0., 0.)),
+            )
             .child(self.controls())
             .children(
                 layers

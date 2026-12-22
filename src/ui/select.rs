@@ -66,7 +66,12 @@ impl Wasabi {
         let rows: Vec<i64> = self
             .selected_messages()
             .into_iter()
-            .filter(|m| !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album))
+            .filter(|m| {
+                !matches!(
+                    m.kind,
+                    Kind::Deleted | Kind::ViewOnce | Kind::Album | Kind::Call
+                )
+            })
             .map(|m| m.row)
             .collect();
         if rows.is_empty() {
@@ -105,9 +110,12 @@ impl Wasabi {
         let copyable = selected
             .iter()
             .any(|m| m.kind == Kind::Text && m.body.is_some());
-        let forwardable = selected
-            .iter()
-            .any(|m| !matches!(m.kind, Kind::Deleted | Kind::ViewOnce | Kind::Album));
+        let forwardable = selected.iter().any(|m| {
+            !matches!(
+                m.kind,
+                Kind::Deleted | Kind::ViewOnce | Kind::Album | Kind::Call
+            )
+        });
         let armed = self.selecting.as_ref().is_some_and(|s| s.armed);
         let action = |id: &'static str, name: Icon, label: &'static str, enabled: bool| {
             el().key(id)

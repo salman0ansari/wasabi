@@ -205,17 +205,25 @@ impl Wasabi {
             .child(frame::drag(
                 el().grow(1.).min_w(if compact { 0. } else { 15. }).h_full(),
             ))
-            .when(!compact && !channel, |d| {
-                d.children([Icon::Video, Icon::Phone].map(|name| {
+            .when(!channel, |d| {
+                let unavailable = |label: &'static str, name: Icon| {
                     el().size(40., 40.)
                         .center()
                         .opacity(0.5)
-                        .label(match name {
-                            Icon::Video => "Video call (not available)",
-                            _ => "Voice call (not available)",
-                        })
+                        .label(label)
                         .child(icon(name, 20.))
-                }))
+                };
+                let chat = thread.jid.clone();
+                // A narrow chat has room for the call that works.
+                d.when(!compact, |d| {
+                    d.child(unavailable("Video call (not available)", Icon::Video))
+                })
+                .child(if self.can_call(&thread.jid) {
+                    action("voice-call", Icon::Phone, "Voice call")
+                        .on_press(move |s: &mut Wasabi, _: &mut Tx| s.start_call(chat.clone()))
+                } else {
+                    unavailable("Voice call (not available)", Icon::Phone)
+                })
             })
             .child(
                 action("search-in-chat", Icon::Search, "Search in chat")

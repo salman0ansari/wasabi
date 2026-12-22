@@ -252,7 +252,7 @@ impl Wasabi {
         };
         row()
             .key("window-controls")
-            .pin(None, Some(17.), Some(0.), None)
+            .pin(None, Some(17. + self.call_bar_height()), Some(0.), None)
             .pr(12.)
             .pl(4.)
             .center_y()

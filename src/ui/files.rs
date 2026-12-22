@@ -128,6 +128,33 @@ impl Wasabi {
         self.viewer = None;
     }
 
+    /// Downloads a message's file once it's drawn on screen, if that's
+    /// wanted for its kind. It doesn't open or play anything.
+    pub(super) fn auto_fetch(&self, m: &Message) -> Option<El> {
+        let s = &self.settings;
+        let wanted = match m.kind {
+            Kind::Voice | Kind::Audio => s.auto_audio,
+            Kind::Video => s.auto_videos,
+            Kind::Document => s.auto_documents,
+            _ => false,
+        };
+        if !wanted || !m.has_original || s.media_cache_mib == 0 {
+            return None;
+        }
+        let (key, kind) = (m.media_key(), m.kind);
+        Some(
+            el().key(format!("auto-fetch-{}", m.row))
+                .pin(Some(0.), Some(0.), None, None)
+                .size(1., 1.)
+                .on_visible(move |s: &mut Wasabi, visible, _| {
+                    if visible {
+                        let key = key.clone();
+                        let _ = s.commands.send(Command::Prefetch { key, kind });
+                    }
+                }),
+        )
+    }
+
     pub(super) fn get_file(&mut self, message: &Message, save: bool, tx: &mut Tx) {
         let key = message.media_key();
         let kind = message.kind;
@@ -626,7 +653,7 @@ pub(super) fn document(m: &Message, busy: bool) -> El {
         })
 }
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..1048576 => format!("{:.1} KB", bytes as f64 / 1024.),

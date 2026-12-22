@@ -6,7 +6,6 @@
 //! The camera is opened by [`Capture::start`] and nothing else, and dropping
 //! the [`Capture`] has released it by the time it returns. Nothing of the
 //! picture is ever logged.
-#![allow(dead_code)] // Until the call screens use it.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};

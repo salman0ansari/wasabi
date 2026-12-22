@@ -136,13 +136,7 @@ fn play_opus(
         }
     }
     let shared = Shared::new(out, config.sample_rate, to);
-    let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => output::<f32>(&device, config, shared.clone()),
-        cpal::SampleFormat::I16 => output::<i16>(&device, config, shared.clone()),
-        cpal::SampleFormat::I32 => output::<i32>(&device, config, shared.clone()),
-        cpal::SampleFormat::U16 => output::<u16>(&device, config, shared.clone()),
-        other => anyhow::bail!("Sound output format {other} isn't supported"),
-    }?;
+    let stream = stream(&device, &supported, shared.clone())?;
     stream.play()?;
     let _ = started.send(Player(shared.clone()));
     loop {
@@ -158,6 +152,84 @@ fn play_opus(
         ) {
             return Ok(false);
         }
+    }
+}
+
+/// A short quiet tick, for a message that has gone out. It plays on its own
+/// thread, and nothing happens without a sound output.
+pub fn tick() {
+    use std::sync::atomic::AtomicBool;
+    // Messages sent together tick once.
+    static TICKING: AtomicBool = AtomicBool::new(false);
+    if TICKING.swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("wasabi-tick".into())
+        .spawn(|| {
+            if let Err(e) = play_tick() {
+                log::debug!("no tick: {e:#}");
+            }
+            TICKING.store(false, Relaxed);
+        });
+    if spawned.is_err() {
+        TICKING.store(false, Relaxed);
+    }
+}
+
+fn play_tick() -> Result<()> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("No sound output found")?;
+    let supported = device.default_output_config()?;
+    let config = supported.config();
+    let channels = usize::from(config.channels);
+    let samples = tick_samples(config.sample_rate, channels);
+    let shared = Shared::new(samples, config.sample_rate, channels);
+    let stream = stream(&device, &supported, shared.clone())?;
+    stream.play()?;
+    // A device that stalls mustn't keep the thread.
+    for _ in 0..40 {
+        if shared.finished() || shared.failed() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Let the device play what it has buffered.
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(())
+}
+
+/// 60 ms of a soft tone that fades in and dies away, the same in every
+/// channel.
+fn tick_samples(rate: u32, channels: usize) -> Vec<f32> {
+    let frames = rate as usize * 60 / 1000;
+    let mut out = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let t = i as f32 / rate as f32;
+        let fade_in = (t / 0.004).min(1.);
+        let fade_out = 1. - i as f32 / frames as f32;
+        let sample =
+            (t * 1400. * std::f32::consts::TAU).sin() * 0.12 * fade_in * fade_out * fade_out;
+        out.extend(std::iter::repeat_n(sample, channels));
+    }
+    out
+}
+
+/// An output stream in whichever sample format the device wants.
+fn stream(
+    device: &cpal::Device,
+    supported: &cpal::SupportedStreamConfig,
+    shared: Shared,
+) -> Result<cpal::Stream> {
+    let config = supported.config();
+    match supported.sample_format() {
+        cpal::SampleFormat::F32 => output::<f32>(device, config, shared),
+        cpal::SampleFormat::I16 => output::<i16>(device, config, shared),
+        cpal::SampleFormat::I32 => output::<i32>(device, config, shared),
+        cpal::SampleFormat::U16 => output::<u16>(device, config, shared),
+        other => anyhow::bail!("Sound output format {other} isn't supported"),
     }
 }
 
@@ -441,6 +513,17 @@ fn encode(samples: &[f32]) -> Result<crate::media::Attachment> {
 #[cfg(test)]
 mod voice_tests {
     use super::*;
+    #[test]
+    fn the_tick_is_short_and_quiet() {
+        let samples = tick_samples(48_000, 2);
+        assert_eq!(samples.len(), 2880 * 2);
+        assert!(samples.iter().all(|s| s.abs() <= 0.12));
+        assert!(samples.iter().any(|s| s.abs() > 0.05));
+        // No click at either end.
+        assert_eq!(samples[0], 0.);
+        assert!(samples[samples.len() - 1].abs() < 0.001);
+    }
+
     #[test]
     fn too_short_is_rejected() {
         assert!(encode(&[0.0; 100]).is_err());

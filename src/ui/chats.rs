@@ -1,6 +1,7 @@
 //! What the app does: applying changes from WhatsApp, opening chats, loading
 //! messages, search, drafts and sending.
 use super::*;
+use crate::wa::account::Request;
 
 /// What the chat list and the Updates page show.
 #[derive(Default)]
@@ -37,6 +38,8 @@ impl Wasabi {
                     self.link = link;
                 }
                 Update::OnceAvailable(keys) => self.once = Rc::new(keys),
+                Update::Call(call) => self.show_call(call, tx),
+                Update::MissedCall { chat, name, video } => self.notify_missed(chat, &name, video),
                 Update::HistoryStored => {
                     if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
                         t.reached_start = false;
@@ -45,6 +48,18 @@ impl Wasabi {
                 }
                 Update::DataChanged => data_changed = true,
                 Update::Notify(notices) => self.notify(notices, tx),
+                Update::Sent => {
+                    if self.settings.sent_sound {
+                        crate::playback::tick();
+                    }
+                }
+                Update::SecurityChanged(user, lid) => {
+                    if self.settings.security_notifications {
+                        let _ = self
+                            .commands
+                            .send(Command::Account(Request::SecurityChanged(user, lid)));
+                    }
+                }
                 Update::Problem(problem) => self.problem = Some(problem.into()),
                 Update::Invite(chat, link) => {
                     tx.copy(link.clone());
@@ -71,6 +86,7 @@ impl Wasabi {
                 }
                 Update::Wiped => {
                     self.compose_form = None;
+                    self.show_call(None, tx);
                     self.portraits.clear();
                     self.photo = None;
                     self.own_jid = None;
@@ -230,7 +246,8 @@ impl Wasabi {
                         }
                     };
                     let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
-                    Ok((s.chat_name(&chat)?, messages, version, pinned))
+                    let security = s.security_changes(&chat)?;
+                    Ok((s.chat_name(&chat)?, messages, version, pinned, security))
                 })
             },
             move |this, loaded, tx| {
@@ -238,7 +255,7 @@ impl Wasabi {
                 if this.selected.as_deref() != Some(jid.as_str()) {
                     return;
                 }
-                let (name, messages, version, pinned) = loaded.unwrap_or_default();
+                let (name, messages, version, pinned, security) = loaded.unwrap_or_default();
                 this.thread = Some(Thread {
                     reached_start: at.is_none() && messages.len() < PAGE,
                     jid,
@@ -251,6 +268,7 @@ impl Wasabi {
                     asked: false,
                     version,
                     pinned,
+                    security,
                 });
                 if let Some((row, _)) = at {
                     this.scroll_to_message(row, tx);
@@ -405,7 +423,12 @@ impl Wasabi {
         if t.phone.is_some() || !t.reached_start || t.loading_older {
             return;
         }
-        let Some(m) = t.messages.first() else { return };
+        // The oldest real message: our own call lines mean nothing to
+        // the phone.
+        let real = |m: &&Message| !m.msg_id.starts_with(crate::calls::RECORD_ID);
+        let Some(m) = t.messages.iter().find(real) else {
+            return;
+        };
         let (reply, ack) = tokio::sync::oneshot::channel();
         let _ = self.commands.send(Command::Older {
             chat: t.jid.clone(),
@@ -459,11 +482,12 @@ impl Wasabi {
                         None => s.messages(&chat, None, PAGE)?,
                     };
                     let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
-                    Ok(Some((messages, version, pinned)))
+                    let security = s.security_changes(&chat)?;
+                    Ok(Some((messages, version, pinned, security)))
                 })
             },
             move |this, fresh, tx| {
-                let Ok(Some((fresh, version, pinned))) = fresh else {
+                let Ok(Some((fresh, version, pinned, security))) = fresh else {
                     return;
                 };
                 let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
@@ -475,6 +499,7 @@ impl Wasabi {
                 }
                 thread.version = version;
                 thread.pinned = pinned;
+                thread.security = security;
                 if *thread.messages == fresh {
                     return;
                 }
@@ -516,6 +541,7 @@ impl Wasabi {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             self.problem = None;
+            let text = self.outgoing(text);
             let text = self.mentions_encode(text);
             if let Some(m) = self.editing.take() {
                 if Some(text.as_str()) != m.body.as_deref() {
@@ -532,6 +558,15 @@ impl Wasabi {
                 reply_to,
             });
         }
+    }
+
+    /// The text as it goes out: a smiley at its end becomes its emoji.
+    pub(super) fn outgoing(&mut self, text: String) -> String {
+        if !self.settings.emoji_text {
+            return text;
+        }
+        let original = self.editing.as_ref().and_then(|m| m.body.as_deref());
+        self.smileys.sending(text, original)
     }
 
     pub(super) fn start_reply(&mut self, message: Message, tx: &mut Tx) {
@@ -728,22 +763,58 @@ impl Wasabi {
         }
     }
 
-    /// Show notifications for new messages, except in the chat being read.
+    /// Show the notifications wanted, leaving out what is being looked at.
     fn notify(&mut self, mut notices: Vec<crate::store::Notice>, _tx: &mut Tx) {
+        let mut open = Vec::new();
         if self.focused {
-            notices.retain(|n| self.selected.as_deref() != Some(n.chat_jid.as_str()));
+            open.extend(self.selected.as_deref());
+            if self.page == nav::Page::Updates {
+                open.push(crate::store::STATUS);
+            }
         }
         let s = &self.settings;
-        notify::wanted(&mut notices, s.notifications, s.notify_groups);
+        notify::wanted(&mut notices, s, &open);
         let shown = notify::compose(&notices, s.notification_preview);
         log::debug!(
             "{} new message(s) to notify about, {} notification(s)",
             notices.len(),
             shown.len()
         );
-        for shown in shown {
-            notify::show(shown, self.opener.clone());
+        // Several at once make one sound.
+        for (i, shown) in shown.into_iter().enumerate() {
+            let sound = s.notification_sound && i == 0;
+            notify::show(shown, sound, self.opener.clone());
         }
+    }
+
+    fn notify_missed(&mut self, chat: String, name: &str, video: bool) {
+        let looking = self.focused && self.selected.as_deref() == Some(chat.as_str());
+        if !self.settings.notifications || looking {
+            return;
+        }
+        let what = if video {
+            "Missed video call"
+        } else {
+            "Missed voice call"
+        };
+        let (title, body) = notify::call(name, what, self.settings.notification_preview);
+        let shown = notify::Shown {
+            title,
+            body,
+            open_chat: Some(chat),
+        };
+        notify::show(shown, self.settings.notification_sound, self.opener.clone());
+    }
+
+    /// One made-up notification, shown the way real ones are.
+    pub(super) fn test_notification(&self) {
+        let sound = self.settings.notification_sound;
+        notify::show(notify::test(), sound, self.opener.clone());
+    }
+
+    /// The Updates page, as from a Status notification.
+    pub fn show_updates(&mut self, tx: &mut Tx) {
+        self.navigate(nav::Page::Updates, false, tx);
     }
 
     pub(super) fn request_pair_code(&mut self, text: &str) {
@@ -785,7 +856,8 @@ impl Wasabi {
     }
 
     pub(super) fn cancel(&mut self, tx: &mut Tx) {
-        if self.photo.is_some() {
+        if self.minimize_call(tx) {
+        } else if self.photo.is_some() {
             self.close_photo(tx);
         } else if self.interactive.choosing() {
             self.close_list(tx);

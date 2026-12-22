@@ -5513,6 +5513,7 @@ dependencies = [
  "tokio",
  "wacore",
  "wacore-binary",
+ "wacore-noise",
  "waproto",
  "whatsapp-rust-sqlite-storage",
  "whatsapp-rust-tokio-transport",

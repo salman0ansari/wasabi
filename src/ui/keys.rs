@@ -100,6 +100,11 @@ impl Keys {
 impl Wasabi {
     /// Sees every key before the focused element. Returns whether it was used.
     pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        // Over a call only Close works: the rest would act on what's hidden.
+        if self.call_screen_open() {
+            let close = matches!(self.keys.find(event, tx), Some(Shortcut::App("cancel")));
+            return close && self.minimize_call(tx);
+        }
         if self.popup.as_ref().is_some_and(popup::Popup::active) {
             if self.popup_key(event, tx) {
                 return true;
@@ -127,7 +132,7 @@ impl Wasabi {
                 }
             }
         }
-        if self.enter_picks_mention(event, tx) {
+        if self.enter_picks_mention(event, tx) || self.smiley_key(event, tx) {
             return true;
         }
         match self.keys.find(event, tx) {

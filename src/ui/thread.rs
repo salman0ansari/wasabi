@@ -217,10 +217,38 @@ impl Wasabi {
         if ix >= messages.len() {
             return el();
         }
-        let Some(album) = media::album_run(messages, ix) else {
-            return el();
-        };
         let m = &messages[ix];
+        // Security code changes are no messages: each is drawn with the
+        // row it happened before, or under the newest.
+        let earlier = ix.checked_sub(1).map(|p| messages[p].ts);
+        let (above, below) = changes_around(
+            &thread.security,
+            earlier,
+            m.ts,
+            thread.reached_start,
+            ix + 1 == messages.len(),
+        );
+        let lines = |count: usize| {
+            (0..count).map(|_| {
+                row().w_full().justify_center().py(8.).child(chip(format!(
+                    "Your security code with {} changed.",
+                    thread.name
+                )))
+            })
+        };
+        let with_lines = |shown: El| {
+            if above + below == 0 {
+                return shown;
+            }
+            col()
+                .w_full()
+                .children(lines(above))
+                .child(shown)
+                .children(lines(below))
+        };
+        let Some(album) = media::album_run(messages, ix) else {
+            return with_lines(el());
+        };
         let prev = ix.checked_sub(1).and_then(|p| {
             if messages[p].kind == Kind::Album
                 && m.details.album.as_ref() == Some(&messages[p].msg_id)
@@ -250,10 +278,10 @@ impl Wasabi {
             revealed: self.revealed.contains(&m.row),
         };
         let shown = self.message_row(m, prev, row);
-        match selection {
+        with_lines(match selection {
             Some(rows) => select::selectable(shown, m.row, rows.contains(&m.row)),
             None => shown,
-        }
+        })
     }
 
     fn message_row(&self, m: &Message, prev: Option<&Message>, row_: Row<'_>) -> El {
@@ -281,7 +309,7 @@ impl Wasabi {
         let body: String = match (&m.body, m.kind) {
             _ if plugin.replaced.is_some() => plugin.replaced.clone().unwrap_or_default().0,
             (Some(b), _) if inline => b.clone(),
-            (Some(b), Kind::Text | Kind::Document) => b.clone(),
+            (Some(b), Kind::Text | Kind::Document | Kind::Call) => b.clone(),
             (Some(b), k) => format!("{} · {b}", k.label()),
             (None, k) => k.label().to_owned(),
         };
@@ -436,6 +464,8 @@ impl Wasabi {
                         .when(on_photo, |d| d.child(photo_meta(m, &meta))),
                 )
             })
+            // Videos ask from their tile, which albums use too.
+            .children(self.auto_fetch(m).filter(|_| m.kind != Kind::Video))
             .when(m.kind == Kind::Document, |d| {
                 d.child(files::document(m, row_.busy).when(media_first, |d| d.mt(-3.)))
             })
@@ -531,7 +561,9 @@ impl Wasabi {
                                     ),
                             )
                         })
-                        .when(m.from_me, |d| d.children(tick(Some(m.status))))
+                        .when(m.from_me && m.kind != Kind::Call, |d| {
+                            d.children(tick(Some(m.status)))
+                        })
                         .when(retryable, |d| {
                             d.child(
                                 text("· Tap to retry")
@@ -559,6 +591,7 @@ impl Wasabi {
         // Floating menus must not disturb the scroll anchor or bubble width.
         let actions = {
             let deleted = m.kind == Kind::Deleted;
+            let call = m.kind == Kind::Call;
             let at = m.row;
             let button = |id: &'static str, label: &'static str, name: Icon| {
                 el().key(format!("{id}-{at}"))
@@ -588,7 +621,7 @@ impl Wasabi {
                 .self_center()
                 .group_opacity(0., 1.)
                 // A narrow chat keeps only the menu, which has these too.
-                .when(!deleted && row_.width >= 500., |d| {
+                .when(!deleted && !call && row_.width >= 500., |d| {
                     d.child(
                         button("react", "React", Icon::FaceSlightlySmiling).on_press(
                             move |s: &mut Wasabi, tx: &mut Tx| {
@@ -633,25 +666,7 @@ impl Wasabi {
             .w_full()
             .pt(if same_sender { 2. } else { 12. })
             .when(new_day, |d| {
-                d.child(
-                    row().justify_center().py(8.).child(
-                        el().px(12.)
-                            .h(24.)
-                            .center()
-                            .radius(6.)
-                            .shadow(1., 1., color(0x000000).alpha(0.1))
-                            .fill(if dark() {
-                                color(theme::chrome())
-                            } else {
-                                surface()
-                            })
-                            .child(
-                                text(day_label(m.ts))
-                                    .font(style(12., 600.))
-                                    .color(color(theme::muted())),
-                            ),
-                    ),
-                )
+                d.child(row().justify_center().py(8.).child(chip(day_label(m.ts))))
             })
             .child(
                 row()
@@ -684,6 +699,48 @@ impl Wasabi {
 }
 
 /// Whether the colours in use are dark ones.
+/// How many security code changes go above and below a row sent at `ts`.
+/// Older ones than the first row wait until the start of the chat is loaded.
+fn changes_around(
+    changes: &[i64],
+    earlier: Option<i64>,
+    ts: i64,
+    at_start: bool,
+    last: bool,
+) -> (usize, usize) {
+    let above = changes
+        .iter()
+        .filter(|&&c| c < ts && earlier.map_or(at_start, |e| c >= e))
+        .count();
+    let below = if last {
+        changes.iter().filter(|&&c| c >= ts).count()
+    } else {
+        0
+    };
+    (above, below)
+}
+
+/// A small label across the chat: a day, or something that happened.
+fn chip(label: String) -> El {
+    el().px(12.)
+        .py(4.)
+        .max_w_full()
+        .center()
+        .radius(6.)
+        .shadow(1., 1., color(0x000000).alpha(0.1))
+        .fill(if dark() {
+            color(theme::chrome())
+        } else {
+            surface()
+        })
+        .child(
+            text(label)
+                .font(style(12., 600.))
+                .color(color(theme::muted()))
+                .wrap(),
+        )
+}
+
 fn dark() -> bool {
     theme::current().text > 0x888888
 }
@@ -1226,4 +1283,24 @@ pub(super) fn tick(status: Option<Status>) -> Option<El> {
 
 pub(super) fn avatar_size(name: &str, diameter: f32) -> El {
     super::portrait::placeholder("", name, diameter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_security_line_sits_where_it_happened() {
+        let changes = [5, 15, 40];
+        let rows = [10, 20, 30];
+        let around = |ix: usize, at_start| {
+            let earlier = ix.checked_sub(1).map(|p| rows[p]);
+            changes_around(&changes, earlier, rows[ix], at_start, ix == 2)
+        };
+        // Older than what is loaded: not yet.
+        assert_eq!(around(0, false), (0, 0));
+        assert_eq!(around(0, true), (1, 0));
+        assert_eq!(around(1, true), (1, 0));
+        assert_eq!(around(2, true), (0, 1));
+    }
 }

@@ -6,7 +6,6 @@
 //! started for it, and everything queued is bounded. Nothing of the picture is
 //! ever logged. Delay never builds up: what can't be kept up with is dropped,
 //! and decoding starts again at the next keyframe.
-#![allow(dead_code)] // Until the call screens use it.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};

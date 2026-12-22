@@ -243,6 +243,16 @@ impl Wasabi {
         });
     }
 
+    /// End a recording under way, keeping what was said, and any playing
+    /// back of one.
+    pub(super) fn stop_recording(&mut self) {
+        match &mut self.attachment {
+            Some(Draft::Recording { control, .. }) => control.stop(),
+            Some(Draft::Ready { preview, .. }) => *preview = None,
+            _ => {}
+        }
+    }
+
     fn listen(&mut self, _tx: &mut Tx) {
         let bytes = match &mut self.attachment {
             Some(Draft::Ready { files, preview, .. }) => {
@@ -277,7 +287,8 @@ impl Wasabi {
         };
         let caption = caption
             .then(|| text.unwrap_or_else(|| self.composer.text().trim().to_owned()))
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(|text| self.outgoing(text));
         if caption.is_some() {
             self.draft_seq += 1;
             self.drafts.insert(chat.clone(), String::new());

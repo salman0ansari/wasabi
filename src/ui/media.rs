@@ -2,17 +2,17 @@
 //! bounded cache, and shown in bubbles or in the viewer.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rune::{
     Cursor, Drag, Edge, El, Phase, Pixels, SurfaceFit, Transition, Tx, WheelEvent, col, el, row,
     text,
 };
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::{mpsc::UnboundedSender, oneshot, watch};
 
 use super::rt::{BODY, SMALL, SharedString, When, color, style};
 use super::{Icon, Wasabi, icon, theme, video};
@@ -132,11 +132,51 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
     }
 }
 
+/// Whether animated stickers move by themselves.
+static ANIMATE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(true));
+
+/// Applies to stickers already on screen too.
+pub(super) fn set_animate(on: bool) {
+    ANIMATE.send_if_modified(|now| std::mem::replace(now, on) != on);
+}
+
+/// Step through `frames` frames while `animate` or `hovered` says so, and
+/// rest on the first otherwise.
+async fn animate(
+    delays: Vec<Duration>,
+    mut animate: watch::Receiver<bool>,
+    mut hovered: watch::Receiver<bool>,
+    show: impl Fn(usize),
+) {
+    let mut at = 0;
+    loop {
+        if !(*animate.borrow_and_update() || *hovered.borrow_and_update()) {
+            if at != 0 {
+                at = 0;
+                show(at);
+            }
+            let changed = tokio::select! {
+                changed = animate.changed() => changed,
+                changed = hovered.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
+            continue;
+        }
+        tokio::time::sleep(delays[at]).await;
+        at = (at + 1) % delays.len();
+        show(at);
+    }
+}
+
 /// Decoded pixels, and what plays them if they're an animated sticker.
 pub(super) struct Image {
     pub pixels: Pixels,
     bytes: usize,
     _playing: Option<Abort>,
+    /// Says the pointer is over it, for when stickers don't move by themselves.
+    hovered: Option<watch::Sender<bool>>,
 }
 
 impl Image {
@@ -158,6 +198,7 @@ impl Image {
                 pixels: Pixels::from_rgba(width, height, rgba),
                 bytes,
                 _playing: None,
+                hovered: None,
             });
         }
         let frames: Vec<(Duration, u32, u32, Arc<[u8]>)> = frames
@@ -167,19 +208,24 @@ impl Image {
         let (_, width, height, first) = &frames[0];
         let pixels = Pixels::from_shared(*width, *height, first.clone());
         let shown = pixels.clone();
-        let playing = Abort::spawn(async move {
-            for at in (0..frames.len()).cycle() {
-                let (delay, ..) = frames[at];
-                tokio::time::sleep(delay).await;
-                let (_, width, height, rgba) = &frames[(at + 1) % frames.len()];
-                shown.set_shared(*width, *height, rgba.clone());
-            }
-        });
+        let delays = frames.iter().map(|f| f.0).collect();
+        let (hovered, over) = watch::channel(false);
+        let playing = Abort::spawn(animate(delays, ANIMATE.subscribe(), over, move |at| {
+            let (_, width, height, rgba) = &frames[at];
+            shown.set_shared(*width, *height, rgba.clone());
+        }));
         Some(Self {
             pixels,
             bytes,
             _playing: Some(playing),
+            hovered: Some(hovered),
         })
+    }
+
+    pub fn hover(&self, over: bool) {
+        if let Some(hovered) = &self.hovered {
+            hovered.send_replace(over);
+        }
     }
 }
 
@@ -247,13 +293,40 @@ enum Slot {
 /// The decoded pictures of bubbles, strips and link cards.
 pub(super) struct Pictures {
     cache: RefCell<Lru<Slot, Picture>>,
+    /// Rows whose photo was clicked, to download with auto-download off.
+    asked: HashSet<i64>,
 }
 
 impl Default for Pictures {
     fn default() -> Self {
         Self {
             cache: RefCell::new(Lru::new(CACHE_BYTES)),
+            asked: HashSet::new(),
         }
+    }
+}
+
+impl Pictures {
+    /// The photo is here now, so the previews of it can go.
+    fn drop_previews(&mut self, key: &MediaKey) {
+        let cache = self.cache.get_mut();
+        let previews: Vec<Slot> = cache
+            .entries
+            .iter()
+            .filter(|(slot, held)| {
+                matches!(slot, Slot::Bubble(k, _) | Slot::Thumb(k, _) if k == key)
+                    && held.value.thumbnail
+            })
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        for slot in previews {
+            cache.remove(&slot);
+        }
+    }
+
+    /// Forget everything decoded, to load it again as it's drawn.
+    pub(super) fn reload(&mut self) {
+        self.cache.get_mut().clear();
     }
 }
 
@@ -263,7 +336,7 @@ fn request(
     app: &rune::AppHandle<Wasabi>,
     commands: &UnboundedSender<Command>,
     key: MediaKey,
-    (fit, hd): (Fit, bool),
+    (fit, hd, fetch): (Fit, bool, bool),
     shrink: Option<u32>,
     done: impl FnOnce(&mut Wasabi, Result<Preview, LoadError>) -> bool + Send + 'static,
 ) -> Abort {
@@ -272,6 +345,7 @@ fn request(
         key,
         fit,
         hd,
+        fetch,
         reply,
     });
     let app = app.clone();
@@ -309,9 +383,21 @@ impl Wasabi {
         match self.look(&slot) {
             Some(seen) => seen.pixels,
             None => {
-                self.load_picture(slot);
+                self.load_picture(slot, true);
                 None
             }
+        }
+    }
+
+    /// The pointer came over, or left, a sticker drawn by [`Self::picture`].
+    pub(super) fn hover_picture(&mut self, key: &MediaKey, side: f32, over: bool) {
+        self.hover_slot(&small(key.clone(), side), over);
+    }
+
+    fn hover_slot(&mut self, slot: &Slot, over: bool) {
+        let picture = self.pictures.cache.get_mut().get(slot);
+        if let Some(image) = picture.and_then(|p| p.image.as_ref()) {
+            image.hover(over);
         }
     }
 
@@ -319,8 +405,9 @@ impl Wasabi {
         self.pictures.cache.borrow_mut().get(slot).map(|p| p.seen())
     }
 
-    /// Start loading a photo, unless it's here or on its way.
-    fn load_picture(&self, slot: Slot) {
+    /// Start loading a photo, unless it's here or on its way. Without
+    /// `fetch` it isn't downloaded: only what's already here is shown.
+    fn load_picture(&self, slot: Slot, fetch: bool) {
         if self.pictures.cache.borrow_mut().get(&slot).is_some() {
             return;
         }
@@ -334,7 +421,7 @@ impl Wasabi {
             &self.app,
             &self.commands,
             key,
-            (Fit::Bubble, hd),
+            (Fit::Bubble, hd, fetch),
             shrink,
             move |this, result| this.picture_arrived(at, result),
         );
@@ -399,17 +486,27 @@ impl Photo {
     ) -> Self {
         let photo = Self(Default::default());
         let weak = Arc::downgrade(&photo.0);
+        let shown = key.clone();
         let request = request(
             app,
             commands,
             key,
-            (Fit::Full, true),
+            (Fit::Full, true, true),
             None,
-            move |_, result| {
+            move |this, result| {
+                if result.as_ref().is_ok_and(|p| !p.thumbnail) {
+                    this.pictures.drop_previews(&shown);
+                }
                 let Some(picture) = weak.upgrade() else {
                     return false;
                 };
-                Photo(picture).lock().arrived(result);
+                let photo = Photo(picture);
+                let mut picture = photo.lock();
+                picture.arrived(result);
+                // Opened to be looked at, so it moves whatever the setting.
+                if let Some(image) = &picture.image {
+                    image.hover(true);
+                }
                 true
             },
         );
@@ -810,6 +907,7 @@ fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
         app.look(&small(key.clone(), THUMB)).and_then(|s| s.pixels)
     };
     let (seen, open) = (key.clone(), key.clone());
+    let fetch = message.kind == Kind::Sticker || app.settings.auto_photos;
     el().key(thumb_key(key.row))
         .size(THUMB, THUMB)
         .radius(6.)
@@ -828,7 +926,7 @@ fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
         .focusable(true)
         .on_visible(move |s: &mut Wasabi, visible, _| {
             if visible && !is_video {
-                s.load_picture(small(seen.clone(), THUMB));
+                s.load_picture(small(seen.clone(), THUMB), fetch);
             }
         })
         .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.open_photo(open.clone(), tx))
@@ -1064,12 +1162,15 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
     }
     let key = message.media_key();
     let slot = Slot::Bubble(key.clone(), message.details.hd && app.settings.hd_photos);
+    let sticker = message.kind == Kind::Sticker;
+    // With auto-download off, a photo waits to be clicked.
+    let at = key.row;
+    let waits = !sticker && !app.settings.auto_photos && !app.pictures.asked.contains(&at);
     // Only drawing a photo starts its download.
     let seen = app.look(&slot).unwrap_or_else(|| {
-        app.load_picture(slot.clone());
+        app.load_picture(slot.clone(), !waits);
         Seen::default()
     });
-    let sticker = message.kind == Kind::Sticker;
     // Reserve the same space during loading, on failure and after decoding.
     let (width, height) = bounds.unwrap_or(if sticker { (144., 144.) } else { (288., 208.) });
     let note = |label: String| text(label).font(SMALL).color(color(theme::muted()));
@@ -1099,6 +1200,10 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
             )
         });
 
+    let hovered = slot.clone();
+    let frame = frame.when(sticker, |d| {
+        d.on_hover_change(move |s: &mut Wasabi, over, _| s.hover_slot(&hovered, over))
+    });
     let frame = frame.when(message.details.hd, |d| {
         d.child(
             hd_badge()
@@ -1108,6 +1213,23 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
     });
     if seen.error == Some(LoadError::Unavailable) {
         return frame.child(note(format!("{} unavailable", message.kind.label())));
+    }
+    if waits && (seen.thumbnail || seen.error == Some(LoadError::Retry)) {
+        let size = message.details.size.map(super::files::size);
+        return frame
+            .cursor(Cursor::Pointer)
+            .label("Download photo")
+            .focusable(true)
+            .child(
+                row_of_download(size, width)
+                    .fill(color(0x101216).alpha(0.7))
+                    .key(format!("download-photo-{at}")),
+            )
+            .on_press(move |s: &mut Wasabi| {
+                s.pictures.asked.insert(at);
+                s.pictures.cache.get_mut().remove(&slot);
+                s.load_picture(slot.clone(), true);
+            });
     }
     if seen.thumbnail || seen.error == Some(LoadError::Retry) {
         let label = if seen.thumbnail {
@@ -1132,8 +1254,9 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
                     ),
             )
             .on_press(move |s: &mut Wasabi| {
+                s.pictures.asked.insert(at);
                 s.pictures.cache.get_mut().remove(&slot);
-                s.load_picture(slot.clone());
+                s.load_picture(slot.clone(), true);
             });
     }
     if let Some(placeholder) = seen.pixels {
@@ -1146,6 +1269,22 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
             });
     }
     frame.child(super::rt::spinner(28., color(theme::muted())))
+}
+
+/// The download mark over a photo that waits, with its size where the tile
+/// has room for it.
+fn row_of_download(size: Option<String>, width: f32) -> El {
+    let white = color(0xffffff);
+    row()
+        .h(36.)
+        .px(10.)
+        .gap(6.)
+        .center_y()
+        .radius(18.)
+        .child(icon(Icon::Download, 18.).color(white))
+        .when_some(size.filter(|_| width >= 110.), |d, size| {
+            d.child(text(size).font(SMALL).color(white))
+        })
 }
 
 pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCard) -> El {
@@ -1303,6 +1442,34 @@ mod tests {
         assert_eq!(album_run(&messages, 3), None);
         assert!(album_run(&messages, 4).unwrap().is_empty());
         assert!(album_run(&messages, 5).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_still_sticker_moves_only_under_the_pointer() {
+        let (on, animate_rx) = watch::channel(false);
+        let (over, hovered) = watch::channel(false);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let delays = vec![Duration::from_millis(5); 3];
+        let task = tokio::spawn(animate(delays, animate_rx, hovered, move |at| {
+            seen.lock().unwrap().push(at);
+        }));
+        let wait = || tokio::time::sleep(Duration::from_millis(60));
+        let taken = || std::mem::take(&mut *shown.lock().unwrap());
+        wait().await;
+        assert!(taken().is_empty());
+        for switch in [&over, &on] {
+            switch.send_replace(true);
+            wait().await;
+            assert!(taken().starts_with(&[1, 2, 0]));
+            switch.send_replace(false);
+            wait().await;
+            // It ends on the first frame, and stays there.
+            assert_eq!(taken().last().copied().unwrap_or(0), 0);
+            wait().await;
+            assert!(taken().is_empty());
+        }
+        task.abort();
     }
 
     #[test]
