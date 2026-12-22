@@ -180,6 +180,7 @@ impl Wasabi {
                 move |s: &Wasabi, ix| s.thread_row(ix, width, selection.as_deref()),
             )
             .on_visible_rows(|s: &mut Wasabi, visible| {
+                s.stop_gifs_outside(&visible);
                 let Some(thread) = &s.thread else {
                     return false;
                 };

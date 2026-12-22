@@ -13,6 +13,7 @@ mod emoji;
 mod files;
 pub(crate) mod frame;
 mod fuzzy;
+mod gif;
 mod icons;
 mod info;
 mod interactive;
@@ -81,6 +82,8 @@ pub struct Wasabi {
     portraits: portrait::Portraits,
     /// Decoded photos and stickers, loaded the first time they're drawn.
     pictures: media::Pictures,
+    /// The GIFs on screen.
+    gifs: gif::Gifs,
     own_jid: Option<String>,
     /// Our WhatsApp name, as others see it.
     own_name: Option<String>,
@@ -317,6 +320,7 @@ impl Wasabi {
             calls: Default::default(),
             portraits: Default::default(),
             pictures: Default::default(),
+            gifs: Default::default(),
             own_jid: None,
             own_name: None,
             placement: frame::Placement::load(),
@@ -523,8 +527,9 @@ impl Wasabi {
             None => None,
         };
         let layers = [
-            self.popup_layer(),
             self.viewer.as_ref().map(|v| v.render(self)),
+            // Above the viewer, whose bar opens menus too.
+            self.popup_layer(),
             self.render_status(),
             overlay,
             self.poll_form_view(),
