@@ -1,0 +1,6 @@
+id = "ghost-mode"
+name = "Ghost mode"
+version = "0.1.0"
+description = "Holds back read receipts, typing and online status from wasabi, each with its own switch. Your phone is not affected."
+permissions = ["signals", "ui"]
+panel = "Ghost mode"
