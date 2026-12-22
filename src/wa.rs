@@ -307,6 +307,8 @@ pub enum Update {
     Notify(Vec<Notice>),
     /// A message written here has gone out.
     Sent,
+    /// A contact's security code changed: their number, and linked id.
+    SecurityChanged(String, Option<String>),
     /// A group's invite link.
     Invite(String, String),
     /// A group we just made or joined: open it.
@@ -2254,6 +2256,13 @@ fn on_event(
                 let _ = ui.unbounded_send(Update::Sent);
             }
             changed();
+        }
+        // Whether to say so is a setting, which the window knows.
+        Event::IdentityChange(c) => {
+            let _ = ui.unbounded_send(Update::SecurityChanged(
+                jid(&c.user),
+                c.lid_user.as_ref().map(jid),
+            ));
         }
         Event::UserStatusMuteUpdate(m) => {
             store.write(|w| w.set_status_muted(&jid(&m.jid), m.muted))?;

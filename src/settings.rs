@@ -33,6 +33,8 @@ pub struct Settings {
     pub notify_reactions: bool,
     /// Say when a contact posts a Status.
     pub notify_status: bool,
+    /// Note in a chat that the contact's security code changed.
+    pub security_notifications: bool,
     /// Maximum downloaded media kept per account. Zero disables caching.
     pub media_cache_mib: u32,
     /// Chats show photos in HD where there is an HD copy, instead of loading
@@ -78,6 +80,7 @@ impl Default for Settings {
             sent_sound: false,
             notify_reactions: false,
             notify_status: false,
+            security_notifications: false,
             media_cache_mib: 256,
             hd_photos: false,
         }
@@ -143,5 +146,6 @@ mod tests {
         assert!(!s.hd_photos);
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
+        assert!(!s.security_notifications);
     }
 }

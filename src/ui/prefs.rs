@@ -75,7 +75,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Key,
         title: "Account",
         note: "Linked number, unlink this device",
-        also: "phone log out",
+        also: "phone log out security code notifications",
     },
     Section {
         sub: Sub::Privacy,

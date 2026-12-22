@@ -33,6 +33,9 @@ pub enum Request {
     ClearMedia(Reply<()>),
     /// How many MiB of downloaded media to keep from now on.
     CacheLimit(u32, Reply<()>),
+    /// Note in the chat that this contact's security code changed: their
+    /// number, and linked id.
+    SecurityChanged(String, Option<String>),
 }
 
 /// A privacy setting wasabi can read and change.
@@ -204,6 +207,15 @@ pub(super) fn handle(request: Request, session: Session<'_>) -> Result<()> {
             let _ = client.profile().set_push_name(&name).await?;
             Ok(())
         }),
+        Request::SecurityChanged(user, lid) => {
+            let now = chrono::Utc::now().timestamp();
+            if session
+                .store
+                .write(|w| w.security_changed(&user, lid.as_deref(), now))?
+            {
+                let _ = session.ui.unbounded_send(Update::DataChanged);
+            }
+        }
         Request::RememberName(name) => {
             session.store.write(|w| w.set_meta("own_name", &name))?;
             let _ = session.ui.unbounded_send(Update::DataChanged);

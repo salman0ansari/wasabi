@@ -70,10 +70,25 @@ impl Wasabi {
     pub(super) fn account_page(&self) -> El {
         let armed = self.unlink_armed;
         let number = self.own_jid.as_deref().map(crate::store::display_jid);
+        let security = self.settings.security_notifications;
         col()
             .child(
                 setting("Linked number", None)
                     .child(muted(number.unwrap_or_else(|| "Unknown".into()))),
+            )
+            .child(
+                setting(
+                    "Security notifications",
+                    Some("Say in a chat when a contact's security code changes"),
+                )
+                .child(
+                    switch("security-notifications", "Security notifications", security).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.security_notifications = !w.settings.security_notifications;
+                            w.save_settings();
+                        },
+                    ),
+                ),
             )
             .child(
                 col().px(10.).child(

@@ -1,6 +1,7 @@
 //! What the app does: applying changes from WhatsApp, opening chats, loading
 //! messages, search, drafts and sending.
 use super::*;
+use crate::wa::account::Request;
 
 /// What the chat list and the Updates page show.
 #[derive(Default)]
@@ -48,6 +49,13 @@ impl Wasabi {
                 Update::Sent => {
                     if self.settings.sent_sound {
                         crate::playback::tick();
+                    }
+                }
+                Update::SecurityChanged(user, lid) => {
+                    if self.settings.security_notifications {
+                        let _ = self
+                            .commands
+                            .send(Command::Account(Request::SecurityChanged(user, lid)));
                     }
                 }
                 Update::Problem(problem) => self.problem = Some(problem.into()),
@@ -235,7 +243,8 @@ impl Wasabi {
                         }
                     };
                     let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
-                    Ok((s.chat_name(&chat)?, messages, version, pinned))
+                    let security = s.security_changes(&chat)?;
+                    Ok((s.chat_name(&chat)?, messages, version, pinned, security))
                 })
             },
             move |this, loaded, tx| {
@@ -243,7 +252,7 @@ impl Wasabi {
                 if this.selected.as_deref() != Some(jid.as_str()) {
                     return;
                 }
-                let (name, messages, version, pinned) = loaded.unwrap_or_default();
+                let (name, messages, version, pinned, security) = loaded.unwrap_or_default();
                 this.thread = Some(Thread {
                     reached_start: at.is_none() && messages.len() < PAGE,
                     jid,
@@ -256,6 +265,7 @@ impl Wasabi {
                     asked: false,
                     version,
                     pinned,
+                    security,
                 });
                 if let Some((row, _)) = at {
                     this.scroll_to_message(row, tx);
@@ -464,11 +474,12 @@ impl Wasabi {
                         None => s.messages(&chat, None, PAGE)?,
                     };
                     let pinned = s.pinned(&chat, chrono::Utc::now().timestamp())?;
-                    Ok(Some((messages, version, pinned)))
+                    let security = s.security_changes(&chat)?;
+                    Ok(Some((messages, version, pinned, security)))
                 })
             },
             move |this, fresh, tx| {
-                let Ok(Some((fresh, version, pinned))) = fresh else {
+                let Ok(Some((fresh, version, pinned, security))) = fresh else {
                     return;
                 };
                 let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
@@ -480,6 +491,7 @@ impl Wasabi {
                 }
                 thread.version = version;
                 thread.pinned = pinned;
+                thread.security = security;
                 if *thread.messages == fresh {
                     return;
                 }

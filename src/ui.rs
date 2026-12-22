@@ -249,6 +249,8 @@ struct Thread {
     version: Option<(i64, i64)>,
     /// The message pinned in this chat, shown in a bar under the header.
     pinned: Option<crate::store::PinnedMessage>,
+    /// When the security code changed here, oldest first.
+    security: Vec<i64>,
 }
 
 /// The element key of the open chat's scrolling list. It differs per chat,

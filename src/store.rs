@@ -404,6 +404,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_waiting ON messages (chat_jid, sender_jid, twin_of)
         WHERE twin_of IS NOT NULL;
     ",
+    // 26: when a contact's security code changed, for the line in their
+    // chat. Apart from messages, so it never counts as one.
+    "
+    CREATE TABLE security_changes (
+        chat_jid TEXT NOT NULL,
+        ts INTEGER NOT NULL
+    );
+    CREATE INDEX security_changes_chat ON security_changes (chat_jid, ts);
+    CREATE TRIGGER security_changes_ins_version AFTER INSERT ON security_changes BEGIN
+        INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
+    END;
+    ",
 ];
 
 /// The migration after which saved HD pairs are joined.
@@ -1656,6 +1668,15 @@ impl Store {
         }))
     }
 
+    /// When the security code changed in a chat (unix seconds), oldest first.
+    pub fn security_changes(&self, chat: &str) -> Result<Vec<i64>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT ts FROM security_changes WHERE chat_jid = ?1 ORDER BY ts")?;
+        let rows = st.query_map([chat], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Everyone saved in the phone's contacts, by name.
     pub fn saved_contacts(&self, limit: usize) -> Result<Vec<Member>> {
         let mut st = self.conn.prepare_cached(
@@ -2054,6 +2075,10 @@ impl Writer<'_> {
         )?;
         self.tx
             .execute("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
+        self.tx.execute(
+            "UPDATE security_changes SET chat_jid = ?2 WHERE chat_jid = ?1",
+            params![from, to],
+        )?;
         self.tx
             .execute("DELETE FROM chats WHERE jid = ?1", [from])?;
         // Each side may have known about reading the other didn't.
@@ -2632,6 +2657,31 @@ impl Writer<'_> {
     pub fn set_status_muted(&self, jid: &str, muted: bool) -> Result<()> {
         let jid = self.resolve(jid)?;
         self.set_meta(&status_muted_key(&jid), if muted { "1" } else { "0" })
+    }
+
+    /// Note that a contact's security code changed, for the line in their
+    /// chat. False if we have no chat with them, or it was just noted: the
+    /// server and our own decrypting both report one change.
+    pub fn security_changed(&self, user: &str, lid: Option<&str>, ts: i64) -> Result<bool> {
+        for id in std::iter::once(user).chain(lid) {
+            let chat = self.resolve(id)?;
+            let known: bool = self.tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND last_ts > 0)",
+                [&chat],
+                |r| r.get(0),
+            )?;
+            if !known {
+                continue;
+            }
+            let added = self.tx.execute(
+                "INSERT INTO security_changes (chat_jid, ts)
+                 SELECT ?1, ?2 WHERE NOT EXISTS (
+                     SELECT 1 FROM security_changes WHERE chat_jid = ?1 AND ts > ?2 - 600)",
+                params![chat, ts],
+            )?;
+            return Ok(added == 1);
+        }
+        Ok(false)
     }
 
     /// Record someone's reaction to a message. An empty emoji removes it.
@@ -3355,6 +3405,10 @@ impl Writer<'_> {
         )?;
         self.tx.execute(
             "DELETE FROM messages WHERE chat_jid = ?1 AND ts <= ?2",
+            params![chat, upto],
+        )?;
+        self.tx.execute(
+            "DELETE FROM security_changes WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
         )?;
         // What hung off those messages goes with them.

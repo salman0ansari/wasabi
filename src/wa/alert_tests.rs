@@ -1,4 +1,5 @@
-//! Who is told about reactions, Status posts and sent messages, going through the events as WhatsApp hands them over.
+//! Who is told about reactions, Status posts, sent messages and security
+//! codes, going through the events as WhatsApp hands them over.
 
 use super::*;
 use crate::store::{About, Notice};
@@ -7,6 +8,7 @@ use whatsapp_rust::wacore::types::events::{BatchOrigin, InboundMessage, MessageB
 
 const ME_PN: &str = "555@s.whatsapp.net";
 const PN: &str = "123@s.whatsapp.net";
+const LID: &str = "999@lid";
 const STATUS: &str = crate::store::STATUS;
 
 fn store() -> Store {
@@ -139,6 +141,30 @@ fn a_new_status_is_told() {
         arrive(&mut db, STATUS, PN, "s5", t, wa::Message::text("back")).len(),
         1
     );
+}
+
+#[test]
+fn a_security_change_is_noted_only_in_a_chat_we_have() {
+    let mut db = store();
+    let t = now();
+    assert!(!db.write(|w| w.security_changed(PN, None, t)).unwrap());
+    arrive(&mut db, PN, PN, "a", t - 50, wa::Message::text("hi"));
+    let before = db.chats().unwrap();
+    let version = db.thread_version(PN).unwrap();
+    // Known to us by the number that came with the linked id.
+    assert!(db.write(|w| w.security_changed(LID, Some(PN), t)).unwrap());
+    // The same change reported a second way.
+    assert!(!db.write(|w| w.security_changed(PN, None, t + 5)).unwrap());
+    assert_eq!(db.security_changes(PN).unwrap(), [t]);
+    // The open chat reloads; unread, order and preview stay.
+    assert_ne!(db.thread_version(PN).unwrap(), version);
+    assert_eq!(db.chats().unwrap(), before);
+    assert_eq!(db.messages(PN, None, 10).unwrap().len(), 1);
+    // It goes with the chat's merge and with a clear.
+    db.write(|w| w.add_alias(PN, LID)).unwrap();
+    assert_eq!(db.security_changes(LID).unwrap(), [t]);
+    db.write(|w| w.clear_chat(LID, t, false)).unwrap();
+    assert!(db.security_changes(LID).unwrap().is_empty());
 }
 
 #[test]
