@@ -2392,6 +2392,24 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Save a business message written here: it shows as `body` and is sent
+    /// as `raw`.
+    pub fn queue_composed(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        body: &str,
+        ts: i64,
+        raw: &[u8],
+    ) -> Result<()> {
+        self.queue_text(chat, msg_id, body, ts, None)?;
+        self.tx.execute(
+            "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
+            params![msg_id, raw],
+        )?;
+        Ok(())
+    }
+
     /// The local bubble, the file and its outbox entry commit together.
     pub fn queue_media(&self, message: &NewMessage, bytes: &[u8]) -> Result<()> {
         anyhow::ensure!(
