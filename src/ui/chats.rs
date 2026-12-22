@@ -10,6 +10,7 @@ pub(super) struct Loaded {
     own_name: Option<String>,
     channels: Vec<ChatSummary>,
     posters: Vec<crate::model::StatusPoster>,
+    blocked: std::collections::HashSet<String>,
 }
 
 pub(super) fn load(paths: &Paths) -> Loaded {
@@ -20,6 +21,7 @@ pub(super) fn load(paths: &Paths) -> Loaded {
             own_name: s.meta("own_name")?,
             channels: s.channels()?,
             posters: s.status_posters(updates::since())?,
+            blocked: s.blocked()?,
         })
     })
     .unwrap_or_default()
@@ -68,6 +70,7 @@ impl Wasabi {
                 }
                 Update::Wiped => {
                     self.portraits.clear();
+                    self.photo = None;
                     self.own_jid = None;
                     self.chats.clear();
                     self.info = Default::default();
@@ -106,6 +109,7 @@ impl Wasabi {
         self.own_name = loaded.own_name;
         self.channels = loaded.channels;
         self.updates.posters = loaded.posters;
+        self.info.contact.blocked = Rc::new(loaded.blocked);
         // The open chat may have been renamed, or named at last.
         if let Some(thread) = self.thread.as_mut()
             && let Some(chat) = self
@@ -170,7 +174,10 @@ impl Wasabi {
         self.selecting = None;
         self.popup = None;
         self.mentions = Default::default();
+        // Who's blocked belongs to the account, not to this chat.
+        let blocked = std::mem::take(&mut self.info.contact.blocked);
         self.info = Default::default();
+        self.info.contact.blocked = blocked;
         self.close_media();
         self.replying_to = None;
         self.editing = None;
@@ -772,7 +779,9 @@ impl Wasabi {
     }
 
     pub(super) fn cancel(&mut self, tx: &mut Tx) {
-        if self.interactive.choosing() {
+        if self.photo.is_some() {
+            self.close_photo(tx);
+        } else if self.interactive.choosing() {
             self.close_list(tx);
         } else if self.prompt.is_some() {
             self.close_prompt(tx);

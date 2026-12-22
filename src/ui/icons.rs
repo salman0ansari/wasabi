@@ -70,6 +70,7 @@ icons! {
     Info = "info",
     MessageSquare = "message-square",
     CircleMinus = "circle-minus",
+    Ban = "ban",
     TailIn = "tail-in",
     TailOut = "tail-out",
     List = "list",

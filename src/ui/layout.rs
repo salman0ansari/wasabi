@@ -89,6 +89,9 @@ impl Wasabi {
             .h_full()
             .clip_soft(0.)
             .hit()
+            // A press on a bare part of the panel stops here, or the backdrop
+            // under it would close the panel.
+            .on_background_press(|_: &mut Wasabi| {})
             .transition(Transition::opacity())
             .child(content);
         if !l.overlay {

@@ -67,6 +67,13 @@ impl Portraits {
         }
     }
 
+    /// The small photo, if it has arrived and there is one.
+    pub fn photo(&self, jid: &str) -> Option<rune::Pixels> {
+        let mut state = self.state.borrow_mut();
+        let entry = state.cache.get(&jid.to_owned())?;
+        entry.image.as_ref().map(|i| i.pixels.clone())
+    }
+
     pub fn clear(&mut self) {
         let state = self.state.get_mut();
         state.pending.clear();

@@ -146,7 +146,11 @@ impl Wasabi {
                     .when(is_channel, |d| d.child(updates::read_only()))
                     .when(self.selecting.is_some(), |d| d.child(self.selection_bar()))
                     .when(self.selecting.is_none() && !is_channel, |d| {
-                        d.child(self.composer_bar())
+                        d.child(if self.is_blocked(&thread.jid) {
+                            self.unblock_bar(&thread.jid)
+                        } else {
+                            self.composer_bar()
+                        })
                     })
                     .when(!thread.at_bottom, |d| d.child(self.latest_button())),
             )
@@ -629,7 +633,12 @@ impl Wasabi {
                     })
                     .when(is_group && !m.from_me, |d| {
                         d.child(el().size(32., 32.).self_start().when(!same_sender, |d| {
-                            d.child(self.portrait(&m.sender_jid, &author, 32.))
+                            d.child(self.photo_button(
+                                format!("sender-{}", m.row),
+                                &m.sender_jid,
+                                &author,
+                                32.,
+                            ))
                         }))
                     })
                     .when(m.from_me, |d| d.justify_end())

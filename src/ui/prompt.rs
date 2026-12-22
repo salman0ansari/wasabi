@@ -15,6 +15,7 @@ pub(super) enum Ask {
     Status,
     FollowChannel,
     /// Confirmations: the chat and its name, or the chats to mark read.
+    Block(String, SharedString),
     ClearChat(String, SharedString),
     DeleteChat(String, SharedString),
     MarkAllRead(Vec<String>),
@@ -39,12 +40,16 @@ impl Ask {
             Ask::ClearChat(..) => "Clear this chat?",
             Ask::DeleteChat(..) => "Delete this chat?",
             Ask::MarkAllRead(_) => "Mark all as read?",
+            Ask::Block(..) => "Block this contact?",
         }
     }
 
     /// What a confirmation says, or None when a line of text is asked for.
     fn question(&self) -> Option<String> {
         Some(match self {
+            Ask::Block(_, name) => {
+                format!("{name} will no longer be able to call you or send you messages.")
+            }
             Ask::ClearChat(_, name) => format!(
                 "All messages in {name} will be deleted from your devices. The chat stays in your list."
             ),
@@ -60,7 +65,10 @@ impl Ask {
     }
 
     fn destructive(&self) -> bool {
-        matches!(self, Ask::ClearChat(..) | Ask::DeleteChat(..))
+        matches!(
+            self,
+            Ask::Block(..) | Ask::ClearChat(..) | Ask::DeleteChat(..)
+        )
     }
 
     fn placeholder(&self) -> &'static str {
@@ -70,7 +78,7 @@ impl Ask {
             Ask::Describe(_) => "Description (empty removes it)",
             Ask::Status => "Type a status",
             Ask::FollowChannel => "Channel link, like https://whatsapp.com/channel/…",
-            Ask::ClearChat(..) | Ask::DeleteChat(..) | Ask::MarkAllRead(_) => "",
+            Ask::Block(..) | Ask::ClearChat(..) | Ask::DeleteChat(..) | Ask::MarkAllRead(_) => "",
         }
     }
 
@@ -84,6 +92,7 @@ impl Ask {
             Ask::ClearChat(..) => "Clear chat",
             Ask::DeleteChat(..) => "Delete chat",
             Ask::MarkAllRead(_) => "Mark as read",
+            Ask::Block(..) => "Block",
         }
     }
 }
@@ -132,12 +141,14 @@ impl Wasabi {
         };
         let text = prompt.input.text().trim().to_owned();
         let command = match prompt.ask.clone() {
+            Ask::Block(jid, _) => Command::Block { jid, blocked: true },
             Ask::ClearChat(chat, _) => Command::ChatAction {
                 chat,
                 action: ChatAction::Clear,
             },
             Ask::DeleteChat(chat, _) => {
-                if self.selected.as_ref() == Some(&chat) {
+                // Offline nothing is deleted, so stay and say why.
+                if self.selected.as_ref() == Some(&chat) && self.link == Link::Online {
                     self.close_chat(tx);
                 }
                 Command::ChatAction {

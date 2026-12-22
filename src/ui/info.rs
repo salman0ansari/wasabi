@@ -20,11 +20,12 @@ pub(super) struct InfoPanel {
     /// Showing who has our message in this row, instead of the group.
     receipts: Option<(i64, Rc<Vec<MemberReceipt>>)>,
     /// The member whose actions are showing.
-    member: Option<String>,
+    pub(super) member: Option<String>,
     /// The group's invite link, once asked for.
     invite: Option<(String, String)>,
     /// Leaving was asked for once: the next click leaves.
-    leave_armed: bool,
+    pub(super) leave_armed: bool,
+    pub(super) contact: super::contact::State,
 }
 
 impl InfoPanel {
@@ -38,6 +39,7 @@ impl InfoPanel {
         self.receipts = None;
         self.member = None;
         self.leave_armed = false;
+        self.contact.reset();
     }
 }
 
@@ -51,12 +53,12 @@ fn heading(label: &'static str) -> El {
 }
 
 /// The thick line between the panel's sections.
-fn band() -> El {
+pub(super) fn band() -> El {
     el().h(8.).fill(color(theme::chrome()))
 }
 
 /// A small text button.
-fn small(key: impl Into<String>, label: &'static str, danger: bool) -> El {
+pub(super) fn small(key: impl Into<String>, label: &'static str, danger: bool) -> El {
     el().key(key.into())
         .role("button")
         .label(label)
@@ -130,7 +132,7 @@ impl Wasabi {
             .flatten()
     }
 
-    fn group_command(&mut self, act: GroupAct, _tx: &mut Tx) {
+    pub(super) fn group_command(&mut self, act: GroupAct, _tx: &mut Tx) {
         if let Some(chat) = self.selected.clone() {
             let _ = self.commands.send(Command::Group { chat, act });
         }
@@ -165,6 +167,11 @@ impl Wasabi {
         }
         if self.info.open && self.info.receipts.is_none() {
             self.load_gallery();
+        }
+        if self.info.open
+            && let Some(chat) = self.selected.clone()
+        {
+            self.load_contact(&chat);
         }
         let Some(chat) = self.selected.clone().filter(|c| c.ends_with("@g.us")) else {
             self.info.info = None;
@@ -258,107 +265,28 @@ impl Wasabi {
                     })
             }
             (None, _) if self.info.gallery => self.gallery(width),
-            (None, None) => self.summary(chat, None, width),
+            (None, None) if chat.ends_with("@g.us") => col()
+                .child(self.summary(chat, None, width))
+                .child(band())
+                .child(self.danger_section(chat, None)),
+            (None, None) => col()
+                .child(self.summary(chat, None, width))
+                .child(self.disappearing_section(chat, None))
+                .children(self.common_groups_section())
+                .child(band())
+                .child(self.danger_section(chat, None)),
             (None, Some(info)) => {
-                let admin = info.members.iter().any(|m| m.me && m.admin);
-                let members: Vec<El> = info
-                    .members
-                    .iter()
-                    .map(|m| {
-                        let open =
-                            admin && !m.me && self.info.member.as_deref() == Some(m.jid.as_str());
-                        let jid = m.jid.clone();
-                        let line = row()
-                            .key(format!("member-{}", m.jid))
-                            .when(admin && !m.me, |d| {
-                                d.role("button")
-                                    .label(m.name.clone())
-                                    .focusable(true)
-                                    .cursor(Cursor::Pointer)
-                                    .hover_fill(color(theme::raised()))
-                                    .on_press(move |this: &mut Wasabi| {
-                                        this.info.member = (this.info.member.as_deref()
-                                            != Some(jid.as_str()))
-                                        .then(|| jid.clone());
-                                    })
-                            })
-                            .h(64.)
-                            .px(20.)
-                            .center_y()
-                            .gap(15.)
-                            .child(self.portrait(&m.jid, &m.name, 40.))
-                            .child(
-                                text(m.name.clone())
-                                    .font(style(16., 400.))
-                                    .color(color(theme::text()))
-                                    .grow(1.)
-                                    .min_w(0.)
-                                    .truncate(),
-                            )
-                            .when(m.admin, |d| {
-                                d.child(
-                                    el().px(6.)
-                                        .radius(6.)
-                                        .border(1., color(theme::border()))
-                                        .child(
-                                            text("Group Admin")
-                                                .font(SMALL)
-                                                .color(color(theme::accent())),
-                                        ),
-                                )
-                            });
-                        let (promote, remove) = (m.jid.clone(), m.jid.clone());
-                        let is_admin = m.admin;
-                        col().child(line).when(open, |d| {
-                            d.child(
-                                row()
-                                    .pb(8.)
-                                    .pl(63.)
-                                    .gap(4.)
-                                    .child(
-                                        small(
-                                            format!("promote-{promote}"),
-                                            if is_admin {
-                                                "Dismiss as admin"
-                                            } else {
-                                                "Make admin"
-                                            },
-                                            false,
-                                        )
-                                        .on_press(
-                                            move |this: &mut Wasabi, tx: &mut Tx| {
-                                                let act = if is_admin {
-                                                    GroupAct::Demote(promote.clone())
-                                                } else {
-                                                    GroupAct::Promote(promote.clone())
-                                                };
-                                                this.group_command(act, tx);
-                                            },
-                                        ),
-                                    )
-                                    .child(
-                                        small(format!("remove-{remove}"), "Remove", true).on_press(
-                                            move |this: &mut Wasabi, tx: &mut Tx| {
-                                                this.group_command(
-                                                    GroupAct::Remove(remove.clone()),
-                                                    tx,
-                                                );
-                                            },
-                                        ),
-                                    ),
-                            )
-                        })
-                    })
-                    .collect();
+                let role = info.members.iter().find(|m| m.me).map(|m| m.admin);
+                let admin = role == Some(true);
                 let invite = self
                     .info
                     .invite
                     .as_ref()
                     .filter(|(c, _)| c == chat)
                     .map(|(_, link)| link.clone());
-                let armed = self.info.leave_armed;
                 col()
                     .child(self.summary(chat, Some(&info), width))
+                    .child(self.disappearing_section(chat, role))
                     .child(band())
                     .child(
                         row()
@@ -377,7 +305,7 @@ impl Wasabi {
                                     .color(color(theme::muted())),
                             ),
                     )
-                    .children(members)
+                    .child(self.member_list(&info, admin))
                     .when(admin, |d| {
                         d.child(
                             row()
@@ -429,28 +357,7 @@ impl Wasabi {
                             )
                     })
                     .child(band())
-                    .child(
-                        row().px(8.).py(12.).child(
-                            small(
-                                "info-leave",
-                                if armed {
-                                    "Click again to leave the group"
-                                } else {
-                                    "Leave group"
-                                },
-                                true,
-                            )
-                            .on_press(
-                                move |this: &mut Wasabi, tx: &mut Tx| {
-                                    if armed {
-                                        this.group_command(GroupAct::Leave, tx);
-                                    } else {
-                                        this.arm_leave(tx);
-                                    }
-                                },
-                            ),
-                        ),
-                    )
+                    .child(self.danger_section(chat, Some(&info)))
             }
         };
         let subpage = self.info.gallery || self.info.receipts.is_some();
@@ -505,6 +412,7 @@ impl Wasabi {
                         )
                         .child(frame::drag(el().grow(1.).h_full())),
                 )
+                .children(self.panel_problem())
                 .child(
                     col()
                         .key(format!("info-body-{page}-{}", subpage as u8))
@@ -773,7 +681,7 @@ impl Wasabi {
                     .pt(24.)
                     .pb(20.)
                     .gap(4.)
-                    .child(self.portrait(chat, &name, 120.))
+                    .child(self.photo_button("info-photo".into(), chat, &name, 120.))
                     .child(
                         row()
                             .max_w_full()
@@ -845,6 +753,10 @@ impl Wasabi {
                                 }),
                         )
                     }),
+            )
+            .when_some(
+                self.about_section().filter(|_| group.is_none()),
+                |d, about| d.child(band()).child(about),
             )
             .child(band())
             .child(self.gallery(width))

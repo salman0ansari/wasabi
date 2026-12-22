@@ -4,6 +4,7 @@
 //! This is the only module that sees whatsapp-rust types.
 
 mod channels;
+mod contact;
 mod details;
 mod files;
 mod interactive;
@@ -12,7 +13,9 @@ mod portrait;
 mod status;
 mod sticker;
 mod upload;
+
 pub use details::{business_body, details};
+pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
 
 use std::sync::Arc;
@@ -71,6 +74,27 @@ pub enum Command {
         key: MediaKey,
         fit: crate::media::Fit,
         reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
+    },
+    /// Fetch a full-size profile picture to show, keeping it in memory only.
+    FullPhoto {
+        address: String,
+        reply: tokio::sync::oneshot::Sender<Result<Preview, FullPhotoError>>,
+    },
+    /// A contact's info is showing: reply with their About text, and read
+    /// who is blocked again.
+    ContactInfo {
+        jid: String,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+    /// Block or unblock a contact.
+    Block {
+        jid: String,
+        blocked: bool,
+    },
+    /// Set a chat's disappearing messages to this many seconds; 0 is off.
+    SetTimer {
+        chat: String,
+        secs: u32,
     },
     /// Unlink this device and delete all local data.
     Logout,
@@ -475,6 +499,7 @@ async fn session(
                     // Our name and number show on the Profile page.
                     let _ = ui.unbounded_send(Update::DataChanged);
                     flush_outbox(&mut store, &sender)?;
+                    tokio::spawn(contact::load_blocklist(client.clone(), done_tx.clone()));
                     if !resync_running && store.meta(CHAT_STATE_SNAPSHOT)?.is_none() {
                         resync_running = true;
                         tokio::spawn(resync_chat_state(client.clone(), resynced_tx.clone()));
@@ -505,6 +530,9 @@ async fn session(
                     },
                     Done::Cleared(chat, upto, remove) => w.clear_chat(chat, *upto, *remove),
                     Done::Group(chat, facts) => w.set_group(chat, facts),
+                    Done::Blocklist(ids) => w.set_blocklist(ids),
+                    Done::Block(ids, blocked) => w.set_blocked(ids, *blocked),
+                    Done::Timer(chat, secs) => w.set_timer(chat, *secs),
                     Done::Joined(chat) => w.joined(chat, chrono::Utc::now().timestamp()),
                     Done::Voted(v, choices) => w.poll_vote(&v.chat_jid, &v.poll_id, &v.voter, v.ts_ms, choices),
                     Done::PollSent(chat, message, id) => apply_content(
@@ -603,6 +631,29 @@ async fn session(
                     }
                 }
                 Some(Command::LoadMedia { key, fit, reply }) => media.request(key, fit, reply),
+                Some(Command::FullPhoto { address, reply }) => {
+                    portraits.full(&client, online, address, reply);
+                }
+                Some(Command::ContactInfo { jid, reply }) => {
+                    if online {
+                        tokio::spawn(contact::about(client.clone(), jid, reply));
+                        tokio::spawn(contact::load_blocklist(client.clone(), done_tx.clone()));
+                    }
+                }
+                Some(Command::Block { jid, blocked }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(contact::set_blocked(client.clone(), jid, blocked, done_tx.clone()));
+                }
+                Some(Command::SetTimer { chat, secs }) => {
+                    if !online {
+                        let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
+                        continue;
+                    }
+                    tokio::spawn(contact::set_timer(client.clone(), chat, secs, done_tx.clone()));
+                }
                 Some(Command::Presence(now)) => {
                     if now != looking {
                         looking = now;
@@ -999,9 +1050,14 @@ async fn send_one(
             }
         }
     };
-    let request =
-        SendRequest::new(&to, message).with_options(SendOptions::default().with_message_id(id));
-    client.send(request).await?;
+    let message = contact::with_timer(message, m.expiration);
+    let mut options = SendOptions::default().with_message_id(id);
+    if m.expiration > 0 {
+        options = options.with_ephemeral_expiration(m.expiration);
+    }
+    client
+        .send(SendRequest::new(&to, message).with_options(options))
+        .await?;
     Ok(())
 }
 
@@ -1247,6 +1303,12 @@ enum Done {
     /// the chat too.
     Cleared(String, i64, bool),
     Group(String, crate::store::GroupFacts),
+    /// Everyone blocked now.
+    Blocklist(Vec<String>),
+    /// We blocked or unblocked this contact.
+    Block(Vec<String>, bool),
+    /// We set this chat's disappearing-message timer.
+    Timer(String, u32),
     /// We made or joined this group.
     Joined(String),
     /// A vote opened: the options chosen, by number.
@@ -1363,6 +1425,13 @@ async fn load_members(client: Arc<Client>, chat: String, done: UnboundedSender<D
             description: meta.description.clone().filter(|d| !d.trim().is_empty()),
             created: meta.creation_time.and_then(|t| i64::try_from(t).ok()),
             creator: meta.creator.as_ref().map(self::jid),
+            settings: Some((
+                meta.ephemeral
+                    .as_ref()
+                    .and_then(|e| e.expiration)
+                    .unwrap_or(0),
+                meta.is_locked,
+            )),
         })
     }
     .await;
@@ -2059,6 +2128,7 @@ fn ingest_live(w: &Writer<'_>, message: &wa::Message, info: &MessageInfo) -> Res
     if !src.is_from_me && !info.push_name.is_empty() {
         w.set_contact(&sender, None, Some(&info.push_name))?;
     }
+    contact::note_timer(w, &chat, message)?;
     let fresh = apply_content(
         w,
         &chat,
@@ -2103,6 +2173,9 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 conv.pinned.map(|p| p > 0),
                 conv.archived,
             )?;
+            if let Some(secs) = conv.ephemeral_expiration {
+                w.set_timer(&chat, secs)?;
+            }
         }
         for hm in &conv.messages {
             let Some(info) = hm.message.as_option() else {

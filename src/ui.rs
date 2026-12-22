@@ -6,6 +6,7 @@
 
 mod attach;
 mod chats;
+mod contact;
 mod emoji;
 mod files;
 pub(crate) mod frame;
@@ -19,6 +20,7 @@ mod link;
 mod media;
 mod mention;
 mod nav;
+mod photo;
 mod picker;
 mod plugins;
 mod poll;
@@ -87,6 +89,8 @@ pub struct Wasabi {
     selected: Option<String>,
     thread: Option<Thread>,
     viewer: Option<media::Viewer>,
+    /// The profile photo showing full size.
+    photo: Option<photo::PhotoView>,
     /// The Channels followed, listed on the Updates page.
     channels: Vec<ChatSummary>,
     updates: updates::Updates,
@@ -308,6 +312,7 @@ impl Wasabi {
             selected: None,
             thread: None,
             viewer: None,
+            photo: None,
             channels: Vec::new(),
             updates: Default::default(),
             status: None,
@@ -375,6 +380,7 @@ impl Wasabi {
             &mut self.search.input,
             &mut self.picker.filter,
             &mut self.phone.input,
+            &mut self.info.contact.filter,
         ];
         if let Some(form) = &mut self.poll_form {
             fields.extend(form.fields());
@@ -478,6 +484,7 @@ impl Wasabi {
             self.poll_form_view(),
             self.prompt_view(),
             self.list_dialog_view(),
+            self.photo_layer(),
         ];
         el().key("root")
             .size(width, height)

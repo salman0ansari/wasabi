@@ -9,6 +9,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+mod contact;
+
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
 
 /// Sender key used for our own messages, so the unique key stays stable no
@@ -420,6 +422,9 @@ pub struct GroupFacts {
     /// Unix seconds.
     pub created: Option<i64>,
     pub creator: Option<String>,
+    /// The disappearing-message timer in seconds, and whether only admins
+    /// may change settings; None leaves what's stored.
+    pub settings: Option<(u32, bool)>,
 }
 
 /// A group, for its info panel.
@@ -527,6 +532,8 @@ pub struct Outgoing {
     pub response: Option<Vec<u8>>,
     /// Group members the text mentions, by the id the group uses.
     pub mentions: Vec<String>,
+    /// Seconds until the message disappears; 0 keeps it.
+    pub expiration: u32,
 }
 
 /// What a forward sends.
@@ -2421,7 +2428,8 @@ impl Writer<'_> {
     pub fn outbox_pending(&self) -> Result<Vec<Outgoing>> {
         let mut st = self.tx.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, ''),
-                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind
+                    m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind,
+                    (SELECT value FROM meta WHERE key = 'timer:' || m.chat_jid)
              FROM outbox o
              JOIN messages m ON m.row = o.row
              LEFT JOIN messages q ON q.chat_jid = m.chat_jid
@@ -2457,6 +2465,10 @@ impl Writer<'_> {
                 media,
                 response,
                 mentions: Vec::new(),
+                expiration: r
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
             })
         })?;
         let mut out: Vec<Outgoing> = rows.collect::<rusqlite::Result<_>>()?;
@@ -2646,6 +2658,10 @@ impl Writer<'_> {
         )?;
         if let Some(subject) = &facts.subject {
             self.upsert_chat(chat, Some(subject), None, None, None)?;
+        }
+        if let Some((timer, locked)) = facts.settings {
+            self.set_timer(chat, timer)?;
+            self.set_group_locked(chat, locked)?;
         }
         self.set_members(chat, &facts.members)
     }
@@ -3849,6 +3865,7 @@ mod tests {
                     description: Some("weekend plans".into()),
                     created: Some(1_700_000_000),
                     creator: Some("11111111@s.whatsapp.net".into()),
+                    settings: None,
                 },
             )
         })
