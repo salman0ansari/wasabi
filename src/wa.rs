@@ -303,6 +303,8 @@ pub enum Update {
     PluginDraft(String),
     /// The palette commands running plugins offer.
     /// The running plugins' palette commands, and the panels they offer.
+    /// What running plugins add to the + menu.
+    PluginCompose(Vec<crate::plugins::ComposeEntry>),
     PluginCommands(
         Vec<crate::plugins::PluginCommand>,
         Vec<crate::plugins::PanelEntry>,
