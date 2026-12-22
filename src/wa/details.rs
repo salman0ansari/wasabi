@@ -71,6 +71,9 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
         });
     }
     let Some(base) = base else { return out };
+    if kind == Kind::Contact {
+        out.contacts = vcard::shared(base);
+    }
     out.interactive = interactive::read(base)
         .map(|b| b.ui)
         .filter(|ui| !ui.is_empty());

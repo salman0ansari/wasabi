@@ -558,7 +558,7 @@ impl Wasabi {
 
     /// Open the chat with a member, who may be listed by another address
     /// than their chat's.
-    fn message_member(&mut self, jid: String) {
+    pub(super) fn message_member(&mut self, jid: String) {
         let paths = self.paths.clone();
         self.work(
             move || read(&paths, |s| s.canonical(&jid)),

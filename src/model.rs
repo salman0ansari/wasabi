@@ -378,6 +378,22 @@ pub struct Details {
     pub background: Option<u32>,
     /// A business message's title, footer, buttons and list.
     pub interactive: Option<Interactive>,
+    /// The contacts a message shares.
+    pub contacts: Vec<SharedContact>,
+}
+
+/// A contact someone sent.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SharedContact {
+    pub name: String,
+    pub phones: Vec<Phone>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Phone {
+    pub number: String,
+    /// Their WhatsApp number, if the card says they use it.
+    pub waid: Option<String>,
 }
 
 /// The parts of a business message around its text.

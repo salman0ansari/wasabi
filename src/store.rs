@@ -1079,7 +1079,7 @@ impl Store {
                     m.reply_id, m.reply_sender, m.reply_preview,
                     COALESCE(rc.full_name, rc.push_name), m.forwarded, m.raw IS NOT NULL,
                     CASE WHEN m.kind IN ('image','video','audio','voice','document',
-                                         'text','unsupported')
+                                         'text','unsupported','contact')
                          OR m.chat_jid = 'status@broadcast'
                          THEN m.raw END,
                     EXISTS (SELECT 1 FROM stars s WHERE s.chat_jid = m.chat_jid AND s.msg_id = m.msg_id),
@@ -1111,6 +1111,10 @@ impl Store {
                     (kind, body) = (Kind::Text, Some(text));
                 }
                 let details = crate::wa::details(kind, body.as_deref(), raw);
+                // Stored before wasabi named the people in a list of them.
+                if kind == Kind::Contact && body.is_none() {
+                    body = crate::wa::contact_summary(&details.contacts);
+                }
                 Ok(Message {
                     row: r.get(0)?,
                     chat_jid: r.get(1)?,

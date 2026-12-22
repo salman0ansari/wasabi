@@ -297,8 +297,11 @@ impl Wasabi {
 
         let grouped = !row_.album.is_empty();
         let plain = plugin.notes.is_empty() && !retryable;
+        // A shared contact is drawn as a card, not as a line of text.
+        let card = super::vcard::contacts(m).is_some();
         // Text comes last, so the time can sit at the end of its last line.
         let compact = plain
+            && !card
             && m.poll.is_none()
             && m.details.interactive.is_none()
             && (m.kind == Kind::Text
@@ -440,8 +443,10 @@ impl Wasabi {
             })
             .children(interactive::header(m))
             .when(compact, |d| d.child(timed_text(m, &body, meta.clone())))
+            .children(self.contact_card(m))
             .when(
                 !compact
+                    && !card
                     && (!inline || m.body.is_some())
                     && !(matches!(m.kind, Kind::Voice | Kind::Document) && m.body.is_none())
                     && !(row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
@@ -538,7 +543,8 @@ impl Wasabi {
                         }),
                 )
             })
-            .children(self.interactive_buttons(m));
+            .children(self.interactive_buttons(m))
+            .children(self.contact_buttons(m));
         if retryable {
             let at = m.row;
             bubble = bubble

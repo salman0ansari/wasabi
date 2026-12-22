@@ -38,6 +38,7 @@ mod sidebar;
 mod theme;
 mod thread;
 mod updates;
+mod vcard;
 mod video;
 
 use std::cell::Cell;
@@ -141,6 +142,7 @@ pub struct Wasabi {
     prompt: Option<prompt::Prompt>,
     /// Business messages: the open list and what was just pressed.
     interactive: interactive::State,
+    shared: vcard::State,
     plugins: plugins::PluginsView,
     /// Messages hidden by a plugin that the user chose to see.
     revealed: std::collections::HashSet<i64>,
@@ -366,6 +368,7 @@ impl Wasabi {
             compose_form: None,
             prompt: None,
             interactive: Default::default(),
+            shared: Default::default(),
             plugins: Default::default(),
             revealed: Default::default(),
             picker: Picker {
@@ -421,6 +424,7 @@ impl Wasabi {
         }
         let any = !changed.is_empty();
         self.interactive.keep_for(self.selected.as_deref());
+        self.shared.keep_for(self.selected.as_deref());
         for (key, text) in changed {
             self.field_changed(key, text, tx);
         }
@@ -505,6 +509,7 @@ impl Wasabi {
             self.compose_view(),
             self.prompt_view(),
             self.list_dialog_view(),
+            self.contacts_dialog_view(),
             self.photo_layer(),
         ];
         el().key("root")

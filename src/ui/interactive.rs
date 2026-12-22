@@ -81,7 +81,7 @@ fn web_address(url: &str) -> bool {
 }
 
 /// One row under the bubble: a divider, then an icon and a label.
-fn line(key: String, label: &str, name: Option<Icon>, enabled: bool) -> El {
+pub(super) fn line(key: String, label: &str, name: Option<Icon>, enabled: bool) -> El {
     let tint = if enabled {
         theme::accent()
     } else {

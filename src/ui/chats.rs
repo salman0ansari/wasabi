@@ -789,6 +789,8 @@ impl Wasabi {
             self.close_photo(tx);
         } else if self.interactive.choosing() {
             self.close_list(tx);
+        } else if self.shared.open() {
+            self.close_contacts(tx);
         } else if self.prompt.is_some() {
             self.close_prompt(tx);
         } else if self.poll_form.is_some() {

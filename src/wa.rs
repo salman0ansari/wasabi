@@ -15,10 +15,12 @@ mod portrait;
 mod status;
 mod sticker;
 mod upload;
+mod vcard;
 
 pub use details::{business_body, details};
 pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
+pub use vcard::summary as contact_summary;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -2902,11 +2904,8 @@ fn classify(message: &wa::Message) -> Content {
     if base.sticker_message.is_set() || base.lottie_sticker_message.is_set() {
         return Content::Show(Kind::Sticker, None);
     }
-    if let Some(m) = base.contact_message.as_option() {
-        return Content::Show(Kind::Contact, owned(m.display_name.as_deref()));
-    }
-    if base.contacts_array_message.is_set() {
-        return Content::Show(Kind::Contact, None);
+    if base.contact_message.is_set() || base.contacts_array_message.is_set() {
+        return Content::Show(Kind::Contact, vcard::summary(&vcard::shared(base)));
     }
     if let Some(m) = base.location_message.as_option() {
         return Content::Show(Kind::Location, owned(m.name.as_deref()));
