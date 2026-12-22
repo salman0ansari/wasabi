@@ -16,12 +16,14 @@ mod portrait;
 mod read_tests;
 mod status;
 mod sticker;
+mod twins;
 mod upload;
 mod vcard;
 
 pub use details::{business_body, details};
 pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
+pub use twins::twin_of;
 pub use vcard::summary as contact_summary;
 
 use std::sync::Arc;
@@ -79,6 +81,8 @@ pub enum Command {
     LoadMedia {
         key: MediaKey,
         fit: crate::media::Fit,
+        /// The HD copy, where there is one and it loads.
+        hd: bool,
         reply: tokio::sync::oneshot::Sender<Result<Preview, LoadError>>,
     },
     /// Fetch a full-size profile picture to show, keeping it in memory only.
@@ -652,7 +656,7 @@ async fn session(
                         portraits.request(&client, online, address, reply);
                     }
                 }
-                Some(Command::LoadMedia { key, fit, reply }) => media.request(key, fit, reply),
+                Some(Command::LoadMedia { key, fit, hd, reply }) => media.request(key, (fit, hd), reply),
                 Some(Command::FullPhoto { address, reply }) => {
                     portraits.full(&client, online, address, reply);
                 }

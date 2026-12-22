@@ -27,6 +27,9 @@ pub struct Settings {
     pub notification_preview: Preview,
     /// Maximum downloaded media kept per account. Zero disables caching.
     pub media_cache_mib: u32,
+    /// Chats show photos in HD where there is an HD copy, instead of loading
+    /// it when the photo is opened.
+    pub hd_photos: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,7 @@ impl Default for Settings {
             notify_groups: true,
             notification_preview: Preview::Full,
             media_cache_mib: 256,
+            hd_photos: false,
         }
     }
 }
@@ -124,5 +128,6 @@ mod tests {
         assert!(s.wallpaper && s.notifications && s.notify_groups);
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
+        assert!(!s.hd_photos);
     }
 }

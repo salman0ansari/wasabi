@@ -106,8 +106,8 @@ const SECTIONS: [Section; 7] = [
         key: "settings-storage",
         icon: Icon::Database,
         title: "Storage",
-        note: "Downloaded media",
-        also: "cache clear limit disk space",
+        note: "Downloaded media, HD photos",
+        also: "cache clear limit disk space quality download",
     },
     Section {
         sub: Sub::Shortcuts,

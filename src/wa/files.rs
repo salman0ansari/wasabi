@@ -21,6 +21,7 @@ pub(super) struct Completed {
     reply: Reply,
     data: FileData,
     once: bool,
+    hd: bool,
 }
 
 fn file(m: &wa::Message) -> Option<(Kind, &dyn Downloadable)> {
@@ -78,6 +79,25 @@ impl Files {
             return;
         }
         let once = kind == Kind::ViewOnce;
+        // The HD copy first, if there is one and we can get it.
+        let mut better = None;
+        // The standard one, already downloaded.
+        let mut saved = None;
+        let decode = |raw: &[u8]| {
+            <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
+                .ok()
+                .map(Box::new)
+        };
+        if !once {
+            match store.write(|w| w.hd_source(&key)) {
+                Ok(Some(MediaSource::Cached(bytes))) => {
+                    let _ = reply.send(Ok(FileData { kind, bytes }));
+                    return;
+                }
+                Ok(Some(MediaSource::Original(raw))) if client.is_some() => better = decode(&raw),
+                _ => {}
+            }
+        }
         let message = if once {
             if client.is_none() || !store.write(|w| w.is_unopened(&key)).unwrap_or(false) {
                 let _ = reply.send(Err(LoadError::Unavailable));
@@ -86,15 +106,15 @@ impl Files {
             self.once.get(&key).cloned()
         } else {
             match store.write(|w| w.media_source(&key)) {
-                Ok(Some(MediaSource::Cached(bytes))) => {
+                Ok(Some(MediaSource::Cached(bytes))) if better.is_none() => {
                     let _ = reply.send(Ok(FileData { kind, bytes }));
                     return;
                 }
-                Ok(Some(MediaSource::Original(raw))) => {
-                    <wa::Message as waproto::protobuf::Message>::decode_from_slice(&raw)
-                        .ok()
-                        .map(Box::new)
+                Ok(Some(MediaSource::Cached(bytes))) => {
+                    saved = Some(bytes);
+                    better.clone()
                 }
+                Ok(Some(MediaSource::Original(raw))) => decode(&raw),
                 _ => None,
             }
         };
@@ -111,6 +131,20 @@ impl Files {
         };
         self.jobs.spawn(async move {
             let mut reply = reply;
+            if let Some(better) = better {
+                let bytes = match file(&better) {
+                    Some((actual, item)) if actual == kind => tokio::select! {
+                        _ = reply.closed() => None,
+                        bytes = media::download(&client,item,FILE_LIMIT,media::Plain::allowed_in(&key.chat)) => bytes,
+                    },
+                    _ => None,
+                };
+                let hd = bytes.is_some();
+                if let Some(bytes) = bytes.or(saved) {
+                    let data = FileData { kind, bytes };
+                    return Completed { key, reply, data, once, hd };
+                }
+            }
             let (kind, bytes) = if let Some((actual, item)) = file(&message)
                 && (if once {
                     matches!(
@@ -136,6 +170,7 @@ impl Files {
                     bytes: bytes.unwrap_or_default(),
                 },
                 once,
+                hd: false,
             }
         });
     }
@@ -168,6 +203,7 @@ impl Files {
             reply,
             data,
             once,
+            hd,
         } = result;
         if reply.is_closed() {
             return;
@@ -179,6 +215,8 @@ impl Files {
         let valid = store.write(|w| {
             if once {
                 w.is_unopened(&key)
+            } else if hd {
+                w.cache_hd(&key, &data.bytes, cap)
             } else {
                 w.cache_media(&key, &data.bytes, cap)
             }
@@ -338,6 +376,7 @@ mod tests {
                         bytes: vec![1],
                     },
                     once: true,
+                    hd: false,
                 },
                 &mut store,
                 1000,

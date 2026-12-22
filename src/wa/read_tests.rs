@@ -299,6 +299,11 @@ fn an_older_database_gains_the_read_marks() {
         "ALTER TABLE chats DROP COLUMN read_upto;
          ALTER TABLE chats DROP COLUMN read_at;
          ALTER TABLE chats DROP COLUMN marked_at;
+         DROP TRIGGER forget_hd;
+         DROP INDEX messages_waiting;
+         ALTER TABLE messages DROP COLUMN twin_of;
+         ALTER TABLE messages DROP COLUMN hd;
+         ALTER TABLE media_cache DROP COLUMN hd;
          PRAGMA user_version = 23;",
     )
     .unwrap();

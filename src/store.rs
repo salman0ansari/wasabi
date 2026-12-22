@@ -389,7 +389,25 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE chats ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE chats ADD COLUMN marked_at INTEGER NOT NULL DEFAULT 0;
     ",
+    // 25: `hd` is the HD copy of a photo or video, as WhatsApp sent it, and
+    // media_cache.hd whether that's the one downloaded. `twin_of` is set on
+    // a copy that came before the message it belongs to. Pairs saved before
+    // this are joined once, in `migrate`.
+    "
+    ALTER TABLE messages ADD COLUMN twin_of TEXT;
+    ALTER TABLE messages ADD COLUMN hd BLOB;
+    ALTER TABLE media_cache ADD COLUMN hd INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER forget_hd AFTER UPDATE OF kind ON messages
+    WHEN new.kind IN ('deleted', 'view_once') AND new.hd IS NOT NULL BEGIN
+        UPDATE messages SET hd = NULL WHERE row = new.row;
+    END;
+    CREATE INDEX messages_waiting ON messages (chat_jid, sender_jid, twin_of)
+        WHERE twin_of IS NOT NULL;
+    ",
 ];
+
+/// The migration after which saved HD pairs are joined.
+const JOIN_TWINS: usize = 25;
 
 /// One member's receipt for our message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,7 +635,7 @@ pub struct NewMessage {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Store {
@@ -662,6 +680,9 @@ impl Store {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)
                 .with_context(|| format!("migration {}", i + 1))?;
+            if i + 1 == JOIN_TWINS {
+                Writer { tx: &tx }.join_twins()?;
+            }
             tx.pragma_update(None, "user_version", i as i64 + 1)?;
             tx.commit()?;
         }
@@ -1098,7 +1119,8 @@ impl Store {
                          THEN m.raw END,
                     EXISTS (SELECT 1 FROM stars s WHERE s.chat_jid = m.chat_jid AND s.msg_id = m.msg_id),
                     EXISTS (SELECT 1 FROM pins p WHERE p.chat_jid = m.chat_jid AND p.msg_id = m.msg_id
-                            AND p.until > CAST(strftime('%s', 'now') AS INTEGER))
+                            AND p.until > CAST(strftime('%s', 'now') AS INTEGER)),
+                    m.hd IS NOT NULL
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
@@ -1124,7 +1146,8 @@ impl Store {
                 {
                     (kind, body) = (Kind::Text, Some(text));
                 }
-                let details = crate::wa::details(kind, body.as_deref(), raw);
+                let mut details = crate::wa::details(kind, body.as_deref(), raw);
+                details.hd = r.get(20)?;
                 // Stored before wasabi named the people in a list of them.
                 if kind == Kind::Contact && body.is_none() {
                     body = crate::wa::contact_summary(&details.contacts);
@@ -1788,16 +1811,50 @@ impl Writer<'_> {
         Ok(Some(source))
     }
 
+    /// The HD copy, if there is one: downloaded, or where to get it.
+    pub fn hd_source(&self, key: &MediaKey) -> Result<Option<MediaSource>> {
+        if !self.has_media(key)? {
+            return Ok(None);
+        }
+        let hd: Option<Vec<u8>> =
+            self.tx
+                .query_row("SELECT hd FROM messages WHERE row = ?1", [key.row], |r| {
+                    r.get(0)
+                })?;
+        let Some(hd) = hd else { return Ok(None) };
+        let here: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM media_cache WHERE row = ?1 AND hd)",
+            [key.row],
+            |r| r.get(0),
+        )?;
+        if here {
+            return self.media_source(key);
+        }
+        Ok(Some(MediaSource::Original(hd)))
+    }
+
     /// False means the message went away while the download was running.
     pub fn cache_media(&self, key: &MediaKey, data: &[u8], cap: i64) -> Result<bool> {
+        self.cache(key, data, cap, false)
+    }
+
+    /// The same for an HD copy, which takes the standard one's place.
+    pub fn cache_hd(&self, key: &MediaKey, data: &[u8], cap: i64) -> Result<bool> {
+        self.cache(key, data, cap, true)
+    }
+
+    fn cache(&self, key: &MediaKey, data: &[u8], cap: i64, hd: bool) -> Result<bool> {
         if !self.has_media(key)? {
             return Ok(false);
         }
         if !data.is_empty() && data.len() as i64 <= cap {
             self.tx.execute(
-                "INSERT OR REPLACE INTO media_cache (row, used, data)
-                 VALUES (?1, (SELECT COALESCE(MAX(used), 0) + 1 FROM media_cache), ?2)",
-                params![key.row, data],
+                "INSERT INTO media_cache (row, used, data, hd)
+                 VALUES (?1, (SELECT COALESCE(MAX(used), 0) + 1 FROM media_cache), ?2, ?3)
+                 ON CONFLICT (row) DO UPDATE SET
+                     used = excluded.used, data = excluded.data, hd = excluded.hd
+                 WHERE excluded.hd >= media_cache.hd",
+                params![key.row, data, hd],
             )?;
             self.trim_media(cap)?;
         }
@@ -2009,6 +2066,15 @@ impl Writer<'_> {
         } else {
             (m.kind, m.body.clone(), m.raw.as_deref())
         };
+        // The HD copy of a photo that's already here goes into it.
+        let twin = raw
+            .filter(|_| matches!(kind, Kind::Image | Kind::Video))
+            .and_then(crate::wa::twin_of);
+        if let (Some((parent, better)), Some(raw)) = (&twin, raw)
+            && self.join_twin(&chat, &sender, parent, &m.msg_id, better.then_some(raw))?
+        {
+            return Ok(false);
+        }
         let quote = m.quote.as_ref().filter(|_| kind != Kind::ViewOnce);
         let quote_sender = match quote.and_then(|q| q.sender.as_deref()) {
             Some(ME) => Some(ME.to_owned()),
@@ -2018,8 +2084,8 @@ impl Writer<'_> {
         };
         let inserted = self.tx.execute(
             "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw,
-                                   reply_id, reply_sender, reply_preview, forwarded)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                   reply_id, reply_sender, reply_preview, forwarded, twin_of)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
             params![
                 chat,
@@ -2035,6 +2101,7 @@ impl Writer<'_> {
                 quote_sender,
                 quote.map(|q| &q.preview),
                 m.forwarded,
+                twin.as_ref().map(|(parent, _)| parent),
             ],
         )? == 1;
         if !inserted && !revoked && kind == Kind::ViewOnce {
@@ -2074,8 +2141,104 @@ impl Writer<'_> {
             if m.from_me {
                 self.settle_receipts(&chat, &m.msg_id)?;
             }
+            // Its other copies may have come first.
+            let waiting: Vec<(String, Vec<u8>)> = self
+                .tx
+                .prepare(
+                    "SELECT msg_id, raw FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2
+                         AND twin_of = ?3 AND raw IS NOT NULL",
+                )?
+                .query_map(params![chat, sender, m.msg_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, raw) in waiting {
+                let better = crate::wa::twin_of(&raw).is_some_and(|(_, better)| better);
+                if self.join_twin(&chat, &sender, &m.msg_id, &id, better.then_some(&raw))? && unread
+                {
+                    // Both were counted.
+                    self.tx.execute(
+                        "UPDATE chats SET unread = MAX(unread - 1, 1) WHERE jid = ?1",
+                        [&chat],
+                    )?;
+                }
+            }
         }
         Ok(inserted)
+    }
+
+    /// Make message `id` part of `parent`, which it is another copy of:
+    /// `better` is kept there as its HD copy. False, changing nothing, if
+    /// the parent isn't here.
+    fn join_twin(
+        &self,
+        chat: &str,
+        sender: &str,
+        parent: &str,
+        id: &str,
+        better: Option<&[u8]>,
+    ) -> Result<bool> {
+        let found: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT row FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2
+                     AND msg_id = ?3 AND msg_id != ?4
+                     AND kind IN ('image', 'video', 'deleted')",
+                params![chat, sender, parent, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(row) = found else {
+            return Ok(false);
+        };
+        if let Some(better) = better {
+            self.tx.execute(
+                "UPDATE messages SET hd = ?2
+                 WHERE row = ?1 AND kind != 'deleted' AND hd IS NOT ?2",
+                params![row, better],
+            )?;
+        }
+        // What was said about the copy was about the photo.
+        for sql in [
+            "UPDATE OR IGNORE reactions SET msg_id = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
+            "UPDATE OR IGNORE stars SET msg_id = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
+            "UPDATE messages SET reply_id = ?3 WHERE chat_jid = ?1 AND reply_id = ?2",
+        ] {
+            self.tx.execute(sql, params![chat, id, parent])?;
+        }
+        self.tx.execute(
+            "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
+            params![chat, sender, id],
+        )?;
+        Ok(true)
+    }
+
+    /// Join the pairs saved before wasabi knew about them.
+    pub fn join_twins(&self) -> Result<()> {
+        let mut twins = Vec::new();
+        let mut read = self.tx.prepare(
+            "SELECT row, chat_jid, sender_jid, msg_id, raw FROM messages
+             WHERE kind IN ('image', 'video') AND raw IS NOT NULL",
+        )?;
+        let mut rows = read.query([])?;
+        while let Some(r) = rows.next()? {
+            let raw = r.get_ref(4)?.as_blob()?;
+            if let Some((parent, better)) = crate::wa::twin_of(raw) {
+                let better = better.then(|| raw.to_vec());
+                let at: (i64, String, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                twins.push((at, parent, better));
+            }
+        }
+        for ((row, chat, sender, id), parent, better) in twins {
+            if !self.join_twin(&chat, &sender, &parent, &id, better.as_deref())? {
+                self.tx.execute(
+                    "UPDATE messages SET twin_of = ?2 WHERE row = ?1",
+                    params![row, parent],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// The time and text of a message that a deletion would take away. None

@@ -24,7 +24,8 @@ const PARALLEL: usize = 4;
 
 pub(super) struct Loader {
     cap: i64,
-    pending: VecDeque<(MediaKey, Fit, Reply)>,
+    /// What to load, how large, and whether in HD.
+    pending: VecDeque<(MediaKey, (Fit, bool), Reply)>,
     running: JoinSet<Option<Loaded>>,
 }
 
@@ -34,6 +35,7 @@ pub(super) struct Loaded {
     preview: Preview,
     /// Keep only successful downloads, never thumbnails.
     download: Option<Vec<u8>>,
+    hd: bool,
 }
 
 impl Loader {
@@ -49,14 +51,14 @@ impl Loader {
         }
     }
 
-    pub fn request(&mut self, key: MediaKey, fit: Fit, reply: Reply) {
+    pub fn request(&mut self, key: MediaKey, fit: (Fit, bool), reply: Reply) {
         self.pending.retain(|(_, _, tx)| !tx.is_closed());
         self.pending.push_back((key, fit, reply));
     }
 
     pub fn start(&mut self, store: &mut Store, client: &Arc<Client>, online: bool) {
         while self.running.len() < PARALLEL {
-            let Some((key, fit, mut reply)) = self.pending.pop_front() else {
+            let Some((key, (fit, hd), mut reply)) = self.pending.pop_front() else {
                 break;
             };
             if reply.is_closed() {
@@ -74,12 +76,16 @@ impl Loader {
                     continue;
                 }
             };
+            let hd = hd
+                .then(|| store.write(|w| w.hd_source(&key)).ok().flatten())
+                .flatten();
             let client = online.then(|| client.clone());
             let plain = Plain::allowed_in(&key.chat);
             self.running.spawn(async move {
-                let result = load(source, fit, (client.as_deref(), plain), &mut reply).await;
-                match result {
-                    Ok((preview, download)) => Some(Loaded {
+                let client = (client.as_deref(), plain);
+                match best(hd, source, fit, client, &mut reply).await {
+                    Ok((preview, download, hd)) => Some(Loaded {
+                        hd,
                         key,
                         reply,
                         preview,
@@ -107,12 +113,16 @@ impl Loader {
             reply,
             preview,
             download,
+            hd,
         } = loaded;
         if reply.is_closed() {
             return;
         }
         let data = download.as_deref().unwrap_or_default();
-        match store.write(|w| w.cache_media(&key, data, self.cap)) {
+        match store.write(|w| match hd {
+            true => w.cache_hd(&key, data, self.cap),
+            false => w.cache_media(&key, data, self.cap),
+        }) {
             Ok(true) => {
                 let _ = reply.send(Ok(preview));
             }
@@ -188,6 +198,25 @@ pub(super) async fn download(
         .await
         .ok()?
         .ok()
+}
+
+/// The HD copy if there is one and it loads, else the standard one. Also
+/// says which it was.
+async fn best(
+    hd: Option<MediaSource>,
+    source: MediaSource,
+    fit: Fit,
+    client: impl Downloader + Copy,
+    reply: &mut Reply,
+) -> Result<(Preview, Option<Vec<u8>>, bool), LoadError> {
+    if let Some(hd) = hd
+        && let Ok((preview, download)) = load(hd, fit, client, reply).await
+        && !preview.thumbnail
+    {
+        return Ok((preview, download, true));
+    }
+    let (preview, download) = load(source, fit, client, reply).await?;
+    Ok((preview, download, false))
 }
 
 async fn load(
@@ -303,6 +332,34 @@ mod tests {
             futures::poll!(job),
             std::task::Poll::Ready(Err(LoadError::Unavailable))
         ));
+    }
+
+    #[tokio::test]
+    async fn an_hd_copy_that_wont_load_leaves_the_standard_one() {
+        #[derive(Clone, Copy)]
+        struct Only(&'static str);
+        impl Downloader for Only {
+            async fn fetch(self, item: &dyn Downloadable) -> Option<Vec<u8>> {
+                (item.direct_path() == Some(self.0)).then(sample)
+            }
+        }
+        let at = |path: &str| {
+            let mut image = wa::message::ImageMessage::default();
+            image.direct_path = Some(path.into());
+            image.jpeg_thumbnail = Some(sample());
+            let mut message = wa::Message::default();
+            message.image_message = MessageField::some(image);
+            MediaSource::Original(message.encode_to_vec())
+        };
+        for (up, was_hd) in [("/hd", true), ("/sd", false)] {
+            let (mut tx, _rx) = oneshot::channel();
+            let (preview, download, hd) =
+                best(Some(at("/hd")), at("/sd"), Fit::Full, Only(up), &mut tx)
+                    .await
+                    .unwrap();
+            assert!(!preview.thumbnail && download.is_some());
+            assert_eq!(hd, was_hd);
+        }
     }
 
     #[tokio::test]

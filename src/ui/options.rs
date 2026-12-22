@@ -326,6 +326,28 @@ impl Wasabi {
                     ),
                 )
             })
+            .child(heading("Quality"))
+            .child(
+                setting(
+                    "Download photos in HD",
+                    Some(if self.settings.hd_photos {
+                        "Uses more data and storage"
+                    } else {
+                        "HD loads when you open a photo"
+                    }),
+                )
+                .child(
+                    switch(
+                        "hd-photos",
+                        "Download photos in HD",
+                        self.settings.hd_photos,
+                    )
+                    .on_press(|w: &mut Wasabi| {
+                        w.settings.hd_photos = !w.settings.hd_photos;
+                        w.save_settings();
+                    }),
+                ),
+            )
             .child(heading("Keep at most"))
             .child(col().px(10.).children(limits.into_iter().map(|mib| {
                 radio(format!("limit-{mib}"), limit_label(mib), mib == now)

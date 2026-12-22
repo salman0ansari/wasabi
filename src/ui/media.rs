@@ -233,8 +233,8 @@ impl Picture {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Slot {
-    /// In a message bubble.
-    Bubble(MediaKey),
+    /// In a message bubble, and whether from the HD copy.
+    Bubble(MediaKey, bool),
     /// Small, its longer side in pixels: the viewer's strip and the
     /// sticker grid.
     Thumb(MediaKey, u32),
@@ -263,12 +263,17 @@ fn request(
     app: &rune::AppHandle<Wasabi>,
     commands: &UnboundedSender<Command>,
     key: MediaKey,
-    fit: Fit,
+    (fit, hd): (Fit, bool),
     shrink: Option<u32>,
     done: impl FnOnce(&mut Wasabi, Result<Preview, LoadError>) -> bool + Send + 'static,
 ) -> Abort {
     let (reply, result) = oneshot::channel();
-    let _ = commands.send(Command::LoadMedia { key, fit, reply });
+    let _ = commands.send(Command::LoadMedia {
+        key,
+        fit,
+        hd,
+        reply,
+    });
     let app = app.clone();
     Abort::spawn(async move {
         let mut result = result.await.unwrap_or(Err(LoadError::Retry));
@@ -319,9 +324,9 @@ impl Wasabi {
         if self.pictures.cache.borrow_mut().get(&slot).is_some() {
             return;
         }
-        let (key, shrink) = match &slot {
-            Slot::Bubble(key) => (key.clone(), None),
-            Slot::Thumb(key, side) => (key.clone(), Some(*side)),
+        let (key, hd, shrink) = match &slot {
+            Slot::Bubble(key, hd) => (key.clone(), *hd, None),
+            Slot::Thumb(key, side) => (key.clone(), false, Some(*side)),
             Slot::Link(_) | Slot::Video(_) => return,
         };
         let at = slot.clone();
@@ -329,7 +334,7 @@ impl Wasabi {
             &self.app,
             &self.commands,
             key,
-            Fit::Bubble,
+            (Fit::Bubble, hd),
             shrink,
             move |this, result| this.picture_arrived(at, result),
         );
@@ -394,13 +399,20 @@ impl Photo {
     ) -> Self {
         let photo = Self(Default::default());
         let weak = Arc::downgrade(&photo.0);
-        let request = request(app, commands, key, Fit::Full, None, move |_, result| {
-            let Some(picture) = weak.upgrade() else {
-                return false;
-            };
-            Photo(picture).lock().arrived(result);
-            true
-        });
+        let request = request(
+            app,
+            commands,
+            key,
+            (Fit::Full, true),
+            None,
+            move |_, result| {
+                let Some(picture) = weak.upgrade() else {
+                    return false;
+                };
+                Photo(picture).lock().arrived(result);
+                true
+            },
+        );
         photo.lock().request = Some(request);
         photo
     }
@@ -513,6 +525,12 @@ impl Wasabi {
         if let Some(video) = video {
             return self.open_video(&video, tx);
         }
+        // The copy in the chat, if it's loaded, until the full one is.
+        let placeholder = placeholder.or_else(|| {
+            [true, false]
+                .into_iter()
+                .find_map(|hd| self.look(&Slot::Bubble(key.clone(), hd))?.pixels)
+        });
         let photo = Photo::load(key.clone(), &self.app, &self.commands);
         // The strip keeps its place while stepping; only bring this one in.
         tx.scroll_into_view_in("viewer-strip", thumb_key(key.row));
@@ -592,8 +610,13 @@ impl Viewer {
         let strip = index.map(|index| strip(app, &photos, index));
         let strip_h = if strip.is_some() { STRIP } else { 0. };
         let seen = self.photo.lock().seen();
-        let image = seen.pixels.or_else(|| self.placeholder.clone());
         let current = messages.iter().find(|m| m.media_key() == self.key).cloned();
+        let loading_hd = seen.pixels.is_none()
+            && seen.error.is_none()
+            && current
+                .as_ref()
+                .is_some_and(|m| m.details.hd && m.kind == Kind::Image);
+        let image = seen.pixels.or_else(|| self.placeholder.clone());
         // Fit the whole photo in the window, keeping its shape.
         let photo = image.as_ref().map(|image| {
             let (w, h) = dimensions(image);
@@ -601,7 +624,9 @@ impl Viewer {
             let room_w = (vw - 160.).max(1.);
             // Between the 64 px top bar and the strip, with a margin.
             let room_h = (vh - 64. - strip_h - 48.).max(1.);
-            let scale = (room_w / w).min(room_h / h).min(1.);
+            // An HD photo's small copy already takes the room HD will.
+            let most = if loading_hd { f32::INFINITY } else { 1. };
+            let scale = (room_w / w).min(room_h / h).min(most);
             let (w, h) = (w * scale, h * scale);
             let t = if self.zoom.active { 1. } else { 0. };
             let (x, y) = self.zoom.focus;
@@ -705,6 +730,25 @@ impl Viewer {
                 )
             })
             .children(photo)
+            .when(loading_hd && image.is_some(), |d| {
+                d.child(
+                    row()
+                        .key("viewer-hd")
+                        .pin(Some(0.), None, Some(0.), Some(strip_h + 32.))
+                        .justify_center()
+                        .child(
+                            row()
+                                .h(32.)
+                                .px(12.)
+                                .gap(8.)
+                                .center_y()
+                                .radius(16.)
+                                .fill(color(0x000000).alpha(0.6))
+                                .child(super::rt::spinner(16., color(0xffffff)))
+                                .child(text("Loading HD").font(SMALL).color(color(0xffffff))),
+                        ),
+                )
+            })
             .children(stage.into_iter().flatten())
             .when(photos.len() > 1 && index.is_some(), |d| {
                 d.child(step_button(false, (vw, vh)))
@@ -990,12 +1034,23 @@ pub(super) fn collage(app: &Wasabi, items: &[Message], width: f32) -> El {
         }))
 }
 
+/// Says that opening this loads an HD copy.
+pub(super) fn hd_badge() -> El {
+    row()
+        .h(18.)
+        .px(5.)
+        .center_y()
+        .radius(4.)
+        .label("HD")
+        .child(text("HD").font(style(11., 700.)).color(color(0xffffff)))
+}
+
 pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) -> El {
     if message.kind == Kind::Video {
         return video::tile(app, message, bounds.unwrap_or((288., 208.)));
     }
     let key = message.media_key();
-    let slot = Slot::Bubble(key.clone());
+    let slot = Slot::Bubble(key.clone(), message.details.hd && app.settings.hd_photos);
     // Only drawing a photo starts its download.
     let seen = app.look(&slot).unwrap_or_else(|| {
         app.load_picture(slot.clone());
@@ -1031,6 +1086,13 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
             )
         });
 
+    let frame = frame.when(message.details.hd, |d| {
+        d.child(
+            hd_badge()
+                .pin(Some(6.), None, None, Some(6.))
+                .fill(color(0x000000).alpha(0.45)),
+        )
+    });
     if seen.error == Some(LoadError::Unavailable) {
         return frame.child(note(format!("{} unavailable", message.kind.label())));
     }

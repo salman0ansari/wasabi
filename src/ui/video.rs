@@ -680,6 +680,9 @@ pub(super) fn tile(app: &Wasabi, message: &Message, (width, height): (f32, f32))
                 // A small album tile has room for the time sent only.
                 .when(width >= 120., |d| {
                     d.child(text(length).font(style(11., 400.)).color(white))
+                })
+                .when(message.details.hd, |d| {
+                    d.child(text("HD").font(style(11., 700.)).color(white))
                 }),
         )
 }
