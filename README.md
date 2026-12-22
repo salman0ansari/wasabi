@@ -36,7 +36,7 @@ Native and GPU-drawn. No browser, no Electron.
 
 wasabi links to your phone like WhatsApp Web does, using
 [whatsapp-rust](https://crates.io/crates/whatsapp-rust) for the protocol and
-[GPUI](https://www.gpui.rs) for the interface.
+[Rune](https://github.com/anomalyco/rune) for the interface.
 
 ## Install
 
