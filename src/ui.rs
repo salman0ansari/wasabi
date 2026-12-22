@@ -358,7 +358,9 @@ impl Wasabi {
             set_by_us: None,
         };
         this.watch_config();
-        this.reload_chats();
+        // Read before the first frame, so it opens on the chats.
+        let chats = chats::load(&this.paths);
+        this.show_chats(chats);
         this
     }
 
@@ -450,10 +452,13 @@ impl Wasabi {
         let (width, height) = cx.window_size();
         self.window.set((width, height));
         self.maximized.set(cx.is_maximized());
+        // Named, or Rune takes one screen for another and slides its parts over.
         let body = match &self.link {
-            Link::Pairing { qr } => self.render_link(qr.clone()),
-            Link::Starting if self.chats.is_empty() => centered(muted("Connecting to WhatsApp…")),
-            _ => self.render_main(),
+            Link::Pairing { qr } => self.render_link(qr.clone()).key("link"),
+            Link::Starting if self.chats.is_empty() => {
+                centered(muted("Connecting to WhatsApp…")).key("connecting")
+            }
+            _ => self.render_main().key("home"),
         };
         let overlay = match &self.picker.mode {
             Some(PickerMode::Emoji(_)) => Some(self.emoji_panel()),
@@ -472,9 +477,7 @@ impl Wasabi {
             .size(width, height)
             .fill(color(theme::bg()))
             .when(!self.maximized.get(), |d| {
-                d.radius(24.)
-                    .clip_rounded(24.)
-                    .border(1., color(theme::border()))
+                d.border(1., color(theme::border()))
             })
             .child(body)
             .child(self.controls())
@@ -504,7 +507,7 @@ impl Wasabi {
             .child(self.render_thread(space));
         row()
             .size(width, height)
-            .child(self.rail())
+            .child(self.rail().key("rail"))
             .child(self.render_sidebar(l.inbox))
             .child(main)
             .children(panel)

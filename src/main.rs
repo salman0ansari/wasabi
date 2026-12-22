@@ -98,8 +98,9 @@ fn main() {
         // The view draws its own frame, title area and window buttons.
         .window_options({
             let mut options = rune::WindowOptions::default();
+            // Opaque, so Rune can draw the first frame without waiting for
+            // the graphics card. A transparent window stays blank until then.
             options.borderless = true;
-            options.transparent = true;
             options.min_size = Some((760., 560.));
             options
         })

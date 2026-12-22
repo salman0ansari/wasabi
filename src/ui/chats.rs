@@ -2,6 +2,29 @@
 //! messages, search, drafts and sending.
 use super::*;
 
+/// What the chat list and the Updates page show.
+#[derive(Default)]
+pub(super) struct Loaded {
+    chats: Vec<ChatSummary>,
+    own_jid: Option<String>,
+    own_name: Option<String>,
+    channels: Vec<ChatSummary>,
+    posters: Vec<crate::model::StatusPoster>,
+}
+
+pub(super) fn load(paths: &Paths) -> Loaded {
+    read(paths, |s| {
+        Ok(Loaded {
+            chats: s.chats()?,
+            own_jid: s.meta("own_pn")?.or(s.meta("own_lid")?),
+            own_name: s.meta("own_name")?,
+            channels: s.channels()?,
+            posters: s.status_posters(updates::since())?,
+        })
+    })
+    .unwrap_or_default()
+}
+
 impl Wasabi {
     pub(super) fn apply(&mut self, batch: Vec<Update>, tx: &mut Tx) {
         let mut data_changed = false;
@@ -71,38 +94,30 @@ impl Wasabi {
     pub(super) fn reload_chats(&mut self) {
         let paths = self.paths.clone();
         self.work(
-            move || {
-                read(&paths, |s| {
-                    Ok((
-                        (
-                            s.chats()?,
-                            s.meta("own_pn")?.or(s.meta("own_lid")?),
-                            s.meta("own_name")?,
-                        ),
-                        (s.channels()?, s.status_posters(updates::since())?),
-                    ))
-                })
-            },
-            |this, chats, _tx| {
-                let ((chats, own, name), (channels, posters)) = chats.unwrap_or_default();
-                (this.chats, this.own_jid, this.own_name) = (chats, own, name);
-                this.channels = channels;
-                this.updates.posters = posters;
-                // The open chat may have been renamed, or named at last.
-                if let Some(thread) = this.thread.as_mut()
-                    && let Some(chat) = this
-                        .chats
-                        .iter()
-                        .chain(&this.channels)
-                        .find(|c| c.jid == thread.jid)
-                    && *thread.name != *chat.name
-                {
-                    thread.name = chat.name.clone().into();
-                }
-                this.rebuild_inbox();
-            },
+            move || load(&paths),
+            |this, chats, _tx| this.show_chats(chats),
         )
         .detach();
+    }
+
+    pub(super) fn show_chats(&mut self, loaded: Loaded) {
+        self.chats = loaded.chats;
+        self.own_jid = loaded.own_jid;
+        self.own_name = loaded.own_name;
+        self.channels = loaded.channels;
+        self.updates.posters = loaded.posters;
+        // The open chat may have been renamed, or named at last.
+        if let Some(thread) = self.thread.as_mut()
+            && let Some(chat) = self
+                .chats
+                .iter()
+                .chain(&self.channels)
+                .find(|c| c.jid == thread.jid)
+            && *thread.name != *chat.name
+        {
+            thread.name = chat.name.clone().into();
+        }
+        self.rebuild_inbox();
     }
 
     pub(super) fn rebuild_inbox(&mut self) {
