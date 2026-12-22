@@ -121,6 +121,9 @@ impl Wasabi {
         if self.page == nav::Page::Starred {
             return panel.child(self.starred_page().grow(1.).min_h(0.));
         }
+        if self.page == nav::Page::NewChat {
+            return panel.child(self.new_chat_page().grow(1.).min_h(0.));
+        }
         if self.page == nav::Page::Updates {
             return panel
                 .child(header(None, "Updates"))
@@ -166,7 +169,6 @@ impl Wasabi {
                         ),
                     )
                     .child(
-                        // Search also finds people there's no chat with yet.
                         el().key("new-chat")
                             .size(36., 36.)
                             .center()
@@ -179,9 +181,7 @@ impl Wasabi {
                             .hover_brightness(1.08)
                             .press_scale(0.96)
                             .child(icon(Icon::Plus, 20.).color(color(theme::panel())))
-                            .on_press(|s: &mut Wasabi, tx: &mut Tx| {
-                                tx.focus(s.search.input.key, false)
-                            }),
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.open_new_chat(tx)),
                     ),
             )
             .child(self.search_box())

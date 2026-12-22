@@ -12,6 +12,8 @@ pub(super) enum Page {
     Updates,
     /// Starred messages from every chat.
     Starred,
+    /// Who to start a chat with.
+    NewChat,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

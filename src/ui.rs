@@ -21,6 +21,7 @@ mod link;
 mod media;
 mod mention;
 mod nav;
+mod new_chat;
 mod options;
 mod photo;
 mod picker;
@@ -125,6 +126,7 @@ pub struct Wasabi {
     /// Something that went wrong, shown above the message box.
     problem: Option<SharedString>,
     search: Search,
+    new_chat: new_chat::State,
     /// Selected result in the search sidebar.
     highlight: Option<i64>,
     /// The message just jumped to, tinted for a moment.
@@ -357,6 +359,7 @@ impl Wasabi {
                 scope: None,
                 seq: 0,
             },
+            new_chat: Default::default(),
             highlight: None,
             flash: None,
             popup: None,
@@ -393,6 +396,7 @@ impl Wasabi {
         let mut fields = vec![
             &mut self.composer,
             &mut self.search.input,
+            &mut self.new_chat.filter,
             &mut self.picker.filter,
             &mut self.phone.input,
             &mut self.info.contact.filter,
@@ -436,6 +440,7 @@ impl Wasabi {
         match key {
             "composer" => self.composer_changed(text, tx),
             "search" => self.run_search(text.into()),
+            new_chat::FILTER => self.filter_new_chat(),
             "picker" => self.picker.query = text.trim().to_lowercase(),
             // Forms read their fields when sent.
             _ => {}
@@ -464,7 +469,7 @@ impl Wasabi {
                     self.choose(choice, tx);
                 }
             }
-            "search" | "settings-search" => {}
+            "search" | "settings-search" | new_chat::FILTER => {}
             "settings-edit" => self.save_profile_field(tx),
             _ if self.prompt.is_some() => self.answer(tx),
             _ if self.poll_form.is_some() => self.poll_submitted(key, tx),

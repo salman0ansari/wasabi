@@ -33,12 +33,10 @@ fn shortcuts() -> El {
     row()
         .pt(24.)
         .gap(4.)
-        .child(tile("empty-new-chat", "New chat", Icon::Plus).on_press(
-            |s: &mut Wasabi, tx: &mut Tx| {
-                s.navigate(nav::Page::Chats, false, tx);
-                tx.focus_when_shown(s.search.input.key, false);
-            },
-        ))
+        .child(
+            tile("empty-new-chat", "New chat", Icon::Plus)
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.open_new_chat(tx)),
+        )
         .child(
             tile("empty-new-group", "New group", Icon::Users)
                 .on_press(|s: &mut Wasabi, tx: &mut Tx| s.ask(prompt::Ask::NewGroup, "", tx)),
