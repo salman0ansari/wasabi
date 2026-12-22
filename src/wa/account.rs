@@ -44,16 +44,21 @@ pub enum Item {
     About,
     Groups,
     ReadReceipts,
+    Calls,
+    /// "Block unknown account messages", WhatsApp's defense mode.
+    BlockUnknown,
 }
 
 impl Item {
-    pub const ALL: [Item; 6] = [
+    pub const ALL: [Item; 8] = [
         Item::LastSeen,
         Item::Online,
         Item::Photo,
         Item::About,
         Item::Groups,
         Item::ReadReceipts,
+        Item::Calls,
+        Item::BlockUnknown,
     ];
 
     /// What can be chosen, as WhatsApp offers it.
@@ -64,6 +69,8 @@ impl Item {
             Item::Online => &[Everyone, SameAsLastSeen],
             Item::Groups => &[Everyone, Contacts, Except],
             Item::ReadReceipts => &[Everyone, Nobody],
+            Item::Calls => &[Everyone, Known, Contacts],
+            Item::BlockUnknown => &[On, Off],
         }
     }
 
@@ -76,6 +83,8 @@ impl Item {
             Item::About => PrivacyCategory::Status,
             Item::Groups => PrivacyCategory::GroupAdd,
             Item::ReadReceipts => PrivacyCategory::ReadReceipts,
+            Item::Calls => PrivacyCategory::CallAdd,
+            Item::BlockUnknown => PrivacyCategory::DefenseMode,
         }
     }
 }
@@ -88,6 +97,11 @@ pub enum Who {
     Except,
     Nobody,
     SameAsLastSeen,
+    /// Calls only: people WhatsApp counts as known to us.
+    Known,
+    /// The two ends of a switch.
+    On,
+    Off,
 }
 
 impl Who {
@@ -98,6 +112,9 @@ impl Who {
             Who::Except => PrivacyValue::ContactBlacklist,
             Who::Nobody => PrivacyValue::None,
             Who::SameAsLastSeen => PrivacyValue::MatchLastSeen,
+            Who::Known => PrivacyValue::Known,
+            Who::On => PrivacyValue::OnStandard,
+            Who::Off => PrivacyValue::Off,
         }
     }
 
@@ -109,6 +126,9 @@ impl Who {
             PrivacyValue::ContactBlacklist => Who::Except,
             PrivacyValue::None => Who::Nobody,
             PrivacyValue::MatchLastSeen => Who::SameAsLastSeen,
+            PrivacyValue::Known => Who::Known,
+            PrivacyValue::OnStandard => Who::On,
+            PrivacyValue::Off => Who::Off,
             _ => return None,
         })
     }
@@ -338,8 +358,11 @@ mod tests {
             (C::Status, V::Contacts),
             (C::ReadReceipts, V::None),
             (C::Profile, V::Other("something_new".into())),
-            (C::CallAdd, V::All),
+            (C::CallAdd, V::Known),
+            (C::DefenseMode, V::OnStandard),
         ]);
+        assert_eq!(read[&Item::Calls], Who::Known);
+        assert_eq!(read[&Item::BlockUnknown], Who::On);
         assert_eq!(read[&Item::LastSeen], Who::Except);
         assert_eq!(read[&Item::Online], Who::SameAsLastSeen);
         assert_eq!(read[&Item::About], Who::Contacts);

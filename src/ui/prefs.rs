@@ -83,7 +83,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Lock,
         title: "Privacy",
         note: "Last seen, profile photo, blocked contacts",
-        also: "online about status read receipts groups disappearing messages timer unblock",
+        also: "online about status read receipts groups disappearing messages timer unblock calls unknown accounts advanced",
     },
     Section {
         sub: Sub::Chats,
