@@ -1,0 +1,6 @@
+id = "word-filter"
+name = "Word filter"
+version = "0.1.0"
+description = "Hides new messages from others that contain words or phrases you choose, behind a line you can open."
+permissions = ["messages", "ui"]
+panel = "Word filter"
