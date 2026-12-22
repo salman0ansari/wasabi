@@ -48,8 +48,10 @@ pub(super) struct StatusView {
 /// A pressable word in the status viewer's top bar.
 fn viewer_button(key: &'static str, label: &'static str, rgb: u32) -> El {
     el().key(key)
-        .px(8.)
-        .radius(6.)
+        .h(32.)
+        .px(12.)
+        .center()
+        .radius(999.)
         .role("button")
         .label(label)
         .focusable(true)
@@ -61,14 +63,20 @@ fn viewer_button(key: &'static str, label: &'static str, rgb: u32) -> El {
 /// A small accent link beside a heading.
 fn heading_link(key: &'static str, label: &'static str) -> El {
     el().key(key)
-        .px(8.)
-        .radius(6.)
+        .h(32.)
+        .px(12.)
+        .center()
+        .radius(999.)
         .role("button")
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .hover_fill(color(theme::raised()))
-        .child(text(label).font(SMALL).color(color(theme::accent())))
+        .child(
+            text(label)
+                .font(style(14., 600.))
+                .color(color(theme::accent())),
+        )
 }
 
 impl Wasabi {
@@ -168,13 +176,12 @@ impl Wasabi {
     pub(super) fn status_strip(&self) -> El {
         let posters = &self.updates.posters;
         col()
-            .gap(8.)
-            .pb(12.)
+            .pb(8.)
             .child(
                 row()
                     .center_y()
                     .justify_between()
-                    .pr(16.)
+                    .pr(8.)
                     .child(heading("Status"))
                     .child(heading_link("new-status", "+ New status").on_press(
                         |s: &mut Wasabi, tx: &mut Tx| s.ask(super::prompt::Ask::Status, "", tx),
@@ -188,7 +195,7 @@ impl Wasabi {
             } else {
                 row()
                     .key("status-strip")
-                    .px(12.)
+                    .px(10.)
                     .gap(4.)
                     .scroll_x()
                     .children(posters.iter().enumerate().map(|(i, p)| {
@@ -199,9 +206,10 @@ impl Wasabi {
                         };
                         col()
                             .key(format!("status-{i}"))
-                            .w(76.)
-                            .padding(4.)
-                            .radius(11.)
+                            .w(80.)
+                            .py(8.)
+                            .px(4.)
+                            .radius(12.)
                             .items_center()
                             .gap(4.)
                             .role("button")
@@ -334,7 +342,7 @@ impl Wasabi {
                 )
             })
             .child(
-                viewer_button("close-status", "Close ✕", 0xffffff)
+                viewer_button("close-status", "Close", 0xffffff)
                     .on_press(|s: &mut Wasabi| s.status = None),
             );
         Some(
@@ -372,7 +380,7 @@ impl Wasabi {
         row()
             .center_y()
             .justify_between()
-            .pr(16.)
+            .pr(8.)
             .child(heading("Channels"))
             .child(heading_link("follow-channel", "+ Follow").on_press(
                 |s: &mut Wasabi, tx: &mut Tx| s.ask(super::prompt::Ask::FollowChannel, "", tx),
@@ -385,9 +393,10 @@ impl Wasabi {
         let chat = chat.to_owned();
         let label = if armed { "Unfollow?" } else { "Unfollow" };
         el().key("unfollow")
+            .h(32.)
             .px(12.)
-            .py(4.)
-            .radius(8.)
+            .center()
+            .radius(999.)
             .role("button")
             .label(label)
             .focusable(true)
@@ -404,7 +413,7 @@ impl Wasabi {
                     s.updates.unfollow_armed = Some(chat.clone());
                 }
             })
-            .child(text(label).font(SMALL).color(color(if armed {
+            .child(text(label).font(BODY).color(color(if armed {
                 theme::danger()
             } else {
                 theme::muted()
@@ -413,9 +422,9 @@ impl Wasabi {
 }
 
 pub(super) fn heading(label: &'static str) -> El {
-    col().px(20.).pt(4.).child(
+    col().px(20.).h(40.).justify_center().child(
         text(label)
-            .font(style(12., 600.))
+            .font(style(14., 600.))
             .color(color(theme::muted())),
     )
 }

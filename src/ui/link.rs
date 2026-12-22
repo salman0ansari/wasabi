@@ -1,4 +1,5 @@
 //! The link screen: QR code or phone number.
+use super::rt::{field_box, pill_button};
 use super::*;
 
 impl Wasabi {
@@ -23,8 +24,8 @@ impl Wasabi {
                 )
                 .child(
                     col()
-                        .padding(12.)
-                        .radius(6.)
+                        .padding(16.)
+                        .radius(16.)
                         .border(1., color(theme::warn()))
                         .child(
                             text(
@@ -40,7 +41,7 @@ impl Wasabi {
                 .when(!self.phone.active, |d| {
                     d.child(
                         el().padding(12.)
-                            .radius(8.)
+                            .radius(16.)
                             .fill(color(0xffffff))
                             .child(code),
                     )
@@ -52,18 +53,15 @@ impl Wasabi {
                 })
                 .when(self.phone.active, |d| d.child(self.render_phone_link()))
                 .child(
-                    text(if self.phone.active {
-                        "Use a QR code instead"
-                    } else {
-                        "Link with phone number instead"
-                    })
-                    .font(BODY)
-                    .color(color(theme::accent()))
-                    .key("link-mode")
-                    .role("button")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .hover_brightness(1.2)
+                    pill_button(
+                        "link-mode",
+                        if self.phone.active {
+                            "Use a QR code instead"
+                        } else {
+                            "Link with phone number instead"
+                        },
+                        None,
+                    )
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                         s.phone.active = !s.phone.active;
                         if s.phone.active {
@@ -101,15 +99,7 @@ impl Wasabi {
             .w_full()
             .center_y()
             .gap(16.)
-            .child(
-                col()
-                    .w_full()
-                    .px(16.)
-                    .py(8.)
-                    .radius(8.)
-                    .fill(color(theme::raised()))
-                    .child(self.phone.input.view(|s| Some(&mut s.phone.input))),
-            )
+            .child(field_box(self.phone.input.view(|s| Some(&mut s.phone.input))).w_full())
             .child(status)
     }
 }

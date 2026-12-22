@@ -1,6 +1,7 @@
 //! Navigation stays independent of the current conversation.
-use rune::Transition;
+use rune::{ScrollSpec, Transition};
 
+use super::rt::header;
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -119,6 +120,9 @@ impl Wasabi {
                     .cursor(Cursor::Pointer)
                     .radius(999.)
                     .padding(4.)
+                    .when(!self.plugins.open && self.page == Page::Profile, |d| {
+                        d.fill(color(theme::selected()))
+                    })
                     .hover_fill(color(theme::raised()))
                     .child(self.own_photo(28.))
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Profile, false, tx)),
@@ -145,35 +149,49 @@ impl Wasabi {
 
     pub(super) fn preferences(&self) -> El {
         let profile = self.page == Page::Profile;
+        let body = if profile {
+            self.profile_card()
+        } else {
+            self.settings_list()
+        };
         col()
-            .padding(16.)
-            .gap(12.)
-            .child(frame::drag(
-                col().child(
-                    text(if profile { "Profile" } else { "Settings" })
-                        .font(style(20., 600.))
-                        .color(color(theme::text())),
-                ),
-            ))
-            .when(profile, |d| {
+            .grow(1.)
+            .min_h(0.)
+            .child(header(None, if profile { "Profile" } else { "Settings" }))
+            .child(
+                col()
+                    .key("preferences-body")
+                    .grow(1.)
+                    .min_h(0.)
+                    .scroll(ScrollSpec::default())
+                    .child(body),
+            )
+    }
+
+    /// Who we are, as others see it: photo, name and number.
+    fn profile_card(&self) -> El {
+        col()
+            .items_center()
+            .px(20.)
+            .py(20.)
+            .gap(4.)
+            .child(self.own_photo(120.))
+            .child(
+                text(self.own_name.clone().unwrap_or_else(|| "You".into()))
+                    .font(style(22., 400.))
+                    .color(color(theme::text()))
+                    .truncate()
+                    .max_w_full()
+                    .mt(12.),
+            )
+            .when_some(self.own_jid.as_deref(), |d, jid| {
                 d.child(
-                    col()
-                        .items_center()
-                        .py(20.)
-                        .gap(12.)
-                        .child(self.own_photo(94.))
-                        .child(
-                            text(self.own_name.clone().unwrap_or_else(|| "You".into()))
-                                .font(style(20., 600.))
-                                .color(color(theme::text())),
-                        )
-                        .when_some(self.own_jid.as_deref(), |d, jid| {
-                            d.child(muted(crate::store::display_jid(jid)))
-                        }),
+                    text(crate::store::display_jid(jid))
+                        .font(style(16., 400.))
+                        .color(color(theme::muted())),
                 )
-                .child(muted("Manage your profile on your phone.").wrap())
             })
-            .when(!profile, |d| d.child(self.settings_list()))
+            .child(muted("Manage your profile on your phone.").wrap().mt(16.))
     }
 
     pub(super) fn filters(&self) -> El {
@@ -216,10 +234,20 @@ impl Wasabi {
                 })
                 .child(text(label).font(style(14., 600.)).color(tint))
                 .when(count > 0, |d| {
-                    d.child(text(count.to_string()).font(style(12., 600.)).color(tint))
+                    d.child(
+                        text(count.to_string())
+                            .font(style(12., 600.))
+                            .color(tint)
+                            .pt(1.),
+                    )
                 })
         };
-        let extra = matches!(self.chat_filter, Pinned | Muted | Direct);
+        // A narrow list has no room for the fourth chip: it joins the others.
+        let width = self.window.get().0;
+        let list = layout::Layout::new(width, self.placement.inbox, self.placement.info).inbox;
+        let narrow = list < 372.;
+        let extra = matches!(self.chat_filter, Pinned | Muted | Direct)
+            || (narrow && self.chat_filter == Groups);
         let more = extra || self.more_filters;
         col()
             .gap(8.)
@@ -240,7 +268,7 @@ impl Wasabi {
                             .child(chip("All", All))
                             .child(chip("Unread", Unread))
                             .child(chip("Favourites", Favourites))
-                            .child(chip("Groups", Groups)),
+                            .when(!narrow, |d| d.child(chip("Groups", Groups))),
                     )
                     .child(
                         el().key("more-filters")
@@ -266,6 +294,7 @@ impl Wasabi {
                         .px(20.)
                         .gap(8.)
                         .transition(Transition::opacity())
+                        .when(narrow, |d| d.child(chip("Groups", Groups)))
                         .child(chip("Pinned", Pinned))
                         .child(chip("Muted", Muted))
                         .child(chip("Direct", Direct)),

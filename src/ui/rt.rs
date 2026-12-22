@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rune::{Color, El, TextEdit, TextStyle, Tx};
+use rune::{Color, Cursor, El, TextEdit, TextStyle, Tx, col, el, row, text};
 
-use super::{Wasabi, theme};
+use super::{Icon, Wasabi, frame, icon, theme};
 
 /// Shared text: cheap to clone, and fine to send between threads.
 pub(crate) type SharedString = Arc<str>;
@@ -175,6 +175,94 @@ impl TextField {
             field.single_line()
         }
     }
+}
+
+/// A round 40 px button holding a 24 px icon.
+pub(crate) fn round_button(key: &'static str, label: &'static str, name: Icon) -> El {
+    el().key(key)
+        .size(40., 40.)
+        .center()
+        .radius(999.)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(color(theme::raised()))
+        .press_scale(0.96)
+        .child(icon(name, 24.).color(color(theme::text())))
+}
+
+/// The top of every side panel: 64 high, the title large. Buttons for the
+/// right are added by the caller. The title moves the window.
+pub(crate) fn header(back: Option<El>, title: impl Into<String>) -> El {
+    let title = text(title.into())
+        .font(style(22., 700.))
+        .color(color(theme::text()))
+        .truncate();
+    let left = if back.is_some() { 12. } else { 20. };
+    row()
+        .h(64.)
+        .pl(left)
+        .pr(20.)
+        .gap(8.)
+        .center_y()
+        .when_some(back, |d, back| d.child(back))
+        .child(frame::drag(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .h_full()
+                .justify_center()
+                .child(title),
+        ))
+}
+
+/// A row of a list: add it inside `px(10.)` so the highlight is inset.
+pub(crate) fn list_row() -> El {
+    row()
+        .radius(12.)
+        .px(10.)
+        .gap(15.)
+        .center_y()
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+}
+
+/// A dialog's 40 px button: filled when it's the main one.
+pub(crate) fn pill_button(id: &'static str, label: &'static str, fill: Option<u32>) -> El {
+    let tint = color(match fill {
+        Some(_) => theme::panel(),
+        None => theme::accent(),
+    });
+    el().key(id)
+        .h(40.)
+        .px(24.)
+        .center()
+        .radius(999.)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .press_scale(0.96)
+        .when_some(fill, |d, fill| d.fill(color(fill)).hover_brightness(1.08))
+        .when(fill.is_none(), |d| {
+            d.border(1., color(theme::border()))
+                .hover_fill(color(theme::raised()))
+        })
+        .child(text(label).font(style(14., 600.)).color(tint))
+}
+
+/// The box a text field sits in: a pill, 40 high.
+pub(crate) fn field_box(input: El) -> El {
+    col()
+        .min_h(40.)
+        .justify_center()
+        .px(16.)
+        .py(10.)
+        .radius(20.)
+        .fill(color(theme::raised()))
+        .child(input)
 }
 
 /// Body text, 14 px.

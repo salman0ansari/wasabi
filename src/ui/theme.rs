@@ -71,7 +71,7 @@ pub const LIGHT: Palette = Palette {
     border: 0xe5e4e2,
     text: 0x0a0a0a,
     muted: 0x636261,
-    accent: 0x1b8755,
+    accent: 0x187a4c,
     chosen: 0xd9fdd3,
     on_chosen: 0x15603e,
     bubble_out: 0xd9fdd3,
@@ -90,6 +90,13 @@ thread_local! {
 /// The colours in use.
 pub fn current() -> Palette {
     CURRENT.with(Cell::get)
+}
+
+/// Whether the panels are dark, whatever a theme file made of them.
+pub fn is_dark() -> bool {
+    let panel = panel();
+    let part = |shift: u32| (panel >> shift) & 0xff;
+    part(16) * 3 + part(8) * 6 + part(0) < 1280
 }
 
 /// The theme file's palette, overrides on top of the selected base.

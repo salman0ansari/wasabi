@@ -1,5 +1,6 @@
 //! The group info panel beside a group's messages: what the group says
 //! about itself and who is in it, and, for admins, ways to change that.
+use super::rt::round_button;
 use super::*;
 use crate::store::{GroupInfo, MemberReceipt};
 use crate::wa::GroupAct;
@@ -40,14 +41,18 @@ impl InfoPanel {
     }
 }
 
-/// An accent heading over a part of the panel.
+/// A quiet heading over a part of the panel.
 fn heading(label: &'static str) -> El {
-    text(label)
-        .font(style(12., 600.))
-        .color(color(theme::accent()))
-        .px(16.)
-        .pt(16.)
-        .pb(4.)
+    col().px(20.).h(48.).justify_center().child(
+        text(label)
+            .font(style(14., 600.))
+            .color(color(theme::muted())),
+    )
+}
+
+/// The thick line between the panel's sections.
+fn band() -> El {
+    el().h(8.).fill(color(theme::chrome()))
 }
 
 /// A small text button.
@@ -57,22 +62,23 @@ fn small(key: impl Into<String>, label: &'static str, danger: bool) -> El {
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .px(8.)
-        .py(2.)
-        .radius(6.)
+        .h(32.)
+        .px(12.)
+        .center()
+        .radius(999.)
         .hover_fill(color(theme::raised()))
         .press_scale(0.96)
-        .child(text(label).font(SMALL).color(color(if danger {
+        .child(text(label).font(style(14., 600.)).color(color(if danger {
             theme::danger()
         } else {
             theme::accent()
         })))
 }
 
-/// 13 px text.
+/// 16 px secondary text.
 fn note(t: impl Into<String>) -> El {
     text(t.into())
-        .font(style(13., 400.))
+        .font(style(16., 400.))
         .color(color(theme::muted()))
 }
 
@@ -209,14 +215,14 @@ impl Wasabi {
             (Some((_, receipts)), _) => {
                 let line = |r: &MemberReceipt, ts: i64| {
                     row()
-                        .px(16.)
-                        .py(6.)
+                        .h(64.)
+                        .px(20.)
                         .center_y()
-                        .gap(12.)
+                        .gap(15.)
                         .child(super::thread::avatar(&r.name))
                         .child(
                             text(r.name.clone())
-                                .font(BODY)
+                                .font(style(16., 400.))
                                 .color(color(theme::text()))
                                 .grow(1.)
                                 .min_w(0.)
@@ -247,7 +253,7 @@ impl Wasabi {
                                 .font(BODY)
                                 .color(color(theme::muted()))
                                 .wrap()
-                                .padding(16.),
+                                .padding(20.),
                         )
                     })
             }
@@ -276,14 +282,14 @@ impl Wasabi {
                                         .then(|| jid.clone());
                                     })
                             })
-                            .px(16.)
-                            .py(6.)
+                            .h(64.)
+                            .px(20.)
                             .center_y()
-                            .gap(12.)
-                            .child(self.portrait(&m.jid, &m.name, 32.))
+                            .gap(15.)
+                            .child(self.portrait(&m.jid, &m.name, 40.))
                             .child(
                                 text(m.name.clone())
-                                    .font(BODY)
+                                    .font(style(16., 400.))
                                     .color(color(theme::text()))
                                     .grow(1.)
                                     .min_w(0.)
@@ -306,9 +312,8 @@ impl Wasabi {
                         col().child(line).when(open, |d| {
                             d.child(
                                 row()
-                                    .px(16.)
                                     .pb(8.)
-                                    .pl(60.)
+                                    .pl(63.)
                                     .gap(4.)
                                     .child(
                                         small(
@@ -354,16 +359,17 @@ impl Wasabi {
                 let armed = self.info.leave_armed;
                 col()
                     .child(self.summary(chat, Some(&info), width))
+                    .child(band())
                     .child(
                         row()
-                            .px(16.)
-                            .pt(12.)
-                            .pb(4.)
+                            .px(20.)
+                            .h(48.)
+                            .center_y()
                             .justify_between()
                             .child(
                                 text("Participants")
                                     .font(style(14., 600.))
-                                    .color(color(theme::text())),
+                                    .color(color(theme::muted())),
                             )
                             .child(
                                 text(info.members.len().to_string())
@@ -401,7 +407,7 @@ impl Wasabi {
                                     .color(color(theme::text()))
                                     .wrap_anywhere()
                                     .selectable(true)
-                                    .px(16.),
+                                    .px(20.),
                             )
                             .child(
                                 row()
@@ -422,8 +428,9 @@ impl Wasabi {
                                     )),
                             )
                     })
+                    .child(band())
                     .child(
-                        row().px(12.).pt(16.).pb(16.).child(
+                        row().px(8.).py(12.).child(
                             small(
                                 "info-leave",
                                 if armed {
@@ -452,15 +459,7 @@ impl Wasabi {
         } else {
             0
         };
-        let round = |key: &'static str, label: &'static str, symbol: Icon| {
-            el().key(key)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .press_scale(0.96)
-                .child(icon(symbol, 18.))
-        };
+        let gallery_back = self.info.gallery && self.info.receipts.is_none();
         Some(
             col()
                 .key("group-info")
@@ -470,16 +469,20 @@ impl Wasabi {
                 .fill(color(theme::panel()))
                 .child(
                     row()
-                        .pl(16.)
+                        .pl(12.)
                         // Keep the fixed window controls clear.
                         .pr(102.)
                         .h(64.)
                         .center_y()
-                        .justify_between()
+                        .gap(8.)
                         .border_sides([0., 0., 1., 0.], color(theme::border()))
-                        .when(self.info.gallery && self.info.receipts.is_none(), |d| {
+                        .child(
+                            round_button("close-info", "Close", Icon::X)
+                                .on_press(|this: &mut Wasabi, tx: &mut Tx| this.toggle_info(tx)),
+                        )
+                        .when(gallery_back, |d| {
                             d.child(
-                                round("back-info", "Back", Icon::ArrowLeft).pr(8.).on_press(
+                                round_button("back-info", "Back", Icon::ArrowLeft).on_press(
                                     |this: &mut Wasabi, tx: &mut Tx| this.back_from_info(tx),
                                 ),
                             )
@@ -489,21 +492,18 @@ impl Wasabi {
                                 "Message info"
                             } else if self.info.gallery {
                                 "Shared items"
+                            } else if chat.ends_with("@g.us") {
+                                "Group info"
                             } else {
-                                "Chat info"
+                                "Contact info"
                             })
-                            .font(style(14., 600.))
-                            .color(color(theme::text())),
+                            .font(style(16., 500.))
+                            .color(color(theme::text()))
+                            .shrink()
+                            .min_w(0.)
+                            .truncate(),
                         )
-                        .child(frame::drag(el().grow(1.).h_full()))
-                        .child(
-                            round("close-info", "Close", Icon::X)
-                                .size(30., 30.)
-                                .radius(15.)
-                                .center()
-                                .hover_fill(color(theme::raised()))
-                                .on_press(|this: &mut Wasabi, tx: &mut Tx| this.toggle_info(tx)),
-                        ),
+                        .child(frame::drag(el().grow(1.).h_full())),
                 )
                 .child(
                     col()
@@ -558,7 +558,7 @@ impl Wasabi {
 
     fn gallery(&self, width: f32) -> El {
         let all = self.info.gallery;
-        let side = ((width - 44.) / 3.).floor();
+        let side = ((width - 48.) / 3.).floor();
         let mut grid = row().key("gallery-grid").flex_wrap().gap(4.);
         for m in self
             .info
@@ -624,18 +624,17 @@ impl Wasabi {
         let empty = self.info.items.is_empty();
         let loading = self.info.loading.is_some();
         col()
-            .px(14.)
+            .px(20.)
             .pb(12.)
-            .when(!all, |d| d.radius(14.).border(1., color(theme::border())))
             .child(
                 row()
-                    .h(46.)
+                    .h(48.)
                     .justify_between()
                     .center_y()
                     .child(
                         text("Media, links and docs")
-                            .font(style(13., 500.))
-                            .color(color(theme::text())),
+                            .font(style(14., 600.))
+                            .color(color(theme::muted())),
                     )
                     .when(!all && !empty, |d| {
                         d.child(
@@ -646,10 +645,14 @@ impl Wasabi {
                                 .focusable(true)
                                 .cursor(Cursor::Pointer)
                                 .press_scale(0.96)
+                                .h(32.)
+                                .px(8.)
+                                .radius(999.)
+                                .hover_fill(color(theme::raised()))
                                 .center_y()
                                 .child(
                                     text("Show all")
-                                        .font(style(13., 500.))
+                                        .font(style(14., 600.))
                                         .color(color(theme::accent())),
                                 )
                                 .child(icon(Icon::ChevronRight, 16.).color(color(theme::accent())))
@@ -667,7 +670,7 @@ impl Wasabi {
                     } else {
                         "No shared items yet"
                     })
-                    .font(SMALL)
+                    .font(BODY)
                     .color(color(theme::muted())),
                 )
             })
@@ -680,8 +683,11 @@ impl Wasabi {
                             .role("button")
                             .label(label)
                             .focusable(true)
-                            .py(12.)
+                            .py(8.)
+                            .px(8.)
+                            .radius(999.)
                             .cursor(Cursor::Pointer)
+                            .hover_fill(color(theme::raised()))
                             .press_scale(0.96)
                             .child(text(label).font(BODY).color(color(theme::accent())))
                     };
@@ -743,57 +749,56 @@ impl Wasabi {
                     .to_string()
             });
         let line = |symbol: Icon, label: &'static str| {
-            let mark = icon(symbol, 18.);
             row()
                 .key(label)
-                .px(16.)
-                .h(44.)
+                .px(20.)
+                .h(56.)
                 .center_y()
-                .gap(12.)
-                .border_sides([0., 0., 1., 0.], color(theme::border()))
-                .child(if label == "Starred messages" {
-                    mark.color(color(0xf6aa16))
-                } else {
-                    mark
-                })
+                .gap(20.)
+                .child(icon(symbol, 24.))
                 .child(
                     text(label)
-                        .font(style(13., 400.))
+                        .font(style(16., 400.))
                         .color(color(theme::text()))
                         .grow(1.)
-                        .min_w(0.),
+                        .min_w(0.)
+                        .truncate(),
                 )
         };
         col()
             .child(
                 col()
                     .items_center()
-                    .px(16.)
-                    .pt(16.)
+                    .px(20.)
+                    .pt(24.)
                     .pb(20.)
                     .gap(4.)
-                    .child(self.portrait(chat, &name, 94.))
+                    .child(self.portrait(chat, &name, 120.))
                     .child(
                         row()
                             .max_w_full()
-                            .mt(4.)
+                            .mt(12.)
                             .center_y()
                             .gap(8.)
                             .child(
                                 text(name)
-                                    .font(style(16., 600.))
+                                    .font(style(22., 400.))
                                     .color(color(theme::text()))
                                     .truncate(),
                             )
                             .when(admin, |d| {
                                 d.child(
                                     el().key("rename-chat")
+                                        .size(32., 32.)
+                                        .center()
+                                        .radius(999.)
                                         .role("button")
                                         .label("Rename")
                                         .focusable(true)
                                         .cursor(Cursor::Pointer)
+                                        .hover_fill(color(theme::raised()))
                                         .press_scale(0.96)
-                                        .child(icon(Icon::Pencil, 15.))
+                                        .child(icon(Icon::Pencil, 20.))
                                         .on_press(|this: &mut Wasabi, tx: &mut Tx| {
                                             if let Some(c) = this.selected_chat() {
                                                 let (jid, name) = (c.jid.clone(), c.name.clone());
@@ -819,10 +824,19 @@ impl Wasabi {
                                 .role("button")
                                 .label(label)
                                 .focusable(true)
+                                .h(32.)
+                                .px(12.)
+                                .center()
+                                .radius(999.)
                                 .mt(4.)
                                 .cursor(Cursor::Pointer)
+                                .hover_fill(color(theme::raised()))
                                 .press_scale(0.96)
-                                .child(note(label).color(color(theme::accent())))
+                                .child(
+                                    text(label)
+                                        .font(style(14., 600.))
+                                        .color(color(theme::accent())),
+                                )
                                 .on_press(|this: &mut Wasabi, tx: &mut Tx| {
                                     if let Some(jid) = this.selected.clone() {
                                         let now = this.group_description().unwrap_or_default();
@@ -832,11 +846,13 @@ impl Wasabi {
                         )
                     }),
             )
+            .child(band())
             .child(self.gallery(width))
+            .child(band())
             .child(
                 line(Icon::Star, "Starred messages")
                     .opacity(0.58)
-                    .child(icon(Icon::ChevronRight, 16.)),
+                    .child(icon(Icon::ChevronRight, 20.)),
             )
             .child(
                 line(Icon::Bell, "Mute notifications")

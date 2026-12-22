@@ -1,5 +1,6 @@
 //! The plugin list: what's installed, what each asks for, and the switch
 //! that grants it.
+use super::rt::{header, list_row, round_button};
 use super::*;
 use crate::plugins::{Found, Grant, Grants, Panel, PanelEvent, PanelItem, PanelPiece, Request};
 use rune::TextStyle;
@@ -82,10 +83,6 @@ fn line(t: impl Into<String>, style: TextStyle) -> El {
 /// Small print, in the muted colour.
 fn fine(t: impl Into<String>) -> El {
     line(t, SMALL).color(color(theme::muted()))
-}
-
-fn title(t: impl Into<String>) -> El {
-    line(t, style(18., 600.))
 }
 
 /// A word that does something when pressed.
@@ -219,9 +216,9 @@ impl Wasabi {
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .max_w_full()
-                .px(12.)
-                .py(4.)
-                .radius(8.)
+                .px(16.)
+                .py(8.)
+                .radius(999.)
                 .border(1., color(theme::border()))
                 .hover_fill(color(theme::raised()))
                 .press_scale(0.96)
@@ -254,9 +251,9 @@ impl Wasabi {
                             .find(|(_, f)| f.as_ref().is_some_and(|f| &f.id == id))
                         {
                             Some((slot, Some(f))) if shown.insert(slot) => col()
-                                .px(12.)
-                                .py(6.)
-                                .radius(8.)
+                                .px(16.)
+                                .py(10.)
+                                .radius(20.)
                                 .fill(color(theme::raised()))
                                 .child(f.input.view(SLOTS[slot].1)),
                             _ => el(),
@@ -275,14 +272,16 @@ impl Wasabi {
                 panel.title.clone()
             }
         };
-        col()
-            .key("plugin-panel")
-            .grow(1.)
-            .min_h(0.)
-            .scroll(ScrollSpec::default())
-            .padding(16.)
-            .child(title(heading))
-            .child(body)
+        col().grow(1.).min_h(0.).child(header(None, heading)).child(
+            col()
+                .key("plugin-panel")
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .px(20.)
+                .pb(16.)
+                .child(body),
+        )
     }
 
     /// Show what the registry offers, fetched in the background.
@@ -375,7 +374,7 @@ impl Wasabi {
                         .child(
                             row()
                                 .gap(8.)
-                                .child(line(e.name.clone(), style(14., 600.)).shrink().min_w(0.))
+                                .child(line(e.name.clone(), style(16., 400.)).shrink().min_w(0.))
                                 .child(fine(e.version.clone())),
                         )
                         .when(!e.author.is_empty(), |d| {
@@ -393,11 +392,11 @@ impl Wasabi {
                         }));
                     let install = row()
                         .key(format!("install-{}", e.id))
-                        .px(12.)
-                        .h(28.)
+                        .px(16.)
+                        .h(32.)
                         .self_start()
                         .center()
-                        .radius(8.)
+                        .radius(999.)
                         .when(can, |d| {
                             d.role("button")
                                 .label(label)
@@ -405,6 +404,7 @@ impl Wasabi {
                                 .cursor(Cursor::Pointer)
                                 .fill(color(theme::accent()))
                                 .press_scale(0.96)
+                                .hover_brightness(1.08)
                                 .on_press(move |this: &mut Wasabi, tx: &mut Tx| {
                                     this.install_plugin(entry.clone(), tx)
                                 })
@@ -421,26 +421,25 @@ impl Wasabi {
                 })
                 .collect(),
         };
+        let back = round_button("registry-back", "Installed", Icon::ArrowLeft)
+            .on_press(|this: &mut Wasabi| this.plugins.browse = None);
         col()
-            .key("plugin-registry")
             .grow(1.)
             .min_h(0.)
-            .scroll(ScrollSpec::default())
-            .padding(16.)
+            .child(header(Some(back), "Browse plugins"))
             .child(
-                row()
-                    .justify_between()
-                    .child(title("Browse plugins").shrink().min_w(0.))
-                    .child(
-                        link("registry-back", "Installed", BODY)
-                            .self_start()
-                            .on_press(|this: &mut Wasabi| this.plugins.browse = None),
-                    ),
+                col()
+                    .key("plugin-registry")
+                    .grow(1.)
+                    .min_h(0.)
+                    .scroll(ScrollSpec::default())
+                    .px(20.)
+                    .pb(16.)
+                    .child(fine(
+                        "Plugins install switched off; turning one on grants what it lists.",
+                    ))
+                    .children(body),
             )
-            .child(
-                fine("Plugins install switched off; turning one on grants what it lists.").pt(4.),
-            )
-            .children(body)
     }
 
     pub(super) fn open_plugins(&mut self, tx: &mut Tx) {
@@ -631,7 +630,7 @@ impl Wasabi {
                     .child(
                         row()
                             .gap(8.)
-                            .child(line(m.name.clone(), style(14., 600.)).shrink().min_w(0.))
+                            .child(line(m.name.clone(), style(16., 400.)).shrink().min_w(0.))
                             .child(fine(m.version.clone())),
                     )
                     .when(!m.description.is_empty(), |d| {
@@ -653,13 +652,15 @@ impl Wasabi {
                     .label(format!("{} {switch}", m.name))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .px(12.)
-                    .h(28.)
+                    .px(16.)
+                    .h(32.)
                     .self_start()
                     .center()
-                    .radius(8.)
+                    .radius(999.)
                     .press_scale(0.96)
-                    .when(on, |d| d.fill(color(theme::accent())))
+                    .when(on, |d| {
+                        d.fill(color(theme::accent())).hover_brightness(1.08)
+                    })
                     .when(!on, |d| {
                         d.border(1., color(theme::border()))
                             .hover_fill(color(theme::raised()))
@@ -676,38 +677,48 @@ impl Wasabi {
             })
             .collect();
         let empty = rows.is_empty();
+        let browse = list_row()
+            .key("plugins-browse")
+            .h(32.)
+            .px(8.)
+            .radius(999.)
+            .label("Browse plugins")
+            .hover_fill(color(theme::raised()))
+            .child(
+                text("Browse plugins")
+                    .font(style(14., 600.))
+                    .color(color(theme::accent())),
+            )
+            .on_press(|this: &mut Wasabi, tx: &mut Tx| this.browse_plugins(tx));
+        // A long path has no spaces to break at.
+        let note = fine(format!(
+            "Turning a plugin on gives it what it lists. Plugins live in {}.",
+            home_relative(&crate::plugins::plugins_dir())
+        ))
+        .wrap_anywhere();
         Some(
             col()
-                .key("plugins")
                 .grow(1.)
                 .min_h(0.)
-                .scroll(ScrollSpec::default())
-                .padding(16.)
+                .child(header(None, "Plugins").child(browse))
                 .child(
-                    row()
-                        .justify_between()
-                        .child(title("Plugins").shrink().min_w(0.))
-                        .child(
-                            link("plugins-browse", "Browse plugins", BODY)
-                                .self_start()
-                                .on_press(|this: &mut Wasabi, tx: &mut Tx| this.browse_plugins(tx)),
-                        ),
-                )
-                .child(
-                    fine(format!(
-                        "Turning a plugin on gives it what it lists. Plugins live in {}.",
-                        home_relative(&crate::plugins::plugins_dir())
-                    ))
-                    .pt(4.),
-                )
-                .children(rows)
-                .when(empty, |d| {
-                    d.child(
-                        line("No plugins installed.", BODY)
-                            .color(color(theme::muted()))
-                            .pt(16.),
-                    )
-                }),
+                    col()
+                        .key("plugins")
+                        .grow(1.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec::default())
+                        .px(20.)
+                        .pb(16.)
+                        .child(note)
+                        .children(rows)
+                        .when(empty, |d| {
+                            d.child(
+                                line("No plugins installed.", BODY)
+                                    .color(color(theme::muted()))
+                                    .pt(16.),
+                            )
+                        }),
+                ),
         )
     }
 }

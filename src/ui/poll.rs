@@ -1,4 +1,5 @@
 //! Asking a question as a poll: a form over the chat, from the palette.
+use super::rt::{field_box, pill_button};
 use super::*;
 use rune::Transition;
 
@@ -84,54 +85,29 @@ impl Wasabi {
     pub(super) fn poll_form_view(&self) -> Option<El> {
         let form = self.poll_form.as_ref()?;
         let (width, height) = self.window.get();
-        let field = |input: El| {
-            col()
-                .px(12.)
-                .py(8.)
-                .radius(8.)
-                .fill(color(theme::raised()))
-                .child(input)
-        };
-        let button = |id: &'static str, label: &'static str, primary: bool| {
-            el().key(id)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .px(16.)
-                .py(6.)
-                .radius(8.)
-                .cursor(Cursor::Pointer)
-                .press_scale(0.96)
-                .when(primary, |d| d.fill(color(theme::accent())))
-                .when(!primary, |d| d.hover_fill(color(theme::raised())))
-                .child(text(label).font(BODY).color(color(if primary {
-                    theme::bg()
-                } else {
-                    theme::text()
-                })))
-        };
         let card = col()
             .key("poll-form")
             .w(420.)
-            .padding(16.)
+            .max_w_full()
+            .padding(24.)
             .radius(16.)
             .shadow(10., 24., color(0).alpha(0.3))
             .fill(color(theme::panel()))
             .border(1., color(theme::border()))
-            .gap(12.)
+            .gap(16.)
             .hit()
             .on_press(|_: &mut Wasabi| {})
             .transition(Transition::offset(0., 8.))
             .child(
                 text("New poll")
-                    .font(style(14., 600.))
+                    .font(style(18., 600.))
                     .color(color(theme::text())),
             )
-            .child(field(
+            .child(field_box(
                 form.question
                     .view(|s| s.poll_form.as_mut().map(|f| &mut f.question)),
             ))
-            .child(field(
+            .child(field_box(
                 form.options
                     .view(|s| s.poll_form.as_mut().map(|f| &mut f.options)),
             ))
@@ -142,19 +118,19 @@ impl Wasabi {
                     .label("Allow more than one answer")
                     .checked(form.multiple)
                     .focusable(true)
+                    .h(40.)
+                    .px(8.)
+                    .radius(12.)
                     .center_y()
-                    .gap(8.)
+                    .gap(12.)
                     .cursor(Cursor::Pointer)
+                    .hover_fill(color(theme::raised()))
                     .on_press(|s: &mut Wasabi| {
                         if let Some(form) = s.poll_form.as_mut() {
                             form.multiple = !form.multiple;
                         }
                     })
-                    .child(
-                        text(if form.multiple { "☑" } else { "☐" })
-                            .font(BODY)
-                            .color(color(theme::accent())),
-                    )
+                    .child(checkbox(form.multiple))
                     .child(
                         text("Allow more than one answer")
                             .font(BODY)
@@ -169,11 +145,11 @@ impl Wasabi {
                     .justify_end()
                     .gap(8.)
                     .child(
-                        button("poll-cancel", "Cancel", false)
+                        pill_button("poll-cancel", "Cancel", None)
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_poll(tx)),
                     )
                     .child(
-                        button("poll-send", "Send poll", true)
+                        pill_button("poll-send", "Send poll", Some(theme::accent()))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.send_poll(tx)),
                     ),
             );
@@ -187,6 +163,17 @@ impl Wasabi {
                 .child(card),
         )
     }
+}
+
+fn checkbox(on: bool) -> El {
+    el().size(20., 20.)
+        .center()
+        .radius(4.)
+        .when(on, |d| {
+            d.fill(color(theme::accent()))
+                .child(icon(Icon::Check, 16.).color(color(theme::panel())))
+        })
+        .when(!on, |d| d.border(2., color(theme::muted())))
 }
 
 /// The options typed, one per line: blank lines dropped, repeats refused.

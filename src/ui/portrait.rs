@@ -5,11 +5,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use rune::{El, SurfaceFit, el};
+use rune::{El, SurfaceFit, el, text};
 
 use super::media::{Abort, Image, Lru};
-use super::thread::avatar_size;
-use super::{Icon, Wasabi, icon};
+use super::rt::{color, style};
+use super::{Icon, Wasabi, icon, theme};
 use crate::wa::Command;
 
 struct Entry {
@@ -91,7 +91,7 @@ impl Wasabi {
                     .size(size, size)
                     .radius(size / 2.)
                     .pixels_fit(&pixels, SurfaceFit::Fill),
-                None => avatar_size(name, size),
+                None => placeholder(jid, name, size),
             };
         }
         if state.can_load(jid) {
@@ -99,7 +99,7 @@ impl Wasabi {
             state.pending.insert(jid.to_owned(), request);
         }
         drop(state);
-        avatar_size(name, size)
+        placeholder(jid, name, size)
     }
 
     fn request_portrait(&self, jid: String) -> Abort {
@@ -137,8 +137,78 @@ impl Wasabi {
 
     pub(super) fn own_photo(&self, size: f32) -> El {
         match self.own_jid.as_deref() {
-            Some(jid) => self.portrait(jid, "You", size),
+            Some(jid) => self.portrait(jid, self.own_name.as_deref().unwrap_or("You"), size),
             None => icon(Icon::CircleUserRound, size),
         }
+    }
+}
+
+/// What stands in for a photo, as WhatsApp draws it: a tint of a colour of
+/// one's own with initials or a picture in a stronger shade of the same.
+pub(super) fn placeholder(jid: &str, name: &str, diameter: f32) -> El {
+    let hue = name
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+        % 360;
+    let (back, front) = if theme::is_dark() {
+        (shade(hue as f32, 0.35, 0.21), shade(hue as f32, 0.65, 0.74))
+    } else {
+        (shade(hue as f32, 0.55, 0.86), shade(hue as f32, 0.60, 0.28))
+    };
+    let letters = initials(name);
+    let disc = el()
+        .size(diameter, diameter)
+        .radius(diameter / 2.)
+        .center()
+        .fill(back);
+    let symbol = if jid.ends_with("@g.us") {
+        Some(icon(Icon::Users, diameter * 0.55))
+    } else if letters.is_empty() {
+        // A bare number has no letters to show.
+        Some(icon(Icon::CircleUserRound, diameter * 0.6))
+    } else {
+        None
+    };
+    match symbol {
+        Some(symbol) => disc.child(symbol.color(front)),
+        None => disc.child(
+            text(letters)
+                .font(style(diameter * 0.36, 500.))
+                .color(front),
+        ),
+    }
+}
+
+/// The first letters of the first two words; none for a phone number.
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
+        .filter(|c| c.is_alphabetic())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// A colour from hue (degrees), saturation and lightness.
+fn shade(hue: f32, s: f32, l: f32) -> rune::Color {
+    let channel = |n: f32| {
+        let k = (n + hue / 30.) % 12.;
+        let a = s * f32::min(l, 1. - l);
+        let v = l - a * (k - 3.).min(9. - k).clamp(-1., 1.);
+        (v * 255.).round() as u32
+    };
+    color(channel(0.) << 16 | channel(8.) << 8 | channel(4.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initials;
+
+    #[test]
+    fn people_get_two_initials_and_numbers_none() {
+        assert_eq!(initials("asha rao kumar"), "AR");
+        assert_eq!(initials("Tom"), "T");
+        assert_eq!(initials("(Work) Priya"), "WP");
+        assert_eq!(initials("+91 98765 43210"), "");
     }
 }

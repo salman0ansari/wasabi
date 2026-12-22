@@ -488,7 +488,8 @@ impl Wasabi {
                 let options = popup.options(self);
                 let reacts = options.iter().any(|(_, _, a)| matches!(a, Action::React));
                 let m = self.popup_message(row)?;
-                let (left, top, _) = menu_frame(popup, options.len(), (width, height));
+                let extra = divider_at(&options).map_or(0., |_| DIVIDER);
+                let (left, top, _) = menu_frame(popup, options.len(), extra, (width, height));
                 layer
                     .when(reacts, |d| {
                         d.child(self.quick_reactions(popup, m, Some((left, top))))
@@ -575,7 +576,9 @@ impl Wasabi {
         if matches!(popup.target, Target::Reactions(_)) {
             return None;
         }
-        let (left, top, width) = menu_frame(popup, options.len(), self.window.get());
+        let divider = divider_at(&options);
+        let extra = divider.map_or(0., |_| DIVIDER);
+        let (left, top, width) = menu_frame(popup, options.len(), extra, self.window.get());
         let card = col()
             .key("popup-menu")
             .absolute(left, top)
@@ -602,7 +605,7 @@ impl Wasabi {
                         } else {
                             theme::text()
                         };
-                        row()
+                        let item = row()
                             .key(format!("menu-{label}"))
                             .role("button")
                             .label(label)
@@ -621,7 +624,22 @@ impl Wasabi {
                             } else {
                                 theme::text()
                             })))
-                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.popup_action(action, tx))
+                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                                s.popup_action(action, tx)
+                            });
+                        // A line sets the destructive actions apart.
+                        col()
+                            .key(format!("menu-slot-{label}"))
+                            .when(divider == Some(ix), |d| {
+                                d.child(
+                                    col()
+                                        .h(DIVIDER)
+                                        .px(8.)
+                                        .justify_center()
+                                        .child(el().h(1.).fill(color(theme::border()))),
+                                )
+                            })
+                            .child(item)
                     }),
             );
         Some(card)
@@ -654,10 +672,27 @@ fn attach_tint(action: Action) -> u32 {
     }
 }
 
-/// Where a menu of `count` rows goes: its left, top and width.
-fn menu_frame(popup: &Popup, count: usize, view: (f32, f32)) -> (f32, f32, f32) {
+/// Height of the line in a menu, with its space.
+const DIVIDER: f32 = 9.;
+
+/// The row the divider goes above: the first that takes something away.
+fn divider_at(options: &[(Icon, &'static str, Action)]) -> Option<usize> {
+    options
+        .iter()
+        .position(|(_, _, action)| {
+            matches!(
+                action,
+                Action::ClearChat | Action::DeleteChat | Action::Delete(_) | Action::Logout
+            )
+        })
+        .filter(|&ix| ix > 0)
+}
+
+/// Where a menu of `count` rows goes: its left, top and width. `extra` is
+/// the height of anything between the rows.
+fn menu_frame(popup: &Popup, count: usize, extra: f32, view: (f32, f32)) -> (f32, f32, f32) {
     let width = 216.;
-    let height = 8. + 36. * count as f32 + 2.;
+    let height = 8. + 36. * count as f32 + 2. + extra;
     let (x, y) = (popup.x, popup.y);
     let (left, top) = match popup.target {
         Target::Header => (x + 16. - width, 54.),

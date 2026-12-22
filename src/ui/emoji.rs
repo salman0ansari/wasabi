@@ -4,6 +4,7 @@
 //! history, sent again as they are. There's no GIF tab: WhatsApp's GIF search
 //! goes through outside services, and wasabi keeps no GIF flag to list local
 //! ones.
+use super::rt::{field_box, round_button};
 use super::thread::toggle_reaction;
 use super::*;
 use emojis::Group;
@@ -188,27 +189,13 @@ impl Wasabi {
                     .gap(8.)
                     .center_y()
                     .child(
-                        col()
+                        field_box(self.picker.filter.view(|s| Some(&mut s.picker.filter)))
                             .grow(1.)
-                            .min_w(0.)
-                            .px(12.)
-                            .py(8.)
-                            .radius(8.)
-                            .fill(color(theme::raised()))
-                            .child(self.picker.filter.view(|s| Some(&mut s.picker.filter))),
+                            .min_w(0.),
                     )
                     .child(
-                        el().key("close-emoji")
-                            .role("button")
-                            .label("Close")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .padding(4.)
-                            .radius(13.)
-                            .hover_fill(color(theme::raised()))
-                            .press_scale(0.96)
-                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_picker(tx))
-                            .child(icon(Icon::X, 18.)),
+                        round_button("close-emoji", "Close", Icon::X)
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_picker(tx)),
                     ),
             )
             .child(if self.showing_stickers() {
@@ -243,9 +230,9 @@ impl Wasabi {
                 .label(label)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
+                .h(32.)
                 .px(12.)
-                .py(4.)
-                .radius(14.)
+                .radius(999.)
                 .center_y()
                 .gap(4.)
                 .press_scale(0.96)

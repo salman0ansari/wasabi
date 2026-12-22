@@ -1,8 +1,13 @@
 //! The overlay for picking a chat or a command.
+use super::rt::{field_box, list_row, round_button};
 use super::sidebar::mute_choices;
-use super::thread::avatar;
 use super::*;
 use rune::Transition;
+
+/// Where a command's mark goes, as wide as a chat's photo.
+fn row_slot() -> El {
+    el().size(40., 40.).center()
+}
 
 impl Wasabi {
     pub(super) fn start_forward(&mut self, message: Message, tx: &mut Tx) {
@@ -317,14 +322,8 @@ impl Wasabi {
             .into_iter()
             .enumerate()
             .map(|(ix, choice)| {
-                let row = row()
-                    .px(16.)
-                    .py(8.)
-                    .center_y()
-                    .gap(12.)
-                    .cursor(Cursor::Pointer)
-                    .role("button")
-                    .focusable(true)
+                let row = list_row()
+                    .h(56.)
                     // The first choice is what Enter picks.
                     .when(ix == 0, |d| d.fill(color(theme::raised())))
                     .hover_fill(color(theme::raised()));
@@ -332,34 +331,38 @@ impl Wasabi {
                     Choice::Chat { name, jid } => row
                         .key(format!("choice-{jid}"))
                         .label(name.clone())
-                        .child(avatar(name))
+                        .child(self.portrait(jid, name, 40.))
                         .child(label(name.clone()).grow(1.).min_w(0.))
                         .when(self.plugin_scope_has(jid), |d| {
-                            d.child(text("✓").font(BODY).color(color(theme::accent())))
+                            d.child(icon(Icon::Check, 20.).color(color(theme::accent())))
                         }),
                     Choice::Command(name, _) => row
                         .key(format!("choice-{name}"))
                         .label(name.clone())
                         .child(
-                            el().w(40.)
-                                .justify_center()
-                                .child(text("›").font(BODY).color(color(theme::accent()))),
+                            row_slot()
+                                .child(icon(Icon::ChevronRight, 20.).color(color(theme::accent()))),
                         )
                         .child(label(name.clone()).grow(1.).min_w(0.)),
                 };
                 let choice = Cell::new(Some(choice));
-                row.on_press(move |s: &mut Wasabi, tx: &mut Tx| {
-                    if let Some(choice) = choice.take() {
-                        s.choose(choice, tx);
-                    }
-                })
+                col()
+                    .px(10.)
+                    .child(row.on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                        if let Some(choice) = choice.take() {
+                            s.choose(choice, tx);
+                        }
+                    }))
             })
             .collect();
         let panel = col()
             .key("picker-panel")
             .size(460., 520.)
-            .radius(8.)
-            .clip_rounded(8.)
+            .max_w_full()
+            .max_h(height - 32.)
+            .radius(16.)
+            .clip_rounded(16.)
+            .shadow(10., 24., color(0).alpha(0.3))
             .fill(color(theme::panel()))
             .border(1., color(theme::border()))
             // Clicks inside the panel don't close it.
@@ -368,42 +371,35 @@ impl Wasabi {
             .transition(Transition::offset(0., 8.))
             .child(
                 row()
-                    .px(16.)
-                    .py(12.)
+                    .pl(20.)
+                    .pr(12.)
+                    .h(56.)
                     .center_y()
                     .justify_between()
+                    .gap(8.)
                     .child(
                         text(title)
-                            .font(style(14., 600.))
-                            .color(color(theme::text())),
+                            .font(style(18., 600.))
+                            .color(color(theme::text()))
+                            .truncate()
+                            .shrink()
+                            .min_w(0.),
                     )
                     .child(
-                        el().key("close-picker")
-                            .role("button")
-                            .label("Close")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .press_scale(0.96)
-                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_picker(tx))
-                            .child(text("✕").font(BODY).color(color(theme::muted()))),
+                        round_button("close-picker", "Close", Icon::X)
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_picker(tx)),
                     ),
             )
-            .child(
-                col().px(12.).pb(8.).child(
-                    col()
-                        .px(12.)
-                        .py(6.)
-                        .radius(8.)
-                        .fill(color(theme::raised()))
-                        .child(self.picker.filter.view(|s| Some(&mut s.picker.filter))),
-                ),
-            )
+            .child(col().px(16.).pb(8.).child(field_box(
+                self.picker.filter.view(|s| Some(&mut s.picker.filter)),
+            )))
             .child(
                 col()
                     .key("picker-choices")
                     .scroll(ScrollSpec::default())
                     .grow(1.)
                     .min_h(0.)
+                    .pb(8.)
                     .children(rows),
             );
         el().key("picker-overlay")

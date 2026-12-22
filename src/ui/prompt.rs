@@ -1,6 +1,7 @@
 //! One line of text asked for over the chat: a group's name or
 //! description, an invite link to join, or a Status post. Or a yes before
 //! something that can't be undone.
+use super::rt::{field_box, pill_button};
 use super::*;
 use crate::wa::{ChatAction, GroupAct};
 use rune::Transition;
@@ -182,57 +183,33 @@ impl Wasabi {
         } else {
             theme::accent()
         };
-        let button = |id: &'static str, label: &'static str, primary: bool| {
-            el().key(id)
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .px(16.)
-                .py(6.)
-                .radius(8.)
-                .cursor(Cursor::Pointer)
-                .press_scale(0.96)
-                .when(primary, |d| d.fill(color(fill)))
-                .when(!primary, |d| d.hover_fill(color(theme::raised())))
-                .child(text(label).font(BODY).color(color(if primary {
-                    theme::bg()
-                } else {
-                    theme::text()
-                })))
-        };
         let card = col()
             .key("prompt-card")
             .w(420.)
-            .padding(16.)
+            .max_w_full()
+            .padding(24.)
             .radius(16.)
             .shadow(10., 24., color(0).alpha(0.3))
             .fill(color(theme::panel()))
             .border(1., color(theme::border()))
-            .gap(12.)
+            .gap(16.)
             .hit()
             .on_press(|_: &mut Wasabi| {})
             .transition(Transition::offset(0., 8.))
             .child(
                 text(prompt.ask.title())
-                    .font(style(14., 600.))
+                    .font(style(18., 600.))
                     .color(color(theme::text())),
             )
             .when_some(question.clone(), |d, q| {
                 d.child(text(q).font(BODY).color(color(theme::muted())).wrap())
             })
             .when(question.is_none(), |d| {
-                d.child(
-                    col()
-                        .px(12.)
-                        .py(8.)
-                        .radius(8.)
-                        .fill(color(theme::raised()))
-                        .child(
-                            prompt
-                                .input
-                                .view(|s| s.prompt.as_mut().map(|p| &mut p.input)),
-                        ),
-                )
+                d.child(field_box(
+                    prompt
+                        .input
+                        .view(|s| s.prompt.as_mut().map(|p| &mut p.input)),
+                ))
             })
             .when(matches!(prompt.ask, Ask::Status), |d| {
                 let (who, tint) = match &prompt.audience {
@@ -247,11 +224,11 @@ impl Wasabi {
                     .justify_end()
                     .gap(8.)
                     .child(
-                        button("prompt-cancel", "Cancel", false)
+                        pill_button("prompt-cancel", "Cancel", None)
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_prompt(tx)),
                     )
                     .child(
-                        button("prompt-ok", prompt.ask.action(), true)
+                        pill_button("prompt-ok", prompt.ask.action(), Some(fill))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.answer(tx)),
                     ),
             );

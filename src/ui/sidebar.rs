@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 use rune::{Effect, Transition, Vec2};
 
+use super::rt::{header, list_row, round_button};
 use super::thread::tick;
 use super::*;
 
@@ -36,10 +37,10 @@ impl Wasabi {
         let hits = self.search.hits.clone();
         let nothing = chats.is_empty() && hits.is_empty() && self.search.contacts.is_empty();
         let section = |title: &'static str| {
-            col().px(16.).pt(12.).pb(4.).child(
+            col().px(20.).h(40.).justify_center().child(
                 text(title)
-                    .font(style(12., 600.))
-                    .color(color(theme::accent())),
+                    .font(style(14., 600.))
+                    .color(color(theme::muted())),
             )
         };
         col()
@@ -62,31 +63,28 @@ impl Wasabi {
                 d.child(section("Start new chat"))
                     .children(self.search.contacts.iter().map(|c| {
                         let jid = c.jid.clone();
-                        row()
-                            .key(format!("contact-{jid}"))
-                            .center_y()
-                            .gap(12.)
-                            .px(16.)
-                            .py(8.)
-                            .role("button")
-                            .label(c.name.clone())
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .hover_fill(color(theme::raised()))
-                            .child(self.portrait(&jid, &c.name, 44.))
-                            .child(
-                                col().grow(1.).min_w(0.).child(
-                                    text(c.name.clone())
-                                        .font(BODY)
-                                        .color(color(theme::text()))
-                                        .truncate(),
-                                ),
-                            )
-                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
-                                s.clear_search(tx);
-                                s.open_chat(jid.clone(), tx);
-                                tx.focus_when_shown(s.composer.key, false);
-                            })
+                        col().key(format!("contact-{jid}")).px(10.).child(
+                            list_row()
+                                .key(format!("contact-row-{jid}"))
+                                .h(72.)
+                                .px(13.)
+                                .label(c.name.clone())
+                                .hover_fill(color(theme::raised()))
+                                .child(self.portrait(&jid, &c.name, 48.))
+                                .child(
+                                    col().grow(1.).min_w(0.).child(
+                                        text(c.name.clone())
+                                            .font(NAME)
+                                            .color(color(theme::text()))
+                                            .truncate(),
+                                    ),
+                                )
+                                .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                                    s.clear_search(tx);
+                                    s.open_chat(jid.clone(), tx);
+                                    tx.focus_when_shown(s.composer.key, false);
+                                }),
+                        )
                     }))
             })
             .when(!hits.is_empty(), |d| {
@@ -125,13 +123,7 @@ impl Wasabi {
         }
         if self.page == nav::Page::Updates {
             return panel
-                .child(frame::drag(
-                    col().px(20.).pt(16.).pb(12.).child(
-                        text("Updates")
-                            .font(style(18., 600.))
-                            .color(color(theme::text())),
-                    ),
-                ))
+                .child(header(None, "Updates"))
                 .child(self.status_strip())
                 .child(self.channels_heading())
                 .child(if self.inbox.is_empty() {
@@ -151,43 +143,27 @@ impl Wasabi {
             );
         }
         let searching = !self.search.query.trim().is_empty();
+        let back = self.show_archived.then(|| {
+            round_button("archived-back", "Back", Icon::ArrowLeft)
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.toggle_archive(tx))
+        });
+        let title = if self.show_archived {
+            "Archived"
+        } else {
+            "Chats"
+        };
         panel
             .child(
-                row()
-                    .h(64.)
-                    .px(20.)
-                    .gap(8.)
-                    .center_y()
-                    // The title moves the window; the button beside it can't.
-                    .child(frame::drag(
-                        col().grow(1.).min_w(0.).h_full().justify_center().child(
-                            text(if self.show_archived {
-                                "Archived"
-                            } else {
-                                "Chats"
-                            })
-                            .font(style(22., 700.))
-                            .color(color(theme::text())),
-                        ),
-                    ))
+                header(back, title)
                     .child(
-                        el().key("main-menu")
-                            .size(40., 40.)
-                            .center()
-                            .radius(999.)
-                            .role("button")
-                            .label("Menu")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .hover_fill(color(theme::raised()))
-                            .press_scale(0.96)
-                            .child(icon(Icon::EllipsisVertical, 24.).color(color(theme::text())))
-                            .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                        round_button("main-menu", "Menu", Icon::EllipsisVertical).on_press(
+                            |s: &mut Wasabi, tx: &mut Tx| {
                                 let (x, y) = tx
                                     .press_point()
                                     .map_or((0., 0.), |p| (p.window_x, p.window_y));
                                 s.show_popup(popup::Target::Main, x, y, tx)
-                            }),
+                            },
+                        ),
                     )
                     .child(
                         // Search also finds people there's no chat with yet.
@@ -200,6 +176,7 @@ impl Wasabi {
                             .focusable(true)
                             .cursor(Cursor::Pointer)
                             .fill(color(theme::accent()))
+                            .hover_brightness(1.08)
                             .press_scale(0.96)
                             .child(icon(Icon::Plus, 24.).color(color(theme::panel())))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| {
@@ -243,6 +220,7 @@ impl Wasabi {
                             .label("Search all chats")
                             .focusable(true)
                             .cursor(Cursor::Pointer)
+                            .hover_fill(color(theme::raised()))
                             .child(
                                 text(format!("in {name} ✕"))
                                     .font(SMALL)
@@ -263,17 +241,15 @@ impl Wasabi {
                 .when(!idle, |d| {
                     d.child(
                         el().key("clear-search")
-                            .hover_group()
+                            .size(28., 28.)
+                            .center()
+                            .radius(999.)
                             .role("button")
                             .label("Clear search")
                             .focusable(true)
                             .cursor(Cursor::Pointer)
-                            .child(
-                                text("✕")
-                                    .font(BODY)
-                                    .color(color(theme::muted()))
-                                    .group_color(color(theme::text())),
-                            )
+                            .hover_fill(color(theme::raised()))
+                            .child(icon(Icon::X, 18.))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.clear_search(tx)),
                     )
                 }),
@@ -349,13 +325,13 @@ impl Wasabi {
                     .child(
                         col()
                             .grow(1.)
-                            .child(text("Archived").font(NAME).color(color(theme::muted()))),
+                            .child(text("Archived").font(NAME).color(color(theme::text()))),
                     )
                     .when(unread > 0, |d| {
                         d.child(
                             text(unread.to_string())
                                 .font(style(12., 600.))
-                                .color(color(theme::muted())),
+                                .color(color(theme::accent())),
                         )
                     }),
             ),
@@ -369,7 +345,10 @@ impl Wasabi {
         let draft = chat.draft.clone().filter(|_| !selected);
         let grey = color(theme::muted());
 
+        // The time sits level with the name, not at the row's top.
         let top = row()
+            .h(24.)
+            .center_y()
             .justify_between()
             .gap(8.)
             .child(
@@ -488,12 +467,15 @@ impl Wasabi {
                     })
                     .child(self.portrait(&chat.jid, &chat.name, 48.))
                     .child(
-                        col()
-                            .grow(1.)
-                            .min_w(0.)
-                            .gap(2.)
-                            .child(top)
-                            .child(row().justify_between().gap(8.).child(message).child(marks)),
+                        col().grow(1.).min_w(0.).gap(2.).child(top).child(
+                            row()
+                                .h(20.)
+                                .center_y()
+                                .justify_between()
+                                .gap(8.)
+                                .child(message)
+                                .child(marks),
+                        ),
                     ),
             )
     }
@@ -514,34 +496,10 @@ impl Wasabi {
     /// its chat at that message.
     pub(super) fn starred_page(&self) -> El {
         let starred = self.starred.clone();
-        let header = row()
-            .px(16.)
-            .pt(16.)
-            .pb(12.)
-            .center_y()
-            .gap(8.)
-            .child(
-                el().key("starred-back")
-                    .size(32., 32.)
-                    .radius(999.)
-                    .center()
-                    .role("button")
-                    .label("Back")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(color(theme::raised()))
-                    .child(icon(Icon::ArrowLeft, 18.).color(color(theme::text())))
-                    .on_press(|s: &mut Wasabi, tx: &mut Tx| {
-                        s.navigate(nav::Page::Chats, false, tx)
-                    }),
-            )
-            .child(
-                text("Starred messages")
-                    .font(style(18., 600.))
-                    .color(color(theme::text())),
-            );
+        let back = round_button("starred-back", "Back", Icon::ArrowLeft)
+            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(nav::Page::Chats, false, tx));
         col()
-            .child(frame::drag(header))
+            .child(header(Some(back), "Starred"))
             .child(if starred.is_empty() {
                 nothing_here("No starred messages")
             } else {
@@ -567,44 +525,43 @@ fn nothing_here(label: &'static str) -> El {
 /// A message found by search: its chat and time, then who said what.
 pub(super) fn hit_row(hit: &SearchHit, selected: bool) -> El {
     let (jid, row_id, ts) = (hit.chat_jid.clone(), hit.row, hit.ts);
-    col()
-        .key(format!("hit-{row_id}"))
-        .px(16.)
-        .py(8.)
-        .gap(2.)
-        .role("button")
-        .label(hit.chat_name.clone())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .when(selected, |d| d.fill(color(theme::selected())))
-        .when(!selected, |d| d.hover_fill(color(theme::raised())))
-        .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
-            s.open_chat_at(jid.clone(), Some((row_id, ts)), tx);
-        })
+    let top = row()
+        .h(24.)
+        .center_y()
+        .justify_between()
+        .gap(8.)
         .child(
-            row()
-                .justify_between()
-                .gap(8.)
-                .child(
-                    col().grow(1.).min_w(0.).child(
-                        text(hit.chat_name.clone())
-                            .font(style(14., 500.))
-                            .color(color(theme::text()))
-                            .truncate(),
-                    ),
-                )
-                .child(
-                    text(short_time(hit.ts))
-                        .font(SMALL)
-                        .color(color(theme::muted())),
+            col().grow(1.).min_w(0.).child(
+                text(hit.chat_name.clone())
+                    .font(NAME)
+                    .color(color(theme::text()))
+                    .truncate(),
+            ),
+        )
+        .child(
+            text(short_time(hit.ts))
+                .font(SMALL)
+                .color(color(theme::muted())),
+        );
+    col().key(format!("hit-{row_id}")).px(10.).py(2.).child(
+        list_row()
+            .key(format!("hit-row-{row_id}"))
+            .h(68.)
+            .label(hit.chat_name.clone())
+            .when(selected, |d| d.fill(color(theme::selected())))
+            .when(!selected, |d| d.hover_fill(color(theme::raised())))
+            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                s.open_chat_at(jid.clone(), Some((row_id, ts)), tx);
+            })
+            .child(
+                col().grow(1.).min_w(0.).gap(2.).child(top).child(
+                    text(format!("{}: {}", hit.author, hit.snippet))
+                        .font(BODY)
+                        .color(color(theme::muted()))
+                        .truncate(),
                 ),
-        )
-        .child(
-            text(format!("{}: {}", hit.author, hit.snippet))
-                .font(BODY)
-                .color(color(theme::muted()))
-                .truncate(),
-        )
+            ),
+    )
 }
 
 /// How long a chat can be muted for, as on the phone: the label and the
