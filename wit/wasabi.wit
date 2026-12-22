@@ -21,8 +21,11 @@ interface types {
         /// Unix seconds.
         timestamp: s64,
         /// text, image, video, voice, document, sticker, poll, ...
+        /// `deleted` when its sender or an admin has just deleted it for
+        /// everyone.
         kind: string,
-        /// The text, or a media caption.
+        /// The text, or a media caption. For a deleted message, what it
+        /// said, if wasabi still had it.
         text: option<string>,
     }
 
@@ -204,6 +207,15 @@ interface host {
     /// approved. At most 4 MiB up, 8 MiB down, 20 s and 60 a minute.
     fetch: func(request: http-request) -> result<http-response, string>;
 
+    /// Something this plugin saved earlier, by key. Each plugin only sees
+    /// its own; no permission is needed.
+    saved: func(key: string) -> result<option<string>, string>;
+
+    /// Save text under a key, or forget it with none. It stays when wasabi
+    /// closes and goes when the plugin is removed. Keys are at most 200
+    /// bytes, and everything a plugin saves at most 1 MiB.
+    save: func(key: string, value: option<string>) -> result<_, string>;
+
     /// Put text in the message box of the open chat, for the user to send.
     /// Needs the `ui` permission.
     set-draft: func(text: string) -> result<_, string>;
@@ -220,7 +232,9 @@ world plugin {
     /// if there is one.
     export run-command: func(id: string, chat: option<string>);
 
-    /// A new message arrived or was sent, in a chat in the plugin's scope.
+    /// A new message arrived or was sent, in a chat in the plugin's scope,
+    /// or someone else deleted one for everyone: then it comes again with
+    /// the kind `deleted`, and the answer applies to what's left of it.
     /// Needs the `messages` permission.
     export on-message: func(message: message) -> display;
 
