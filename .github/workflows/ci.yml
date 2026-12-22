@@ -49,14 +49,16 @@ jobs:
             . -> target
             plugins/echo -> ../../target/plugins
             plugins/compose -> ../../target/plugins
+            plugins/ghost-mode -> ../../target/plugins
+            plugins/clean-links -> ../../target/plugins
+            plugins/word-filter -> ../../target/plugins
+            plugins/keep-deleted -> ../../target/plugins
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The plugin host's tests are skipped unless the plugins are built.
-      - run: cargo build --locked --release --target wasm32-wasip2
-        working-directory: plugins/echo
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
-      - run: cargo build --locked --release --target wasm32-wasip2
-        working-directory: plugins/compose
+      - run: |
+          for plugin in plugins/*/; do
+            (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
+          done
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
       - run: cargo test --locked
