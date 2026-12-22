@@ -533,6 +533,7 @@ impl Wasabi {
             // Replying means the chat has been read.
             let _ = self.commands.send(Command::MarkRead { chat: chat.clone() });
             self.problem = None;
+            let text = self.outgoing(text);
             let text = self.mentions_encode(text);
             if let Some(m) = self.editing.take() {
                 if Some(text.as_str()) != m.body.as_deref() {
@@ -549,6 +550,15 @@ impl Wasabi {
                 reply_to,
             });
         }
+    }
+
+    /// The text as it goes out: a smiley at its end becomes its emoji.
+    pub(super) fn outgoing(&mut self, text: String) -> String {
+        if !self.settings.emoji_text {
+            return text;
+        }
+        let original = self.editing.as_ref().and_then(|m| m.body.as_deref());
+        self.smileys.sending(text, original)
     }
 
     pub(super) fn start_reply(&mut self, message: Message, tx: &mut Tx) {

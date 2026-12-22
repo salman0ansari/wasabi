@@ -202,6 +202,20 @@ impl Wasabi {
                     this.save_settings();
                 },
             )))
+            .child(
+                setting(
+                    "Replace text with emoji",
+                    Some("Such as :) when a space follows"),
+                )
+                .child(
+                    switch("emoji-text", "Replace text with emoji", s.emoji_text).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.emoji_text = !w.settings.emoji_text;
+                            w.save_settings();
+                        },
+                    ),
+                ),
+            )
     }
 
     /// Light, Dark or System.

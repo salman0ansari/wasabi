@@ -42,6 +42,8 @@ pub struct Settings {
     pub hd_photos: bool,
     /// Photos we send keep more detail.
     pub hd_uploads: bool,
+    /// A typed smiley such as ":)" turns into its emoji.
+    pub emoji_text: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,7 @@ impl Default for Settings {
             media_cache_mib: 256,
             hd_photos: false,
             hd_uploads: false,
+            emoji_text: true,
         }
     }
 }
@@ -150,5 +153,6 @@ mod tests {
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);
         assert!(!s.security_notifications);
         assert!(!s.hd_photos && !s.hd_uploads);
+        assert!(s.emoji_text);
     }
 }

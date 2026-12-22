@@ -36,6 +36,7 @@ mod prompt;
 mod rt;
 mod select;
 mod sidebar;
+mod smiley;
 mod theme;
 mod thread;
 mod updates;
@@ -109,6 +110,7 @@ pub struct Wasabi {
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     composer: TextField,
+    smileys: smiley::Smileys,
     /// Unsent text per chat, as last saved; ahead of the stored copy.
     drafts: std::collections::HashMap<String, String>,
     /// Bumped per keystroke, so only the last pause saves a draft.
@@ -338,6 +340,7 @@ impl Wasabi {
             video: None,
             unlink_armed: false,
             composer: TextField::new("composer", "Type a message").multiline(),
+            smileys: Default::default(),
             drafts: Default::default(),
             draft_seq: 0,
             settings,
