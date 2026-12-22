@@ -120,6 +120,12 @@ pub fn details(kind: Kind, body: Option<&str>, raw: Option<&[u8]>) -> Details {
     {
         out.seconds = video.seconds;
         out.size = video.file_length;
+        out.gif = video.gif_playback == Some(true);
+        out.thumbnail = video
+            .jpeg_thumbnail
+            .as_deref()
+            .filter(|t| !t.is_empty() && t.len() <= 128 * 1024)
+            .map(Arc::from);
     }
     out
 }

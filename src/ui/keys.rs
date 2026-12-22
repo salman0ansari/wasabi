@@ -98,6 +98,12 @@ impl Wasabi {
                 return true;
             }
         } else if self.picker.mode.is_none() {
+            if matches!(&event.key, rune::Key::Text(t) if &**t == " ")
+                && let Some(video) = self.viewed_video()
+            {
+                video.toggle();
+                return true;
+            }
             let forward = match event.key {
                 rune::Key::Left => Some(false),
                 rune::Key::Right => Some(true),

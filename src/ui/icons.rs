@@ -60,6 +60,8 @@ icons! {
     Download = "download",
     Play = "play",
     Pause = "pause",
+    Volume2 = "volume-2",
+    VolumeX = "volume-x",
     LogOut = "log-out",
     Clock = "clock",
     Link = "link",

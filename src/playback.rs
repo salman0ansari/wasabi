@@ -1,7 +1,6 @@
 //! Playing and recording sound. Voice notes play and record in-process
-//! through cpal; other audio and view-once video go to ffplay over a pipe,
-//! so they never touch the disk. Playback stops if the owning UI task goes
-//! away.
+//! through cpal; other audio goes to ffplay over a pipe, so it never
+//! touches the disk. Playback stops if the owning UI task goes away.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -100,11 +99,11 @@ pub type Playing = (
     oneshot::Receiver<Result<bool>>,
 );
 
-pub fn play(bytes: Vec<u8>, video: bool) -> Playing {
+pub fn play(bytes: Vec<u8>) -> Playing {
     let (tx, stop) = mpsc::channel();
     let (done, result) = oneshot::channel();
     let (started, player) = oneshot::channel();
-    if !video && crate::voice::is_ogg_opus(&bytes) {
+    if crate::voice::is_ogg_opus(&bytes) {
         std::thread::spawn(move || {
             let _ = done.send(play_opus(&bytes, &stop, started));
         });
@@ -113,12 +112,9 @@ pub fn play(bytes: Vec<u8>, video: bool) -> Playing {
     drop(started);
     std::thread::spawn(move || {
         let _ = done.send((|| {
-            let mut player = Command::new("ffplay");
-            if !video {
-                player.arg("-nodisp");
-            }
-            let mut child = player
+            let mut child = Command::new("ffplay")
                 .args([
+                    "-nodisp",
                     "-autoexit",
                     "-loglevel",
                     "error",

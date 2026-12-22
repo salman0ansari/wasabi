@@ -369,6 +369,9 @@ pub struct Details {
     pub filename: Option<String>,
     pub size: Option<u64>,
     pub seconds: Option<u32>,
+    /// A video's own small picture, and whether it's a GIF.
+    pub thumbnail: Option<std::sync::Arc<[u8]>>,
+    pub gif: bool,
     pub waveform: Vec<u8>,
     pub link: Option<LinkCard>,
     /// A text Status post's background, as 0xAARRGGBB.
