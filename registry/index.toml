@@ -17,3 +17,14 @@ network = ["example.com"]
 panel = "Echo notes"
 wasm = "echo.wasm"
 sha256 = "7ae8630ef6938a1579dce647fb4173ad158195b16850e24f0402b904b0c48434"
+
+[[plugin]]
+id = "compose"
+name = "Templates, lists and buttons"
+version = "0.1.0"
+author = "wasabi"
+description = "Adds Template, List and Buttons to the + menu. Meant for business accounts: from others they may not arrive, and WhatsApp may restrict the account."
+permissions = ["ui", "send"]
+compose = ["template", "list", "buttons"]
+wasm = "compose.wasm"
+sha256 = "8e4635b5263ee00d6a03a4ea6a540240a31c2b5e232079356b15b16395c673da"

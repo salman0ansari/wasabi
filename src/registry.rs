@@ -269,6 +269,22 @@ mod tests {
         assert_eq!(std::fs::read(root.join("demo/plugin.wasm")).unwrap(), wasm);
     }
 
+    /// What we offer ourselves can be installed, checksums included.
+    #[test]
+    fn our_own_registry_installs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("registry/index.toml");
+        let location = root.to_string_lossy().into_owned();
+        let entries = fetch(&location).unwrap();
+        let ids: Vec<_> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["echo", "compose"]);
+        let dir = tempfile::tempdir().unwrap();
+        for entry in &entries {
+            install_into(dir.path(), &location, entry).unwrap();
+        }
+        let compose = std::fs::read_to_string(dir.path().join("compose/plugin.toml")).unwrap();
+        assert_eq!(Manifest::parse(&compose).unwrap().compose.len(), 3);
+    }
+
     #[test]
     fn components_are_found_beside_the_index() {
         assert_eq!(
