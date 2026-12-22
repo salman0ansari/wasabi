@@ -196,6 +196,8 @@ impl Wasabi {
             self.calls.tick = None;
         } else if self.calls.tick.is_none() {
             self.calls.tick = Some(self.call_tick());
+            // The controls stay a moment once the call is on.
+            self.calls.moved = Some(Instant::now());
         }
 
         let seq = call.seq;
@@ -450,7 +452,7 @@ impl Wasabi {
             .when_some(ours, |d, pixels| {
                 d.child(
                     el().key("call-ours")
-                        .pin(None, Some(16.), Some(16.), None)
+                        .pin(None, None, Some(16.), Some(16.))
                         .size(corner, corner * 9. / 16.)
                         .radius(12.)
                         .border(1., color(0xffffff).alpha(0.3))

@@ -231,10 +231,13 @@ impl Wasabi {
                     unavailable("Voice call (not available)", Icon::Phone)
                 })
             })
-            .child(
-                action("search-in-chat", Icon::Search, "Search in chat")
-                    .on_press(|s: &mut Wasabi, tx: &mut Tx| s.search_open_chat(tx)),
-            )
+            // A narrow chat keeps room for the calls: search is in its menu.
+            .when(channel || !compact, |d| {
+                d.child(
+                    action("search-in-chat", Icon::Search, "Search in chat")
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| s.search_open_chat(tx)),
+                )
+            })
             .when_some(
                 channel.then(|| self.unfollow_button(&thread.jid)),
                 |d, unfollow| d.child(unfollow),
