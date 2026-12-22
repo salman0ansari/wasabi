@@ -14,6 +14,8 @@ pub(super) struct PluginsView {
     pub(super) commands: Vec<crate::plugins::PluginCommand>,
     /// Panels they offer.
     pub(super) panels: Vec<crate::plugins::PanelEntry>,
+    /// What they add to the + menu.
+    pub(super) compose: Vec<crate::plugins::ComposeEntry>,
     /// The panel on screen, in place of the list.
     panel: Option<OpenPanel>,
     /// The registry, when browsing it instead of what's installed.

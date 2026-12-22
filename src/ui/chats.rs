@@ -56,6 +56,7 @@ impl Wasabi {
                     self.plugins.commands = commands;
                     self.plugins.panels = panels;
                 }
+                Update::PluginCompose(entries) => self.set_compose_entries(entries, tx),
                 Update::PluginPanel { plugin, panel } => self.show_plugin_panel(plugin, panel, tx),
                 Update::PluginDraft(text) => {
                     if self.selected.is_some() && self.editing.is_none() {
@@ -69,6 +70,7 @@ impl Wasabi {
                     self.phone.result = Some(result);
                 }
                 Update::Wiped => {
+                    self.compose_form = None;
                     self.portraits.clear();
                     self.photo = None;
                     self.own_jid = None;
@@ -791,6 +793,8 @@ impl Wasabi {
             self.close_prompt(tx);
         } else if self.poll_form.is_some() {
             self.close_poll(tx);
+        } else if self.composing() {
+            self.close_compose(tx);
         } else if self.picker.mode.is_some() {
             self.close_picker(tx);
         } else if self.status.take().is_some() || self.viewer.take().is_some() {

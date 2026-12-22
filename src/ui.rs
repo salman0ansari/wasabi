@@ -6,6 +6,7 @@
 
 mod attach;
 mod chats;
+mod compose;
 mod contact;
 mod emoji;
 mod files;
@@ -135,6 +136,8 @@ pub struct Wasabi {
     mentions: mention::Mentions,
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
+    /// A template, list or buttons message being written.
+    compose_form: Option<compose::ComposeForm>,
     prompt: Option<prompt::Prompt>,
     /// Business messages: the open list and what was just pressed.
     interactive: interactive::State,
@@ -360,6 +363,7 @@ impl Wasabi {
             mentions: Default::default(),
             info: Default::default(),
             poll_form: None,
+            compose_form: None,
             prompt: None,
             interactive: Default::default(),
             plugins: Default::default(),
@@ -393,6 +397,9 @@ impl Wasabi {
             &mut self.prefs.profile.input,
         ];
         if let Some(form) = &mut self.poll_form {
+            fields.extend(form.fields());
+        }
+        if let Some(form) = &mut self.compose_form {
             fields.extend(form.fields());
         }
         if let Some(prompt) = &mut self.prompt {
@@ -457,6 +464,7 @@ impl Wasabi {
             "settings-edit" => self.save_profile_field(tx),
             _ if self.prompt.is_some() => self.answer(tx),
             _ if self.poll_form.is_some() => self.poll_submitted(key, tx),
+            _ if self.composing() => self.compose_submitted(key, tx),
             _ => self.plugin_field_submitted(key, text, tx),
         }
     }
@@ -494,6 +502,7 @@ impl Wasabi {
             self.render_status(),
             overlay,
             self.poll_form_view(),
+            self.compose_view(),
             self.prompt_view(),
             self.list_dialog_view(),
             self.photo_layer(),

@@ -3,6 +3,7 @@ use super::sidebar::mute_choices;
 use super::thread::{EDIT_WINDOW_SECS, QUICK_REACTIONS, REVOKE_WINDOW_SECS, toggle_reaction};
 use super::*;
 use crate::media::Pick;
+use crate::model::ComposeKind;
 use rune::{Key, Transition};
 
 pub(super) enum Target {
@@ -36,6 +37,7 @@ enum Action {
     MuteChoices,
     Pick(Pick),
     Poll,
+    Compose(ComposeKind),
     Reply,
     React,
     Copy,
@@ -75,7 +77,7 @@ impl Popup {
         use Action::*;
         let chat = match &self.target {
             Target::Attach => {
-                return vec![
+                let mut rows = vec![
                     (Icon::FileText, "Document", Pick(crate::media::Pick::File)),
                     (
                         Icon::Image,
@@ -85,6 +87,12 @@ impl Popup {
                     (Icon::ChartColumn, "Poll", Poll),
                     (Icon::Sticker, "Sticker", Pick(crate::media::Pick::Sticker)),
                 ];
+                rows.extend(app.compose_kinds().into_iter().map(|kind| match kind {
+                    ComposeKind::Template => (Icon::LayoutTemplate, "Template", Compose(kind)),
+                    ComposeKind::List => (Icon::List, "List", Compose(kind)),
+                    ComposeKind::Buttons => (Icon::RectangleEllipsis, "Buttons", Compose(kind)),
+                }));
+                return rows;
             }
             Target::Message(_) if self.pin_choices => {
                 return PIN_CHOICES
@@ -219,7 +227,13 @@ impl Wasabi {
         }
         if m.kind == Kind::Text && m.body.is_some() {
             rows.push((Icon::Copy, "Copy", Action::Copy));
-            if m.from_me && sent && age < EDIT_WINDOW_SECS && self.attachment.is_none() {
+            // Editing would turn a business message into plain text.
+            if m.from_me
+                && sent
+                && age < EDIT_WINDOW_SECS
+                && self.attachment.is_none()
+                && m.details.interactive.is_none()
+            {
                 rows.push((Icon::Pencil, "Edit", Action::Edit));
             }
         }
@@ -457,6 +471,7 @@ impl Wasabi {
             }
             Action::Pick(pick) => self.pick(pick, tx),
             Action::Poll => self.start_poll(tx),
+            Action::Compose(kind) => self.start_compose(kind, tx),
             Action::Chat(action) => {
                 if let Some(chat) = chat {
                     let _ = self.commands.send(Command::ChatAction { chat, action });
@@ -668,6 +683,9 @@ fn attach_tint(action: Action) -> u32 {
         Action::Pick(Pick::Media) => 0x007bfc,
         Action::Poll => 0xffbc38,
         Action::Pick(Pick::Sticker) => 0x02a698,
+        Action::Compose(ComposeKind::Template) => 0xff2e74,
+        Action::Compose(ComposeKind::List) => 0x00a5f4,
+        Action::Compose(ComposeKind::Buttons) => 0xfc9775,
         _ => theme::accent(),
     }
 }
