@@ -1226,11 +1226,6 @@ pub(super) fn tick(status: Option<Status>) -> Option<El> {
     }))
 }
 
-/// A circle with the name's initial, in a colour of its own.
-pub(super) fn avatar(name: &str) -> El {
-    avatar_size(name, 40.)
-}
-
 pub(super) fn avatar_size(name: &str, diameter: f32) -> El {
     super::portrait::placeholder("", name, diameter)
 }

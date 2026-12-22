@@ -225,7 +225,12 @@ impl Wasabi {
                         .px(20.)
                         .center_y()
                         .gap(15.)
-                        .child(super::thread::avatar(&r.name))
+                        .child(self.photo_button(
+                            format!("receipt-photo-{}", r.jid),
+                            &r.jid,
+                            &r.name,
+                            40.,
+                        ))
                         .child(
                             text(r.name.clone())
                                 .font(style(16., 400.))

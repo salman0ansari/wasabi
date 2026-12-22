@@ -394,6 +394,7 @@ const MIGRATIONS: &[&str] = &[
 /// One member's receipt for our message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberReceipt {
+    pub jid: String,
     pub name: String,
     /// Unix seconds.
     pub delivered: Option<i64>,
@@ -982,6 +983,8 @@ impl Store {
                  LEFT JOIN aliases a ON a.alias = r.member
                  LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, r.member)
                  WHERE m.row = ?1 AND m.sender_jid = 'me'
+                   AND NOT EXISTS (SELECT 1 FROM meta WHERE key IN ('own_pn', 'own_lid')
+                       AND value IN (r.member, a.canonical))
                  GROUP BY COALESCE(a.canonical, r.member)",
             )?
             .query_map([row], |r| {
@@ -989,6 +992,7 @@ impl Store {
                 let name: Option<String> = r.get(1)?;
                 Ok(MemberReceipt {
                     name: name.unwrap_or_else(|| display_jid(&jid)),
+                    jid,
                     delivered: r.get(2)?,
                     read: r.get(3)?,
                 })
@@ -2084,11 +2088,7 @@ impl Writer<'_> {
         msg_id: &str,
     ) -> Result<Option<(i64, Option<String>)>> {
         let chat = self.resolve(chat)?;
-        let sender = if from_me {
-            ME.to_owned()
-        } else {
-            self.resolve(sender)?
-        };
+        let sender = self.author(sender, from_me)?;
         Ok(self
             .tx
             .query_row(
@@ -2115,11 +2115,7 @@ impl Writer<'_> {
     /// Delete for everyone. Works whether or not the message has arrived yet.
     pub fn revoke(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
-        let sender = if from_me {
-            ME.to_owned()
-        } else {
-            self.resolve(sender)?
-        };
+        let sender = self.author(sender, from_me)?;
         self.tx.execute(
             "INSERT OR IGNORE INTO tombstones (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
             params![chat, sender, msg_id],
@@ -2144,11 +2140,7 @@ impl Writer<'_> {
     /// Delete a message for me only: it goes, and stays gone.
     pub fn hide(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
-        let sender = if from_me {
-            ME.to_owned()
-        } else {
-            self.resolve(sender)?
-        };
+        let sender = self.author(sender, from_me)?;
         self.tx.execute(
             "INSERT OR IGNORE INTO hidden (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
             params![chat, sender, msg_id],
@@ -2217,11 +2209,7 @@ impl Writer<'_> {
         body: &str,
     ) -> Result<()> {
         let chat = self.resolve(chat)?;
-        let sender = if from_me {
-            ME.to_owned()
-        } else {
-            self.resolve(sender)?
-        };
+        let sender = self.author(sender, from_me)?;
         self.tx.execute(
             "UPDATE messages SET body = ?4, edited = 1
              WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')",
@@ -3078,8 +3066,18 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Who wrote a message, as stored. Others, such as a group admin
+    /// deleting our message, name us by our address.
+    fn author(&self, sender: &str, from_me: bool) -> Result<String> {
+        if from_me || self.is_me(sender)? {
+            Ok(ME.to_owned())
+        } else {
+            self.resolve(sender)
+        }
+    }
+
     /// Whether a jid is this account (its phone number or linked id).
-    fn is_me(&self, jid: &str) -> Result<bool> {
+    pub fn is_me(&self, jid: &str) -> Result<bool> {
         Ok(self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM meta WHERE key IN ('own_pn', 'own_lid') AND value = ?1)",
             [jid],
@@ -4259,6 +4257,15 @@ mod tests {
             [Some(10), None]
         );
         assert_eq!(s.messages(A, None, 5).unwrap()[0].status, Status::Read);
+        // Nor when an earlier version stored it.
+        s.conn
+            .execute(
+                "INSERT INTO receipts (chat_jid, msg_id, member, delivered)
+                 VALUES (?1, 'M1', '99999999@s.whatsapp.net', 9)",
+                [G],
+            )
+            .unwrap();
+        assert_eq!(s.receipts(group.row).unwrap().len(), 2);
         // A message of someone else's never gets readers.
         s.write(|w| {
             w.insert_message(&msg(G, A, "M2", 2, "theirs"))?;

@@ -2541,6 +2541,7 @@ fn apply_content(
         Content::Revoke(target) => {
             // Admins can delete someone else's message: the key names the author.
             let (author, author_is_me) = target.author(sender, from_me);
+            let author_is_me = author_is_me || w.is_me(&author)?;
             // What it said, read before it goes, for plugins: only when
             // someone else deletes it while we're here to see.
             let was = if live && !from_me {
@@ -3231,6 +3232,27 @@ mod tests {
         .unwrap();
         assert_eq!((gone.sender.as_str(), gone.ts), (author, 70));
 
+        // ...or mine, named by either of my addresses.
+        drop(live);
+        db.write(|w| {
+            w.set_meta("own_pn", "555@s.whatsapp.net")?;
+            w.set_meta("own_lid", "999@lid")
+        })
+        .unwrap();
+        let mut live = |message: &wa::Message, info: &MessageInfo| {
+            db.write(|w| ingest_live(w, message, info)).unwrap()
+        };
+        for (id, me) in [("h", "555@s.whatsapp.net"), ("i", "999@lid")] {
+            live(&text, &info(GROUP, me, true, id, 72));
+            let gone = live(
+                &revoke(id, false, Some(me)),
+                &info(GROUP, admin, false, id, 73),
+            );
+            let gone = gone.unwrap();
+            assert_eq!((gone.sender.as_str(), gone.from_me), (ME, true));
+            assert_eq!(gone.body.as_deref(), Some("secret"));
+        }
+
         // Deleted by history sync or an older page (not live): silent.
         live(&text, &info(DM, DM, false, "g", 80));
         let quiet = db
@@ -3256,6 +3278,12 @@ mod tests {
             let m = left.iter().find(|m| m.msg_id == id).unwrap();
             assert_eq!((m.kind, m.body.as_deref()), (Kind::Deleted, None), "{id}");
         }
+        let left = db.messages(GROUP, None, 50).unwrap();
+        assert_eq!(left.len(), 3);
+        assert!(
+            left.iter()
+                .all(|m| m.kind == Kind::Deleted && m.body.is_none())
+        );
     }
 
     /// Deleting leaves unread counts alone, and takes what plugins made of
