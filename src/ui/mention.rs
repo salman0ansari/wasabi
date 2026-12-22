@@ -22,7 +22,7 @@ const SHOWN: usize = 6;
 
 impl Wasabi {
     /// A chat was opened: for a group, get its members.
-    pub(super) fn mentions_open(&mut self, chat: &str, cx: &mut Context<Self>) {
+    pub(super) fn mentions_open(&mut self, chat: &str) {
         self.mentions = Mentions::default();
         if !chat.ends_with("@g.us") {
             return;
@@ -31,44 +31,39 @@ impl Wasabi {
         let _ = self.commands.send(Command::LoadMembers {
             chat: chat.to_owned(),
         });
-        self.load_members(cx);
+        self.load_members();
     }
 
     /// Data changed: re-read members if they may be wanted now.
-    pub(super) fn mentions_refresh(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn mentions_refresh(&mut self) {
         if self.mentions.query.is_some() || self.mentions.members.is_empty() {
-            self.load_members(cx);
+            self.load_members();
         }
     }
 
     /// Read the open group's members from the store.
-    pub(super) fn load_members(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_members(&mut self) {
         let Some(chat) = self.mentions.chat.clone() else {
             return;
         };
         let paths = self.paths.clone();
-        cx.spawn(async move |this, cx| {
-            let wanted = chat.clone();
-            let members = cx
-                .background_executor()
-                .spawn(async move {
-                    read(&paths, |s| {
-                        Ok((s.members(&wanted)?, s.own_group_role(&wanted)?))
-                    })
+        let wanted = chat.clone();
+        self.work(
+            move || {
+                read(&paths, |s| {
+                    Ok((s.members(&wanted)?, s.own_group_role(&wanted)?))
                 })
-                .await;
-            this.update(cx, |this, cx| match members {
+            },
+            move |this, members, _tx| match members {
                 Ok((members, admin)) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
                     this.mentions.members = Rc::new(members);
                     this.mentions.includes_me = admin.is_some();
                     this.mentions.admin = admin.unwrap_or(false);
-                    cx.notify();
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("could not read group members: {e:#}"),
-            })
-            .ok();
-        })
+            },
+        )
         .detach();
     }
 
@@ -88,7 +83,7 @@ impl Wasabi {
     }
 
     /// The composer changed: is a mention being typed?
-    pub(super) fn mentions_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(super) fn mentions_typed(&mut self, text: &str, _tx: &mut Tx) {
         let query = self
             .mentions
             .chat
@@ -96,10 +91,7 @@ impl Wasabi {
             .then(|| mention_query(text))
             .flatten()
             .map(str::to_lowercase);
-        if query != self.mentions.query {
-            self.mentions.query = query;
-            cx.notify();
-        }
+        self.mentions.query = query;
     }
 
     /// Members matching a query, best first.
@@ -124,19 +116,18 @@ impl Wasabi {
     }
 
     /// Put a member's name in place of the "@…" being typed.
-    fn pick_member(&mut self, text: &str, member: &Member, cx: &mut Context<Self>) {
+    fn pick_member(&mut self, text: &str, member: &Member, _tx: &mut Tx) {
         let text = complete(text, &member.name);
         self.mentions
             .picked
             .push((member.name.clone(), member.jid.clone()));
         self.mentions.query = None;
-        self.composer.update(cx, |c, cx| c.replace(&text, cx));
-        cx.notify();
+        self.composer.set(&text);
     }
 
     /// Enter while names are offered picks the first instead of sending.
     /// True if it did.
-    pub(super) fn pick_on_enter(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn pick_on_enter(&mut self, text: &str, tx: &mut Tx) -> bool {
         if self.mentions.chat.is_none() {
             return false;
         }
@@ -145,7 +136,7 @@ impl Wasabi {
         };
         match self.matching(&query).into_iter().next() {
             Some(first) => {
-                self.pick_member(text, &first, cx);
+                self.pick_member(text, &first, tx);
                 true
             }
             None => false,
@@ -159,48 +150,48 @@ impl Wasabi {
     }
 
     /// Names to pick from, above the composer, while "@…" is typed.
-    pub(super) fn mention_list(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        use gpui::AnimationExt;
+    pub(super) fn mention_list(&self) -> Option<El> {
         let query = self.mentions.query.as_deref()?;
         let found = self.matching(query);
         if found.is_empty() {
             return None;
         }
-        let rows: Vec<_> = found
-            .into_iter()
-            .enumerate()
-            .map(|(ix, member)| {
-                div()
-                    .id(("mention", ix))
-                    .px_3()
-                    .py_1p5()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(ix == 0, |d| d.bg(rgb(theme::raised())))
-                    .hover(|s| s.bg(rgb(theme::raised())))
-                    .child(div().truncate().child(member.name.clone()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let text = this.composer.read(cx).text();
-                        this.pick_member(&text, &member, cx);
-                        this.composer.focus_handle(cx).focus(window, cx);
-                    }))
-            })
-            .collect();
+        let rows = found.into_iter().enumerate().map(|(ix, member)| {
+            row()
+                .key(format!("mention-{}", member.jid))
+                .px(12.)
+                .py(6.)
+                .center_y()
+                .gap(12.)
+                .radius(6.)
+                .role("button")
+                .label(member.name.clone())
+                .cursor(Cursor::Pointer)
+                .when(ix == 0, |d| d.fill(color(theme::raised())))
+                .hover_fill(color(theme::raised()))
+                .child(
+                    text(member.name.clone())
+                        .font(BODY)
+                        .color(color(theme::text()))
+                        .truncate()
+                        .shrink()
+                        .min_w(0.),
+                )
+                .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                    let text = s.composer.text().to_owned();
+                    s.pick_member(&text, &member, tx);
+                    tx.focus_when_shown(s.composer.key, false);
+                })
+        });
         Some(
-            div()
-                .flex()
-                .flex_col()
-                .p_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::bg()))
-                .children(rows)
-                .with_animation("mention-in", motion::BUTTON.animation(), motion::rise)
-                .into_any_element(),
+            col()
+                .key("mentions")
+                .padding(4.)
+                .radius(8.)
+                .border(1., color(theme::border()))
+                .fill(color(theme::bg()))
+                .transition(rune::Transition::opacity())
+                .children(rows),
         )
     }
 }

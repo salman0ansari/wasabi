@@ -2,22 +2,29 @@
 use super::*;
 use crate::media::{Attachment, Payload, Pick};
 use crate::playback;
-use gpui::Task;
+use rune::{Cycle, FileDialogOptions, Transition};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) enum Draft {
     Picking {
-        _task: Task<()>,
+        /// Which request this is, so a late answer can't fill another draft.
+        id: u64,
+        /// Reading the chosen files; None while the dialog is open.
+        task: Option<Task>,
     },
     Recording {
         control: playback::Control,
         started: Instant,
-        _task: Task<()>,
+        _task: Task,
+        /// Redraws the elapsed time.
+        tick: Task,
     },
     Ready {
         files: Vec<Attachment>,
         label: String,
-        preview: Option<Task<()>>,
+        preview: Option<(playback::Control, Task)>,
     },
 }
 
@@ -27,58 +34,96 @@ impl Draft {
     }
 }
 
-fn button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .text_sm()
-        .text_color(rgb(theme::accent()))
-        .hover(|d| d.bg(rgb(theme::selected())))
-        .child(text)
+/// The recording dot's opacity over one beat.
+const PULSE: &[(f32, f32)] = &[
+    (0., 1.),
+    (0.125, 0.897),
+    (0.25, 0.65),
+    (0.375, 0.403),
+    (0.5, 0.3),
+    (0.625, 0.403),
+    (0.75, 0.65),
+    (0.875, 0.897),
+    (1., 1.),
+];
+
+fn button(id: &'static str, label: &'static str) -> El {
+    el().key(id)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(8.)
+        .py(4.)
+        .radius(6.)
+        .hover_fill(color(theme::selected()))
+        .press_scale(0.96)
+        .child(text(label).font(BODY).color(color(theme::accent())))
 }
 
 impl Wasabi {
-    pub(super) fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
-        if self.selected.is_none()
-            || self.editing.is_some()
-            || self.replying_to.is_some()
-            || self.attachment.is_some()
-        {
+    /// Whether an attachment may be started now.
+    fn can_attach(&self) -> bool {
+        self.selected.is_some()
+            && self.editing.is_none()
+            && self.replying_to.is_none()
+            && self.attachment.is_none()
+    }
+
+    /// A new draft waiting for files, and the number that names it.
+    fn start_picking(&mut self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.problem = None;
+        self.attachment = Some(Draft::Picking { id, task: None });
+        id
+    }
+
+    fn picking(&self, wanted: u64) -> bool {
+        matches!(&self.attachment, Some(Draft::Picking { id, .. }) if *id == wanted)
+    }
+
+    pub(super) fn pick(&mut self, pick: Pick, tx: &mut Tx) {
+        if !self.can_attach() {
             return;
         }
-        self.problem = None;
-        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: pick != Pick::Sticker,
-            prompt: Some("Attach".into()),
-        });
-        let task = cx.spawn(async move |this, cx| {
-            let result = match dialog.await {
-                Ok(Ok(Some(paths))) if !paths.is_empty() => prepare(paths, pick, cx).await,
-                Ok(Ok(_)) => Ok(None),
-                _ => Err(anyhow::anyhow!("Could not open the desktop file picker.")),
-            };
-            this.update(cx, |this, cx| {
-                this.attachment = result.unwrap_or_else(|e| {
-                    this.problem = Some(format!("{e:#}").into());
-                    None
-                });
-                this.focus_composer = true;
-                cx.notify();
-            })
-            .ok();
-        });
-        self.attachment = Some(Draft::Picking { _task: task });
-        cx.notify();
+        let id = self.start_picking();
+        let options = FileDialogOptions {
+            title: "Attach".into(),
+            confirm_label: Some("Attach".into()),
+            ..Default::default()
+        };
+        let answer = move |s: &mut Wasabi,
+                           result: Result<Option<Vec<PathBuf>>, rune::FileDialogError>,
+                           tx: &mut Tx| {
+            if !s.picking(id) {
+                return;
+            }
+            match result {
+                Ok(Some(paths)) if !paths.is_empty() => s.prepare(id, paths, pick, None),
+                Ok(_) => {
+                    s.attachment = None;
+                    s.focus_main(tx);
+                }
+                Err(_) => {
+                    s.attachment = None;
+                    s.problem = Some("Could not open the desktop file picker.".into());
+                    s.focus_main(tx);
+                }
+            }
+        };
+        if pick == Pick::Sticker {
+            tx.open_file(options, move |s: &mut Wasabi, result, tx| {
+                answer(s, result.map(|path| path.map(|p| vec![p])), tx)
+            });
+        } else {
+            tx.open_files(options, answer);
+        }
     }
 
     /// Attach files dropped on the chat: photos and MP4s as media when they
     /// all are, anything else as files.
-    pub(super) fn drop_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn drop_files(&mut self, paths: Vec<PathBuf>, _tx: &mut Tx) {
         let media = paths.iter().all(|p| {
             p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 ["jpg", "jpeg", "png", "webp", "mp4"]
@@ -86,149 +131,143 @@ impl Wasabi {
                     .any(|m| e.eq_ignore_ascii_case(m))
             })
         });
-        self.attach_paths(
-            paths,
-            if media { Pick::Media } else { Pick::File },
-            None,
-            cx,
-        );
+        self.attach_paths(paths, if media { Pick::Media } else { Pick::File }, None);
     }
 
-    /// Attach an image pasted into the message box, as a photo.
-    pub(super) fn paste_image(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
-        let ext = match image.format {
-            gpui::ImageFormat::Png => "png",
-            gpui::ImageFormat::Jpeg => "jpg",
-            gpui::ImageFormat::Webp => "webp",
-            _ => {
-                self.problem = Some("Paste a PNG, JPEG or WebP image.".into());
-                cx.notify();
-                return;
-            }
-        };
+    /// Attach an image pasted into the message box, as a photo. The clipboard
+    /// hands images over as PNG.
+    pub(super) fn paste_image(&mut self, png: &[u8], _tx: &mut Tx) {
         // Kept until the attachment is read, then removed with the folder.
         let saved = tempfile::tempdir().and_then(|dir| {
-            let path = dir.path().join(format!("pasted.{ext}"));
-            std::fs::write(&path, &image.bytes)?;
+            let path = dir.path().join("pasted.png");
+            std::fs::write(&path, png)?;
             Ok((dir, path))
         });
         match saved {
-            Ok((dir, path)) => self.attach_paths(vec![path], Pick::Media, Some(dir), cx),
-            Err(e) => {
-                self.problem = Some(format!("Couldn't paste the image: {e}").into());
-                cx.notify();
-            }
+            Ok((dir, path)) => self.attach_paths(vec![path], Pick::Media, Some(dir)),
+            Err(e) => self.problem = Some(format!("Couldn't paste the image: {e}").into()),
         }
     }
 
-    fn attach_paths(
-        &mut self,
-        paths: Vec<std::path::PathBuf>,
-        pick: Pick,
-        temp: Option<tempfile::TempDir>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selected.is_none()
-            || self.editing.is_some()
-            || self.replying_to.is_some()
-            || self.attachment.is_some()
-            || paths.is_empty()
-        {
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, pick: Pick, temp: Option<tempfile::TempDir>) {
+        if !self.can_attach() || paths.is_empty() {
             return;
         }
-        self.problem = None;
-        let task = cx.spawn(async move |this, cx| {
-            let result = prepare(paths, pick, cx).await;
-            drop(temp);
-            this.update(cx, |this, cx| {
-                this.attachment = result.unwrap_or_else(|e| {
-                    this.problem = Some(format!("{e:#}").into());
-                    None
-                });
-                this.focus_composer = true;
-                cx.notify();
-            })
-            .ok();
-        });
-        self.attachment = Some(Draft::Picking { _task: task });
-        cx.notify();
+        let id = self.start_picking();
+        self.prepare(id, paths, pick, temp);
     }
 
-    pub(super) fn record(&mut self, cx: &mut Context<Self>) {
-        if self.attachment.is_some()
-            || self.selected.is_none()
-            || self.editing.is_some()
-            || self.replying_to.is_some()
-        {
+    /// Read the chosen files into the draft, off the UI thread.
+    fn prepare(
+        &mut self,
+        id: u64,
+        paths: Vec<PathBuf>,
+        pick: Pick,
+        temp: Option<tempfile::TempDir>,
+    ) {
+        let label = paths
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|p| playback::filename(&p.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reading = self.work(
+            move || {
+                let files = crate::media::prepare(paths, pick);
+                drop(temp);
+                files
+            },
+            move |this, files, tx| {
+                if !this.picking(id) {
+                    return;
+                }
+                this.attachment = match files {
+                    Ok(files) => Some(Draft::Ready {
+                        files,
+                        label,
+                        preview: None,
+                    }),
+                    Err(e) => {
+                        this.problem = Some(format!("{e:#}").into());
+                        None
+                    }
+                };
+                this.focus_main(tx);
+            },
+        );
+        if let Some(Draft::Picking { task, .. }) = &mut self.attachment {
+            *task = Some(reading);
+        }
+    }
+
+    fn recording_tick(&self) -> Task {
+        self.after(Duration::from_secs(1), |this, _| {
+            if matches!(this.attachment, Some(Draft::Recording { .. })) {
+                let next = this.recording_tick();
+                if let Some(Draft::Recording { tick, .. }) = &mut this.attachment {
+                    *tick = next;
+                }
+            }
+        })
+    }
+
+    pub(super) fn record(&mut self, _tx: &mut Tx) {
+        if !self.can_attach() {
             return;
         }
         self.problem = None;
         self.active = None;
-        let (control, mut done) = playback::record();
-        let task = cx.spawn(async move |this, cx| {
-            let result = loop {
-                let timer = cx.background_executor().timer(Duration::from_secs(1));
-                match futures::future::select(&mut done, timer).await {
-                    futures::future::Either::Left((result, _)) => break result,
-                    _ => {
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
-                            return;
-                        }
-                    }
+        let (control, done) = playback::record();
+        let task = self.wait(done, |this, result, _| {
+            this.attachment = match result {
+                Ok(Ok(file)) => Some(Draft::Ready {
+                    files: vec![file],
+                    label: "Voice note".into(),
+                    preview: None,
+                }),
+                Ok(Err(e)) => {
+                    this.problem = Some(format!("{e:#}").into());
+                    None
+                }
+                Err(_) => {
+                    this.problem = Some("Recorder stopped unexpectedly.".into());
+                    None
                 }
             };
-            this.update(cx, |this, cx| {
-                this.attachment = match result {
-                    Ok(Ok(file)) => Some(Draft::Ready {
-                        files: vec![file],
-                        label: "Voice note".into(),
-                        preview: None,
-                    }),
-                    Ok(Err(e)) => {
-                        this.problem = Some(format!("{e:#}").into());
-                        None
-                    }
-                    Err(_) => {
-                        this.problem = Some("Recorder stopped unexpectedly.".into());
-                        None
-                    }
-                };
-                cx.notify();
-            })
-            .ok();
         });
         self.attachment = Some(Draft::Recording {
             started: Instant::now(),
             control,
             _task: task,
+            tick: self.recording_tick(),
         });
-        cx.notify();
     }
 
-    fn listen(&mut self, cx: &mut Context<Self>) {
-        if let Some(Draft::Ready { files, preview, .. }) = &mut self.attachment {
-            if preview.take().is_none() {
-                let (control, _, done) = playback::play(files[0].bytes.clone(), false);
-                *preview = Some(cx.spawn(async move |this, cx| {
-                    let _guard = control;
-                    let result = done.await;
-                    this.update(cx, |this, cx| {
-                        if let Some(Draft::Ready { preview, .. }) = &mut this.attachment {
-                            *preview = None;
-                        }
-                        if !matches!(result, Ok(Ok(_))) {
-                            this.problem = Some("Unable to play recording.".into());
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }));
+    fn listen(&mut self, _tx: &mut Tx) {
+        let bytes = match &mut self.attachment {
+            Some(Draft::Ready { files, preview, .. }) => {
+                if preview.take().is_some() {
+                    return;
+                }
+                files[0].bytes.clone()
             }
-            cx.notify();
+            _ => return,
+        };
+        let (control, _, done) = playback::play(bytes, false);
+        let task = self.wait(done, |this, result, _| {
+            if let Some(Draft::Ready { preview, .. }) = &mut this.attachment {
+                *preview = None;
+            }
+            if !matches!(result, Ok(Ok(_))) {
+                this.problem = Some("Unable to play recording.".into());
+            }
+        });
+        if let Some(Draft::Ready { preview, .. }) = &mut self.attachment {
+            *preview = Some((control, task));
         }
     }
 
-    pub(super) fn send_attachment(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn send_attachment(&mut self, text: Option<String>, tx: &mut Tx) {
         let Some(chat) = self.selected.clone() else {
             return;
         };
@@ -237,78 +276,72 @@ impl Wasabi {
             return;
         };
         let caption = caption
-            .then(|| text.unwrap_or_else(|| self.composer.read(cx).text().trim().to_owned()))
+            .then(|| text.unwrap_or_else(|| self.composer.text().trim().to_owned()))
             .filter(|s| !s.is_empty());
         if caption.is_some() {
             self.draft_seq += 1;
             self.drafts.insert(chat.clone(), String::new());
-            self.composer.update(cx, |c, cx| c.replace("", cx));
+            self.set_by_us = Some(String::new());
+            self.composer.set("");
         }
         let _ = self.commands.send(Command::SendFiles {
             chat,
             files,
             caption,
         });
-        self.focus_composer = true;
-        cx.notify();
+        self.focus_main(tx);
     }
 
-    pub(super) fn composer_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui::AnimationExt;
-        let mut area = div().flex().flex_col().gap_2();
-        let discard = button("discard-file", "Cancel").on_click(cx.listener(|this, _, _, cx| {
-            this.attachment = None;
-            this.focus_composer = true;
-            cx.notify();
-        }));
+    pub(super) fn composer_bar(&self) -> El {
+        let mut area = col().gap(8.);
         if let Some(draft) = &self.attachment {
-            let row = div().flex().items_center().gap_2().text_sm();
+            let line = |s: String| text(s).font(BODY).color(color(theme::text()));
+            let controls = row().key("attachment-preview").center_y().gap(8.);
             let controls = match draft {
-                Draft::Picking { .. } => row.child("Preparing attachment…"),
+                Draft::Picking { .. } => controls.child(line("Preparing attachment…".into())),
                 Draft::Recording { started, .. } => {
                     let elapsed = started.elapsed().as_secs();
-                    row.child(
-                        div()
-                            .size(px(9.))
-                            .rounded_full()
-                            .bg(rgb(theme::danger()))
-                            .with_animation(
-                                "recording-pulse",
-                                gpui::Animation::new(Duration::from_millis(1200))
-                                    .repeat()
-                                    .with_max_fps(20.),
-                                |d, t| d.opacity(0.65 + 0.35 * (t * std::f32::consts::TAU).cos()),
-                            ),
-                    )
-                    .child(div().text_color(rgb(theme::danger())).child(format!(
-                        "Recording  {}:{:02} / 5:00",
-                        elapsed / 60,
-                        elapsed % 60
-                    )))
-                    .child(
-                        button("stop-record", "Stop").on_click(cx.listener(|this, _, _, _| {
-                            if let Some(Draft::Recording { control, .. }) = &this.attachment {
+                    controls
+                        .child(
+                            el().key("recording-pulse")
+                                .size(9., 9.)
+                                .radius(4.5)
+                                .fill(color(theme::danger()))
+                                .cycle(Cycle {
+                                    period: 1.2,
+                                    phase: 0.,
+                                    stops: PULSE,
+                                    still: 1.,
+                                    fps: 20.,
+                                }),
+                        )
+                        .child(
+                            line(format!(
+                                "Recording  {}:{:02} / 5:00",
+                                elapsed / 60,
+                                elapsed % 60
+                            ))
+                            .color(color(theme::danger())),
+                        )
+                        .child(button("stop-record", "Stop").on_press(|s: &mut Wasabi| {
+                            if let Some(Draft::Recording { control, .. }) = &s.attachment {
                                 control.stop();
                             }
-                        })),
-                    )
+                        }))
                 }
                 Draft::Ready {
                     files,
                     label,
                     preview,
                 } => {
-                    let row = if let Payload::Voice { seconds, waveform } = &files[0].payload {
-                        row.child(
-                            button("listen", if preview.is_some() { "Stop" } else { "Listen" })
-                                .on_click(cx.listener(|this, _, _, cx| this.listen(cx))),
-                        )
-                        .child(files::waveform(waveform))
-                        .child(format!(
-                            "{}:{:02}",
-                            seconds / 60,
-                            seconds % 60
-                        ))
+                    let controls = if let Payload::Voice { seconds, waveform } = &files[0].payload {
+                        controls
+                            .child(
+                                button("listen", if preview.is_some() { "Stop" } else { "Listen" })
+                                    .on_press(|s: &mut Wasabi, tx: &mut Tx| s.listen(tx)),
+                            )
+                            .child(files::waveform(waveform))
+                            .child(line(format!("{}:{:02}", seconds / 60, seconds % 60)))
                     } else {
                         let kind = match files[0].payload {
                             Payload::Sticker { .. } => "Sticker",
@@ -317,12 +350,11 @@ impl Wasabi {
                             Payload::Video => "Video",
                             _ => "Photo",
                         };
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("{kind} · {label}")),
+                        controls.child(
+                            line(format!("{kind} · {label}"))
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
                         )
                     };
                     let send = if files.len() > 1 {
@@ -330,156 +362,141 @@ impl Wasabi {
                     } else {
                         "Send".into()
                     };
-                    row.child(
-                        div()
-                            .id("send-file")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(theme::accent()))
-                            .text_color(rgb(theme::bg()))
-                            .child(send)
-                            .on_click(cx.listener(|this, _, _, cx| this.send_attachment(None, cx))),
+                    controls.child(
+                        el().key("send-file")
+                            .role("button")
+                            .label(send.clone())
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(12.)
+                            .py(4.)
+                            .radius(6.)
+                            .fill(color(theme::accent()))
+                            .press_scale(0.96)
+                            .child(text(send).font(BODY).color(color(theme::bg())))
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.send_attachment(None, tx)),
                     )
                 }
             };
-            area = area.child(controls.child(discard).with_animation(
-                "attachment-preview",
-                motion::BUTTON.animation(),
-                motion::rise,
-            ));
+            let discard =
+                button("discard-file", "Cancel").on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                    s.attachment = None;
+                    s.focus_main(tx);
+                });
+            area = area.child(
+                controls
+                    .child(discard)
+                    .transition(Transition::offset(0., 8.).combined(Transition::opacity())),
+            );
             if !draft.caption() {
-                return area.into_any_element();
+                return area;
             }
         }
-        area.child(self.composer_input(cx)).into_any_element()
+        area.child(self.composer_input())
     }
 
-    fn composer_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn composer_input(&self) -> El {
         let normal =
             self.editing.is_none() && self.replying_to.is_none() && self.attachment.is_none();
-        let text = !self.composer.read(cx).text().trim().is_empty();
-        let control = |id: &'static str| {
-            motion::button(id, cx)
-                .size(px(34.))
-                .rounded_full()
-                .flex_none()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(id != "send", |d| d.hover(|d| d.bg(rgb(theme::raised()))))
+        let typed = !self.composer.text().trim().is_empty();
+        let control = |id: &'static str, label: &'static str| {
+            el().key(id)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(34., 34.)
+                .radius(17.)
+                .center()
+                .press_scale(0.96)
         };
-        div()
-            .flex()
-            .relative()
-            .items_center()
-            .gap_1()
+        let field = self
+            .composer
+            .view(|s| Some(&mut s.composer))
+            .on_input_paste(|s: &mut Wasabi, content, tx| {
+                // Anything with text pastes as text.
+                match content.image() {
+                    Some(image) if content.text().is_empty() => {
+                        s.paste_image(image.png(), tx);
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        row()
+            .center_y()
+            .gap(4.)
             // Attach first, then emoji, as in WhatsApp.
             .when(normal, |d| {
                 d.child(
-                    control("attach")
-                        .child(self.motion.icon("attach", Icon::Plus, 22.))
-                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
-                            this.show_popup(popup::Target::Attach, event.position(), window, cx);
-                        })),
+                    control("attach", "Attach")
+                        .hover_fill(color(theme::raised()))
+                        .child(icon(Icon::Plus, 22.))
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                            let (x, y) = tx
+                                .press_point()
+                                .map_or((0., s.window.get().1), |p| (p.window_x, p.window_y));
+                            s.show_popup(popup::Target::Attach, x, y, tx);
+                        }),
                 )
             })
             .child(
-                control("emoji")
-                    .child(self.motion.icon("emoji", Icon::FaceSlightlySmiling, 21.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_emoji(super::emoji::EmojiTarget::Composer, window, cx)
-                    })),
+                control("emoji", "Emoji")
+                    .hover_fill(color(theme::raised()))
+                    .child(icon(Icon::FaceSlightlySmiling, 21.))
+                    .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                        s.open_emoji(super::emoji::EmojiTarget::Composer, tx)
+                    }),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .mx_1()
-                    .px_4()
-                    .py_2()
-                    .rounded(px(19.))
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .child(self.composer.clone()),
+                col()
+                    .key("composer-box")
+                    .grow(1.)
+                    .min_w(0.)
+                    .mx(4.)
+                    .px(16.)
+                    .py(8.)
+                    .radius(19.)
+                    .border(1., color(theme::border()))
+                    .child(rune::auto_grow(field, 1, 6)),
             )
-            .when(normal || (text && self.attachment.is_none()), |d| {
-                // Use one stable target. The active action follows the current
-                // text immediately, even halfway through the visual swap.
-                let t = self.motion.send.value;
-                let id = if text { "send" } else { "record" };
-                let action = control(id)
-                    .relative()
-                    .group("composer-action")
-                    .when(t < 1., |d| {
-                        d.child(div().opacity(1. - t).child(self.motion.icon(
-                            "record",
-                            Icon::Mic,
-                            21. * (1. - 0.4 * t),
-                        )))
-                    })
-                    .when(t > 0., |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .size(px(21. + 13. * t))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(rgb(theme::accent()))
-                                        .group_hover("composer-action", |s| s.bg(rgb(0x047443)))
-                                        .opacity(t)
-                                        .child(
-                                            self.motion
-                                                .icon("send", Icon::SendHorizontal, 12. + 6. * t)
-                                                .text_color(rgb(0xffffff)),
-                                        ),
-                                ),
+            .when(normal || (typed && self.attachment.is_none()), |d| {
+                // One stable target: the action follows the current text at
+                // once, even halfway through the visual swap.
+                let swap = || Transition::scale(0.6).combined(Transition::opacity());
+                let action = if typed {
+                    control("composer-action", "Send")
+                        .hover_group()
+                        .child(
+                            el().key("send-face")
+                                .size(34., 34.)
+                                .radius(17.)
+                                .center()
+                                .fill(color(theme::accent()))
+                                .group_fill(color(0x047443))
+                                .transition(swap())
+                                .child(icon(Icon::SendHorizontal, 18.).color(color(0xffffff))),
                         )
-                    });
-                d.child(action.on_click(cx.listener(move |this, _, window, cx| {
-                    if text {
-                        this.composer
-                            .update(cx, |input, cx| input.submit_text(window, cx));
-                    } else {
-                        this.focus.focus(window, cx);
-                        this.record(cx);
-                    }
-                })))
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                            let text = s.composer.text().trim().to_owned();
+                            if !text.is_empty() {
+                                s.field_submitted("composer", text, tx);
+                            }
+                        })
+                } else {
+                    control("composer-action", "Record voice note")
+                        .hover_fill(color(theme::raised()))
+                        .child(
+                            el().key("record-face")
+                                .transition(swap())
+                                .child(icon(Icon::Mic, 21.)),
+                        )
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                            tx.blur();
+                            s.record(tx);
+                        })
+                };
+                d.child(action)
             })
     }
-}
-
-/// Read the chosen files into a draft, off the UI thread.
-async fn prepare(
-    paths: Vec<std::path::PathBuf>,
-    pick: Pick,
-    cx: &mut gpui::AsyncApp,
-) -> anyhow::Result<Option<Draft>> {
-    let label = paths
-        .iter()
-        .filter_map(|p| p.file_name())
-        .map(|p| playback::filename(&p.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    cx.background_executor()
-        .spawn(async move {
-            crate::media::prepare(paths, pick).map(|files| {
-                Some(Draft::Ready {
-                    files,
-                    label,
-                    preview: None,
-                })
-            })
-        })
-        .await
 }

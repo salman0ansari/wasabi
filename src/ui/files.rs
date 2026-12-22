@@ -1,16 +1,35 @@
 //! Attachment actions belong to the open chat. Dropping the waiting task
 //! cancels a download or stops the player.
-use super::*;
-use crate::model::MediaKey;
-use crate::playback;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use anyhow::{Context as _, Result};
+use rune::{Color, Cursor, El, FileDialogOptions, Tx, col, el, row, text};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::media::{self, Abort};
+use super::rt::{BODY, SMALL, Task, When, color, style};
+use super::{Icon, Wasabi, icon, theme};
+use crate::model::{Kind, MediaKey, Message};
+use crate::paths::Paths;
+use crate::playback;
+use crate::wa::Command;
 
 pub(super) struct Active {
     pub key: MediaKey,
     /// Set once a voice note starts playing in-process.
     pub player: Option<playback::Player>,
-    _task: gpui::Task<()>,
+    /// Tells this action's answers from those of an earlier one.
+    run: u64,
+    /// The download and playback; none while the save dialog is open.
+    task: Option<Abort>,
+    /// The next redraw of a playing voice note.
+    tick: Option<Task>,
 }
+
+static RUNS: AtomicU64 = AtomicU64::new(0);
 
 impl Wasabi {
     pub fn close_media(&mut self) {
@@ -20,170 +39,221 @@ impl Wasabi {
         self.viewer = None;
     }
 
-    pub(super) fn get_file(&mut self, message: &Message, save: bool, cx: &mut Context<Self>) {
+    pub(super) fn get_file(&mut self, message: &Message, save: bool, tx: &mut Tx) {
         let key = message.media_key();
         let kind = message.kind;
         if self.active.take().is_some_and(|a| a.key == key) {
-            cx.notify();
             return;
         }
-        let once = kind == Kind::ViewOnce;
-        if save && once {
+        if save && kind == Kind::ViewOnce {
             return;
         }
         self.problem = None;
-        let prompt = save.then(|| {
-            let name =
-                playback::filename(message.details.filename.as_deref().unwrap_or(match kind {
-                    Kind::Image => "photo.jpg",
-                    Kind::Video => "video.mp4",
-                    Kind::Sticker => "sticker.webp",
-                    Kind::Voice => "voice.ogg",
-                    Kind::Audio => "audio.ogg",
-                    _ => "document",
-                }));
-            let dir = dirs::download_dir()
-                .or_else(dirs::home_dir)
-                .unwrap_or_default();
-            cx.prompt_for_new_path(&dir, Some(&name))
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        self.active = Some(Active {
+            key: key.clone(),
+            player: None,
+            run,
+            task: None,
+            tick: None,
         });
+        if !save {
+            return self.fetch(run, key, kind, None);
+        }
+        let name = playback::filename(message.details.filename.as_deref().unwrap_or(match kind {
+            Kind::Image => "photo.jpg",
+            Kind::Video => "video.mp4",
+            Kind::Sticker => "sticker.webp",
+            Kind::Voice => "voice.ogg",
+            Kind::Audio => "audio.ogg",
+            _ => "document",
+        }));
+        let options = FileDialogOptions {
+            directory: Some(
+                dirs::download_dir()
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_default(),
+            ),
+            file_name: Some(name),
+            ..Default::default()
+        };
+        tx.save_file(options, move |this: &mut Wasabi, answer, _| {
+            if !this.is_running(run) {
+                return;
+            }
+            match answer {
+                Ok(Some(path)) => this.fetch(run, key, kind, Some(path)),
+                Ok(None) => this.active = None,
+                Err(error) => {
+                    this.active = None;
+                    this.problem = Some(format!("File picker closed: {error}").into());
+                }
+            }
+        });
+    }
+
+    fn is_running(&self, run: u64) -> bool {
+        self.active.as_ref().is_some_and(|a| a.run == run)
+    }
+
+    /// Download the attachment, then save, show or play it.
+    fn fetch(&mut self, run: u64, key: MediaKey, kind: Kind, dest: Option<PathBuf>) {
+        let app = self.app.clone();
         let commands = self.commands.clone();
         let paths = self.paths.clone();
-        let active_key = key.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let run: Result<()> = async {
-                let dest = match prompt {
-                    Some(dialog) => match dialog.await.context("File picker closed")?? {
-                        Some(path) => Some(path),
-                        None => return Ok(()),
-                    },
-                    None => None,
-                };
-                let (reply, result) = tokio::sync::oneshot::channel();
-                let _ = commands.send(Command::GetFile {
-                    key: key.clone(),
-                    kind,
-                    reply,
-                });
-                let failed = if once {
-                    "Unavailable here. Check your phone."
-                } else {
-                    "Couldn’t download attachment. Check the connection or the 64 MiB limit."
-                };
-                let file = result
-                    .await
-                    .context("Connection interrupted")?
-                    .ok()
-                    .context(failed)?;
-                if let Some(path) = dest {
-                    return cx
-                        .background_executor()
-                        .spawn(async move { playback::save(&path, &file.bytes) })
-                        .await;
+        let task = Abort::spawn(async move {
+            let done = transfer(&app, run, commands, paths, key, kind, dest).await;
+            app.update_if(move |this, _| {
+                if !this.is_running(run) {
+                    return false;
                 }
-                match file.kind {
-                    Kind::Image if once => {
-                        let image = cx
-                            .background_executor()
-                            .spawn(async move { crate::media::Preview::decode(&file.bytes) })
-                            .await
-                            .context("Unsupported photo")?;
-                        this.update(cx, |this, cx| {
-                            this.viewer = Some(media::Viewer::once(key.clone(), image, cx));
-                            cx.notify();
-                        })?;
-                    }
-                    Kind::Video if !once => {
-                        let temp = cx
-                            .background_executor()
-                            .spawn(
-                                async move { playback::system_video(&paths.account, &file.bytes) },
-                            )
-                            .await?;
-                        this.update(cx, |this, _| this.video = Some((key.clone(), temp)))?;
-                        return Ok(());
-                    }
-                    Kind::Audio | Kind::Voice | Kind::Video => {
-                        let (_control, started, done) =
-                            playback::play(file.bytes, file.kind == Kind::Video);
-                        if let Ok(player) = started.await {
-                            this.update(cx, |this, cx| {
-                                if let Some(active) = this.active.as_mut() {
-                                    active.player = Some(player);
-                                }
-                                cx.notify();
-                            })?;
-                        }
-                        if !done.await.context("Playback interrupted")?? {
-                            return Ok(());
-                        }
-                    }
-                    _ => anyhow::bail!("This format cannot be played"),
-                }
-                let _ = commands.send(Command::Played(key));
-                Ok(())
-            }
-            .await;
-            this.update(cx, |this, cx| {
                 this.active = None;
-                if let Err(error) = run {
+                if let Err(error) = done {
                     this.problem = Some(format!("{error:#}").into());
                 }
-                cx.notify();
-            })
-            .ok();
+                true
+            });
         });
-        self.active = Some(Active {
-            key: active_key,
-            player: None,
-            _task: task,
-        });
-        cx.notify();
+        if let Some(active) = self.active.as_mut() {
+            active.task = Some(task);
+        }
+    }
+
+    /// Redraw a few times a second while a voice note plays, so its
+    /// progress moves.
+    fn tick_voice(&mut self) {
+        let playing = self
+            .active
+            .as_ref()
+            .and_then(|a| a.player.as_ref())
+            .is_some_and(|p| !p.paused());
+        let tick =
+            playing.then(|| self.after(Duration::from_millis(150), |this, _| this.tick_voice()));
+        if let Some(active) = self.active.as_mut() {
+            active.tick = tick;
+        }
     }
 }
 
-pub(super) fn waveform(samples: &[u8]) -> impl IntoElement {
+async fn transfer(
+    app: &rune::AppHandle<Wasabi>,
+    run: u64,
+    commands: UnboundedSender<Command>,
+    paths: Arc<Paths>,
+    key: MediaKey,
+    kind: Kind,
+    dest: Option<PathBuf>,
+) -> Result<()> {
+    let once = kind == Kind::ViewOnce;
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let _ = commands.send(Command::GetFile {
+        key: key.clone(),
+        kind,
+        reply,
+    });
+    let failed = if once {
+        "Unavailable here. Check your phone."
+    } else {
+        "Couldn’t download attachment. Check the connection or the 64 MiB limit."
+    };
+    let file = result
+        .await
+        .context("Connection interrupted")?
+        .ok()
+        .context(failed)?;
+    if let Some(path) = dest {
+        return tokio::task::spawn_blocking(move || playback::save(&path, &file.bytes)).await?;
+    }
+    match file.kind {
+        Kind::Image if once => {
+            let image =
+                tokio::task::spawn_blocking(move || crate::media::Preview::decode(&file.bytes))
+                    .await?
+                    .context("Unsupported photo")?;
+            let shown = key.clone();
+            app.update_if(move |this, _| {
+                if !this.is_running(run) {
+                    return false;
+                }
+                this.viewer = Some(media::Viewer::once(shown, image));
+                true
+            });
+        }
+        Kind::Video if !once => {
+            let temp = tokio::task::spawn_blocking(move || {
+                playback::system_video(&paths.account, &file.bytes)
+            })
+            .await??;
+            app.update_if(move |this, _| {
+                if !this.is_running(run) {
+                    return false;
+                }
+                this.video = Some((key, temp));
+                true
+            });
+            return Ok(());
+        }
+        Kind::Audio | Kind::Voice | Kind::Video => {
+            let (_control, started, done) = playback::play(file.bytes, file.kind == Kind::Video);
+            if let Ok(player) = started.await {
+                app.update_if(move |this, _| {
+                    let Some(active) = this.active.as_mut().filter(|a| a.run == run) else {
+                        return false;
+                    };
+                    active.player = Some(player);
+                    this.tick_voice();
+                    true
+                });
+            }
+            if !done.await.context("Playback interrupted")?? {
+                return Ok(());
+            }
+        }
+        _ => anyhow::bail!("This format cannot be played"),
+    }
+    let _ = commands.send(Command::Played(key));
+    Ok(())
+}
+
+pub(super) fn waveform(samples: &[u8]) -> El {
     let peak = samples.iter().copied().max().unwrap_or(1).max(1) as f32;
-    div()
-        .flex()
-        .items_center()
-        .h(px(28.))
-        .gap(px(1.))
+    row()
+        .center_y()
+        .h(28.)
+        .gap(1.)
         .children(samples.iter().take(64).map(|sample| {
-            div()
-                .w(px(2.))
-                .h(px(2. + 24. * f32::from(*sample) / peak))
-                .rounded_full()
-                .bg(rgb(theme::accent()))
+            let height = 2. + 24. * f32::from(*sample) / peak;
+            el().size(2., height)
+                .radius(1.)
+                .fill(color(theme::accent()))
         }))
 }
 
-pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> impl IntoElement {
-    let button = |id: &'static str, label: &'static str, save| {
+pub(super) fn actions(m: &Message, busy: bool) -> El {
+    let button = |id: &'static str, label: &'static str, save: bool| {
         let message = m.clone();
-        let view = view.clone();
-        div()
-            .id((id, m.row as u64))
-            .cursor_pointer()
-            .text_color(rgb(theme::accent()))
-            .hover(|d| d.text_color(rgb(theme::text())))
-            .child(label)
-            .on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| this.get_file(&message, save, cx))
-                    .ok();
-            })
+        el().key(format!("{id}-{}", m.row))
+            .cursor(Cursor::Pointer)
+            .hover_group()
+            .focusable(true)
+            .label(label)
+            .child(
+                text(label)
+                    .font(SMALL)
+                    .color(color(theme::accent()))
+                    .group_color(color(theme::text())),
+            )
+            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&message, save, tx))
     };
+    let fact = |label: String| text(label).font(SMALL).color(color(theme::muted()));
     let play = matches!(
         m.kind,
         Kind::Video | Kind::Voice | Kind::Audio | Kind::ViewOnce
     );
-    div()
-        .flex()
+    row()
         .flex_wrap()
-        .items_center()
-        .gap_2()
-        .text_xs()
-        .text_color(rgb(theme::muted()))
+        .center_y()
+        .gap(8.)
         .when(play, |d| {
             d.child(button(
                 "play",
@@ -202,16 +272,16 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
         .when(!m.details.waveform.is_empty(), |d| {
             d.child(waveform(&m.details.waveform))
         })
-        .children(
-            m.details
-                .seconds
-                .map(|s| format!("{}:{:02}", s / 60, s % 60)),
-        )
-        .children(m.details.size.map(|s| match s {
-            0..1024 => format!("{s} B"),
-            1024..1048576 => format!("{:.1} KiB", s as f64 / 1024.),
-            _ => format!("{:.1} MiB", s as f64 / 1048576.),
-        }))
+        .when_some(m.details.seconds, |d, s| {
+            d.child(fact(format!("{}:{:02}", s / 60, s % 60)))
+        })
+        .when_some(m.details.size, |d, s| {
+            d.child(fact(match s {
+                0..1024 => format!("{s} B"),
+                1024..1048576 => format!("{:.1} KiB", s as f64 / 1024.),
+                _ => format!("{:.1} MiB", s as f64 / 1048576.),
+            }))
+        })
         // Saving lives in the message menu; a running download can be
         // cancelled here.
         .when(m.kind != Kind::ViewOnce && busy && !play, |d| {
@@ -221,109 +291,69 @@ pub(super) fn actions(m: &Message, view: &WeakEntity<Wasabi>, busy: bool) -> imp
 
 /// A voice note, drawn like the phone: who sent it, a play button, and a
 /// waveform that fills as it plays. Clicking the waveform seeks.
-pub(super) fn voice(
-    m: &Message,
-    player: Option<&playback::Player>,
-    photo: gpui::AnyElement,
-    view: &WeakEntity<Wasabi>,
-) -> impl IntoElement {
+pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -> El {
     const BARS: usize = 40;
     let played = player.map_or(0., |p| p.fraction());
     let playing = player.is_some_and(|p| !p.paused());
     let bars = bars(&m.details.waveform, BARS);
-    let toggle = {
-        let (message, view, player) = (m.clone(), view.clone(), player.cloned());
-        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
-            cx.stop_propagation();
-            match &player {
-                Some(p) => p.set_paused(!p.paused()),
-                None => {
-                    view.update(cx, |this, cx| this.get_file(&message, false, cx))
-                        .ok();
-                }
-            }
-        }
-    };
     // While it plays (or is paused), the photo makes way for the speed.
     let avatar = match player {
         Some(p) => {
-            let (p, view) = (p.clone(), view.clone());
             let label = match p.speed() {
                 s if s >= 2. => "2×",
                 s if s > 1. => "1.5×",
                 _ => "1×",
             };
-            div()
-                .flex_none()
-                .size(px(46.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .id(("voice-speed", m.row as u64))
-                        .h(px(26.))
-                        .min_w(px(40.))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(gpui::rgba(0x0000_0080))
-                        .text_color(rgb(0xffffff))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            p.cycle_speed();
-                            // Paused, nothing else would redraw the label.
-                            view.update(cx, |_, cx| cx.notify()).ok();
-                        }),
-                )
+            let p = p.clone();
+            el().size(46., 46.).center().child(
+                el().key(format!("voice-speed-{}", m.row))
+                    .h(26.)
+                    .min_w(40.)
+                    .px(8.)
+                    .center()
+                    .radius(13.)
+                    .fill(color(0x000000).alpha(0.5))
+                    .cursor(Cursor::Pointer)
+                    .focusable(true)
+                    .label(format!("Playback speed {label}"))
+                    .child(text(label).font(style(12., 600.)).color(color(0xffffff)))
+                    // Every press redraws, so a paused note shows it too.
+                    .on_press(move |_: &mut Wasabi| p.cycle_speed()),
+            )
         }
-        None => div()
-            .relative()
-            .flex_none()
-            .size(px(46.))
-            .child(photo)
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(-2.))
-                    .left(px(-2.))
-                    .child(icon(Icon::Mic, 16.).text_color(rgb(theme::accent()))),
-            ),
+        None => el().size(46., 46.).child(photo).child(
+            el().pin(Some(-2.), None, None, Some(-2.))
+                .child(icon(Icon::Mic, 16.).color(color(theme::accent()))),
+        ),
     };
-    let track = div()
-        .relative()
-        .h(px(26.))
-        .flex()
-        .items_center()
+    let toggle = {
+        let (message, player) = (m.clone(), player.cloned());
+        move |s: &mut Wasabi, tx: &mut Tx| match &player {
+            Some(p) => {
+                p.set_paused(!p.paused());
+                s.tick_voice();
+            }
+            None => s.get_file(&message, false, tx),
+        }
+    };
+    let track = row()
+        .grow(1.)
+        .h(26.)
         .children(bars.into_iter().enumerate().map(|(i, height)| {
             let done = (i as f32 + 0.5) / BARS as f32 <= played;
-            let seek = player.cloned();
-            div()
-                .id(("voice-seek", (m.row as u64) << 8 | i as u64))
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when_some(seek, |d, p| {
-                    d.on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        p.seek(i as f32 / BARS as f32);
-                    })
+            el().key(format!("voice-seek-{}-{i}", m.row))
+                .grow(1.)
+                .h(26.)
+                .center()
+                .cursor(Cursor::Pointer)
+                .when_some(player.cloned(), |d, p| {
+                    d.label("Seek")
+                        .on_press(move |_: &mut Wasabi| p.seek(i as f32 / BARS as f32))
                 })
                 .child(
-                    div()
-                        .w(px(3.))
-                        .h(px(height))
-                        .rounded_full()
-                        .bg(rgb(if done {
+                    el().size(3., height)
+                        .radius(1.5)
+                        .fill(color(if done {
                             theme::accent()
                         } else {
                             theme::muted()
@@ -332,14 +362,12 @@ pub(super) fn voice(
                 )
         }))
         .child(
-            div()
-                .absolute()
-                .top(px(7.))
-                .left(gpui::relative(played))
-                .ml(px(-6.))
-                .size(px(12.))
-                .rounded_full()
-                .bg(rgb(theme::accent())),
+            el().pin_frac(Some(played), None, None, None)
+                .mt(7.)
+                .ml(-6.)
+                .size(12., 12.)
+                .radius(6.)
+                .fill(color(theme::accent())),
         );
     // Our own notes show our photo first, as on the phone.
     let (lead, trail) = if m.from_me {
@@ -347,32 +375,29 @@ pub(super) fn voice(
     } else {
         (None, Some(avatar))
     };
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .w(px(300.))
+    row()
+        .center_y()
+        .gap(12.)
+        .w(300.)
         .max_w_full()
-        .py_0p5()
+        .py(2.)
         .children(lead)
         .child(
-            div()
-                .id(("voice-play", m.row as u64))
-                .flex_none()
-                .size(px(32.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .rounded_full()
-                .hover(|s| s.bg(rgb(theme::raised())))
-                .on_click(toggle)
+            el().key(format!("voice-play-{}", m.row))
+                .size(32., 32.)
+                .center()
+                .cursor(Cursor::Pointer)
+                .radius(16.)
+                .hover_fill(color(theme::raised()))
+                .focusable(true)
+                .label(if playing { "Pause" } else { "Play" })
+                .on_press(toggle)
                 .child(
                     icon(if playing { Icon::Pause } else { Icon::Play }, 22.)
-                        .text_color(rgb(theme::text())),
+                        .color(color(theme::text())),
                 ),
         )
-        .child(div().flex_1().min_w_0().child(track))
+        .child(row().grow(1.).min_w(0.).child(track))
         .children(trail)
 }
 
@@ -402,7 +427,7 @@ fn bars(samples: &[u8], count: usize) -> Vec<f32> {
 
 /// A document, drawn as a card: its type, name and size, with a button
 /// that saves it.
-pub(super) fn document(m: &Message, busy: bool, view: &WeakEntity<Wasabi>) -> impl IntoElement {
+pub(super) fn document(m: &Message, busy: bool) -> El {
     let name = m
         .details
         .filename
@@ -413,63 +438,52 @@ pub(super) fn document(m: &Message, busy: bool, view: &WeakEntity<Wasabi>) -> im
         .and_then(|e| e.to_str())
         .map(str::to_uppercase);
     // Colours by family, so a PDF reads as a PDF at a glance.
-    let tint = match ext.as_deref() {
+    let tint: Color = color(match ext.as_deref() {
         Some("PDF") => 0xe5534b,
         Some("DOC" | "DOCX" | "ODT" | "RTF") => 0x4a90e2,
         Some("XLS" | "XLSX" | "ODS" | "CSV") => 0x2ea44f,
         Some("PPT" | "PPTX" | "ODP") => 0xe08a2c,
         Some("ZIP" | "RAR" | "7Z" | "TAR" | "GZ") => 0xb08d57,
         _ => 0x3b9fd8,
-    };
+    });
     let facts = [ext, m.details.size.map(size)]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" • ");
-    let (message, view) = (m.clone(), view.clone());
-    div()
-        .w(px(300.))
+    let message = m.clone();
+    row()
+        .w(300.)
         .max_w_full()
-        .p_2()
-        .rounded(px(8.))
-        .bg(gpui::rgba(0x0000_0024))
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(icon(Icon::FileText, 30.).text_color(rgb(tint)))
+        .padding(8.)
+        .radius(8.)
+        .fill(color(0x000000).alpha(0.14))
+        .center_y()
+        .gap(12.)
+        .child(icon(Icon::FileText, 30.).color(tint))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().truncate().child(name))
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .child(text(name).font(BODY).color(color(theme::text())).truncate())
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme::muted()))
-                        .child(facts),
+                    text(facts)
+                        .font(style(11., 400.))
+                        .color(color(theme::muted())),
                 ),
         )
         .when(m.has_original, |d| {
             d.child(
-                div()
-                    .id(("save-document", m.row as u64))
-                    .flex_none()
-                    .size(px(34.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(theme::muted()))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::raised())))
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        view.update(cx, |this, cx| this.get_file(&message, true, cx))
-                            .ok();
-                    })
+                el().key(format!("save-document-{}", m.row))
+                    .size(34., 34.)
+                    .radius(17.)
+                    .border(1., color(theme::muted()))
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(color(theme::raised()))
+                    .focusable(true)
+                    .label(if busy { "Cancel" } else { "Save" })
+                    .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&message, true, tx))
                     .child(icon(if busy { Icon::X } else { Icon::Download }, 17.)),
             )
         })

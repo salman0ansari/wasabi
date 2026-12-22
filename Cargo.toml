@@ -15,9 +15,6 @@ emojis = "0.9"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 futures = "0.3"
 getrandom = "0.3"
-gpui = "=0.3.0"
-gpui-kit-assets = "=1.0.0"
-gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ksni = "0.3"
 linkify = "0.12"
@@ -28,6 +25,8 @@ notify-rust = "4"
 ogg = "0.9"
 opus = "0.4"
 qrcode = { version = "0.15", default-features = false }
+# Pre-release UI framework: pinned, bump on purpose.
+rune = { git = "https://github.com/anomalyco/rune", rev = "0fcaae165aa0fbbc12f1259894cecd0ba3f49250" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
@@ -52,7 +51,7 @@ wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 debug = 0
 incremental = false
 
-# Dependencies (GPUI above all) are far too slow unoptimised. Optimise them in
+# Dependencies (Rune above all) are far too slow unoptimised. Optimise them in
 # dev builds too; wasabi's own code stays quick to rebuild.
 [profile.dev.package."*"]
 opt-level = 2

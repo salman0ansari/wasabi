@@ -2,6 +2,7 @@
 //! that grants it.
 use super::*;
 use crate::plugins::{Found, Grant, Grants, Panel, PanelEvent, PanelItem, PanelPiece, Request};
+use rune::TextStyle;
 
 #[derive(Default)]
 pub(super) struct PluginsView {
@@ -31,13 +32,76 @@ struct OpenPanel {
     plugin: String,
     /// None until the plugin answers.
     view: Option<Panel>,
-    /// Text fields by id: the input, and the text the plugin last gave it.
-    fields: std::collections::HashMap<String, (Entity<TextInput>, String, Subscription)>,
+    /// Text fields, each in the slot that gives it its element key.
+    fields: Vec<Option<PanelField>>,
+}
+
+struct PanelField {
+    /// The plugin's name for it.
+    id: String,
+    input: TextField,
+    /// The text the plugin last gave it.
+    last: String,
+}
+
+type FieldGetter = fn(&mut Wasabi) -> Option<&mut TextField>;
+
+fn panel_field<const N: usize>(s: &mut Wasabi) -> Option<&mut TextField> {
+    let open = s.plugins.panel.as_mut()?;
+    Some(&mut open.fields.get_mut(N)?.as_mut()?.input)
+}
+
+/// Element keys are fixed names, so a panel's fields share these.
+macro_rules! slots {
+    ($($n:literal)*) => {
+        const SLOTS: &[(&str, FieldGetter)] =
+            &[$((concat!("plugin-", $n), panel_field::<$n> as FieldGetter)),*];
+    };
+}
+slots!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+
+impl PluginsView {
+    /// The text fields of the panel on screen.
+    pub(super) fn fields(&mut self) -> Vec<&mut TextField> {
+        self.panel
+            .iter_mut()
+            .flat_map(|p| p.fields.iter_mut().flatten())
+            .map(|f| &mut f.input)
+            .collect()
+    }
+}
+
+/// Text that wraps, in the text colour.
+fn line(t: impl Into<String>, style: TextStyle) -> El {
+    text(t.into())
+        .font(style)
+        .color(color(theme::text()))
+        .wrap()
+}
+
+/// Small print, in the muted colour.
+fn fine(t: impl Into<String>) -> El {
+    line(t, SMALL).color(color(theme::muted()))
+}
+
+fn title(t: impl Into<String>) -> El {
+    line(t, style(18., 600.))
+}
+
+/// A word that does something when pressed.
+fn link(key: impl Into<String>, label: &'static str, font: TextStyle) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .press_scale(0.96)
+        .child(text(label).font(font).color(color(theme::accent())))
 }
 
 impl Wasabi {
     /// Show a plugin's panel in the sidebar.
-    pub(super) fn open_plugin_panel(&mut self, ix: usize, cx: &mut Context<Self>) {
+    pub(super) fn open_plugin_panel(&mut self, ix: usize, tx: &mut Tx) {
         let Some(entry) = self.plugins.panels.get(ix) else {
             return;
         };
@@ -45,37 +109,40 @@ impl Wasabi {
         self.plugins.panel = Some(OpenPanel {
             plugin: plugin.clone(),
             view: None,
-            fields: Default::default(),
+            fields: Vec::new(),
         });
         self.plugins.open = true;
-        self.focus_window = true;
+        tx.blur();
         crate::plugins::request(Request::Panel {
             plugin,
             chat: self.selected.clone(),
             event: None,
         });
-        cx.notify();
     }
 
     /// What the plugin wants on screen now.
-    pub(super) fn show_plugin_panel(
-        &mut self,
-        plugin: String,
-        panel: Option<Panel>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn show_plugin_panel(&mut self, plugin: String, panel: Option<Panel>, tx: &mut Tx) {
         let Some(open) = self.plugins.panel.as_mut().filter(|p| p.plugin == plugin) else {
             return;
         };
         let Some(panel) = panel else {
             self.plugins.panel = None;
-            self.close_plugins(cx);
+            self.close_plugins(tx);
             return;
         };
         // Keep each field's input; replace its text only when the plugin
         // changed it.
-        let mut fields = std::mem::take(&mut open.fields);
-        let mut kept = std::collections::HashMap::new();
+        let wanted = |id: &str| {
+            panel
+                .items
+                .iter()
+                .any(|item| matches!(item, PanelItem::Field { id: i, .. } if i == id))
+        };
+        for slot in &mut open.fields {
+            if slot.as_ref().is_some_and(|f| !wanted(&f.id)) {
+                *slot = None;
+            }
+        }
         for item in &panel.items {
             let PanelItem::Field {
                 id,
@@ -85,38 +152,54 @@ impl Wasabi {
             else {
                 continue;
             };
-            let entry = match fields.remove(id) {
-                Some((input, last, sub)) => {
-                    if &last != value {
-                        input.update(cx, |i, cx| i.replace(value, cx));
-                    }
-                    (input, value.clone(), sub)
+            if let Some(field) = open.fields.iter_mut().flatten().find(|f| &f.id == id) {
+                if &field.last != value {
+                    field.input.set(value);
+                    field.last = value.clone();
+                }
+                continue;
+            }
+            let ix = match open.fields.iter().position(Option::is_none) {
+                Some(ix) => ix,
+                None if open.fields.len() < SLOTS.len() => {
+                    open.fields.push(None);
+                    open.fields.len() - 1
                 }
                 None => {
-                    let input = cx.new(|cx| {
-                        let mut i = TextInput::new(placeholder.clone(), input_colors(), cx);
-                        i.replace(value, cx);
-                        i
-                    });
-                    let (plugin, id) = (plugin.clone(), id.clone());
-                    let sub =
-                        cx.subscribe(&input, move |this: &mut Self, _, Submitted(text), _| {
-                            crate::plugins::request(Request::Panel {
-                                plugin: plugin.clone(),
-                                chat: this.selected.clone(),
-                                event: Some(PanelEvent::Submit(id.clone(), text.clone())),
-                            });
-                        });
-                    (input, value.clone(), sub)
+                    log::warn!("plugin {plugin}: too many text fields in its panel");
+                    continue;
                 }
             };
-            kept.insert(id.clone(), entry);
+            let mut input = TextField::new(SLOTS[ix].0, placeholder.clone());
+            input.set(value);
+            open.fields[ix] = Some(PanelField {
+                id: id.clone(),
+                input,
+                last: value.clone(),
+            });
         }
-        if let Some(open) = self.plugins.panel.as_mut() {
-            open.fields = kept;
-            open.view = Some(panel);
-        }
-        cx.notify();
+        open.view = Some(panel);
+    }
+
+    /// Enter in one of a panel's fields.
+    pub(super) fn plugin_field_submitted(&mut self, key: &'static str, text: String, _tx: &mut Tx) {
+        let Some(open) = self.plugins.panel.as_mut() else {
+            return;
+        };
+        let Some(field) = open
+            .fields
+            .iter_mut()
+            .flatten()
+            .find(|f| f.input.key == key)
+        else {
+            return;
+        };
+        field.input.set("");
+        crate::plugins::request(Request::Panel {
+            plugin: open.plugin.clone(),
+            chat: self.selected.clone(),
+            event: Some(PanelEvent::Submit(field.id.clone(), text)),
+        });
     }
 
     fn panel_click(&self, plugin: &str, id: &str) {
@@ -127,132 +210,101 @@ impl Wasabi {
         });
     }
 
-    fn panel_view(&self, open: &OpenPanel, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let button = |plugin: &str, id: &str, label: &str, key: String, cx: &mut Context<Self>| {
+    fn panel_view(&self, open: &OpenPanel) -> El {
+        let button = |plugin: &str, id: &str, label: &str, key: String| {
             let (plugin, id) = (plugin.to_owned(), id.to_owned());
-            div()
-                .id(SharedString::from(key))
-                .flex_none()
-                .px_3()
-                .py_1()
-                .rounded_lg()
-                .cursor_pointer()
-                .text_sm()
-                .border_1()
-                .border_color(rgb(theme::border()))
-                .hover(|s| s.bg(rgb(theme::raised())))
-                .on_click(cx.listener(move |this, _, _, _| this.panel_click(&plugin, &id)))
-                .child(label.to_owned())
+            el().key(key)
+                .role("button")
+                .label(label.to_owned())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .max_w_full()
+                .px(12.)
+                .py(4.)
+                .radius(8.)
+                .border(1., color(theme::border()))
+                .hover_fill(color(theme::raised()))
+                .press_scale(0.96)
+                .child(line(label, BODY))
+                .on_press(move |this: &mut Wasabi| this.panel_click(&plugin, &id))
         };
-        let muted = |t: &str| {
-            div()
-                .text_sm()
-                .text_color(rgb(theme::muted()))
-                .child(t.to_owned())
-        };
-        let mut body = div().flex().flex_col().gap_2().pt_3();
-        let title = match &open.view {
+        let muted = |t: &str| line(t, BODY).color(color(theme::muted()));
+        let mut body = col().gap(8.).pt(12.);
+        let heading = match &open.view {
             None => {
                 body = body.child(muted("Loading…"));
                 "…".to_owned()
             }
             Some(panel) => {
+                let mut shown = std::collections::HashSet::new();
                 for (ix, item) in panel.items.iter().enumerate() {
                     let key = |id: &str| format!("panel-{}-{ix}-{id}", open.plugin);
                     body = body.child(match item {
-                        PanelItem::Heading(t) => div()
-                            .pt_1()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(t.clone())
-                            .into_any_element(),
-                        PanelItem::Text(t) => div().text_sm().child(t.clone()).into_any_element(),
-                        PanelItem::Muted(t) => muted(t).into_any_element(),
-                        PanelItem::Divider => {
-                            div().h(px(1.)).bg(rgb(theme::border())).into_any_element()
+                        PanelItem::Heading(t) => line(t.clone(), style(14., 600.)).pt(4.),
+                        PanelItem::Text(t) => line(t.clone(), BODY),
+                        PanelItem::Muted(t) => muted(t),
+                        PanelItem::Divider => el().h(1.).fill(color(theme::border())),
+                        PanelItem::Button { id, label } => {
+                            row().child(button(&open.plugin, id, label, key(id)))
                         }
-                        PanelItem::Button { id, label } => div()
-                            .flex()
-                            .child(button(&open.plugin, id, label, key(id), cx))
-                            .into_any_element(),
-                        PanelItem::Field { id, .. } => match open.fields.get(id) {
-                            Some((input, _, _)) => div()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_lg()
-                                .bg(rgb(theme::raised()))
-                                .child(input.clone())
-                                .into_any_element(),
-                            None => div().into_any_element(),
+                        PanelItem::Field { id, .. } => match open
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.as_ref().is_some_and(|f| &f.id == id))
+                        {
+                            Some((slot, Some(f))) if shown.insert(slot) => col()
+                                .px(12.)
+                                .py(6.)
+                                .radius(8.)
+                                .fill(color(theme::raised()))
+                                .child(f.input.view(SLOTS[slot].1)),
+                            _ => el(),
                         },
-                        PanelItem::Row(pieces) => div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .children(pieces.iter().enumerate().map(|(p, piece)| {
-                                match piece {
-                                    PanelPiece::Text(t) => {
-                                        div().text_sm().child(t.clone()).into_any_element()
-                                    }
-                                    PanelPiece::Muted(t) => muted(t).into_any_element(),
-                                    PanelPiece::Button { id, label } => button(
-                                        &open.plugin,
-                                        id,
-                                        label,
-                                        key(&format!("{p}-{id}")),
-                                        cx,
-                                    )
-                                    .into_any_element(),
+                        PanelItem::Row(pieces) => row().flex_wrap().center_y().gap(8.).children(
+                            pieces.iter().enumerate().map(|(p, piece)| match piece {
+                                PanelPiece::Text(t) => line(t.clone(), BODY).max_w_full(),
+                                PanelPiece::Muted(t) => muted(t).max_w_full(),
+                                PanelPiece::Button { id, label } => {
+                                    button(&open.plugin, id, label, key(&format!("{p}-{id}")))
                                 }
-                            }))
-                            .into_any_element(),
+                            }),
+                        ),
                     });
                 }
                 panel.title.clone()
             }
         };
-        div()
-            .id("plugin-panel")
-            .flex_1()
-            .overflow_y_scroll()
-            .p_4()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
+        col()
+            .key("plugin-panel")
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec::default())
+            .padding(16.)
+            .child(title(heading))
             .child(body)
-            .into_any_element()
     }
 
     /// Show what the registry offers, fetched in the background.
-    fn browse_plugins(&mut self, cx: &mut Context<Self>) {
+    fn browse_plugins(&mut self, _tx: &mut Tx) {
         let location = crate::registry::location();
         self.plugins.browse = Some(Browse {
             location: location.clone(),
             entries: Ok(None),
             busy: Default::default(),
         });
-        cx.spawn(async move |this, cx| {
-            let fetched = cx
-                .background_executor()
-                .spawn(async move { crate::registry::fetch(&location) })
-                .await;
-            this.update(cx, |this, cx| {
+        self.work(
+            move || crate::registry::fetch(&location),
+            |this, fetched, _| {
                 if let Some(b) = this.plugins.browse.as_mut() {
                     b.entries = fetched.map(Some).map_err(|e| format!("{e:#}"));
                 }
-                cx.notify();
-            })
-            .ok();
-        })
+            },
+        )
         .detach();
-        cx.notify();
     }
 
-    fn install_plugin(&mut self, entry: crate::registry::Entry, cx: &mut Context<Self>) {
+    fn install_plugin(&mut self, entry: crate::registry::Entry, _tx: &mut Tx) {
         let Some(b) = self.plugins.browse.as_mut() else {
             return;
         };
@@ -260,14 +312,11 @@ impl Wasabi {
             return;
         }
         let location = b.location.clone();
-        cx.spawn(async move |this, cx| {
-            let id = entry.id.clone();
-            let name = entry.name.clone();
-            let done = cx
-                .background_executor()
-                .spawn(async move { crate::registry::install(&location, &entry) })
-                .await;
-            this.update(cx, |this, cx| {
+        let id = entry.id.clone();
+        let name = entry.name.clone();
+        self.work(
+            move || crate::registry::install(&location, &entry),
+            move |this, done, _| {
                 if let Some(b) = this.plugins.browse.as_mut() {
                     b.busy.remove(&id);
                 }
@@ -276,19 +325,15 @@ impl Wasabi {
                 }
                 this.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
                 crate::plugins::request(Request::Reload);
-                cx.notify();
-            })
-            .ok();
-        })
+            },
+        )
         .detach();
-        cx.notify();
     }
 
     /// Delete a plugin, on the second click.
-    fn remove_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn remove_plugin(&mut self, id: &str, _tx: &mut Tx) {
         if self.plugins.remove_armed.as_deref() != Some(id) {
             self.plugins.remove_armed = Some(id.to_owned());
-            cx.notify();
             return;
         }
         self.plugins.remove_armed = None;
@@ -298,17 +343,13 @@ impl Wasabi {
         self.plugins.grants.0.remove(id);
         self.save_plugin_grants();
         self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
-        cx.notify();
     }
 
-    fn browse_view(&self, b: &Browse, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let muted = |t: String| div().text_xs().text_color(rgb(theme::muted())).child(t);
-        let body: Vec<gpui::AnyElement> = match &b.entries {
-            Ok(None) => vec![muted("Loading…".into()).into_any_element()],
-            Err(e) => vec![muted(format!("Couldn't load the registry: {e}")).into_any_element()],
-            Ok(Some(entries)) if entries.is_empty() => {
-                vec![muted("No plugins listed yet.".into()).into_any_element()]
-            }
+    fn browse_view(&self, b: &Browse) -> El {
+        let body: Vec<El> = match &b.entries {
+            Ok(None) => vec![fine("Loading…")],
+            Err(e) => vec![fine(format!("Couldn't load the registry: {e}"))],
+            Ok(Some(entries)) if entries.is_empty() => vec![fine("No plugins listed yet.")],
             Ok(Some(entries)) => entries
                 .iter()
                 .map(|e| {
@@ -327,137 +368,107 @@ impl Wasabi {
                     };
                     let can = !busy && label != "Installed";
                     let entry = e.clone();
-                    div()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(rgb(theme::border()))
-                        .flex()
-                        .gap_3()
+                    let about = col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(4.)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(e.name.clone()),
-                                        )
-                                        .child(muted(e.version.clone())),
-                                )
-                                .when(!e.author.is_empty(), |d| {
-                                    d.child(muted(format!("by {}", e.author)))
-                                })
-                                .when(!e.description.is_empty(), |d| {
-                                    d.child(div().text_sm().child(e.description.clone()))
-                                })
-                                .children(e.permissions.iter().map(|p| {
-                                    muted(if *p == crate::plugins::Permission::Network {
-                                        format!("• {} {}", p.describe(), e.network.join(", "))
-                                    } else {
-                                        format!("• {}", p.describe())
-                                    })
-                                })),
+                            row()
+                                .gap(8.)
+                                .child(line(e.name.clone(), style(14., 600.)).shrink().min_w(0.))
+                                .child(fine(e.version.clone())),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("install-{}", e.id)))
-                                .flex_none()
-                                .px_3()
-                                .py_1()
-                                .h(px(28.))
-                                .rounded_lg()
-                                .text_sm()
-                                .when(can, |d| {
-                                    d.cursor_pointer()
-                                        .bg(rgb(theme::accent()))
-                                        .text_color(rgb(theme::bg()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.install_plugin(entry.clone(), cx)
-                                        }))
+                        .when(!e.author.is_empty(), |d| {
+                            d.child(fine(format!("by {}", e.author)))
+                        })
+                        .when(!e.description.is_empty(), |d| {
+                            d.child(line(e.description.clone(), BODY))
+                        })
+                        .children(e.permissions.iter().map(|p| {
+                            fine(if *p == crate::plugins::Permission::Network {
+                                format!("• {} {}", p.describe(), e.network.join(", "))
+                            } else {
+                                format!("• {}", p.describe())
+                            })
+                        }));
+                    let install = row()
+                        .key(format!("install-{}", e.id))
+                        .px(12.)
+                        .h(28.)
+                        .self_start()
+                        .center()
+                        .radius(8.)
+                        .when(can, |d| {
+                            d.role("button")
+                                .label(label)
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .fill(color(theme::accent()))
+                                .press_scale(0.96)
+                                .on_press(move |this: &mut Wasabi, tx: &mut Tx| {
+                                    this.install_plugin(entry.clone(), tx)
                                 })
-                                .when(!can, |d| {
-                                    d.border_1()
-                                        .border_color(rgb(theme::border()))
-                                        .text_color(rgb(theme::muted()))
-                                })
-                                .child(label),
-                        )
-                        .into_any_element()
+                        })
+                        .when(!can, |d| d.border(1., color(theme::border())))
+                        .child(text(label).font(BODY).color(color(if can {
+                            theme::bg()
+                        } else {
+                            theme::muted()
+                        })));
+                    col()
+                        .child(row().py(12.).gap(12.).child(about).child(install))
+                        .child(el().h(1.).fill(color(theme::border())))
                 })
                 .collect(),
         };
-        div()
-            .id("plugin-registry")
-            .flex_1()
-            .overflow_y_scroll()
-            .p_4()
-            .on_click(|_, _, cx| cx.stop_propagation())
+        col()
+            .key("plugin-registry")
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec::default())
+            .padding(16.)
             .child(
-                div()
-                    .flex()
+                row()
                     .justify_between()
+                    .child(title("Browse plugins").shrink().min_w(0.))
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Browse plugins"),
-                    )
-                    .child(
-                        div()
-                            .id("registry-back")
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(rgb(theme::accent()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plugins.browse = None;
-                                cx.notify();
-                            }))
-                            .child("Installed"),
+                        link("registry-back", "Installed", BODY)
+                            .self_start()
+                            .on_press(|this: &mut Wasabi| this.plugins.browse = None),
                     ),
             )
-            .child(div().pt_1().child(muted(
-                "Plugins install switched off; turning one on grants what it lists.".into(),
-            )))
+            .child(
+                fine("Plugins install switched off; turning one on grants what it lists.").pt(4.),
+            )
             .children(body)
-            .into_any_element()
     }
 
-    pub(super) fn open_plugins(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_plugins(&mut self, tx: &mut Tx) {
         self.plugins.panel = None;
         self.plugins.browse = None;
         self.plugins.remove_armed = None;
         self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
         self.plugins.grants = Grants::load();
         self.plugins.open = true;
-        self.focus_window = true;
-        cx.notify();
+        tx.blur();
     }
 
     /// Show what's installed now, if the list is open.
-    pub(super) fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_plugins(&mut self) {
         if self.plugins.open {
             self.plugins.found = crate::plugins::discover(&crate::plugins::plugins_dir());
             self.plugins.grants = Grants::load();
-            cx.notify();
         }
     }
 
-    pub(super) fn close_plugins(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_plugins(&mut self, tx: &mut Tx) {
         self.plugins.open = false;
         self.plugins.panel = None;
-        self.focus_composer = true;
-        cx.notify();
+        self.focus_main(tx);
     }
 
     /// Turn a plugin on, granting what it asks for, or off.
-    fn toggle_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn toggle_plugin(&mut self, id: &str, _tx: &mut Tx) {
         let Some(found) = self.plugins.found.iter().find(|f| f.manifest.id == id) else {
             return;
         };
@@ -473,7 +484,6 @@ impl Wasabi {
             };
         }
         self.save_plugin_grants();
-        cx.notify();
     }
 
     /// Add a chat to the ones this plugin may use, or take it out again.
@@ -488,12 +498,11 @@ impl Wasabi {
     }
 
     /// Let this plugin use every chat again.
-    fn allow_all_chats(&mut self, plugin: &str, cx: &mut Context<Self>) {
+    fn allow_all_chats(&mut self, plugin: &str, _tx: &mut Tx) {
         if let Some(grant) = self.plugins.grants.0.get_mut(plugin) {
             grant.chats.clear();
         }
         self.save_plugin_grants();
-        cx.notify();
     }
 
     fn save_plugin_grants(&mut self) {
@@ -526,17 +535,17 @@ impl Wasabi {
         }
     }
 
-    pub(super) fn plugins_view(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn plugins_view(&self) -> Option<El> {
         if !self.plugins.open {
             return None;
         }
         if let Some(open) = &self.plugins.panel {
-            return Some(self.panel_view(open, cx));
+            return Some(self.panel_view(open));
         }
         if let Some(b) = &self.plugins.browse {
-            return Some(self.browse_view(b, cx));
+            return Some(self.browse_view(b));
         }
-        let rows: Vec<_> = self
+        let rows: Vec<El> = self
             .plugins
             .found
             .iter()
@@ -557,183 +566,148 @@ impl Wasabi {
                 let picked = grant.map_or(0, |g| g.chats.len());
                 let scope = scoped.then(|| {
                     let (pick, all) = (id.clone(), id.clone());
-                    div()
-                        .pt_1()
-                        .flex()
-                        .gap_3()
-                        .text_xs()
-                        .child(match picked {
-                            0 => "Chats: all".to_owned(),
-                            1 => "Chats: 1 chosen".to_owned(),
-                            n => format!("Chats: {n} chosen"),
-                        })
+                    row()
+                        .flex_wrap()
+                        .pt(4.)
+                        .gap(12.)
+                        .child(line(
+                            match picked {
+                                0 => "Chats: all".to_owned(),
+                                1 => "Chats: 1 chosen".to_owned(),
+                                n => format!("Chats: {n} chosen"),
+                            },
+                            SMALL,
+                        ))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("plugin-chats-{id}")))
-                                .cursor_pointer()
-                                .text_color(rgb(theme::accent()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_picker(
-                                        PickerMode::PluginScope(pick.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                }))
-                                .child("Choose chats"),
+                            link(format!("plugin-chats-{id}"), "Choose chats", SMALL).on_press(
+                                move |this: &mut Wasabi, tx: &mut Tx| {
+                                    this.open_picker(PickerMode::PluginScope(pick.clone()), tx)
+                                },
+                            ),
                         )
                         .when(picked > 0, |d| {
                             d.child(
-                                div()
-                                    .id(SharedString::from(format!("plugin-all-{id}")))
-                                    .cursor_pointer()
-                                    .text_color(rgb(theme::accent()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.allow_all_chats(&all, cx)
-                                    }))
-                                    .child("Allow all chats"),
+                                link(format!("plugin-all-{id}"), "Allow all chats", SMALL)
+                                    .on_press(move |this: &mut Wasabi, tx: &mut Tx| {
+                                        this.allow_all_chats(&all, tx)
+                                    }),
                             )
                         })
                 });
-                div()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(rgb(theme::border()))
-                    .flex()
-                    .gap_3()
+                let armed = self.plugins.remove_armed.as_deref() == Some(&*m.id);
+                let remove = m.id.clone();
+                let label = if armed {
+                    "Click again to remove"
+                } else {
+                    "Remove"
+                };
+                let remove = row().pt(4.).child(
+                    row()
+                        .key(format!("plugin-remove-{}", m.id))
+                        .role("button")
+                        .label(label)
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .press_scale(0.96)
+                        .hover_group()
+                        .child(
+                            text(label)
+                                .font(SMALL)
+                                .color(color(if armed {
+                                    theme::danger()
+                                } else {
+                                    theme::muted()
+                                }))
+                                .group_color(color(theme::danger())),
+                        )
+                        .on_press(move |this: &mut Wasabi, tx: &mut Tx| {
+                            this.remove_plugin(&remove, tx)
+                        }),
+                );
+                let about = col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .gap(4.)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(m.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(theme::muted()))
-                                            .child(m.version.clone()),
-                                    ),
-                            )
-                            .when(!m.description.is_empty(), |d| {
-                                d.child(div().text_sm().child(m.description.clone()))
-                            })
-                            .children(m.permissions.iter().map(|p| {
-                                div().text_xs().text_color(rgb(theme::muted())).child(
-                                    if *p == crate::plugins::Permission::Network {
-                                        format!("• {} {}", p.describe(), m.network.join(", "))
-                                    } else {
-                                        format!("• {}", p.describe())
-                                    },
-                                )
-                            }))
-                            .children(scope)
-                            .child({
-                                let armed = self.plugins.remove_armed.as_deref() == Some(&*m.id);
-                                let remove = m.id.clone();
-                                div().pt_1().flex().child(
-                                    div()
-                                        .id(SharedString::from(format!("plugin-remove-{}", m.id)))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(rgb(if armed {
-                                            theme::danger()
-                                        } else {
-                                            theme::muted()
-                                        }))
-                                        .hover(|s| s.text_color(rgb(theme::danger())))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_plugin(&remove, cx)
-                                        }))
-                                        .child(if armed {
-                                            "Click again to remove"
-                                        } else {
-                                            "Remove"
-                                        }),
-                                )
-                            }),
+                        row()
+                            .gap(8.)
+                            .child(line(m.name.clone(), style(14., 600.)).shrink().min_w(0.))
+                            .child(fine(m.version.clone())),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("plugin-{id}")))
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .h(px(28.))
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .text_sm()
-                            .when(on, |d| {
-                                d.bg(rgb(theme::accent())).text_color(rgb(theme::bg()))
-                            })
-                            .when(!on, |d| {
-                                d.border_1()
-                                    .border_color(rgb(theme::border()))
-                                    .hover(|s| s.bg(rgb(theme::raised())))
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle_plugin(&id, cx)),
-                            )
-                            .child(if on { "On" } else { "Off" }),
-                    )
+                    .when(!m.description.is_empty(), |d| {
+                        d.child(line(m.description.clone(), BODY))
+                    })
+                    .children(m.permissions.iter().map(|p| {
+                        fine(if *p == crate::plugins::Permission::Network {
+                            format!("• {} {}", p.describe(), m.network.join(", "))
+                        } else {
+                            format!("• {}", p.describe())
+                        })
+                    }))
+                    .children(scope)
+                    .child(remove);
+                let switch = if on { "On" } else { "Off" };
+                let switch = row()
+                    .key(format!("plugin-{id}"))
+                    .role("button")
+                    .label(format!("{} {switch}", m.name))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(12.)
+                    .h(28.)
+                    .self_start()
+                    .center()
+                    .radius(8.)
+                    .press_scale(0.96)
+                    .when(on, |d| d.fill(color(theme::accent())))
+                    .when(!on, |d| {
+                        d.border(1., color(theme::border()))
+                            .hover_fill(color(theme::raised()))
+                    })
+                    .child(text(switch).font(BODY).color(color(if on {
+                        theme::bg()
+                    } else {
+                        theme::text()
+                    })))
+                    .on_press(move |this: &mut Wasabi, tx: &mut Tx| this.toggle_plugin(&id, tx));
+                col()
+                    .child(row().py(12.).gap(12.).child(about).child(switch))
+                    .child(el().h(1.).fill(color(theme::border())))
             })
             .collect();
         let empty = rows.is_empty();
         Some(
-            div()
-                .id("plugins")
-                .flex_1()
-                .overflow_y_scroll()
-                .p_4()
-                .on_click(|_, _, cx| cx.stop_propagation())
+            col()
+                .key("plugins")
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .padding(16.)
                 .child(
-                    div()
-                        .flex()
+                    row()
                         .justify_between()
+                        .child(title("Plugins").shrink().min_w(0.))
                         .child(
-                            div()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("Plugins"),
-                        )
-                        .child(
-                            div()
-                                .id("plugins-browse")
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(rgb(theme::accent()))
-                                .on_click(cx.listener(|this, _, _, cx| this.browse_plugins(cx)))
-                                .child("Browse plugins"),
+                            link("plugins-browse", "Browse plugins", BODY)
+                                .self_start()
+                                .on_press(|this: &mut Wasabi, tx: &mut Tx| this.browse_plugins(tx)),
                         ),
                 )
                 .child(
-                    div()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(rgb(theme::muted()))
-                        .child(format!(
-                            "Turning a plugin on gives it what it lists. Plugins live in {}.",
-                            home_relative(&crate::plugins::plugins_dir())
-                        )),
+                    fine(format!(
+                        "Turning a plugin on gives it what it lists. Plugins live in {}.",
+                        home_relative(&crate::plugins::plugins_dir())
+                    ))
+                    .pt(4.),
                 )
                 .children(rows)
                 .when(empty, |d| {
                     d.child(
-                        div()
-                            .pt_4()
-                            .text_color(rgb(theme::muted()))
-                            .child("No plugins installed."),
+                        line("No plugins installed.", BODY)
+                            .color(color(theme::muted()))
+                            .pt(16.),
                     )
-                })
-                .into_any_element(),
+                }),
         )
     }
 }

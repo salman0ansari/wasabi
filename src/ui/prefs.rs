@@ -1,37 +1,35 @@
 //! The Settings page: grouped, each choice shown with its current value.
 
-use gpui::{Context, SharedString, div, prelude::*, px, rgb};
+use rune::{Cursor, El, Tx, col, el, row, text};
 
+use super::rt::{BODY, SMALL, When, color, style};
 use super::{Wasabi, theme};
 use crate::settings::Preview;
 
 impl Wasabi {
-    pub(super) fn settings_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn settings_list(&self) -> El {
         let dark = self.settings.dark_mode;
         let preview = self.settings.notification_preview;
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .pt_2()
-            .child(section("Appearance").child(row(
+        col()
+            .gap(20.)
+            .pt(8.)
+            .child(section("Appearance").child(setting(
                 "Theme",
                 None,
                 segmented(
                     "theme",
                     [("Light", !dark), ("Dark", dark)],
-                    cx.listener(|this, i: &usize, _, cx| {
-                        let dark = *i == 1;
+                    |this, i, _tx| {
+                        let dark = i == 1;
                         if this.settings.dark_mode != dark {
                             this.settings.dark_mode = dark;
-                            this.set_theme(theme::load(dark), cx);
+                            this.set_theme(theme::load(dark));
                             this.save_settings();
                         }
-                        cx.notify();
-                    }),
+                    },
                 ),
             )))
-            .child(section("Notifications").child(row(
+            .child(section("Notifications").child(setting(
                 "Show",
                 Some(match preview {
                     Preview::Full => "Chat, sender and message",
@@ -45,47 +43,54 @@ impl Wasabi {
                         ("Sender", preview == Preview::SenderOnly),
                         ("Nothing", preview == Preview::Hidden),
                     ],
-                    cx.listener(|this, i: &usize, _, cx| {
+                    |this, i, _tx| {
                         this.settings.notification_preview =
-                            [Preview::Full, Preview::SenderOnly, Preview::Hidden][*i];
+                            [Preview::Full, Preview::SenderOnly, Preview::Hidden][i];
                         this.save_settings();
-                        cx.notify();
-                    }),
+                    },
                 ),
             )))
             .when(self.has_tray, |d| {
                 let on = self.settings.close_to_tray;
                 d.child(
-                    section("Window").child(row(
+                    section("Window").child(setting(
                         "Close to tray",
                         Some(if on {
                             "Closing the window keeps wasabi connected"
                         } else {
                             "Closing the window quits wasabi"
                         }),
-                        switch("close-to-tray", on)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_close_to_tray(cx))),
+                        switch("close-to-tray", "Close to tray", on)
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.toggle_close_to_tray(tx)),
                     )),
                 )
             })
             .child(
                 section("Account").child(
-                    div()
-                        .id("unlink")
-                        .px_1()
-                        .py_1()
-                        .cursor_pointer()
-                        .text_color(rgb(theme::danger()))
-                        .when(self.unlink_armed, |d| {
-                            d.font_weight(gpui::FontWeight::SEMIBOLD)
-                        })
-                        .hover(|s| s.opacity(0.8))
-                        .on_click(cx.listener(|this, _, _, cx| this.unlink(cx)))
-                        .child(if self.unlink_armed {
-                            "Click again to unlink and delete everything here"
-                        } else {
-                            "Unlink this device"
-                        }),
+                    col()
+                        .key("unlink")
+                        .px(4.)
+                        .py(4.)
+                        .hover_group()
+                        .role("button")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| s.unlink(tx))
+                        .child(
+                            text(if self.unlink_armed {
+                                "Click again to unlink and delete everything here"
+                            } else {
+                                "Unlink this device"
+                            })
+                            .font(if self.unlink_armed {
+                                style(14., 600.)
+                            } else {
+                                BODY
+                            })
+                            .color(color(theme::danger()))
+                            .group_opacity(1., 0.8)
+                            .wrap(),
+                        ),
                 ),
             )
     }
@@ -97,84 +102,90 @@ impl Wasabi {
     }
 }
 
-fn section(title: &'static str) -> gpui::Div {
-    div().flex().flex_col().gap_1().child(
-        div()
-            .px_1()
-            .pb_1()
-            .text_xs()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgb(theme::muted()))
-            .child(title),
+fn section(title: &'static str) -> El {
+    col().gap(4.).child(
+        col().px(4.).pb(4.).child(
+            text(title)
+                .font(style(12., 600.))
+                .color(color(theme::muted())),
+        ),
     )
 }
 
 /// A label, an optional line explaining the current value, and a control.
-fn row(label: &'static str, note: Option<&'static str>, control: impl IntoElement) -> gpui::Div {
-    div()
-        .px_1()
-        .py_1()
-        .flex()
-        .items_center()
+fn setting(label: &'static str, note: Option<&'static str>, control: El) -> El {
+    row()
+        .px(4.)
+        .py(4.)
+        .center_y()
         .justify_between()
-        .gap_3()
+        .gap(12.)
         .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(label)
-                .children(note.map(|n| div().text_xs().text_color(rgb(theme::muted())).child(n))),
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .child(text(label).font(BODY).color(color(theme::text())).wrap())
+                .when_some(note, |d, n| {
+                    d.child(text(n).font(SMALL).color(color(theme::muted())).wrap())
+                }),
         )
-        .child(div().flex_none().child(control))
+        .child(control)
 }
 
 /// Choices side by side, the current one raised.
 fn segmented<const N: usize>(
     id: &'static str,
     options: [(&'static str, bool); N],
-    on_pick: impl Fn(&usize, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let on_pick = std::rc::Rc::new(on_pick);
-    div()
-        .p(px(3.))
-        .rounded_lg()
-        .bg(rgb(theme::raised()))
-        .flex()
-        .gap(px(2.))
-        .text_xs()
+    on_pick: fn(&mut Wasabi, usize, &mut Tx),
+) -> El {
+    row()
+        .padding(3.)
+        .radius(8.)
+        .fill(color(theme::raised()))
+        .gap(2.)
         .children(options.into_iter().enumerate().map(|(i, (label, on))| {
-            let on_pick = on_pick.clone();
-            div()
-                .id(SharedString::from(format!("{id}-{i}")))
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .when(on, |d| {
-                    d.bg(rgb(theme::selected()))
-                        .text_color(rgb(theme::accent()))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+            el().key(format!("{id}-{i}"))
+                .px(10.)
+                .py(4.)
+                .radius(6.)
+                .hover_group()
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .when(on, |d| d.fill(color(theme::selected())))
+                .on_press(move |s: &mut Wasabi, tx: &mut Tx| on_pick(s, i, tx))
+                .child(if on {
+                    text(label)
+                        .font(style(12., 600.))
+                        .color(color(theme::accent()))
+                } else {
+                    text(label)
+                        .font(SMALL)
+                        .color(color(theme::muted()))
+                        .group_color(color(theme::text()))
                 })
-                .when(!on, |d| {
-                    d.text_color(rgb(theme::muted()))
-                        .hover(|s| s.text_color(rgb(theme::text())))
-                })
-                .on_click(move |_, window, cx| on_pick(&i, window, cx))
-                .child(label)
         }))
 }
 
-fn switch(id: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w(px(38.))
-        .h(px(22.))
-        .p(px(3.))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(rgb(if on { theme::accent() } else { theme::border() }))
-        .flex()
+fn switch(key: &'static str, label: &'static str, on: bool) -> El {
+    row()
+        .key(key)
+        .w(38.)
+        .h(22.)
+        .padding(3.)
+        .radius(999.)
+        .role("switch")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .fill(color(if on { theme::accent() } else { theme::border() }))
         .when(on, |d| d.justify_end())
-        .child(div().size(px(16.)).rounded_full().bg(rgb(0xffffff)))
+        .child(
+            el().key("knob")
+                .size(16., 16.)
+                .radius(999.)
+                .fill(color(0xffffff))
+                .motion(rune::tok::motion::SNAPPY),
+        )
 }

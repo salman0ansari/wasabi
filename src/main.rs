@@ -2,7 +2,6 @@
 
 mod format;
 mod icon;
-mod input;
 mod instance;
 mod keymap;
 mod media;
@@ -22,7 +21,6 @@ mod wa;
 mod watch;
 
 use futures::StreamExt;
-use gpui::{App, Entity, Global, QuitMode, WindowOptions, prelude::*, px, size};
 
 /// Requests from outside the window: the tray icon and notification clicks.
 #[derive(Debug, Clone)]
@@ -33,14 +31,6 @@ pub enum AppEvent {
     ReplyTo(String),
     Quit,
 }
-
-/// The main view lives as long as the app, not the window: closing the
-/// window to the tray keeps chats, scroll positions and drafts.
-struct Main {
-    view: Entity<ui::Wasabi>,
-}
-
-impl Global for Main {}
 
 fn main() {
     env_logger::Builder::from_env(
@@ -77,96 +67,76 @@ fn main() {
     let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
-    gpui_platform::application()
-        .with_assets(ui::Icons)
+    // The state lives as long as the app, not the window: closing the window
+    // to the tray keeps chats, scroll positions and drafts.
+    let handle = std::rc::Rc::new(std::cell::OnceCell::new());
+    let slot = handle.clone();
+    let placement = ui::frame::Placement::load();
+    let spec = rune::AppSpec {
+        min_size: Some((760., 560.)),
+        fonts: &[
+            include_bytes!("../assets/InterVariable.ttf"),
+            include_bytes!("../assets/Inter-SemiBold.ttf"),
+        ],
+        poll: Some(ui::Wasabi::poll),
+        ..rune::AppSpec::without_init("wasabi", placement.size(), |s: &ui::Wasabi, cx| s.view(cx))
+    };
+    let init = move || {
+        let app: &rune::AppHandle<ui::Wasabi> = slot.get().expect("set before the app runs");
+        ui::Wasabi::new(
+            app.clone(),
+            paths,
+            commands,
+            ui_rx,
+            settings,
+            has_tray,
+            app_tx,
+        )
+    };
+    let mut app = rune::App::new_with(spec, init)
+        .app_id("wasabi")
+        // The view draws its own frame, title area and window buttons.
+        .window_options({
+            let mut options = rune::WindowOptions::default();
+            options.borderless = true;
+            options.transparent = true;
+            options.min_size = Some((760., 560.));
+            options
+        })
         // Quitting is always decided here: on close (per the setting) or from the tray.
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx: &mut App| {
-            log::info!("app started, opening window");
-            // Linux selects the closest face by weight. Bundle a 600 instance
-            // of Inter Variable too, for renderers that only use the default axis.
-            if let Err(e) = cx.text_system().add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/InterVariable.ttf")),
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/Inter-SemiBold.ttf")),
-            ]) {
-                log::warn!("Could not load Inter: {e}");
-            }
-            input::bind_keys(cx);
-            ui::bind_keys(cx);
-            let view = cx
-                .new(|cx| ui::Wasabi::new(paths, commands, ui_rx, settings, has_tray, app_tx, cx));
-            cx.set_global(Main { view });
-            open_window(cx);
-
-            cx.spawn(async move |cx| {
-                while let Some(event) = app_rx.next().await {
-                    cx.update(|cx| match event {
-                        AppEvent::Open => open_window(cx),
-                        AppEvent::OpenChat(chat) => {
-                            open_window(cx);
-                            let view = cx.global::<Main>().view.clone();
-                            view.update(cx, |view, cx| view.open_chat(chat, cx));
-                        }
-                        AppEvent::ReplyTo(chat) => {
-                            open_window(cx);
-                            let view = cx.global::<Main>().view.clone();
-                            view.update(cx, |view, cx| view.reply_to_chat(chat, cx));
-                        }
-                        AppEvent::Quit => cx.quit(),
-                    });
-                }
-            })
-            .detach();
-        });
-}
-
-/// Show the main window, opening it if it was closed to the tray.
-fn open_window(cx: &mut App) {
-    if let Some(window) = cx.windows().first() {
-        let _ = window.update(cx, |_, window, _| window.activate_window());
-        return;
+        .keep_running()
+        // In the tray, hold no graphics memory.
+        .release_gpu_when_closed()
+        .on_key_capture(ui::Wasabi::key)
+        .on_focus(ui::Wasabi::set_looking)
+        .on_placement(ui::Wasabi::moved)
+        .on_close(ui::Wasabi::closed);
+    if let Some(saved) = placement.saved() {
+        app = app.window_placement(saved);
     }
-    let view = cx.global::<Main>().view.clone();
-    let bounds = view.read(cx).placement.bounds(cx);
-    let opened = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(bounds),
-            window_decorations: Some(gpui::WindowDecorations::Client),
-            window_background: gpui::WindowBackgroundAppearance::Transparent,
-            window_min_size: Some(size(px(760.), px(560.))),
-            app_owns_titlebar_drag: true,
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("wasabi".into()),
-                ..Default::default()
-            }),
-            app_id: Some("wasabi".into()),
-            icon: icon::rgba(64).map(std::sync::Arc::new),
-            ..Default::default()
-        },
-        move |window, cx| {
-            let closing_view = view.clone();
-            view.update(cx, |_, cx| {
-                cx.observe_window_bounds(window, |this, w, cx| {
-                    this.placement.capture(w);
-                    this.save_placement(cx);
-                })
-                .detach();
-                cx.observe_window_activation(window, |this, w, _| {
-                    this.set_looking(w.is_window_active())
-                })
-                .detach();
-            });
-            window.on_window_should_close(cx, move |window, cx| {
-                closing_view.update(cx, |view, cx| view.closed(window, cx));
-                true
-            });
-            view
-        },
-    );
-    cx.spawn(async move |_| match opened.await {
-        Ok(_) => log::info!("window open"),
-        Err(e) => log::error!("could not open the window: {e:#}"),
-    })
-    .detach();
-    cx.activate(true);
+    let window = app.handle();
+    let _ = handle.set(window.clone());
+    std::thread::spawn(move || {
+        futures::executor::block_on(async move {
+            while let Some(event) = app_rx.next().await {
+                match event {
+                    AppEvent::Open => window.open(),
+                    AppEvent::OpenChat(chat) => {
+                        window.open();
+                        window.update(move |s, tx| s.open_chat(chat, tx));
+                    }
+                    AppEvent::ReplyTo(chat) => {
+                        window.open();
+                        window.update(move |s, tx| s.reply_to_chat(chat, tx));
+                    }
+                    AppEvent::Quit => window.quit(),
+                }
+            }
+        })
+    });
+    if let Err(e) = rune::set_app_icon(include_bytes!("../assets/icon.png").to_vec()) {
+        log::warn!("no window icon: {e}");
+    }
+    log::info!("app started, opening window");
+    app.run();
 }

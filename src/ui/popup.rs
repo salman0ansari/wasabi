@@ -1,7 +1,9 @@
 //! Floating menus live above the lists so they don't change row heights.
+use super::sidebar::mute_choices;
+use super::thread::{EDIT_WINDOW_SECS, QUICK_REACTIONS, REVOKE_WINDOW_SECS, toggle_reaction};
 use super::*;
 use crate::media::Pick;
-use gpui::{MouseButton, Pixels, Point};
+use rune::{Key, Transition};
 
 pub(super) enum Target {
     /// The menu by the Chats title.
@@ -15,13 +17,13 @@ pub(super) enum Target {
 
 pub(super) struct Popup {
     target: Target,
-    anchor: Point<Pixels>,
+    /// Where it was opened, in window points.
+    x: f32,
+    y: f32,
     muted_choices: bool,
     /// Showing how long to pin the message for.
     pin_choices: bool,
     cursor: Option<usize>,
-    closing: bool,
-    progress: motion::Transition,
 }
 
 #[derive(Clone, Copy)]
@@ -64,13 +66,9 @@ const PIN_CHOICES: [(&str, u32); 3] = [
 ];
 
 impl Popup {
+    /// A menu is dropped as soon as it closes, so one that's here is open.
     pub fn active(&self) -> bool {
-        !self.closing
-    }
-
-    pub fn advance(&mut self, window: &Window, cx: &gpui::App) -> bool {
-        self.progress.menu(!self.closing, window, cx);
-        self.active() || self.progress.value > 0.
+        true
     }
 
     fn options(&self, app: &Wasabi) -> Vec<(Icon, &'static str, Action)> {
@@ -270,40 +268,43 @@ impl Wasabi {
         rows
     }
 
-    pub(super) fn show_popup(
-        &mut self,
-        target: Target,
-        anchor: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Open a menu at a point in the window.
+    pub(super) fn show_popup(&mut self, target: Target, x: f32, y: f32, tx: &mut Tx) {
         self.popup = Some(Popup {
             target,
-            anchor,
+            x,
+            y,
             muted_choices: false,
             pin_choices: false,
             cursor: None,
-            closing: false,
-            progress: Default::default(),
         });
-        self.focus.focus(window, cx);
-        cx.notify();
+        tx.blur();
     }
 
-    pub(super) fn dismiss_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popup) = &mut self.popup {
+    pub(super) fn dismiss_popup(&mut self, tx: &mut Tx) {
+        if let Some(popup) = self.popup.take() {
             if matches!(popup.target, Target::Main) {
                 self.unlink_armed = false;
             }
-            popup.closing = true;
-            self.focus_main(window, cx);
-            cx.notify();
+            self.focus_main(tx);
         }
     }
 
-    pub(super) fn popup_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(popup) = self.popup.as_ref().filter(|p| p.active()) else {
-            return;
+    /// A key while a menu is open. Returns whether the menu used it.
+    pub(super) fn popup_key(&mut self, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        let Some(popup) = self.popup.as_ref() else {
+            return false;
+        };
+        let key = match &event.key {
+            Key::Enter => "enter",
+            Key::Text(t) if t == " " => "enter",
+            Key::Up => "up",
+            Key::Down => "down",
+            Key::Left => "left",
+            Key::Right => "right",
+            Key::Home => "home",
+            Key::End => "end",
+            _ => return false,
         };
         let quick = matches!(popup.target, Target::Reactions(_));
         let options = popup.options(self);
@@ -313,59 +314,57 @@ impl Wasabi {
             options.len()
         };
         if count == 0 {
-            self.dismiss_popup(window, cx);
-            return;
+            self.dismiss_popup(tx);
+            return false;
         }
         let cursor = popup.cursor.filter(|&ix| ix < count);
         if key == "enter" {
-            cx.stop_propagation();
             if let Some(ix) = cursor {
                 if quick {
-                    self.pick_reaction(ix, window, cx);
+                    self.pick_reaction(ix, tx);
                 } else {
-                    self.popup_action(options[ix].2, window, cx);
+                    self.popup_action(options[ix].2, tx);
                 }
             }
-            return;
+            return true;
         }
-        if let Some(next) = move_cursor(cursor, key, count) {
-            cx.stop_propagation();
-            if let Some(popup) = &mut self.popup {
-                popup.cursor = Some(next);
-            }
-            cx.notify();
+        let Some(next) = move_cursor(cursor, key, count) else {
+            return false;
+        };
+        if let Some(popup) = &mut self.popup {
+            popup.cursor = Some(next);
         }
+        true
     }
 
-    fn pick_reaction(&mut self, ix: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn pick_reaction(&mut self, ix: usize, tx: &mut Tx) {
         let Some(Popup {
             target: Target::Reactions(row) | Target::Message(row),
-            closing: false,
             ..
         }) = self.popup.as_ref()
         else {
             return;
         };
         let row = *row;
-        self.dismiss_popup(w, cx);
-        let Some(m) = self.popup_message(row) else {
+        self.dismiss_popup(tx);
+        let Some(m) = self.popup_message(row).cloned() else {
             return;
         };
         if let Some(emoji) = QUICK_REACTIONS.get(ix) {
-            toggle_reaction(m, emoji, &self.commands);
+            toggle_reaction(&m, emoji, &self.commands);
         } else {
-            self.open_emoji(emoji::EmojiTarget::React(Box::new(m.clone())), w, cx);
+            self.open_emoji(emoji::EmojiTarget::React(Box::new(m)), tx);
         }
     }
 
-    fn popup_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.popup.as_ref().is_some_and(|p| p.active()) {
+    fn popup_action(&mut self, action: Action, tx: &mut Tx) {
+        if self.popup.is_none() {
             return;
         }
         // Logging out takes a second click, as in Settings: the menu stays
         // open for it.
         if matches!(action, Action::Logout) && !self.unlink_armed {
-            self.unlink(cx);
+            self.unlink(tx);
             return;
         }
         let Some(popup) = self.popup.as_mut() else {
@@ -375,7 +374,6 @@ impl Wasabi {
             popup.muted_choices = matches!(action, Action::MuteChoices);
             popup.pin_choices = matches!(action, Action::PinChoices);
             popup.cursor = None;
-            cx.notify();
             return;
         }
         let chat = match &popup.target {
@@ -386,24 +384,24 @@ impl Wasabi {
             Target::Message(row) => Some(row),
             _ => None,
         };
-        let anchor = popup.anchor;
-        self.dismiss_popup(window, cx);
+        let (x, y) = (popup.x, popup.y);
+        self.dismiss_popup(tx);
         if let Some(row) = row {
             let Some(m) = self.popup_message(row).cloned() else {
                 return;
             };
             match action {
-                Action::Reply => self.start_reply(m, window, cx),
-                Action::React => self.show_popup(Target::Reactions(row), anchor, window, cx),
-                Action::Forward => self.start_forward(m, window, cx),
-                Action::Edit => self.start_edit(m, window, cx),
+                Action::Reply => self.start_reply(m, tx),
+                Action::React => self.show_popup(Target::Reactions(row), x, y, tx),
+                Action::Forward => self.start_forward(m, tx),
+                Action::Edit => self.start_edit(m, tx),
                 Action::Copy => {
                     if let Some(body) = m.body {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(body));
+                        tx.copy(body);
                     }
                 }
-                Action::Download => self.get_file(&m, true, cx),
-                Action::Receipts => self.show_receipts(row, cx),
+                Action::Download => self.get_file(&m, true, tx),
+                Action::Receipts => self.show_receipts(row, tx),
                 Action::Star(starred) => {
                     let _ = self.commands.send(Command::Star { row, starred });
                 }
@@ -418,22 +416,22 @@ impl Wasabi {
             return;
         }
         match action {
-            Action::Info => self.open_info(cx),
-            Action::Search => self.search_open_chat(cx),
-            Action::Select => self.start_selecting(cx),
-            Action::Close => self.close_chat(cx),
-            Action::NewGroup => self.ask(prompt::Ask::NewGroup, "", cx),
-            Action::Settings => self.navigate(nav::Page::Settings, false, cx),
-            Action::Starred => self.navigate(nav::Page::Starred, false, cx),
+            Action::Info => self.open_info(tx),
+            Action::Search => self.search_open_chat(tx),
+            Action::Select => self.start_selecting(tx),
+            Action::Close => self.close_chat(tx),
+            Action::NewGroup => self.ask(prompt::Ask::NewGroup, "", tx),
+            Action::Settings => self.navigate(nav::Page::Settings, false, tx),
+            Action::Starred => self.navigate(nav::Page::Starred, false, tx),
             Action::Logout => {
                 // Dismissing disarmed it: arm again so this click counts.
                 self.unlink_armed = true;
-                self.unlink(cx);
+                self.unlink(tx);
             }
             Action::MarkAllRead => {
                 let chats = self.unread_chats();
                 if chats.len() > 1 {
-                    self.ask(prompt::Ask::MarkAllRead(chats), "", cx);
+                    self.ask(prompt::Ask::MarkAllRead(chats), "", tx);
                 } else {
                     for chat in chats {
                         let _ = self.commands.send(Command::MarkRead { chat });
@@ -453,12 +451,12 @@ impl Wasabi {
                     Action::MarkRead => {
                         let _ = self.commands.send(Command::MarkRead { chat });
                     }
-                    Action::ClearChat => self.ask(prompt::Ask::ClearChat(chat, name), "", cx),
-                    _ => self.ask(prompt::Ask::DeleteChat(chat, name), "", cx),
+                    Action::ClearChat => self.ask(prompt::Ask::ClearChat(chat, name), "", tx),
+                    _ => self.ask(prompt::Ask::DeleteChat(chat, name), "", tx),
                 }
             }
-            Action::Pick(pick) => self.pick(pick, cx),
-            Action::Poll => self.start_poll(cx),
+            Action::Pick(pick) => self.pick(pick, tx),
+            Action::Poll => self.start_poll(tx),
             Action::Chat(action) => {
                 if let Some(chat) = chat {
                     let _ = self.commands.send(Command::ChatAction { chat, action });
@@ -468,116 +466,108 @@ impl Wasabi {
         }
     }
 
-    pub(super) fn popup_layer(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    pub(super) fn popup_layer(&self) -> Option<El> {
         let popup = self.popup.as_ref()?;
-        let card = match popup.target {
+        let (width, height) = self.window.get();
+        let backdrop = el()
+            .key("popup-backdrop")
+            .absolute(0., 0.)
+            .size(width, height)
+            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.dismiss_popup(tx))
+            .on_secondary_press(|s: &mut Wasabi, _, tx| s.dismiss_popup(tx));
+        let layer = el().key("popup-layer").size(width, height).child(backdrop);
+        Some(match popup.target {
             Target::Reactions(row) => {
                 let m = self.popup_message(row)?;
-                self.quick_reactions(popup, m, None, window, cx)
+                layer.child(self.quick_reactions(popup, m, None))
             }
             // Like the phone, a message's menu comes with the reactions
             // above it.
             Target::Message(row) => {
-                let menu = self.menu_card(popup, window, cx)?;
+                let menu = self.menu_card(popup)?;
                 let options = popup.options(self);
                 let reacts = options.iter().any(|(_, _, a)| matches!(a, Action::React));
                 let m = self.popup_message(row)?;
-                let (left, top, ..) = menu_frame(popup, options.len(), window);
-                div()
-                    .absolute()
-                    .inset_0()
+                let (left, top, _) = menu_frame(popup, options.len(), (width, height));
+                layer
                     .when(reacts, |d| {
-                        d.child(self.quick_reactions(popup, m, Some((left, top)), window, cx))
+                        d.child(self.quick_reactions(popup, m, Some((left, top))))
                     })
                     .child(menu)
             }
-            _ => self.menu_card(popup, window, cx)?,
-        };
-        Some(self.popup_backdrop(popup, card, cx))
+            _ => layer.child(self.menu_card(popup)?),
+        })
     }
 
     /// The row of quick reactions. With a menu (`beside`, its top-left),
     /// it sits just above the menu, aligned to its right edge.
-    fn quick_reactions(
-        &self,
-        popup: &Popup,
-        m: &Message,
-        beside: Option<(f32, f32)>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let t = popup.progress.value;
-        let scale = if popup.closing { 1. } else { 0.75 + 0.25 * t };
-        let width = 298. * scale;
-        let view = window.viewport_size();
-        let y = f32::from(popup.anchor.y);
+    fn quick_reactions(&self, popup: &Popup, m: &Message, beside: Option<(f32, f32)>) -> El {
+        let width = 298.;
+        let view = self.window.get();
+        let y = popup.y;
         let (left, top) = match beside {
             Some((menu_left, menu_top)) => (
-                fit(menu_left + 216. - width, width, view.width),
+                fit(menu_left + 216. - width, width, view.0),
                 (menu_top - 62.).max(8.),
             ),
             None => (
-                fit(f32::from(popup.anchor.x) - width / 2., width, view.width),
-                fit(if y > 78. { y - 72. } else { y + 18. }, 54., view.height),
+                fit(popup.x - width / 2., width, view.0),
+                fit(if y > 78. { y - 72. } else { y + 18. }, 54., view.1),
             ),
         };
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top + 8. * (1. - t)))
-            .occlude()
-            .w(px(width))
-            .h(px(54. * scale))
-            .rounded_full()
-            .bg(rgb(theme::panel()))
-            .shadow_md()
-            .opacity(t)
-            .flex()
-            .items_center()
-            .justify_center()
+        row()
+            .key("quick-reactions")
+            .absolute(left, top)
+            .size(width, 54.)
+            .radius(27.)
+            .fill(color(theme::panel()))
+            .shadow(4., 12., color(0).alpha(0.25))
+            .center()
+            .hit()
+            .on_press(|_: &mut Wasabi| {})
+            .transition(Transition::opacity().combined(Transition::offset(0., 8.)))
             .children(
                 QUICK_REACTIONS
                     .into_iter()
-                    .chain(["＋"])
+                    .chain(["more"])
                     .enumerate()
                     .map(|(ix, emoji)| {
                         let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
-                        let size = 24.
-                            * scale
-                            * (0.6 + 0.4 * ((t - ix as f32 * 0.04) * 1.35).clamp(0., 1.));
-                        div()
-                            .id(("quick", ix))
-                            .size(px(40. * scale))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .when(mine, |d| d.bg(rgb(theme::selected())))
-                            .when(beside.is_none() && popup.cursor == Some(ix), |d| {
-                                d.bg(rgb(theme::raised()))
+                        let tint = if emoji == "❤️" {
+                            0xe3404b
+                        } else {
+                            theme::text()
+                        };
+                        el().key(format!("quick-{ix}"))
+                            .role("button")
+                            .label(if ix < QUICK_REACTIONS.len() {
+                                emoji
+                            } else {
+                                "More reactions"
                             })
-                            .hover(|s| s.bg(rgb(theme::raised())).text_size(px(29.)))
-                            .text_size(px(size))
-                            .when(emoji == "❤️", |d| d.text_color(rgb(0xe3404b)))
-                            .child(emoji)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.pick_reaction(ix, w, cx);
-                            }))
+                            .focusable(true)
+                            .size(40., 40.)
+                            .radius(20.)
+                            .center()
+                            .cursor(Cursor::Pointer)
+                            .when(mine, |d| d.fill(color(theme::selected())))
+                            .when(beside.is_none() && popup.cursor == Some(ix), |d| {
+                                d.fill(color(theme::raised()))
+                            })
+                            .hover_fill(color(theme::raised()))
+                            .hover_scale(1.15)
+                            .press_scale(0.96)
+                            .child(if ix < QUICK_REACTIONS.len() {
+                                text(emoji).font(style(24., 400.)).color(color(tint))
+                            } else {
+                                icon(Icon::Plus, 22.)
+                            })
+                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.pick_reaction(ix, tx))
                     }),
             )
     }
 
-    fn menu_card(
-        &self,
-        popup: &Popup,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    fn menu_card(&self, popup: &Popup) -> Option<El> {
         let options = popup.options(self);
         if options.is_empty() {
             return None;
@@ -585,97 +575,54 @@ impl Wasabi {
         if matches!(popup.target, Target::Reactions(_)) {
             return None;
         }
-        let progress = popup.progress.value;
-        let scale = if popup.closing {
-            1.
-        } else {
-            0.95 + 0.05 * progress
-        };
-        let (left, top, width) = menu_frame(popup, options.len(), window);
-        let card = div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .opacity(progress)
-            .occlude()
-            .rounded(px(16.))
-            .p(px(8. * scale))
-            .border_1()
-            .border_color(rgb(theme::border()))
-            .shadow_md()
-            .bg(rgb(theme::panel()))
+        let (left, top, width) = menu_frame(popup, options.len(), self.window.get());
+        let card = col()
+            .key("popup-menu")
+            .absolute(left, top)
+            .w(width)
+            .radius(16.)
+            .padding(8.)
+            .border(1., color(theme::border()))
+            .shadow(4., 12., color(0).alpha(0.25))
+            .fill(color(theme::panel()))
+            .hit()
+            .on_press(|_: &mut Wasabi| {})
+            .transition(Transition::opacity().combined(Transition::offset(0., 8.)))
             .children(
                 options
                     .into_iter()
                     .enumerate()
                     .map(|(ix, (name, label, action))| {
-                        div()
-                            .id(label)
-                            .when(popup.cursor == Some(ix), |d| d.bg(rgb(theme::raised())))
-                            .h(px(36. * scale))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .rounded_lg()
-                            .text_size(px(14. * scale))
-                            .when(
-                                matches!(action, Action::Delete(_) | Action::DeleteChat)
-                                    || (matches!(action, Action::Logout) && self.unlink_armed),
-                                |d| d.text_color(rgb(theme::danger())),
-                            )
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::raised())))
-                            .child(icon(name, 18. * scale).text_color(rgb(
-                                if matches!(popup.target, Target::Attach) {
-                                    attach_tint(action)
-                                } else {
-                                    theme::muted()
-                                },
-                            )))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.popup_action(action, window, cx)
-                            }))
+                        let danger = matches!(action, Action::Delete(_) | Action::DeleteChat)
+                            || (matches!(action, Action::Logout) && self.unlink_armed);
+                        let tint = if matches!(popup.target, Target::Attach) {
+                            attach_tint(action)
+                        } else {
+                            theme::muted()
+                        };
+                        row()
+                            .key(format!("menu-{label}"))
+                            .role("button")
+                            .label(label)
+                            .focusable(true)
+                            .when(popup.cursor == Some(ix), |d| d.fill(color(theme::raised())))
+                            .h(36.)
+                            .px(8.)
+                            .center_y()
+                            .gap(12.)
+                            .radius(8.)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(color(theme::raised()))
+                            .child(icon(name, 18.).color(color(tint)))
+                            .child(text(label).font(BODY).color(color(if danger {
+                                theme::danger()
+                            } else {
+                                theme::text()
+                            })))
+                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.popup_action(action, tx))
                     }),
             );
         Some(card)
-    }
-
-    fn popup_backdrop(
-        &self,
-        popup: &Popup,
-        card: gpui::Div,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        div()
-            .absolute()
-            .inset_0()
-            .when(popup.active(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.dismiss_popup(w, cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.dismiss_popup(w, cx);
-                            }),
-                        ),
-                )
-            })
-            .child(card)
-            .into_any_element()
     }
 }
 
@@ -706,39 +653,22 @@ fn attach_tint(action: Action) -> u32 {
 }
 
 /// Where a menu of `count` rows goes: its left, top and width.
-fn menu_frame(popup: &Popup, count: usize, window: &Window) -> (f32, f32, f32) {
-    let view = window.viewport_size();
-    let progress = popup.progress.value;
-    let scale = if popup.closing {
-        1.
-    } else {
-        0.95 + 0.05 * progress
-    };
-    let width = 216. * scale;
-    let height = (16. + 36. * count as f32) * scale + 2.;
-    let offset = if popup.closing {
-        0.
-    } else {
-        8. * (1. - progress)
-    };
-    let x = f32::from(popup.anchor.x);
-    let y = f32::from(popup.anchor.y);
+fn menu_frame(popup: &Popup, count: usize, view: (f32, f32)) -> (f32, f32, f32) {
+    let width = 216.;
+    let height = 16. + 36. * count as f32 + 2.;
+    let (x, y) = (popup.x, popup.y);
     let (left, top) = match popup.target {
-        Target::Header => (x + 16. - width, 54. - offset),
-        Target::Main => (x + 16. - width, y + 18. - offset),
-        Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y - offset),
+        Target::Header => (x + 16. - width, 54.),
+        Target::Main => (x + 16. - width, y + 18.),
+        Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y),
         // Opens up from the attach button, its left edge on the button's.
-        Target::Attach => (x - 20., y - 24. - height + offset),
+        Target::Attach => (x - 20., y - 24. - height),
     };
-    (
-        fit(left, width, view.width),
-        fit(top, height, view.height),
-        width,
-    )
+    (fit(left, width, view.0), fit(top, height, view.1), width)
 }
 
-fn fit(position: f32, size: f32, available: Pixels) -> f32 {
-    position.clamp(8., (f32::from(available) - size - 8.).max(8.))
+fn fit(position: f32, size: f32, available: f32) -> f32 {
+    position.clamp(8., (available - size - 8.).max(8.))
 }
 
 #[cfg(test)]
@@ -757,9 +687,9 @@ mod tests {
 
     #[test]
     fn menus_stay_on_screen_at_edges() {
-        assert_eq!(fit(-100., 216., px(800.)), 8.);
-        assert_eq!(fit(780., 216., px(800.)), 576.);
-        assert_eq!(fit(64., 216., px(800.)), 64.);
-        assert_eq!(fit(64., 216., px(200.)), 8.);
+        assert_eq!(fit(-100., 216., 800.), 8.);
+        assert_eq!(fit(780., 216., 800.), 576.);
+        assert_eq!(fit(64., 216., 800.), 64.);
+        assert_eq!(fit(64., 216., 200.), 8.);
     }
 }

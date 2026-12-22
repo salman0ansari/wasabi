@@ -1,7 +1,10 @@
 //! Window placement and the draggable edges of the client-side frame.
 use super::*;
-use gpui::{Bounds, CursorStyle, MouseButton, ResizeEdge, WindowBounds};
+use rune::{ResizeEdge, WindowPlacement};
 use serde::{Deserialize, Serialize};
+
+/// The smallest window, in points.
+const MIN: (f32, f32) = (760., 560.);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,6 +16,8 @@ pub(crate) struct Placement {
     maximized: bool,
     pub inbox: f32,
     pub info: f32,
+    /// Physical pixels per point where the window last was.
+    scale: f32,
 }
 
 impl Default for Placement {
@@ -25,6 +30,7 @@ impl Default for Placement {
             maximized: false,
             inbox: 376.,
             info: 356.,
+            scale: 1.,
         }
     }
 }
@@ -41,50 +47,75 @@ impl Placement {
             .unwrap_or_default()
     }
 
-    fn fit(self, area: Bounds<gpui::Pixels>) -> Bounds<gpui::Pixels> {
-        let width = px(self.width.max(760.)).min(area.size.width);
-        let height = px(self.height.max(560.)).min(area.size.height);
-        let coordinate = |value: Option<f32>, start, space: gpui::Pixels| {
+    /// The content size to open with, in points.
+    pub fn size(&self) -> (f32, f32) {
+        (self.width.max(MIN.0), self.height.max(MIN.1))
+    }
+
+    /// Where to reopen the window, if anything was saved about that.
+    pub fn saved(&self) -> Option<WindowPlacement> {
+        let position = self
+            .x
+            .zip(self.y)
+            .filter(|(x, y)| x.is_finite() && y.is_finite());
+        if position.is_none() && !self.maximized {
+            return None;
+        }
+        let (x, y) = position.unwrap_or_default();
+        let scale = if self.scale.is_finite() && self.scale > 0. {
+            self.scale
+        } else {
+            1.
+        };
+        let (width, height) = self.size();
+        let physical = |n: f32| (n * scale).round();
+        let position = (physical(x) as i32, physical(y) as i32);
+        Some(WindowPlacement {
+            position,
+            content_position: position,
+            content_size: (physical(width) as u32, physical(height) as u32),
+            scale: f64::from(scale),
+            maximized: self.maximized,
+            ..Default::default()
+        })
+    }
+
+    /// This placement moved and shrunk to fit a display's `area`; both are
+    /// (x, y, width, height) in points.
+    fn fit(self, area: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let (left, top, across, down) = area;
+        let (width, height) = self.size();
+        let (width, height) = (width.min(across), height.min(down));
+        let coordinate = |value: Option<f32>, start: f32, space: f32| {
             value
                 .filter(|n| n.is_finite())
-                .map(px)
                 .unwrap_or(start + space / 2.)
                 .clamp(start, start + space)
         };
-        Bounds::new(
-            point(
-                coordinate(self.x, area.origin.x, area.size.width - width),
-                coordinate(self.y, area.origin.y, area.size.height - height),
-            ),
-            size(width, height),
+        (
+            coordinate(self.x, left, across - width),
+            coordinate(self.y, top, down - height),
+            width,
+            height,
         )
     }
 
-    pub fn bounds(self, cx: &gpui::App) -> WindowBounds {
-        let saved = self.x.zip(self.y).map(|(x, y)| point(px(x), px(y)));
-        let rect = cx
-            .displays()
-            .into_iter()
-            .find(|d| saved.is_some_and(|p| d.bounds().contains(&p)))
-            .or_else(|| cx.primary_display())
-            .map(|d| self.fit(d.visible_bounds()))
-            .unwrap_or_else(|| Bounds::centered(None, size(px(1360.), px(920.)), cx));
-        if self.maximized {
-            WindowBounds::Maximized(rect)
-        } else {
-            WindowBounds::Windowed(rect)
+    /// Note where the window is now. A maximized or full-screen window keeps
+    /// the frame it goes back to.
+    fn capture(&mut self, window: &WindowPlacement) {
+        if window.minimized {
+            return;
         }
-    }
-
-    pub fn capture(&mut self, window: &Window) {
-        let state = window.window_bounds();
-        self.maximized = matches!(state, WindowBounds::Maximized(_));
-        if let WindowBounds::Windowed(b) = state {
-            self.x = Some(b.origin.x.into());
-            self.y = Some(b.origin.y.into());
-            self.width = b.size.width.into();
-            self.height = b.size.height.into();
+        self.maximized = window.maximized;
+        if window.maximized || window.full_screen || window.scale.is_nan() || window.scale <= 0. {
+            return;
         }
+        let points = |n: f64| (n / window.scale) as f32;
+        self.scale = window.scale as f32;
+        self.x = Some(points(window.position.0.into()));
+        self.y = Some(points(window.position.1.into()));
+        self.width = points(window.content_size.0.into());
+        self.height = points(window.content_size.1.into());
     }
 
     pub fn save(self) {
@@ -102,137 +133,142 @@ impl Placement {
     }
 }
 
-pub fn drag() -> gpui::Div {
-    div().on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count == 2 {
-            window.zoom_window();
-        } else {
-            window.start_window_move();
-        }
-    })
+/// Pressing `element` moves the window; a double press maximizes it.
+pub(crate) fn drag(element: El) -> El {
+    element.window_drag()
 }
 
-pub fn edges() -> impl IntoIterator<Item = gpui::Div> {
+/// The resize handles around a window that isn't maximized.
+pub(crate) fn edges(floating: bool) -> Vec<El> {
     use ResizeEdge::*;
+    if !floating {
+        return Vec::new();
+    }
     [
-        Top,
-        Bottom,
-        Left,
-        Right,
-        TopLeft,
-        TopRight,
-        BottomLeft,
-        BottomRight,
+        North, South, West, East, NorthWest, NorthEast, SouthWest, SouthEast,
     ]
-    .map(|e| {
-        let cursor = match e {
-            Top | Bottom => CursorStyle::ResizeUpDown,
-            Left | Right => CursorStyle::ResizeLeftRight,
-            TopLeft | BottomRight => CursorStyle::ResizeUpLeftDownRight,
-            _ => CursorStyle::ResizeUpRightDownLeft,
-        };
-        div()
-            .absolute()
-            .cursor(cursor)
-            .when(matches!(e, Top | Bottom), |d| d.w_full().h(px(4.)))
-            .when(matches!(e, Left | Right), |d| d.h_full().w(px(4.)))
-            .when(!matches!(e, Top | Bottom | Left | Right), |d| {
-                d.size(px(13.))
-            })
-            .when(matches!(e, Top | TopLeft | TopRight | Right | Left), |d| {
-                d.top_0()
-            })
-            .when(matches!(e, Bottom | BottomLeft | BottomRight), |d| {
-                d.bottom_0()
-            })
-            .when(matches!(e, Right | TopRight | BottomRight), |d| d.right_0())
-            .when(
-                matches!(e, Left | TopLeft | BottomLeft | Top | Bottom),
-                |d| d.left_0(),
-            )
-            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                cx.stop_propagation();
-                w.start_window_resize(e);
-            })
+    .into_iter()
+    .map(|edge| {
+        let handle = el().key(format!("edge-{edge:?}")).window_resize(edge);
+        match edge {
+            North => handle.pin(Some(0.), Some(0.), Some(0.), None).h(4.),
+            South => handle.pin(Some(0.), None, Some(0.), Some(0.)).h(4.),
+            West => handle.pin(Some(0.), Some(0.), None, Some(0.)).w(4.),
+            East => handle.pin(None, Some(0.), Some(0.), Some(0.)).w(4.),
+            NorthWest => handle.pin(Some(0.), Some(0.), None, None).size(13., 13.),
+            NorthEast => handle.pin(None, Some(0.), Some(0.), None).size(13., 13.),
+            SouthWest => handle.pin(Some(0.), None, None, Some(0.)).size(13., 13.),
+            SouthEast => handle.pin(None, None, Some(0.), Some(0.)).size(13., 13.),
+        }
     })
+    .collect()
 }
 
 impl Wasabi {
-    pub(crate) fn save_placement(&mut self, cx: &mut Context<Self>) {
+    /// Save the placement once it stops changing.
+    pub(crate) fn save_placement(&mut self) {
         let state = self.placement;
-        let timer = cx
-            .background_executor()
-            .timer(std::time::Duration::from_millis(400));
-        self.pending_save = Some(cx.background_spawn(async move {
-            timer.await;
-            state.save();
-        }));
+        self.pending_save = Some(self.after(Duration::from_millis(400), move |_, _| state.save()));
     }
+
+    /// The window moved, resized or was maximized.
+    pub(crate) fn moved(&mut self, window: WindowPlacement, tx: &mut Tx) -> bool {
+        // As it first opens: the display may be smaller than the one the
+        // size was saved on.
+        if self.pending_save.is_none()
+            && !window.maximized
+            && let Some(((x, y), (across, down))) = window.logical_work_area()
+        {
+            let (width, height) = self.placement.size();
+            if width > across || height > down {
+                let (_, _, width, height) = self.placement.fit((x as f32, y as f32, across, down));
+                tx.resize_window((width, height));
+            }
+        }
+        self.placement.capture(&window);
+        self.save_placement();
+        false
+    }
+
+    /// Take the size from what was last drawn: some desktops never report
+    /// where a window is.
+    fn capture_drawn(&mut self) {
+        self.placement.maximized = self.maximized.get();
+        if !self.placement.maximized {
+            (self.placement.width, self.placement.height) = self.window.get();
+        }
+    }
+
     /// The window was focused or left: online only while it's in use.
-    pub(crate) fn set_looking(&mut self, looking: bool) {
+    pub(crate) fn set_looking(&mut self, looking: bool, _tx: &mut Tx) {
+        self.focused = looking;
         if !looking {
             self.stop_typing();
+            self.capture_drawn();
+            self.save_placement();
         }
         let _ = self.commands.send(Command::Presence(looking));
     }
 
-    pub(crate) fn closed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.placement.capture(window);
+    pub(crate) fn closed(&mut self, tx: &mut Tx) {
+        self.set_looking(false, tx);
         self.placement.save();
         self.close_media();
-        self.set_looking(false);
         if !self.keeps_running_when_closed() {
-            cx.quit();
+            tx.quit();
         }
     }
 
-    pub(super) fn controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = |id: &'static str, name| {
-            motion::button(id, cx)
-                .size(px(29.))
-                .rounded_full()
-                .cursor_pointer()
-                .flex()
-                .justify_center()
-                .items_center()
-                .hover(move |d| {
-                    if id == "close-window" {
-                        d.bg(rgb(theme::danger())).text_color(rgb(0xffffff))
-                    } else {
-                        d.bg(rgb(theme::raised()))
-                    }
+    /// Minimise, maximise and close, in the top right corner.
+    pub(super) fn controls(&self) -> El {
+        let button = |id: &'static str, label: &'static str, name: Icon| {
+            let close = id == "close-window";
+            let glyph = icon(name, 15.);
+            el().key(id)
+                .size(29., 29.)
+                .radius(14.5)
+                .center()
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .press_scale(0.96)
+                .hover_fill(color(if close {
+                    theme::danger()
+                } else {
+                    theme::raised()
+                }))
+                .when(close, |d| d.hover_group())
+                .child(if close {
+                    glyph.group_color(color(0xffffff))
+                } else {
+                    glyph
                 })
-                .child(self.motion.icon(id, name, 15.))
         };
-        div()
-            .absolute()
-            .top(px(17.))
-            .right_0()
-            .pr(px(12.))
-            .pl_1()
-            .when(self.motion.info.value > 0., |d| {
-                d.occlude().bg(rgb(theme::panel()))
-            })
-            .flex()
-            .items_center()
-            .text_color(rgb(theme::muted()))
-            .child(button("minimize-window", Icon::Minus).on_click(|_, w, _| w.minimize_window()))
+        let maximize = if self.maximized.get() {
+            Icon::Copy
+        } else {
+            Icon::Square
+        };
+        row()
+            .key("window-controls")
+            .pin(None, Some(17.), Some(0.), None)
+            .pr(12.)
+            .pl(4.)
+            .center_y()
+            .when(self.info.open, |d| d.hit().fill(color(theme::panel())))
             .child(
-                button(
-                    "maximize-window",
-                    if window.is_maximized() {
-                        Icon::Copy
-                    } else {
-                        Icon::Square
-                    },
-                )
-                .on_click(|_, w, _| w.zoom_window()),
+                button("minimize-window", "Minimise", Icon::Minus)
+                    .on_press(|_: &mut Wasabi, tx: &mut Tx| tx.minimize()),
             )
             .child(
-                button("close-window", Icon::X).on_click(cx.listener(|this, _, w, cx| {
-                    this.closed(w, cx);
-                    w.remove_window();
-                })),
+                button("maximize-window", "Maximise", maximize)
+                    .on_press(|_: &mut Wasabi, tx: &mut Tx| tx.toggle_maximized()),
+            )
+            .child(
+                // Closing runs `closed`.
+                button("close-window", "Close", Icon::X)
+                    .on_press(|_: &mut Wasabi, tx: &mut Tx| tx.close_window()),
             )
     }
 }
@@ -242,7 +278,7 @@ mod tests {
     use super::*;
     #[test]
     fn placement_fits_a_smaller_display_after_undocking() {
-        let small = Bounds::new(point(px(0.), px(24.)), size(px(1100.), px(740.)));
+        let small = (0., 24., 1100., 740.);
         let saved = Placement {
             x: Some(-1800.),
             y: Some(400.),

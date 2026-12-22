@@ -310,7 +310,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!preview.thumbnail);
-        assert_eq!(preview.frames[0].buffer().as_raw(), &[3, 2, 1, 255]);
+        assert_eq!(preview.frames[0].buffer().as_raw(), &[1, 2, 3, 255]);
         assert!(download.is_none());
 
         let mut sticker = wa::message::StickerMessage::default();

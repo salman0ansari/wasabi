@@ -1,4 +1,4 @@
-//! Plain data types shared by every module. No GPUI, SQL or SDK types here.
+//! Plain data types shared by every module. No Rune, SQL or SDK types here.
 
 /// Someone with Status posts from the last day.
 #[derive(Clone, Debug, PartialEq, Eq)]

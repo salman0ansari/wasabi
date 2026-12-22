@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::{GroupInfo, MemberReceipt};
 use crate::wa::GroupAct;
+use rune::Transition;
 
 #[derive(Default)]
 pub(super) struct InfoPanel {
@@ -12,7 +13,7 @@ pub(super) struct InfoPanel {
     /// Page boundaries let us go back without retaining decoded photos.
     cursors: Vec<(i64, i64)>,
     more: bool,
-    loading: Option<gpui::Task<()>>,
+    loading: Option<Task>,
     /// The group shown, and what is known about it.
     info: Option<(String, Rc<GroupInfo>)>,
     /// Showing who has our message in this row, instead of the group.
@@ -39,49 +40,80 @@ impl InfoPanel {
     }
 }
 
-impl Wasabi {
-    pub(super) fn toggle_info(&mut self, cx: &mut Context<Self>) {
-        self.info.open = !self.info.open;
-        if self.info.open {
-            self.info.clear_details();
-            self.load_info(cx);
+/// An accent heading over a part of the panel.
+fn heading(label: &'static str) -> El {
+    text(label)
+        .font(style(12., 600.))
+        .color(color(theme::accent()))
+        .px(16.)
+        .pt(16.)
+        .pb(4.)
+}
+
+/// A small text button.
+fn small(key: impl Into<String>, label: &'static str, danger: bool) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(8.)
+        .py(2.)
+        .radius(6.)
+        .hover_fill(color(theme::raised()))
+        .press_scale(0.96)
+        .child(text(label).font(SMALL).color(color(if danger {
+            theme::danger()
         } else {
-            // Keep the visible page until the panel slides out.
-            self.info.loading = None;
+            theme::accent()
+        })))
+}
+
+/// 13 px text.
+fn note(t: impl Into<String>) -> El {
+    text(t.into())
+        .font(style(13., 400.))
+        .color(color(theme::muted()))
+}
+
+impl Wasabi {
+    pub(super) fn toggle_info(&mut self, _tx: &mut Tx) {
+        self.info.open = !self.info.open;
+        // The page leaving stays on screen as it was last drawn.
+        self.info.clear_details();
+        if self.info.open {
+            self.load_info();
         }
-        cx.notify();
     }
 
-    pub(super) fn back_from_info(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn back_from_info(&mut self, tx: &mut Tx) {
         if self.info.gallery && self.info.receipts.is_none() {
             self.info.gallery = false;
             self.info.cursors.clear();
-            self.load_gallery(cx);
-            cx.notify();
+            self.load_gallery();
         } else {
-            self.toggle_info(cx);
+            self.toggle_info(tx);
         }
     }
 
     /// Show the panel on the open group.
-    pub(super) fn open_info(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_info(&mut self, tx: &mut Tx) {
         if !self.info.open || self.info.receipts.is_some() {
-            self.toggle_info(cx);
+            self.toggle_info(tx);
             if !self.info.open {
-                self.toggle_info(cx);
+                self.toggle_info(tx);
             }
         }
     }
 
-    pub(super) fn arm_leave(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn arm_leave(&mut self, _tx: &mut Tx) {
         self.info.leave_armed = true;
-        cx.notify();
     }
 
     /// A group's invite link arrived, and is on the clipboard.
-    pub(super) fn show_invite(&mut self, chat: String, link: String, cx: &mut Context<Self>) {
+    pub(super) fn show_invite(&mut self, chat: String, link: String, tx: &mut Tx) {
         self.info.invite = Some((chat, link));
-        self.open_info(cx);
+        self.open_info(tx);
     }
 
     /// The open group's description, as last read.
@@ -92,48 +124,41 @@ impl Wasabi {
             .flatten()
     }
 
-    fn group_command(&mut self, act: GroupAct, cx: &mut Context<Self>) {
+    fn group_command(&mut self, act: GroupAct, _tx: &mut Tx) {
         if let Some(chat) = self.selected.clone() {
             let _ = self.commands.send(Command::Group { chat, act });
         }
         self.info.member = None;
         self.info.leave_armed = false;
-        cx.notify();
     }
 
     /// Show who has our message in this row.
-    pub(super) fn show_receipts(&mut self, row: i64, cx: &mut Context<Self>) {
+    pub(super) fn show_receipts(&mut self, row: i64, _tx: &mut Tx) {
         self.info.open = true;
         self.info.receipts = Some((row, Rc::default()));
-        self.load_info(cx);
-        cx.notify();
+        self.load_info();
     }
 
     /// Re-read the open group's info, if the panel is showing.
-    pub(super) fn load_info(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_info(&mut self) {
         if self.info.open
             && let Some((row, _)) = self.info.receipts
         {
             let paths = self.paths.clone();
-            cx.spawn(async move |this, cx| {
-                let receipts = cx
-                    .background_executor()
-                    .spawn(async move { read(&paths, |s| s.receipts(row)) })
-                    .await;
-                this.update(cx, |this, cx| match receipts {
+            self.work(
+                move || read(&paths, |s| s.receipts(row)),
+                move |this, receipts, _| match receipts {
                     Ok(receipts) if this.info.receipts.as_ref().is_some_and(|(r, _)| *r == row) => {
                         this.info.receipts = Some((row, Rc::new(receipts)));
-                        cx.notify();
                     }
                     Ok(_) => {}
                     Err(e) => log::warn!("could not read receipts: {e:#}"),
-                })
-                .ok();
-            })
+                },
+            )
             .detach();
         }
         if self.info.open && self.info.receipts.is_none() {
-            self.load_gallery(cx);
+            self.load_gallery();
         }
         let Some(chat) = self.selected.clone().filter(|c| c.ends_with("@g.us")) else {
             self.info.info = None;
@@ -143,13 +168,10 @@ impl Wasabi {
             return;
         }
         let paths = self.paths.clone();
-        cx.spawn(async move |this, cx| {
-            let wanted = chat.clone();
-            let info = cx
-                .background_executor()
-                .spawn(async move { read(&paths, |s| s.group_info(&wanted)) })
-                .await;
-            this.update(cx, |this, cx| {
+        let wanted = chat.clone();
+        self.work(
+            move || read(&paths, |s| s.group_info(&wanted)),
+            move |this, info, _| {
                 if this.selected.as_deref() != Some(chat.as_str()) {
                     return;
                 }
@@ -157,23 +179,15 @@ impl Wasabi {
                     Ok(info) => this.info.info = info.map(|i| (chat, Rc::new(i))),
                     Err(e) => log::warn!("could not read group info: {e:#}"),
                 }
-                cx.notify();
-            })
-            .ok();
-        })
+            },
+        )
         .detach();
     }
 
     /// The panel, when it's open on a group.
-    pub(super) fn info_panel(
-        &self,
-        width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        use gpui::AnimationExt;
+    pub(super) fn info_panel(&self, width: f32) -> Option<El> {
         let chat = self.selected.as_deref()?;
-        if !self.info.open && self.motion.info.value == 0. {
+        if !self.info.open {
             return None;
         }
         let info = self
@@ -182,16 +196,6 @@ impl Wasabi {
             .as_ref()
             .filter(|(jid, _)| jid == chat)
             .map(|(_, info)| info.clone());
-        let heading = |text: String| {
-            div()
-                .px_4()
-                .pt_4()
-                .pb_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::accent()))
-                .child(text)
-        };
         let when = |ts: i64| {
             chrono::DateTime::from_timestamp(ts, 0)
                 .map(|d| {
@@ -201,124 +205,114 @@ impl Wasabi {
                 })
                 .unwrap_or_default()
         };
-        let body: gpui::AnyElement = match (&self.info.receipts, info) {
+        let body = match (&self.info.receipts, info) {
             (Some((_, receipts)), _) => {
                 let line = |r: &MemberReceipt, ts: i64| {
-                    div()
-                        .px_4()
-                        .py_1p5()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(avatar(&r.name))
-                        .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
+                    row()
+                        .px(16.)
+                        .py(6.)
+                        .center_y()
+                        .gap(12.)
+                        .child(super::thread::avatar(&r.name))
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::muted()))
-                                .child(when(ts)),
+                            text(r.name.clone())
+                                .font(BODY)
+                                .color(color(theme::text()))
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
                         )
+                        .child(text(when(ts)).font(SMALL).color(color(theme::muted())))
                 };
-                let read: Vec<_> = receipts
+                let read: Vec<El> = receipts
                     .iter()
                     .filter_map(|r| r.read.map(|ts| line(r, ts)))
                     .collect();
-                let delivered: Vec<_> = receipts
+                let delivered: Vec<El> = receipts
                     .iter()
                     .filter(|r| r.read.is_none())
                     .filter_map(|r| r.delivered.map(|ts| line(r, ts)))
                     .collect();
                 let nothing = read.is_empty() && delivered.is_empty();
-                div()
+                col()
                     .when(!read.is_empty(), |d| {
-                        d.child(heading("Read by".into())).children(read)
+                        d.child(heading("Read by")).children(read)
                     })
                     .when(!delivered.is_empty(), |d| {
-                        d.child(heading("Delivered to".into())).children(delivered)
+                        d.child(heading("Delivered to")).children(delivered)
                     })
                     .when(nothing, |d| {
                         d.child(
-                            div()
-                                .p_4()
-                                .text_color(rgb(theme::muted()))
-                                .child("No receipts yet. Phones that read it will show here."),
+                            text("No receipts yet. Phones that read it will show here.")
+                                .font(BODY)
+                                .color(color(theme::muted()))
+                                .wrap()
+                                .padding(16.),
                         )
                     })
-                    .into_any_element()
             }
-            (None, _) if self.info.gallery => self.gallery(width, window, cx).into_any_element(),
-            (None, None) => self
-                .summary(chat, None, width, window, cx)
-                .into_any_element(),
+            (None, _) if self.info.gallery => self.gallery(width),
+            (None, None) => self.summary(chat, None, width),
             (None, Some(info)) => {
                 let admin = info.members.iter().any(|m| m.me && m.admin);
-                let small = |id: SharedString, label: &'static str, danger: bool| {
-                    div()
-                        .id(id)
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgb(if danger {
-                            theme::danger()
-                        } else {
-                            theme::accent()
-                        }))
-                        .hover(|s| s.bg(rgb(theme::raised())))
-                        .child(label)
-                };
-                let members: Vec<_> = info
+                let members: Vec<El> = info
                     .members
                     .iter()
                     .map(|m| {
                         let open =
                             admin && !m.me && self.info.member.as_deref() == Some(m.jid.as_str());
                         let jid = m.jid.clone();
-                        let row = div()
-                            .id(SharedString::from(format!("member-{}", m.jid)))
+                        let line = row()
+                            .key(format!("member-{}", m.jid))
                             .when(admin && !m.me, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(theme::raised())))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                d.role("button")
+                                    .label(m.name.clone())
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .hover_fill(color(theme::raised()))
+                                    .on_press(move |this: &mut Wasabi| {
                                         this.info.member = (this.info.member.as_deref()
                                             != Some(jid.as_str()))
                                         .then(|| jid.clone());
-                                        cx.notify();
-                                    }))
+                                    })
                             })
-                            .px_4()
-                            .py_1p5()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(self.portrait(&m.jid, &m.name, 32., cx))
-                            .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
+                            .px(16.)
+                            .py(6.)
+                            .center_y()
+                            .gap(12.)
+                            .child(self.portrait(&m.jid, &m.name, 32.))
+                            .child(
+                                text(m.name.clone())
+                                    .font(BODY)
+                                    .color(color(theme::text()))
+                                    .grow(1.)
+                                    .min_w(0.)
+                                    .truncate(),
+                            )
                             .when(m.admin, |d| {
                                 d.child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(rgb(theme::border()))
-                                        .text_xs()
-                                        .text_color(rgb(theme::accent()))
-                                        .child("Group Admin"),
+                                    el().px(6.)
+                                        .radius(6.)
+                                        .border(1., color(theme::border()))
+                                        .child(
+                                            text("Group Admin")
+                                                .font(SMALL)
+                                                .color(color(theme::accent())),
+                                        ),
                                 )
                             });
                         let (promote, remove) = (m.jid.clone(), m.jid.clone());
                         let is_admin = m.admin;
-                        div().child(row).when(open, |d| {
+                        col().child(line).when(open, |d| {
                             d.child(
-                                div()
-                                    .px_4()
-                                    .pb_2()
-                                    .pl(px(60.))
-                                    .flex()
-                                    .gap_1()
+                                row()
+                                    .px(16.)
+                                    .pb(8.)
+                                    .pl(60.)
+                                    .gap(4.)
                                     .child(
                                         small(
-                                            format!("promote-{promote}").into(),
+                                            format!("promote-{promote}"),
                                             if is_admin {
                                                 "Dismiss as admin"
                                             } else {
@@ -326,25 +320,26 @@ impl Wasabi {
                                             },
                                             false,
                                         )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                                        .on_press(
+                                            move |this: &mut Wasabi, tx: &mut Tx| {
                                                 let act = if is_admin {
                                                     GroupAct::Demote(promote.clone())
                                                 } else {
                                                     GroupAct::Promote(promote.clone())
                                                 };
-                                                this.group_command(act, cx);
-                                            }),
+                                                this.group_command(act, tx);
+                                            },
                                         ),
                                     )
                                     .child(
-                                        small(format!("remove-{remove}").into(), "Remove", true)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                        small(format!("remove-{remove}"), "Remove", true).on_press(
+                                            move |this: &mut Wasabi, tx: &mut Tx| {
                                                 this.group_command(
                                                     GroupAct::Remove(remove.clone()),
-                                                    cx,
+                                                    tx,
                                                 );
-                                            })),
+                                            },
+                                        ),
                                     ),
                             )
                         })
@@ -357,74 +352,80 @@ impl Wasabi {
                     .filter(|(c, _)| c == chat)
                     .map(|(_, link)| link.clone());
                 let armed = self.info.leave_armed;
-                div()
-                    .child(self.summary(chat, Some(&info), width, window, cx))
+                col()
+                    .child(self.summary(chat, Some(&info), width))
                     .child(
-                        div()
-                            .px_4()
-                            .pt_3()
-                            .pb_1()
-                            .flex()
+                        row()
+                            .px(16.)
+                            .pt(12.)
+                            .pb(4.)
                             .justify_between()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Participants")
                             .child(
-                                div()
-                                    .text_color(rgb(theme::muted()))
-                                    .child(info.members.len().to_string()),
+                                text("Participants")
+                                    .font(style(14., 600.))
+                                    .color(color(theme::text())),
+                            )
+                            .child(
+                                text(info.members.len().to_string())
+                                    .font(style(14., 600.))
+                                    .color(color(theme::muted())),
                             ),
                     )
                     .children(members)
                     .when(admin, |d| {
                         d.child(
-                            div()
-                                .px_3()
-                                .pt_2()
-                                .flex()
+                            row()
+                                .px(12.)
+                                .pt(8.)
                                 .flex_wrap()
-                                .gap_1()
-                                .child(small("info-add".into(), "Add member", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.add_member_later = this.selected.clone();
-                                        cx.notify();
-                                    }),
+                                .gap(4.)
+                                .child(small("info-add", "Add member", false).on_press(
+                                    |this: &mut Wasabi, tx: &mut Tx| {
+                                        if let Some(chat) = this.selected.clone() {
+                                            this.open_picker(PickerMode::AddMember(chat), tx);
+                                        }
+                                    },
                                 ))
-                                .child(small("info-invite".into(), "Invite link", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.group_command(GroupAct::Invite(false), cx)
-                                    }),
+                                .child(small("info-invite", "Invite link", false).on_press(
+                                    |this: &mut Wasabi, tx: &mut Tx| {
+                                        this.group_command(GroupAct::Invite(false), tx)
+                                    },
                                 )),
                         )
                     })
                     .when_some(invite, |d, link| {
-                        d.child(heading("Invite link".into()))
-                            .child(div().px_4().text_sm().child(link))
+                        d.child(heading("Invite link"))
                             .child(
-                                div()
-                                    .px_3()
-                                    .pt_1()
-                                    .flex()
-                                    .gap_1()
+                                text(link)
+                                    .font(BODY)
+                                    .color(color(theme::text()))
+                                    .wrap_anywhere()
+                                    .selectable(true)
+                                    .px(16.),
+                            )
+                            .child(
+                                row()
+                                    .px(12.)
+                                    .pt(4.)
+                                    .gap(4.)
+                                    .center_y()
                                     .child(
-                                        div()
-                                            .px_1()
-                                            .text_xs()
-                                            .text_color(rgb(theme::muted()))
-                                            .child("Copied."),
+                                        text("Copied.")
+                                            .font(SMALL)
+                                            .color(color(theme::muted()))
+                                            .px(4.),
                                     )
-                                    .child(
-                                        small("info-reset".into(), "Reset link", true).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.group_command(GroupAct::Invite(true), cx)
-                                            }),
-                                        ),
-                                    ),
+                                    .child(small("info-reset", "Reset link", true).on_press(
+                                        |this: &mut Wasabi, tx: &mut Tx| {
+                                            this.group_command(GroupAct::Invite(true), tx)
+                                        },
+                                    )),
                             )
                     })
                     .child(
-                        div().px_3().pt_4().pb_4().child(
+                        row().px(12.).pt(16.).pb(16.).child(
                             small(
-                                "info-leave".into(),
+                                "info-leave",
                                 if armed {
                                     "Click again to leave the group"
                                 } else {
@@ -432,127 +433,106 @@ impl Wasabi {
                                 },
                                 true,
                             )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .on_press(
+                                move |this: &mut Wasabi, tx: &mut Tx| {
                                     if armed {
-                                        this.group_command(GroupAct::Leave, cx);
+                                        this.group_command(GroupAct::Leave, tx);
                                     } else {
-                                        this.arm_leave(cx);
+                                        this.arm_leave(tx);
                                     }
                                 },
-                            )),
+                            ),
                         ),
                     )
-                    .into_any_element()
             }
         };
-        // Keep the fixed window controls clear as this page enters.
-        let visible = width * self.motion.info.value;
-        let title_opacity = ((visible - 238.) / 48.).clamp(0., 1.);
         let subpage = self.info.gallery || self.info.receipts.is_some();
+        let page = if self.info.gallery {
+            self.info.cursors.len() + 1
+        } else {
+            0
+        };
+        let round = |key: &'static str, label: &'static str, symbol: Icon| {
+            el().key(key)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .press_scale(0.96)
+                .child(icon(symbol, 18.))
+        };
         Some(
-            div()
-                .id("group-info")
+            col()
+                .key("group-info")
                 .w_full()
                 .h_full()
-                .flex_none()
-                .border_l_1()
-                .border_color(rgb(theme::border()))
-                .bg(rgb(theme::panel()))
-                .flex()
-                .flex_col()
+                .border_sides([0., 0., 0., 1.], color(theme::border()))
+                .fill(color(theme::panel()))
                 .child(
-                    div()
-                        .pl_4()
-                        .pr(px(102.))
-                        .opacity(title_opacity)
-                        .h(px(64.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
+                    row()
+                        .pl(16.)
+                        // Keep the fixed window controls clear.
+                        .pr(102.)
+                        .h(64.)
+                        .center_y()
                         .justify_between()
-                        .border_b_1()
-                        .border_color(rgb(theme::border()))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .border_sides([0., 0., 1., 0.], color(theme::border()))
                         .when(self.info.gallery && self.info.receipts.is_none(), |d| {
                             d.child(
-                                motion::button("back-info", cx)
-                                    .pr_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.back_from_info(cx)))
-                                    .child(self.motion.icon("back-info", Icon::ArrowLeft, 18.)),
+                                round("back-info", "Back", Icon::ArrowLeft).pr(8.).on_press(
+                                    |this: &mut Wasabi, tx: &mut Tx| this.back_from_info(tx),
+                                ),
                             )
                         })
-                        .child(if self.info.receipts.is_some() {
-                            "Message info"
-                        } else if self.info.gallery {
-                            "Shared items"
-                        } else {
-                            "Chat info"
-                        })
-                        .child(frame::drag().flex_1().h_full())
                         .child(
-                            motion::button("close-info", cx)
-                                .size(px(30.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity((1. - (width - visible) / 12.).clamp(0., 1.))
-                                .cursor_pointer()
-                                .text_color(rgb(theme::muted()))
-                                .hover(|s| {
-                                    s.bg(rgb(theme::raised())).text_color(rgb(theme::text()))
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_info(cx)))
-                                .child(self.motion.icon("close-info", Icon::X, 18.)),
+                            text(if self.info.receipts.is_some() {
+                                "Message info"
+                            } else if self.info.gallery {
+                                "Shared items"
+                            } else {
+                                "Chat info"
+                            })
+                            .font(style(14., 600.))
+                            .color(color(theme::text())),
+                        )
+                        .child(frame::drag(el().grow(1.).h_full()))
+                        .child(
+                            round("close-info", "Close", Icon::X)
+                                .size(30., 30.)
+                                .radius(15.)
+                                .center()
+                                .hover_fill(color(theme::raised()))
+                                .on_press(|this: &mut Wasabi, tx: &mut Tx| this.toggle_info(tx)),
                         ),
                 )
                 .child(
-                    div()
-                        .id((
-                            "info-body",
-                            if self.info.gallery {
-                                self.info.cursors.len() + 1
-                            } else {
-                                0
-                            },
-                        ))
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body)
-                        .with_animation(
-                            ("info-page", subpage as usize),
-                            motion::BUTTON.animation(),
-                            move |d, t| {
-                                if subpage {
-                                    d.relative().left(px(16. * (1. - t))).opacity(t)
-                                } else {
-                                    d
-                                }
-                            },
-                        ),
-                )
-                .into_any_element(),
+                    col()
+                        .key(format!("info-body-{page}-{}", subpage as u8))
+                        .grow(1.)
+                        .min_h(0.)
+                        .scroll(ScrollSpec::default())
+                        .when(subpage, |d| {
+                            d.transition(
+                                Transition::offset(16., 0.).combined(Transition::opacity()),
+                            )
+                        })
+                        .child(body),
+                ),
         )
     }
 }
 
 impl Wasabi {
-    fn load_gallery(&mut self, cx: &mut Context<Self>) {
+    fn load_gallery(&mut self) {
         let Some(chat) = self.selected.clone() else {
             return;
         };
         let paths = self.paths.clone();
         let limit = if self.info.gallery { 18 } else { 6 };
         let before = self.info.cursors.last().copied();
-        self.info.loading = Some(cx.spawn(async move |this, cx| {
-            let page = cx
-                .background_executor()
-                .spawn(async move { read(&paths, |s| s.shared(&chat, before, limit + 1)) })
-                .await;
-            this.update(cx, |this, cx| {
+        self.info.loading = Some(self.work(
+            move || read(&paths, |s| s.shared(&chat, before, limit + 1)),
+            move |this, page, _| {
                 match page {
                     Ok(mut items) => {
                         this.info.more = items.len() > limit;
@@ -572,17 +552,14 @@ impl Wasabi {
                     Err(e) => log::warn!("could not read shared items: {e:#}"),
                 }
                 this.info.loading = None;
-                cx.notify();
-            })
-            .ok();
-        }));
+            },
+        ));
     }
 
-    fn gallery(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn gallery(&self, width: f32) -> El {
         let all = self.info.gallery;
         let side = ((width - 44.) / 3.).floor();
-        let view = cx.weak_entity();
-        let mut grid = div().id("gallery-grid").flex().flex_wrap().gap(px(4.));
+        let mut grid = row().key("gallery-grid").flex_wrap().gap(4.);
         for m in self
             .info
             .items
@@ -590,10 +567,7 @@ impl Wasabi {
             .take(if all { usize::MAX } else { 6 })
         {
             if m.kind == Kind::Image {
-                grid = grid.child(
-                    media::tile(m, Some((side, side)), &self.commands, &view, window, cx)
-                        .rounded(px(10.)),
-                );
+                grid = grid.child(media::tile(self, m, Some((side, side))).radius(10.));
                 continue;
             }
             let (symbol, label) = match m.kind {
@@ -616,79 +590,85 @@ impl Wasabi {
             };
             let item = m.clone();
             grid = grid.child(
-                div()
-                    .id(("shared-item", m.row as u64))
-                    .size(px(side))
-                    .p_1()
-                    .rounded(px(10.))
-                    .bg(rgb(theme::raised()))
-                    .hover(|s| s.bg(rgb(theme::selected())))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .items_center()
-                    .justify_center()
+                col()
+                    .key(format!("shared-item-{}", m.row))
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .size(side, side)
+                    .padding(4.)
+                    .radius(10.)
+                    .fill(color(theme::raised()))
+                    .hover_fill(color(theme::selected()))
+                    .cursor(Cursor::Pointer)
+                    .press_scale(0.96)
+                    .gap(4.)
+                    .center()
                     .child(icon(symbol, 24.))
-                    .child(div().max_w_full().truncate().text_xs().child(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(
+                        text(label)
+                            .font(SMALL)
+                            .color(color(theme::text()))
+                            .max_w_full()
+                            .truncate(),
+                    )
+                    .on_press(move |this: &mut Wasabi, tx: &mut Tx| {
                         if let Some(link) = &item.details.link {
-                            cx.open_url(&link.url);
+                            let _ = tx.open_url(&link.url);
                         } else {
-                            this.get_file(&item, item.kind == Kind::Document, cx);
+                            this.get_file(&item, item.kind == Kind::Document, tx);
                         }
-                    })),
+                    }),
             );
         }
         let empty = self.info.items.is_empty();
         let loading = self.info.loading.is_some();
-        div()
-            .px(px(14.))
-            .pb_3()
-            .when(!all, |d| {
-                d.rounded(px(14.))
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-            })
+        col()
+            .px(14.)
+            .pb(12.)
+            .when(!all, |d| d.radius(14.).border(1., color(theme::border())))
             .child(
-                div()
-                    .h(px(46.))
-                    .flex()
+                row()
+                    .h(46.)
                     .justify_between()
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Media, links and docs")
+                    .center_y()
+                    .child(
+                        text("Media, links and docs")
+                            .font(style(13., 500.))
+                            .color(color(theme::text())),
+                    )
                     .when(!all && !empty, |d| {
                         d.child(
-                            div()
-                                .id("show-gallery")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_color(rgb(theme::accent()))
-                                .child("Show all")
+                            row()
+                                .key("show-gallery")
+                                .role("button")
+                                .label("Show all")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .press_scale(0.96)
+                                .center_y()
                                 .child(
-                                    icon(Icon::ChevronRight, 16.).text_color(rgb(theme::accent())),
+                                    text("Show all")
+                                        .font(style(13., 500.))
+                                        .color(color(theme::accent())),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .child(icon(Icon::ChevronRight, 16.).color(color(theme::accent())))
+                                .on_press(|this: &mut Wasabi| {
                                     this.info.gallery = true;
-                                    this.load_gallery(cx);
-                                    cx.notify();
-                                })),
+                                    this.load_gallery();
+                                }),
                         )
                     }),
             )
             .when(empty, |d| {
                 d.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::muted()))
-                        .child(if loading {
-                            "Loading…"
-                        } else {
-                            "No shared items yet"
-                        }),
+                    text(if loading {
+                        "Loading…"
+                    } else {
+                        "No shared items yet"
+                    })
+                    .font(SMALL)
+                    .color(color(theme::muted())),
                 )
             })
             .child(grid)
@@ -696,52 +676,44 @@ impl Wasabi {
                 all && (self.info.more || !self.info.cursors.is_empty()),
                 |d| {
                     let button = |label: &'static str| {
-                        div()
-                            .id(label)
-                            .py_3()
-                            .text_color(rgb(theme::accent()))
-                            .cursor_pointer()
-                            .child(label)
+                        el().key(label)
+                            .role("button")
+                            .label(label)
+                            .focusable(true)
+                            .py(12.)
+                            .cursor(Cursor::Pointer)
+                            .press_scale(0.96)
+                            .child(text(label).font(BODY).color(color(theme::accent())))
                     };
                     d.child(
-                        div()
-                            .flex()
+                        row()
                             .justify_between()
                             .when(!self.info.cursors.is_empty(), |d| {
-                                d.child(button("Newer").on_click(cx.listener(|this, _, _, cx| {
+                                d.child(button("Newer").on_press(|this: &mut Wasabi| {
                                     if this.info.loading.is_none() {
                                         this.info.cursors.pop();
                                         this.info.items = Rc::default();
-                                        this.load_gallery(cx);
-                                        cx.notify();
+                                        this.load_gallery();
                                     }
-                                })))
+                                }))
                             })
                             .when(self.info.more && !empty, |d| {
-                                d.child(button("Older").on_click(cx.listener(|this, _, _, cx| {
+                                d.child(button("Older").on_press(|this: &mut Wasabi| {
                                     if this.info.loading.is_none()
                                         && let Some(last) = this.info.items.last()
                                     {
                                         this.info.cursors.push((last.ts, last.row));
                                         this.info.items = Rc::default();
-                                        this.load_gallery(cx);
-                                        cx.notify();
+                                        this.load_gallery();
                                     }
-                                })))
+                                }))
                             }),
                     )
                 },
             )
     }
 
-    fn summary(
-        &self,
-        chat: &str,
-        group: Option<&GroupInfo>,
-        width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn summary(&self, chat: &str, group: Option<&GroupInfo>, width: f32) -> El {
         let selected = self.selected_chat();
         let name = selected
             .map(|c| c.name.clone())
@@ -770,140 +742,134 @@ impl Wasabi {
                     .format("Created %-m/%-d/%Y")
                     .to_string()
             });
-        let row = |symbol, label: &'static str| {
-            div()
-                .id(label)
-                .px_4()
-                .h(px(44.))
-                .flex()
-                .items_center()
-                .gap_3()
-                .border_b_1()
-                .border_color(rgb(theme::border()))
-                .text_size(px(13.))
+        let line = |symbol: Icon, label: &'static str| {
+            let mark = icon(symbol, 18.);
+            row()
+                .key(label)
+                .px(16.)
+                .h(44.)
+                .center_y()
+                .gap(12.)
+                .border_sides([0., 0., 1., 0.], color(theme::border()))
+                .child(if label == "Starred messages" {
+                    mark.color(color(0xf6aa16))
+                } else {
+                    mark
+                })
                 .child(
-                    icon(symbol, 18.)
-                        .when(label == "Starred messages", |i| i.text_color(rgb(0xf6aa16))),
+                    text(label)
+                        .font(style(13., 400.))
+                        .color(color(theme::text()))
+                        .grow(1.)
+                        .min_w(0.),
                 )
-                .child(div().flex_1().child(label))
         };
-        div()
+        col()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                col()
                     .items_center()
-                    .px_4()
-                    .pt_4()
-                    .pb_5()
-                    .gap_1()
-                    .child(self.portrait(chat, &name, 94., cx))
+                    .px(16.)
+                    .pt(16.)
+                    .pb(20.)
+                    .gap(4.)
+                    .child(self.portrait(chat, &name, 94.))
                     .child(
-                        div()
-                            .flex()
+                        row()
                             .max_w_full()
-                            .mt_1()
-                            .items_center()
-                            .gap_2()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(div().min_w_0().truncate().child(name))
+                            .mt(4.)
+                            .center_y()
+                            .gap(8.)
+                            .child(
+                                text(name)
+                                    .font(style(16., 600.))
+                                    .color(color(theme::text()))
+                                    .truncate(),
+                            )
                             .when(admin, |d| {
                                 d.child(
-                                    div()
-                                        .id("rename-chat")
-                                        .cursor_pointer()
+                                    el().key("rename-chat")
+                                        .role("button")
+                                        .label("Rename")
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .press_scale(0.96)
                                         .child(icon(Icon::Pencil, 15.))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_press(|this: &mut Wasabi, tx: &mut Tx| {
                                             if let Some(c) = this.selected_chat() {
-                                                let name = c.name.clone();
-                                                this.ask(
-                                                    prompt::Ask::Rename(c.jid.clone()),
-                                                    &name,
-                                                    cx,
-                                                );
+                                                let (jid, name) = (c.jid.clone(), c.name.clone());
+                                                this.ask(prompt::Ask::Rename(jid), &name, tx);
                                             }
-                                        })),
+                                        }),
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(theme::muted()))
-                            .child(subtitle),
-                    )
-                    .when_some(created, |d, date| {
-                        d.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(rgb(theme::muted()))
-                                .child(date),
-                        )
-                    })
-                    .when_some(description.clone(), |d, text| {
-                        d.child(div().text_sm().child(super::rich_text(-1, &text)))
+                    .child(note(subtitle))
+                    .when_some(created, |d, date| d.child(note(date)))
+                    .when_some(description.clone(), |d, about| {
+                        d.child(super::thread::rich_text(-1, &about).max_w_full())
                     })
                     .when(admin, |d| {
+                        let label = if description.is_some() {
+                            "Edit description"
+                        } else {
+                            "Add description"
+                        };
                         d.child(
-                            div()
-                                .id("info-describe")
-                                .mt_1()
-                                .text_size(px(13.))
-                                .text_color(rgb(theme::accent()))
-                                .cursor_pointer()
-                                .child(if description.is_some() {
-                                    "Edit description"
-                                } else {
-                                    "Add description"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            el().key("info-describe")
+                                .role("button")
+                                .label(label)
+                                .focusable(true)
+                                .mt(4.)
+                                .cursor(Cursor::Pointer)
+                                .press_scale(0.96)
+                                .child(note(label).color(color(theme::accent())))
+                                .on_press(|this: &mut Wasabi, tx: &mut Tx| {
                                     if let Some(jid) = this.selected.clone() {
                                         let now = this.group_description().unwrap_or_default();
-                                        this.ask(prompt::Ask::Describe(jid), &now, cx);
+                                        this.ask(prompt::Ask::Describe(jid), &now, tx);
                                     }
-                                })),
+                                }),
                         )
                     }),
             )
-            .child(self.gallery(width, window, cx))
+            .child(self.gallery(width))
             .child(
-                row(Icon::Star, "Starred messages")
+                line(Icon::Star, "Starred messages")
                     .opacity(0.58)
                     .child(icon(Icon::ChevronRight, 16.)),
             )
             .child(
-                row(Icon::Bell, "Mute notifications")
+                line(Icon::Bell, "Mute notifications")
                     .when(selected.is_some(), |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::raised())))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.act_on_open_chat(
-                                    |c| ChatAction::Mute(if c.muted { 0 } else { -1 }),
-                                    cx,
-                                )
-                            }))
+                        d.role("switch")
+                            .label("Mute notifications")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(color(theme::raised()))
+                            .on_press(|this: &mut Wasabi| {
+                                this.act_on_open_chat(|c| {
+                                    ChatAction::Mute(if c.muted { 0 } else { -1 })
+                                })
+                            })
                     })
                     .child(
-                        div()
-                            .w(px(42.))
-                            .h(px(23.))
-                            .p(px(2.))
-                            .rounded_full()
-                            .flex()
-                            .bg(rgb(if muted {
+                        row()
+                            .size(42., 23.)
+                            .padding(2.)
+                            .radius(11.5)
+                            .when(muted, |d| d.justify_end())
+                            .fill(color(if muted {
                                 theme::accent()
                             } else {
                                 theme::border()
                             }))
                             .child(
-                                div()
-                                    .size(px(19.))
-                                    .relative()
-                                    .left(px(19. * self.motion.mute.value))
-                                    .rounded_full()
-                                    .bg(rgb(0xffffff))
-                                    .shadow_sm(),
+                                el().key("mute-thumb")
+                                    .size(19., 19.)
+                                    .radius(9.5)
+                                    .fill(color(0xffffff))
+                                    .shadow(1., 2., color(0x000000).alpha(0.1))
+                                    .motion(rune::tok::motion::SNAPPY),
                             ),
                     ),
             )

@@ -7,8 +7,8 @@
 //! archive_chat = []   # no shortcut
 //! ```
 //!
-//! Keys are written as GPUI writes them: modifiers joined by "-", such as
-//! "ctrl-shift-m". Text editing keys inside fields can't be changed.
+//! Keys are written with modifiers joined by "-", such as "ctrl-shift-m".
+//! Text editing keys inside fields can't be changed.
 //!
 //! Plugin commands are named `plugin.<plugin id>.<command id>`:
 //!

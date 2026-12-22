@@ -1,119 +1,443 @@
-//! Per-row state lives only while GPUI draws the message or the viewer holds it.
+//! Photos and stickers: decoded the first time they're drawn, kept in a
+//! bounded cache, and shown in bubbles or in the viewer.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use gpui::{
-    App, Context, Entity, RenderImage, SharedString, Task, WeakEntity, Window, canvas, div, img,
-    prelude::*, px, rgb, rgba,
+use rune::{
+    Cursor, Drag, Edge, El, Phase, Pixels, SurfaceFit, Transition, Tx, WheelEvent, col, el, row,
+    text,
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
-use super::{Wasabi, theme};
-use crate::media::{Fit, LoadError};
+use super::rt::{BODY, SMALL, SharedString, When, color, style};
+use super::{Icon, Wasabi, icon, theme};
+use crate::media::{Fit, LoadError, Preview};
 use crate::model::{Kind, MediaKey, Message};
 use crate::wa::Command;
 
+/// Decoded pictures kept in memory, by the size of their pixels.
+const CACHE_BYTES: usize = 64 << 20;
+
+/// Stops a spawned task when dropped, along with whatever it was waiting on.
+pub(super) struct Abort(tokio::task::AbortHandle);
+
+impl Abort {
+    pub fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(super::background().spawn(task).abort_handle())
+    }
+}
+
+impl Drop for Abort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Held<V> {
+    value: V,
+    cost: usize,
+    used: u64,
+}
+
+/// A cache that drops what was used longest ago once it costs too much.
+/// Whatever was drawn since the last two additions is on screen, so it
+/// stays: dropping it would only load it again, forever.
+pub(super) struct Lru<K, V> {
+    entries: HashMap<K, Held<V>>,
+    budget: usize,
+    total: usize,
+    /// Counts the additions that cost something.
+    epoch: u64,
+}
+
+impl<K: Clone + Eq + Hash, V> Lru<K, V> {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            budget,
+            total: 0,
+            epoch: 0,
+        }
+    }
+
+    /// Look an entry up, marking it as used.
+    pub fn get(&mut self, key: &K) -> Option<&mut V> {
+        let epoch = self.epoch;
+        self.entries.get_mut(key).map(|held| {
+            held.used = epoch;
+            &mut held.value
+        })
+    }
+
+    pub fn insert(&mut self, key: K, value: V, cost: usize) {
+        self.remove(&key);
+        let used = self.epoch;
+        self.entries.insert(
+            key.clone(),
+            Held {
+                value,
+                cost: 0,
+                used,
+            },
+        );
+        self.charge(&key, cost);
+    }
+
+    /// Set what an entry costs, making room for it.
+    pub fn charge(&mut self, key: &K, cost: usize) {
+        let Some(held) = self.entries.get_mut(key) else {
+            return;
+        };
+        self.total = self.total - held.cost + cost;
+        held.cost = cost;
+        if cost == 0 {
+            return;
+        }
+        self.epoch += 1;
+        held.used = self.epoch;
+        while self.total > self.budget {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.cost > 0 && e.used + 1 < self.epoch)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else { break };
+            self.remove(&oldest);
+        }
+    }
+
+    pub fn remove(&mut self, key: &K) {
+        if let Some(held) = self.entries.remove(key) {
+            self.total -= held.cost;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total = 0;
+    }
+
+    /// Forget entries that cost nothing, match `stale`, and haven't been
+    /// used for a while.
+    fn forget(&mut self, stale: impl Fn(&V) -> bool) {
+        let epoch = self.epoch;
+        self.entries
+            .retain(|_, e| e.cost > 0 || e.used + 8 >= epoch || !stale(&e.value));
+    }
+}
+
+/// Decoded pixels, and what plays them if they're an animated sticker.
+pub(super) struct Image {
+    pub pixels: Pixels,
+    bytes: usize,
+    _playing: Option<Abort>,
+}
+
+impl Image {
+    pub fn new(preview: Preview) -> Option<Self> {
+        let mut frames: Vec<(Duration, u32, u32, Vec<u8>)> = preview
+            .frames
+            .into_iter()
+            .map(|frame| {
+                let delay = Duration::from(frame.delay());
+                let buffer = frame.into_buffer();
+                let (width, height) = buffer.dimensions();
+                (delay, width, height, buffer.into_raw())
+            })
+            .collect();
+        let bytes = frames.iter().map(|f| f.3.len()).sum();
+        if frames.len() < 2 {
+            let (_, width, height, rgba) = frames.pop()?;
+            return Some(Self {
+                pixels: Pixels::from_rgba(width, height, rgba),
+                bytes,
+                _playing: None,
+            });
+        }
+        let frames: Vec<(Duration, u32, u32, Arc<[u8]>)> = frames
+            .into_iter()
+            .map(|(delay, w, h, rgba)| (delay, w, h, rgba.into()))
+            .collect();
+        let (_, width, height, first) = &frames[0];
+        let pixels = Pixels::from_shared(*width, *height, first.clone());
+        let shown = pixels.clone();
+        let playing = Abort::spawn(async move {
+            for at in (0..frames.len()).cycle() {
+                let (delay, ..) = frames[at];
+                tokio::time::sleep(delay).await;
+                let (_, width, height, rgba) = &frames[(at + 1) % frames.len()];
+                shown.set_shared(*width, *height, rgba.clone());
+            }
+        });
+        Some(Self {
+            pixels,
+            bytes,
+            _playing: Some(playing),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Picture {
-    request: Option<Task<()>>,
-    image: Option<Arc<RenderImage>>,
+    request: Option<Abort>,
+    image: Option<Image>,
+    thumbnail: bool,
+    error: Option<LoadError>,
+}
+
+/// What there is to draw of a picture right now.
+#[derive(Default)]
+struct Seen {
+    pixels: Option<Pixels>,
     thumbnail: bool,
     error: Option<LoadError>,
 }
 
 impl Picture {
-    fn release_image(&mut self, cx: &mut App) {
-        if let Some(image) = self.image.take() {
-            cx.drop_image(image, None);
+    fn loading(request: Abort) -> Self {
+        Self {
+            request: Some(request),
+            ..Default::default()
         }
     }
 
-    fn load(
-        &mut self,
-        key: MediaKey,
-        fit: Fit,
-        commands: &UnboundedSender<Command>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.request.is_some() {
-            return;
+    fn arrived(&mut self, result: Result<Preview, LoadError>) {
+        self.request = None;
+        match result {
+            Ok(preview) => {
+                self.thumbnail = preview.thumbnail;
+                self.image = Image::new(preview);
+            }
+            Err(error) => self.error = Some(error),
         }
-        self.release_image(cx);
-        self.error = None;
-        self.thumbnail = false;
-        let (reply, result) = oneshot::channel();
-        let _ = commands.send(Command::LoadMedia { key, fit, reply });
-        self.request = Some(cx.spawn(async move |this, cx| {
-            let result = result.await.unwrap_or(Err(LoadError::Retry));
-            this.update(cx, |this, cx| {
-                this.request = None;
-                match result {
-                    Ok(preview) => {
-                        this.thumbnail = preview.thumbnail;
-                        this.image = Some(Arc::new(RenderImage::new(preview.frames)));
-                    }
-                    Err(error) => this.error = Some(error),
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
+    }
+
+    fn bytes(&self) -> usize {
+        self.image.as_ref().map_or(0, |i| i.bytes)
+    }
+
+    fn seen(&self) -> Seen {
+        Seen {
+            pixels: self.image.as_ref().map(|i| i.pixels.clone()),
+            thumbnail: self.thumbnail,
+            error: self.error,
+        }
     }
 }
 
-/// A photo shown on its own, fitted to the space it's given.
-pub(super) struct Photo(Entity<Picture>);
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Slot {
+    /// In a message bubble.
+    Bubble(MediaKey),
+    /// Small, its longer side in pixels: the viewer's strip and the
+    /// sticker grid.
+    Thumb(MediaKey, u32),
+    /// A link card's thumbnail, by its address.
+    Link(SharedString),
+}
 
-impl Photo {
-    pub fn load(key: MediaKey, commands: &UnboundedSender<Command>, cx: &mut App) -> Self {
-        Self(cx.new(|cx| {
-            cx.on_release(Picture::release_image).detach();
-            let mut p = Picture::default();
-            p.load(key, Fit::Full, commands, cx);
-            p
-        }))
+/// The decoded pictures of bubbles, strips and link cards.
+pub(super) struct Pictures {
+    cache: RefCell<Lru<Slot, Picture>>,
+}
+
+impl Default for Pictures {
+    fn default() -> Self {
+        Self {
+            cache: RefCell::new(Lru::new(CACHE_BYTES)),
+        }
+    }
+}
+
+/// Ask for a photo; `done` gets it on the UI thread and says whether to
+/// redraw. `shrink` scales it down to that longer side.
+fn request(
+    app: &rune::AppHandle<Wasabi>,
+    commands: &UnboundedSender<Command>,
+    key: MediaKey,
+    fit: Fit,
+    shrink: Option<u32>,
+    done: impl FnOnce(&mut Wasabi, Result<Preview, LoadError>) -> bool + Send + 'static,
+) -> Abort {
+    let (reply, result) = oneshot::channel();
+    let _ = commands.send(Command::LoadMedia { key, fit, reply });
+    let app = app.clone();
+    Abort::spawn(async move {
+        let mut result = result.await.unwrap_or(Err(LoadError::Retry));
+        if let (Some(side), Ok(preview)) = (shrink, &mut result) {
+            for frame in &mut preview.frames {
+                let (w, h) = frame.buffer().dimensions();
+                let scale = side as f32 / w.max(h) as f32;
+                if scale < 1. {
+                    let small = image::imageops::thumbnail(
+                        frame.buffer(),
+                        ((w as f32 * scale) as u32).max(1),
+                        ((h as f32 * scale) as u32).max(1),
+                    );
+                    *frame = image::Frame::from_parts(small, 0, 0, frame.delay());
+                }
+            }
+        }
+        app.update_if(move |this, _| done(this, result));
+    })
+}
+
+/// The cache's small copy of a photo shown `side` points wide, sharp on 2x
+/// screens.
+fn small(key: MediaKey, side: f32) -> Slot {
+    Slot::Thumb(key, (side * 2.) as u32)
+}
+
+impl Wasabi {
+    /// A small copy of a photo or sticker, to show `side` points wide.
+    /// None until it has loaded; drawing it starts that.
+    pub(super) fn picture(&self, key: &MediaKey, side: f32) -> Option<Pixels> {
+        let slot = small(key.clone(), side);
+        match self.look(&slot) {
+            Some(seen) => seen.pixels,
+            None => {
+                self.load_picture(slot);
+                None
+            }
+        }
     }
 
-    /// Redraw `view` when the photo arrives.
-    pub fn observe(&self, cx: &mut Context<Wasabi>) {
-        cx.observe(&self.0, |_, _, cx| cx.notify()).detach();
+    fn look(&self, slot: &Slot) -> Option<Seen> {
+        self.pictures.cache.borrow_mut().get(slot).map(|p| p.seen())
+    }
+
+    /// Start loading a photo, unless it's here or on its way.
+    fn load_picture(&self, slot: Slot) {
+        if self.pictures.cache.borrow_mut().get(&slot).is_some() {
+            return;
+        }
+        let (key, shrink) = match &slot {
+            Slot::Bubble(key) => (key.clone(), None),
+            Slot::Thumb(key, side) => (key.clone(), Some(*side)),
+            Slot::Link(_) => return,
+        };
+        let at = slot.clone();
+        let request = request(
+            &self.app,
+            &self.commands,
+            key,
+            Fit::Bubble,
+            shrink,
+            move |this, result| this.picture_arrived(at, result),
+        );
+        let mut cache = self.pictures.cache.borrow_mut();
+        cache.insert(slot, Picture::loading(request), 0);
+    }
+
+    /// Decode a link card's thumbnail, unless it's here or on its way.
+    fn load_link(&self, slot: Slot, bytes: Arc<[u8]>) {
+        if self.pictures.cache.borrow_mut().get(&slot).is_some() {
+            return;
+        }
+        let app = self.app.clone();
+        let at = slot.clone();
+        let request = Abort::spawn(async move {
+            let decoded = tokio::task::spawn_blocking(move || {
+                crate::media::decode(&bytes).map(|p| Preview::new(p, true))
+            })
+            .await;
+            let result = decoded.ok().flatten().ok_or(LoadError::Unavailable);
+            app.update_if(move |this, _| this.picture_arrived(at, result));
+        });
+        let mut cache = self.pictures.cache.borrow_mut();
+        cache.insert(slot, Picture::loading(request), 0);
+    }
+
+    fn picture_arrived(&mut self, slot: Slot, result: Result<Preview, LoadError>) -> bool {
+        let cache = self.pictures.cache.get_mut();
+        let Some(picture) = cache.get(&slot) else {
+            return false;
+        };
+        picture.arrived(result);
+        let bytes = picture.bytes();
+        cache.charge(&slot, bytes);
+        // Failures long out of sight are tried again when next drawn.
+        cache.forget(|p| p.error.is_some());
+        true
+    }
+}
+
+/// A photo of its own, outside the cache: the viewer's full-size copy, and
+/// the one on a Status post. Dropping it drops the download.
+pub(super) struct Photo(Arc<Mutex<Picture>>);
+
+impl Photo {
+    pub fn load(
+        key: MediaKey,
+        app: &rune::AppHandle<Wasabi>,
+        commands: &UnboundedSender<Command>,
+    ) -> Self {
+        let photo = Self(Default::default());
+        let weak = Arc::downgrade(&photo.0);
+        let request = request(app, commands, key, Fit::Full, None, move |_, result| {
+            let Some(picture) = weak.upgrade() else {
+                return false;
+            };
+            Photo(picture).lock().arrived(result);
+            true
+        });
+        photo.lock().request = Some(request);
+        photo
+    }
+
+    fn ready(preview: Preview) -> Self {
+        let mut picture = Picture::default();
+        picture.arrived(Ok(preview));
+        Self(Arc::new(Mutex::new(picture)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Picture> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Fitted inside `room` (width, height), never enlarged.
-    pub fn render(&self, room: (f32, f32), cx: &App) -> gpui::AnyElement {
-        let picture = self.0.read(cx);
-        match picture.image.clone() {
-            Some(image) => {
-                let size = image.size(0);
-                let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+    pub fn render(&self, room: (f32, f32)) -> El {
+        let seen = self.lock().seen();
+        match seen.pixels {
+            Some(pixels) => {
+                let (w, h) = dimensions(&pixels);
                 let scale = (room.0 / w).min(room.1 / h).min(1.);
-                img(image)
-                    .w(px(w * scale))
-                    .h(px(h * scale))
-                    .rounded_lg()
-                    .into_any_element()
+                el().size(w * scale, h * scale)
+                    .radius(8.)
+                    .pixels_fit(&pixels, SurfaceFit::Fit)
             }
-            None => super::centered(if picture.error.is_some() {
-                "Photo unavailable"
-            } else {
-                "Loading…"
-            })
-            .into_any_element(),
+            None => super::centered(waiting(seen.error)),
         }
     }
+}
+
+fn dimensions(pixels: &Pixels) -> (f32, f32) {
+    let (w, h) = pixels.size();
+    (w.max(1) as f32, h.max(1) as f32)
+}
+
+fn waiting(error: Option<LoadError>) -> El {
+    text(if error.is_some() {
+        "Photo unavailable"
+    } else {
+        "Loading…"
+    })
+    .font(BODY)
+    .color(color(0xffffff))
 }
 
 pub(super) struct Viewer {
     key: MediaKey,
-    picture: Entity<Picture>,
+    photo: Photo,
     /// The smaller copy from the chat, shown until the full one is ready.
-    /// Owned by the bubble, so the viewer never frees it.
-    placeholder: Option<Arc<RenderImage>>,
+    placeholder: Option<Pixels>,
     zoom: Zoom,
-    /// The thumbnail strip, kept while stepping so it doesn't jump back.
-    strip: gpui::ScrollHandle,
-    /// Bring the current thumbnail into view on the next draw.
-    reveal: std::cell::Cell<bool>,
 }
 
 /// Height of the thumbnail strip along the bottom of the viewer.
@@ -126,7 +450,10 @@ struct Zoom {
     active: bool,
     // Focal point in photo coordinates, relative to the centre.
     focus: (f32, f32),
-    progress: super::motion::Transition,
+}
+
+fn thumb_key(row: i64) -> String {
+    format!("viewer-thumb-{row}")
 }
 
 impl Wasabi {
@@ -137,7 +464,7 @@ impl Wasabi {
             .map_or(self.info.items.as_slice(), |t| t.messages.as_slice())
     }
 
-    pub(super) fn step_photo(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(super) fn step_photo(&mut self, forward: bool, tx: &mut Tx) {
         let Some(viewer) = self.viewer.as_ref() else {
             return;
         };
@@ -155,38 +482,27 @@ impl Wasabi {
             (index + n - 1) % n
         };
         let key = photos[next].media_key();
-        self.open_photo(key, cx);
+        self.open_photo(key, tx);
     }
 
-    fn open_photo(&mut self, key: MediaKey, cx: &mut Context<Self>) {
-        self.open_photo_over(key, None, cx);
+    pub(super) fn open_photo(&mut self, key: MediaKey, tx: &mut Tx) {
+        self.open_photo_over(key, None, tx);
     }
 
     /// Open the viewer on a photo at full size, showing `placeholder` while
     /// it loads.
-    fn open_photo_over(
-        &mut self,
-        key: MediaKey,
-        placeholder: Option<Arc<RenderImage>>,
-        cx: &mut Context<Self>,
-    ) {
-        let picture = cx.new(|cx| {
-            cx.on_release(Picture::release_image).detach();
-            let mut p = Picture::default();
-            p.load(key.clone(), Fit::Full, &self.commands, cx);
-            p
-        });
-        cx.observe(&picture, |_, _, cx| cx.notify()).detach();
-        let strip = self.viewer.take().map(|v| v.strip).unwrap_or_default();
+    fn open_photo_over(&mut self, key: MediaKey, placeholder: Option<Pixels>, tx: &mut Tx) {
+        let photo = Photo::load(key.clone(), &self.app, &self.commands);
+        // The strip keeps its place while stepping; only bring this one in.
+        tx.scroll_into_view_in("viewer-strip", thumb_key(key.row));
+        // The arrow keys step through photos, not through the message box.
+        tx.blur();
         self.viewer = Some(Viewer {
             key,
-            picture,
+            photo,
             placeholder,
             zoom: Zoom::default(),
-            strip,
-            reveal: true.into(),
         });
-        cx.notify();
     }
 }
 
@@ -214,27 +530,15 @@ fn chat_photos<'a>(messages: &'a [Message], key: &MediaKey) -> Vec<&'a Message> 
 }
 
 impl Viewer {
-    pub(super) fn advance(&mut self, window: &Window, cx: &App) {
-        self.zoom.progress.panel(self.zoom.active, window, cx);
-    }
-
-    pub fn once(key: MediaKey, preview: crate::media::Preview, cx: &mut Context<Wasabi>) -> Self {
-        let picture = cx.new(|cx| {
-            cx.on_release(Picture::release_image).detach();
-            Picture {
-                image: Some(Arc::new(RenderImage::new(preview.frames))),
-                ..Default::default()
-            }
-        });
+    pub fn once(key: MediaKey, preview: Preview) -> Self {
         Self {
-            zoom: Zoom::default(),
             key,
-            picture,
+            photo: Photo::ready(preview),
             placeholder: None,
-            strip: Default::default(),
-            reveal: false.into(),
+            zoom: Zoom::default(),
         }
     }
+
     pub fn still_present(&self, messages: &[Message]) -> bool {
         messages.iter().any(|m| {
             m.row == self.key.row
@@ -243,230 +547,224 @@ impl Viewer {
         })
     }
 
-    pub fn render(
-        &self,
-        messages: &[Message],
-        commands: &UnboundedSender<Command>,
-        window: &mut Window,
-        cx: &mut Context<Wasabi>,
-    ) -> impl IntoElement {
-        use gpui::AnimationExt;
-        let viewport = window.viewport_size();
+    pub fn render(&self, app: &Wasabi) -> El {
+        let (vw, vh) = app.window.get();
+        let messages = app.viewer_messages(self);
         let photos = chat_photos(messages, &self.key);
         // View-once photos aren't in the list, so they get no strip.
         let index = photos.iter().position(|m| m.row == self.key.row);
-        let strip = index.map(|index| self.strip(&photos, index, commands, window, cx));
+        let strip = index.map(|index| strip(app, &photos, index));
         let strip_h = if strip.is_some() { STRIP } else { 0. };
-        let picture = self.picture.read(cx);
-        let image = picture.image.clone().or_else(|| self.placeholder.clone());
+        let seen = self.photo.lock().seen();
+        let image = seen.pixels.or_else(|| self.placeholder.clone());
         let current = messages.iter().find(|m| m.media_key() == self.key).cloned();
-        div()
-            .id("photo-viewer")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgb(0x0b0c0e))
-            .text_color(rgb(0xffffff))
-            .p_8()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
-            .when(image.is_none(), |d| {
-                d.child(super::centered(if picture.error.is_some() {
-                    "Photo unavailable"
-                } else {
-                    "Loading…"
-                }))
-            })
-            // Fit the whole photo in the window, keeping its shape.
-            .children(image.map(|image| {
-                let size = image.size(0);
-                let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
-                // Room left inside the padding, never enlarged past the original.
-                let room_w = (f32::from(viewport.width) - 160.).max(1.);
-                // Between the 64 px top bar and the strip, with a margin.
-                let room_h = (f32::from(viewport.height) - 64. - strip_h - 48.).max(1.);
-                let scale = (room_w / w).min(room_h / h).min(1.);
-                let (w, h) = (w * scale, h * scale);
-                let t = self.zoom.progress.value;
-                let (x, y) = self.zoom.focus;
-                let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
-                // The middle of the room between the bar and the strip.
-                let cy = (vh + 64. - strip_h) * 0.5;
-                let row = self.key.row;
-                div()
-                    .id("zoom-photo")
-                    .absolute()
-                    .left(px((vw - w * (1. + t)) * 0.5 - x * t * w))
-                    .top(px(cy - h * (1. + t) * 0.5 - y * t * h))
-                    .w(px(w * (1. + t)))
-                    .h(px(h * (1. + t)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(viewer) = this.viewer.as_mut() {
-                            if !viewer.zoom.active {
-                                let p = event.position();
+        // Fit the whole photo in the window, keeping its shape.
+        let photo = image.as_ref().map(|image| {
+            let (w, h) = dimensions(image);
+            // Room left inside the padding, never enlarged past the original.
+            let room_w = (vw - 160.).max(1.);
+            // Between the 64 px top bar and the strip, with a margin.
+            let room_h = (vh - 64. - strip_h - 48.).max(1.);
+            let scale = (room_w / w).min(room_h / h).min(1.);
+            let (w, h) = (w * scale, h * scale);
+            let t = if self.zoom.active { 1. } else { 0. };
+            let (x, y) = self.zoom.focus;
+            // The middle of the room between the bar and the strip.
+            let cy = (vh + 64. - strip_h) * 0.5;
+            el().key(format!("zoom-photo-{}", self.key.row))
+                .absolute(
+                    (vw - w * (1. + t)) * 0.5 - x * t * w,
+                    cy - h * (1. + t) * 0.5 - y * t * h,
+                )
+                .size(w * (1. + t), h * (1. + t))
+                .pixels_fit(image, SurfaceFit::Fit)
+                .motion(rune::tok::motion::SNAPPY)
+                .transition(Transition::opacity().combined(Transition::scale(0.92)))
+                .cursor(Cursor::Pointer)
+                .label("Zoom photo")
+                // A click zooms in on that spot, or out; a drag moves
+                // around a zoomed photo.
+                .on_drag(move |s: &mut Wasabi, d: &mut Drag, _| {
+                    let Some(viewer) = s.viewer.as_mut() else {
+                        return;
+                    };
+                    let moved = d.dx.abs() > 4. || d.dy.abs() > 4.;
+                    match d.phase {
+                        Phase::Down => {
+                            let (x, y) = viewer.zoom.focus;
+                            d.set_data_xy([x, y]);
+                        }
+                        Phase::Move => {
+                            if viewer.zoom.active && moved {
+                                let [x, y] = d.data_xy();
                                 viewer.zoom.focus = (
-                                    ((f32::from(p.x) - vw * 0.5) / w).clamp(-0.5, 0.5),
-                                    ((f32::from(p.y) - cy) / h).clamp(-0.5, 0.5),
+                                    (x - d.dx / w).clamp(-0.5, 0.5),
+                                    (y - d.dy / h).clamp(-0.5, 0.5),
+                                );
+                            }
+                        }
+                        Phase::Up => {
+                            if moved || d.cancelled() {
+                                return;
+                            }
+                            if !viewer.zoom.active {
+                                let [px, py] = d.window_point();
+                                viewer.zoom.focus = (
+                                    ((px - vw * 0.5) / w).clamp(-0.5, 0.5),
+                                    ((py - cy) / h).clamp(-0.5, 0.5),
                                 );
                             }
                             viewer.zoom.active = !viewer.zoom.active;
-                            cx.notify();
                         }
-                    }))
-                    .child(img(image).with_animation(
-                        ("show-photo", row as u64),
-                        super::motion::BUTTON.animation(),
-                        move |d, p| {
-                            let factor = (1. + t) * (0.92 + 0.08 * p);
-                            d.w(px(w * factor)).h(px(h * factor)).opacity(p)
-                        },
-                    ))
-            }))
+                    }
+                })
+        });
+        el().key("photo-viewer")
+            .size(vw, vh)
+            .fill(color(0x0b0c0e))
+            .hit()
+            .cursor(Cursor::Pointer)
+            .label("Close photo")
+            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.cancel(tx))
+            // The wheel zooms; a trackpad moves around a zoomed photo.
+            .on_wheel(move |s: &mut Wasabi, e: WheelEvent, _| {
+                let Some(viewer) = s.viewer.as_mut() else {
+                    return false;
+                };
+                // The strip scrolls itself.
+                if e.y > vh - strip_h {
+                    return false;
+                }
+                let zoom = &mut viewer.zoom;
+                if e.precise && zoom.active {
+                    zoom.focus = (
+                        (zoom.focus.0 - e.dx / vw).clamp(-0.5, 0.5),
+                        (zoom.focus.1 - e.dy / vh).clamp(-0.5, 0.5),
+                    );
+                } else if e.dy > 0. && !zoom.active {
+                    zoom.focus = (
+                        (e.x / vw - 0.5).clamp(-0.5, 0.5),
+                        (e.y / vh - 0.5).clamp(-0.5, 0.5),
+                    );
+                    zoom.active = true;
+                } else if e.dy < 0. {
+                    zoom.active = false;
+                }
+                true
+            })
+            .transition(Transition::opacity())
+            .when(image.is_none(), |d| {
+                d.child(
+                    el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                        .center()
+                        .child(waiting(seen.error)),
+                )
+            })
+            .children(photo)
             .when(photos.len() > 1 && index.is_some(), |d| {
-                d.child(step_button(false, cx)).child(step_button(true, cx))
+                d.child(step_button(false, (vw, vh)))
+                    .child(step_button(true, (vw, vh)))
             })
             // Slides up from below the window, as on WhatsApp.
-            .children(strip.map(|strip| {
-                strip.with_animation("viewer-strip", super::motion::SLIDE.animation(), |d, t| {
-                    d.bottom(px(-STRIP * (1. - t))).opacity(t)
-                })
-            }))
-            .child(top_bar(current, cx).with_animation(
-                "viewer-bar",
-                super::motion::SLIDE.animation(),
-                |d, t| d.top(px(-64. * (1. - t))).opacity(t),
-            ))
-            .with_animation("viewer-in", super::motion::SLIDE.animation(), |d, t| {
-                d.opacity(t)
-            })
+            .children(strip)
+            .child(top_bar(current))
     }
 }
 
-impl Viewer {
-    /// The chat's photos along the bottom, the current one outlined.
-    fn strip(
-        &self,
-        photos: &[&Message],
-        index: usize,
-        commands: &UnboundedSender<Command>,
-        window: &mut Window,
-        cx: &mut Context<Wasabi>,
-    ) -> gpui::Div {
-        if self.reveal.replace(false) {
-            self.strip.scroll_to_item(index);
-        }
-        let thumbs: Vec<_> = photos
-            .iter()
-            .enumerate()
-            .map(|(i, m)| thumb(m, i == index, commands, window, cx))
-            .collect();
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .h(px(STRIP))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id("viewer-strip")
-                    .max_w_full()
-                    .h_full()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.strip)
-                    .children(thumbs),
-            )
-    }
+/// The chat's photos along the bottom, the current one outlined.
+fn strip(app: &Wasabi, photos: &[&Message], index: usize) -> El {
+    let thumbs: Vec<_> = photos
+        .iter()
+        .enumerate()
+        .map(|(i, m)| thumb(app, m, i == index))
+        .collect();
+    row()
+        .key("viewer-strip-bar")
+        .pin(Some(0.), None, Some(0.), Some(0.))
+        .h(STRIP)
+        .justify_center()
+        .transition(Transition::move_edge(Edge::Bottom))
+        .child(
+            row()
+                .key("viewer-strip")
+                .shrink()
+                .min_w(0.)
+                .h(STRIP)
+                .px(16.)
+                .center_y()
+                .gap(8.)
+                .scroll_x()
+                .children(thumbs),
+        )
 }
 
-/// One photo in the viewer's strip. Loads only once drawn on screen, at
-/// bubble size, and is freed when the viewer closes.
-fn thumb(
-    message: &Message,
-    current: bool,
-    commands: &UnboundedSender<Command>,
-    window: &mut Window,
-    cx: &mut Context<Wasabi>,
-) -> gpui::Stateful<gpui::Div> {
+/// One photo in the viewer's strip. Loads only once on screen.
+fn thumb(app: &Wasabi, message: &Message, current: bool) -> El {
     let key = message.media_key();
-    let state = window.use_keyed_state(
-        (SharedString::from("viewer-thumb"), key.row as usize),
-        cx,
-        |_, cx: &mut Context<Picture>| {
-            cx.on_release(Picture::release_image).detach();
-            Picture::default()
-        },
-    );
-    let image = state.read(cx).image.clone();
-    let loading = image.is_none() && state.read(cx).error.is_none();
-    let commands = commands.clone();
-    let open = key.clone();
-    div()
-        .id(("viewer-thumb", key.row as u64))
-        .relative()
-        .flex_none()
-        .size(px(THUMB))
-        .rounded_md()
-        .overflow_hidden()
-        .bg(rgba(0xffffff14))
-        .border_2()
-        .border_color(if current {
-            rgb(theme::accent()).into()
-        } else {
-            gpui::transparent_black()
+    let image = app.look(&small(key.clone(), THUMB)).and_then(|s| s.pixels);
+    let (seen, open) = (key.clone(), key.clone());
+    el().key(thumb_key(key.row))
+        .size(THUMB, THUMB)
+        .radius(6.)
+        .fill(color(0xffffff).alpha(0.08))
+        .border(
+            2.,
+            if current {
+                color(theme::accent())
+            } else {
+                rune::Color::TRANSPARENT
+            },
+        )
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .label("Show photo")
+        .focusable(true)
+        .on_visible(move |s: &mut Wasabi, visible, _| {
+            if visible {
+                s.load_picture(small(seen.clone(), THUMB));
+            }
         })
-        .cursor_pointer()
-        .when(!current, |d| d.opacity(0.7).hover(|s| s.opacity(1.)))
-        .children(image.map(|image| img(image).size_full().object_fit(gpui::ObjectFit::Cover)))
-        .when(loading, |d| {
+        .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.open_photo(open.clone(), tx))
+        .when_some(image, |d, image| {
             d.child(
-                canvas(
-                    move |bounds, window, cx| {
-                        if bounds.intersects(&window.content_mask().bounds) {
-                            state.update(cx, |picture, cx| {
-                                picture.load(key, Fit::Bubble, &commands, cx)
-                            });
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
+                el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .radius(6.)
+                    .pixels_fit(&image, SurfaceFit::Fill)
+                    .when(!current, |d| d.group_opacity(0.7, 1.)),
             )
         })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            this.open_photo(open.clone(), cx);
-        }))
+}
+
+fn round_button(id: &'static str, name: &'static str, side: f32, glyph: El) -> El {
+    el().key(id)
+        .size(side, side)
+        .radius(side / 2.)
+        .center()
+        .cursor(Cursor::Pointer)
+        .label(name)
+        .focusable(true)
+        .child(glyph)
 }
 
 /// The viewer's top bar: who sent the photo and when, and what can be
 /// done with it.
-fn top_bar(m: Option<Message>, cx: &mut Context<Wasabi>) -> gpui::Div {
-    let mut bar = div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .h(px(64.))
-        .px_5()
-        .flex()
-        .items_center()
-        .justify_between();
+fn top_bar(m: Option<Message>) -> El {
+    let bar = row()
+        .key("viewer-bar")
+        .pin(Some(0.), Some(0.), Some(0.), None)
+        .h(64.)
+        .px(20.)
+        .center_y()
+        .justify_between()
+        .transition(Transition::move_edge(Edge::Top));
+    let action = |id: &'static str, name: &'static str, glyph: Icon, size: f32| {
+        let glyph = icon(glyph, size).color(color(0xffffff));
+        round_button(id, name, 40., glyph).hover_fill(color(0xffffff).alpha(0.12))
+    };
+    let close = action("viewer-close", "Close", Icon::X, 22.)
+        .on_press(|s: &mut Wasabi, tx: &mut Tx| s.cancel(tx));
     let Some(m) = m else {
-        return bar.child(div()).child(close_button(cx));
+        return bar.child(el()).child(close);
     };
     let author = if m.from_me {
         "You".to_owned()
@@ -482,115 +780,59 @@ fn top_bar(m: Option<Message>, cx: &mut Context<Wasabi>) -> gpui::Div {
                 .to_string()
         })
         .unwrap_or_default();
-    bar = bar.child(
-        div()
-            .flex()
-            .flex_col()
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(author))
-            .child(div().text_xs().text_color(rgba(0xffffffa6)).child(when)),
-    );
     // View-once photos are only looked at.
     let kept = matches!(m.kind, Kind::Image | Kind::Sticker);
-    let action = |id: &'static str, name: super::Icon| {
-        div()
-            .id(id)
-            .size(px(40.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff1f)))
-            .child(super::icon(name, 21.).text_color(rgb(0xffffff)))
-    };
     let (reply, forward, save) = (m.clone(), m.clone(), m);
     bar.child(
-        div()
-            .flex()
-            .gap_1()
+        col()
+            .child(text(author).font(style(14., 600.)).color(color(0xffffff)))
+            .child(text(when).font(SMALL).color(color(0xffffff).alpha(0.65))),
+    )
+    .child(
+        row()
+            .gap(4.)
             .when(kept, |d| {
-                d.child(
-                    action("viewer-reply", super::Icon::Reply).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.viewer = None;
-                            this.start_reply(reply.clone(), window, cx);
+                d.child(action("viewer-reply", "Reply", Icon::Reply, 21.).on_press(
+                    move |s: &mut Wasabi, tx: &mut Tx| {
+                        s.viewer = None;
+                        s.start_reply(reply.clone(), tx);
+                    },
+                ))
+                .child(
+                    action("viewer-forward", "Forward", Icon::Forward, 21.).on_press(
+                        move |s: &mut Wasabi, tx: &mut Tx| {
+                            s.viewer = None;
+                            s.start_forward(forward.clone(), tx);
                         },
-                    )),
+                    ),
                 )
                 .child(
-                    action("viewer-forward", super::Icon::Forward).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.viewer = None;
-                            this.start_forward(forward.clone(), window, cx);
-                        },
-                    )),
-                )
-                .child(
-                    action("viewer-save", super::Icon::Download).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.get_file(&save, true, cx);
-                        },
-                    )),
+                    action("viewer-save", "Save", Icon::Download, 21.)
+                        .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&save, true, tx)),
                 )
             })
-            .child(close_button(cx)),
+            .child(close),
     )
 }
 
-fn close_button(cx: &mut Context<Wasabi>) -> impl IntoElement {
-    div()
-        .id("viewer-close")
-        .size(px(40.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff1f)))
-        .child(super::icon(super::Icon::X, 22.).text_color(rgb(0xffffff)))
-        .on_click(cx.listener(|this, _, window, cx| {
-            cx.stop_propagation();
-            this.cancel(window, cx);
-        }))
-}
-
 /// A round arrow on the side of the viewer, to the previous or next photo.
-fn step_button(forward: bool, cx: &mut Context<Wasabi>) -> impl IntoElement {
-    let arrow = super::icon(super::Icon::ChevronRight, 24.).text_color(rgb(0xffffff));
+fn step_button(forward: bool, (vw, vh): (f32, f32)) -> El {
+    let arrow = icon(Icon::ChevronRight, 24.).color(color(0xffffff));
     let arrow = if forward {
         arrow
     } else {
-        arrow.with_transformation(gpui::Transformation::rotate(gpui::radians(
-            std::f32::consts::PI,
-        )))
+        arrow.rotate(std::f32::consts::PI)
     };
-    div()
-        .id(if forward {
-            "viewer-next"
-        } else {
-            "viewer-previous"
-        })
-        .absolute()
-        .top(gpui::relative(0.5))
-        .mt(px(-22.))
-        .when(forward, |d| d.right_5())
-        .when(!forward, |d| d.left_5())
-        .size(px(44.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .bg(rgba(0xffffff14))
-        .hover(|s| s.bg(rgba(0xffffff2e)))
-        .child(arrow)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.stop_propagation();
-            this.step_photo(forward, cx);
-        }))
+    let (id, name, left) = if forward {
+        ("viewer-next", "Next photo", vw - 20. - 44.)
+    } else {
+        ("viewer-previous", "Previous photo", 20.)
+    };
+    round_button(id, name, 44., arrow)
+        .absolute(left, vh * 0.5 - 22.)
+        .fill(color(0xffffff).alpha(0.08))
+        .hover_fill(color(0xffffff).alpha(0.18))
+        .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.step_photo(forward, tx))
 }
 
 /// Find the visible tile for an album header or a collapsed photo.
@@ -659,282 +901,172 @@ pub(super) fn album_run(messages: &[Message], at: usize) -> Option<&[Message]> {
     })
 }
 
-pub(super) fn collage(
-    items: &[Message],
-    width: f32,
-    row: &super::Row<'_>,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
+pub(super) fn collage(app: &Wasabi, items: &[Message], width: f32) -> El {
     let height = (width * 0.8).round();
     let first = ((width - 2.) * if items.len() == 2 { 0.5 } else { 0.60 }).round();
     let side = width - first - 2.;
     let half = (height - 2.) / 2.;
-    let mut tile_at = |index: usize, w: f32, h: f32| {
-        tile(
-            &items[index],
-            Some((w, h)),
-            row.commands,
-            row.view,
-            window,
-            cx,
-        )
-    };
+    let tile_at = |index: usize, w: f32, h: f32| tile(app, &items[index], Some((w, h)));
     let left = tile_at(0, first, height);
     let right = tile_at(1, side, if items.len() == 2 { height } else { half });
-    div()
-        .flex()
-        .gap(px(2.))
-        .w(px(width))
-        .h(px(height))
+    row()
+        .gap(2.)
+        .size(width, height)
         .child(left)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(right)
-                .when(items.len() > 2, |d| {
-                    let mut last = tile_at(2, side, half);
-                    if let Some(next) = items.get(3) {
-                        let key = next.media_key();
-                        let view = row.view.clone();
-                        last = last.child(
-                            div()
-                                .id(("more-photos", key.row as u64))
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(10.))
-                                .bg(rgba(0x00000088))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xl()
-                                .text_color(rgb(0xffffff))
-                                .cursor_pointer()
-                                .child(format!("+{}", items.len() - 3))
-                                .on_click(move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    view.update(cx, |this, cx| {
-                                        this.open_photo(key.clone(), cx);
-                                        this.focus.focus(w, cx);
-                                        cx.notify();
-                                    })
-                                    .ok();
-                                }),
-                        );
-                    }
-                    d.child(last)
-                }),
-        )
+        .child(col().gap(2.).child(right).when(items.len() > 2, |d| {
+            let mut last = tile_at(2, side, half);
+            if let Some(next) = items.get(3) {
+                let key = next.media_key();
+                last = last.child(
+                    el().key(format!("more-photos-{}", key.row))
+                        .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                        .radius(10.)
+                        .fill(color(0x000000).alpha(0.53))
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .focusable(true)
+                        .label("More photos")
+                        .child(
+                            text(format!("+{}", items.len() - 3))
+                                .font(style(20., 400.))
+                                .color(color(0xffffff)),
+                        )
+                        .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.open_photo(key.clone(), tx)),
+                );
+            }
+            d.child(last)
+        }))
 }
 
-pub(super) fn tile(
-    message: &Message,
-    bounds: Option<(f32, f32)>,
-    commands: &UnboundedSender<Command>,
-    view: &WeakEntity<Wasabi>,
-    window: &mut Window,
-    cx: &mut App,
-) -> gpui::Stateful<gpui::Div> {
+pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) -> El {
     let key = message.media_key();
-    let state = window.use_keyed_state(
-        (SharedString::from(key.id.clone()), key.row as usize),
-        cx,
-        |_, cx: &mut Context<Picture>| {
-            cx.on_release(Picture::release_image).detach();
-            Picture::default()
-        },
-    );
-    let picture = state.read(cx);
+    let slot = Slot::Bubble(key.clone());
+    // Only drawing a photo starts its download.
+    let seen = app.look(&slot).unwrap_or_else(|| {
+        app.load_picture(slot.clone());
+        Seen::default()
+    });
     let sticker = message.kind == Kind::Sticker;
     // Reserve the same space during loading, on failure and after decoding.
     let (width, height) = bounds.unwrap_or(if sticker { (144., 144.) } else { (288., 208.) });
+    let note = |label: String| text(label).font(SMALL).color(color(theme::muted()));
     // Right-click falls through to the message menu, which has Download.
-    let frame = div()
-        .id(("photo", key.row as u64))
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(width))
-        .h(px(height))
-        .flex_none()
+    let frame = el()
+        .key(format!("photo-{}", key.row))
+        .size(width, height)
         .max_w_full()
-        .rounded_md()
-        .overflow_hidden()
-        .text_xs()
-        .text_color(rgb(theme::muted()))
-        .when(!sticker, |d| d.bg(rgb(theme::bg())))
-        .children(picture.image.clone().map(|image| {
-            use gpui::AnimationExt;
+        .center()
+        .radius(6.)
+        .clip_rounded(6.)
+        .when(!sticker, |d| d.fill(color(theme::bg())))
+        .when_some(seen.pixels.clone(), |d, pixels| {
+            let fit = if bounds.is_some() {
+                SurfaceFit::Fill
+            } else {
+                SurfaceFit::Fit
+            };
             // Fades in once decoded, as WhatsApp's photos do.
-            div()
-                .size_full()
-                .child(
-                    img(image)
-                        .size_full()
-                        .rounded(px(10.))
-                        .when(bounds.is_some(), |d| d.object_fit(gpui::ObjectFit::Cover)),
-                )
-                .with_animation(
-                    ("photo-in", key.row as u64),
-                    gpui::Animation::new(std::time::Duration::from_millis(300))
-                        .with_easing(gpui::ease_out_quint()),
-                    |d, t| d.opacity(t),
-                )
-        }));
+            d.child(
+                el().key(format!("photo-in-{}", key.row))
+                    .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .radius(10.)
+                    .pixels_fit(&pixels, fit)
+                    .transition(Transition::opacity()),
+            )
+        });
 
-    if picture.error == Some(LoadError::Unavailable) {
-        return frame.child(format!("{} unavailable", message.kind.label()));
+    if seen.error == Some(LoadError::Unavailable) {
+        return frame.child(note(format!("{} unavailable", message.kind.label())));
     }
-    let commands = commands.clone();
-    if picture.thumbnail || picture.error == Some(LoadError::Retry) {
-        let label = if picture.thumbnail {
+    if seen.thumbnail || seen.error == Some(LoadError::Retry) {
+        let label = if seen.thumbnail {
             "Preview · Retry"
         } else {
             "Couldn't load · Retry"
         };
         return frame
-            .cursor_pointer()
+            .cursor(Cursor::Pointer)
+            .label(label)
+            .focusable(true)
             .child(
-                div()
-                    .absolute()
-                    .bottom_1()
-                    .rounded_md()
-                    .bg(rgba(0x101216df))
-                    .text_color(rgb(0xffffff))
-                    .px_2()
-                    .py_1()
-                    .child(label),
+                row()
+                    .pin(Some(0.), None, Some(0.), Some(4.))
+                    .justify_center()
+                    .child(
+                        el().radius(6.)
+                            .fill(color(0x101216).alpha(0.87))
+                            .px(8.)
+                            .py(4.)
+                            .child(text(label).font(SMALL).color(color(0xffffff))),
+                    ),
             )
-            .on_click(move |_, _, cx| {
-                state.update(cx, |picture, cx| {
-                    picture.load(key.clone(), Fit::Bubble, &commands, cx);
-                    cx.notify();
-                });
+            .on_press(move |s: &mut Wasabi| {
+                s.pictures.cache.get_mut().remove(&slot);
+                s.load_picture(slot.clone());
             });
     }
-    if picture.image.is_some() {
-        let view = view.clone();
-        return frame.cursor_pointer().on_click(move |_, window, cx| {
-            let placeholder = state.read(cx).image.clone();
-            view.update(cx, |this, cx| {
-                this.open_photo_over(key.clone(), placeholder, cx);
-                this.focus.focus(window, cx);
-            })
-            .ok();
-        });
+    if let Some(placeholder) = seen.pixels {
+        return frame
+            .cursor(Cursor::Pointer)
+            .label("Open photo")
+            .focusable(true)
+            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                s.open_photo_over(key.clone(), Some(placeholder.clone()), tx);
+            });
     }
-
-    // List layout measures extra rows outside the viewport. Only painted
-    // rows start a download. Dropping the state drops the waiting task.
-    frame.child("Loading…").child(
-        canvas(
-            move |bounds, window, cx| {
-                if bounds.intersects(&window.content_mask().bounds) {
-                    state.update(cx, |picture, cx| {
-                        picture.load(key, Fit::Bubble, &commands, cx)
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0(),
-    )
+    frame.child(note("Loading…".into()))
 }
 
-pub(super) fn link_card(
-    row: i64,
-    link: &crate::model::LinkCard,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
+pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCard) -> El {
     let url = link.url.clone();
-    let mut card = div()
-        .id(("link-card", row as u64))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py_2()
-        .rounded_md()
-        .bg(rgba(0x00000040))
-        .w(px(314.))
+    let mut card = row()
+        .key(format!("link-card-{message}"))
+        .cursor(Cursor::Pointer)
+        .center_y()
+        .gap(8.)
+        .padding(8.)
+        .radius(6.)
+        .fill(color(0x000000).alpha(0.25))
+        .w(314.)
         .max_w_full()
-        .on_click(move |_, _, cx| cx.open_url(&url));
+        .focusable(true)
+        .label(link.url.clone())
+        .on_press(move |_: &mut Wasabi, tx: &mut Tx| {
+            if let Err(e) = tx.open_url(&url) {
+                log::warn!("couldn't open a link: {e}");
+            }
+        });
     if let Some(bytes) = &link.thumbnail {
-        let picture = window.use_keyed_state(
-            (SharedString::from(link.url.clone()), row as usize),
-            cx,
-            |_, cx: &mut Context<Picture>| {
-                cx.on_release(Picture::release_image).detach();
-                let bytes = bytes.clone();
-                let request = cx.spawn(async move |this, cx| {
-                    let decoded = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::media::decode(&bytes)
-                                .map(|p| crate::media::Preview::new(p, true))
-                        })
-                        .await;
-                    if let Some(preview) = decoded {
-                        this.update(cx, |p, cx| {
-                            p.image = Some(Arc::new(RenderImage::new(preview.frames)));
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                });
-                Picture {
-                    request: Some(request),
-                    ..Default::default()
-                }
-            },
-        );
-        card = card.child(
-            div().size(px(56.)).flex_shrink_0().children(
-                picture
-                    .read(cx)
-                    .image
-                    .clone()
-                    .map(|image| img(image).size_full()),
-            ),
-        );
+        let slot = Slot::Link(link.url.as_str().into());
+        let seen = app.look(&slot).unwrap_or_else(|| {
+            app.load_link(slot.clone(), bytes.clone());
+            Seen::default()
+        });
+        card = card.child(el().size(56., 56.).when_some(seen.pixels, |d, pixels| {
+            d.pixels_fit(&pixels, SurfaceFit::Fit)
+        }));
     }
+    let line = |label: &str| text(label.to_owned()).truncate();
     card.child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_0p5()
+        col()
+            .grow(1.)
+            .min_w(0.)
+            .gap(2.)
             .when(!link.title.is_empty(), |d| {
                 d.child(
-                    div()
-                        .truncate()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(link.title.clone()),
+                    line(&link.title)
+                        .font(style(14., 600.))
+                        .color(color(theme::text())),
                 )
             })
             .when(!link.description.is_empty(), |d| {
                 d.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(theme::muted()))
-                        .child(link.description.clone()),
+                    line(&link.description)
+                        .font(SMALL)
+                        .color(color(theme::muted())),
                 )
             })
-            .child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(theme::link()))
-                    .child(link.host.clone()),
-            ),
+            .child(line(&link.host).font(SMALL).color(color(theme::link()))),
     )
 }
 
@@ -1027,5 +1159,25 @@ mod tests {
         assert_eq!(album_run(&messages, 3), None);
         assert!(album_run(&messages, 4).unwrap().is_empty());
         assert!(album_run(&messages, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_cache_drops_the_oldest_but_never_what_is_on_screen() {
+        let mut cache = Lru::new(2);
+        cache.insert(1, (), 1);
+        cache.insert(2, (), 1);
+        // Both were just drawn, so a third goes over budget for a moment.
+        cache.get(&1);
+        cache.get(&2);
+        cache.insert(3, (), 1);
+        assert!(cache.get(&1).is_some() && cache.get(&2).is_some());
+        // Only 3 and 4 are drawn from here on.
+        cache.get(&3);
+        cache.insert(4, (), 1);
+        cache.get(&3);
+        cache.get(&4);
+        cache.insert(5, (), 1);
+        assert!(cache.get(&1).is_none() && cache.get(&2).is_none());
+        assert!(cache.get(&3).is_some() && cache.get(&5).is_some());
     }
 }
