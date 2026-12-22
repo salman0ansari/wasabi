@@ -296,7 +296,12 @@ impl Wasabi {
         let mut area = col().gap(8.);
         if let Some(draft) = &self.attachment {
             let line = |s: String| text(s).font(BODY).color(color(theme::text()));
-            let controls = row().key("attachment-preview").center_y().gap(8.);
+            let controls = row()
+                .key("attachment-preview")
+                .h(40.)
+                .px(8.)
+                .center_y()
+                .gap(8.);
             let controls = match draft {
                 Draft::Picking { .. } => controls.child(line("Preparing attachment…".into())),
                 Draft::Recording { started, .. } => {
@@ -372,6 +377,7 @@ impl Wasabi {
                             .py(4.)
                             .radius(6.)
                             .fill(color(theme::accent()))
+                            .hover_fill(color(theme::accent()).alpha(0.85))
                             .press_scale(0.96)
                             .child(text(send).font(BODY).color(color(theme::bg())))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.send_attachment(None, tx)),
@@ -413,6 +419,7 @@ impl Wasabi {
         let field = self
             .composer
             .view(|s| Some(&mut s.composer))
+            .font(rune::TextStyle::new(15., 400.).lh(22.))
             .on_input_paste(|s: &mut Wasabi, content, tx| {
                 // Anything with text pastes as text.
                 match content.image() {
@@ -423,8 +430,9 @@ impl Wasabi {
                     _ => false,
                 }
             });
+        // The buttons stay by the last line as the box grows upward.
         row()
-            .center_y()
+            .items_end()
             .gap(4.)
             // Attach first, then emoji, as in WhatsApp.
             .when(normal, |d| {
@@ -454,6 +462,8 @@ impl Wasabi {
                     .grow(1.)
                     .min_w(0.)
                     .px(8.)
+                    // One line is as tall as the buttons beside it.
+                    .py(9.)
                     .child(rune::auto_grow(field, 1, 6)),
             )
             .when(normal || (typed && self.attachment.is_none()), |d| {

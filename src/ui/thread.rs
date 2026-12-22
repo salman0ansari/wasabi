@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use rune::{Link, Span, Transition};
+use rune::{Link, Span, TextStyle, Transition};
 
 use super::*;
 
@@ -41,10 +41,16 @@ impl Wasabi {
             && !is_channel)
             .then(|| {
                 if thread.phone.is_some() {
-                    text("Waiting for phone…")
-                        .key("older")
-                        .font(SMALL)
-                        .color(color(theme::accent()))
+                    el().key("older")
+                        .px(12.)
+                        .py(6.)
+                        .radius(14.)
+                        .fill(surface())
+                        .child(
+                            text("Waiting for phone…")
+                                .font(SMALL)
+                                .color(color(theme::accent())),
+                        )
                 } else {
                     let label = if thread.asked {
                         "Try older messages again"
@@ -52,6 +58,12 @@ impl Wasabi {
                         "Load older messages"
                     };
                     el().key("older")
+                        .px(12.)
+                        .py(6.)
+                        .radius(14.)
+                        .fill(surface())
+                        .shadow(1., 1., color(0x000000).alpha(0.1))
+                        .hover_fill(color(theme::selected()))
                         .cursor(Cursor::Pointer)
                         .role("button")
                         .label(label)
@@ -66,7 +78,7 @@ impl Wasabi {
             .h_full()
             .child(self.thread_header(thread, width < 400. + self.header_padding()))
             .children(thread.pinned.as_ref().map(|p| pinned_bar(&thread.jid, p)))
-            .children(older.map(|older| row().justify_center().child(older)))
+            .children(older.map(|older| row().justify_center().py(6.).child(older)))
             .child(self.message_list(thread, width))
             .child(
                 col()
@@ -76,7 +88,8 @@ impl Wasabi {
                     .mt(4.)
                     .padding(6.)
                     .radius(26.)
-                    .fill(color(theme::raised()))
+                    .fill(surface())
+                    .shadow(1., 3., color(0x000000).alpha(0.08))
                     .gap(8.)
                     .children(self.problem.clone().map(problem_bar))
                     .children(self.replying_to.as_ref().map(|m| compose_bar(m, false)))
@@ -89,6 +102,20 @@ impl Wasabi {
                     })
                     .when(!thread.at_bottom, |d| d.child(self.latest_button())),
             )
+    }
+
+    /// The colour a quoted sender's name has on their own messages.
+    fn quote_color(&self, quote: &crate::model::Quote) -> rune::Color {
+        let author = quote.author.as_deref().unwrap_or_default();
+        if author == "You" {
+            return color(theme::accent());
+        }
+        let sender = self.thread.as_ref().and_then(|t| {
+            t.messages
+                .iter()
+                .find(|m| m.sender_name.as_deref() == Some(author))
+        });
+        sender_color(sender.map_or(author, |m| &m.sender_jid))
     }
 
     /// The messages, newest at the bottom. Only rows near the view are built.
@@ -209,45 +236,60 @@ impl Wasabi {
         }
 
         let grouped = !row_.album.is_empty();
-        let compact = (m.kind == Kind::Text || (grouped && m.body.is_some()))
-            && m.details.link.is_none()
-            && !m.forwarded
-            && m.quote.is_none()
-            && plugin.notes.is_empty()
-            && !retryable;
+        let plain = plugin.notes.is_empty() && !retryable;
+        // Text comes last, so the time can sit at the end of its last line.
+        let compact = plain
+            && m.poll.is_none()
+            && m.details.interactive.is_none()
+            && (m.kind == Kind::Text
+                || (m.body.is_some() && (inline || grouped || m.kind == Kind::Document)));
+        let resend = m.from_me
+            && m.has_original
+            && m.kind != Kind::Text
+            && matches!(m.status, Status::Failed | Status::Unknown);
+        // A photo without a caption carries its time on itself.
+        let on_photo = plain && !resend && m.body.is_none() && (inline || grouped);
+        // Nothing above the media: it sits 3 px from the bubble's top.
+        let media_first =
+            !(is_group && !m.from_me && !same_sender) && !m.forwarded && m.quote.is_none();
         let author = m
             .sender_name
             .clone()
             .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid));
-        let hue = m
-            .sender_jid
-            .bytes()
-            .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
-            % 360;
-        let colors = if theme::current().text > 0x888888 {
-            [0xa998ff, 0x79c9ff, 0x64d5bb, 0xff9e99, 0xffbb74, 0xfca7df]
-        } else {
-            [0x7738c2, 0x0068a0, 0x007768, 0xc44231, 0x955800, 0xaf316c]
-        };
-        let name_color = color(colors[hue as usize % colors.len()]);
+        let name_color = sender_color(&m.sender_jid);
         let fill = color(if m.from_me {
             theme::bubble_out()
         } else {
             theme::bubble_in()
         });
+        let bare = inline && m.kind == Kind::Sticker && m.quote.is_none();
+        // The tail grows out of a square corner.
+        let corners = match (same_sender, m.from_me) {
+            (true, _) => [7.5; 4],
+            (false, true) => [7.5, 0., 7.5, 7.5],
+            (false, false) => [0., 7.5, 7.5, 7.5],
+        };
         let mut bubble =
             col()
                 .max_w_full()
+                // As wide as what it shows, so captions wrap under it.
+                .when(inline && !grouped && m.kind == Kind::Image, |d| {
+                    d.max_w(294.)
+                })
+                .when(m.details.link.is_some(), |d| d.max_w(326.))
                 .min_w(0.)
                 .pl(9.)
                 .pr(8.)
                 .pt(6.)
-                .pb(7.)
-                .radius(7.5)
-                .shadow(1., 1., color(0x0b141a).alpha(0.13))
-                .fill(fill)
+                .pb(8.)
+                // A sticker stands on the wallpaper by itself.
+                .when(!bare, |d| {
+                    d.corners(corners)
+                        .shadow(1., 1., color(0x0b141a).alpha(0.13))
+                        .fill(fill)
+                })
                 // The first of a run points at who sent it.
-                .when(!same_sender, |d| {
+                .when(!same_sender && !bare, |d| {
                     d.child(if m.from_me {
                         icon(Icon::TailOut, 16.)
                             .color(fill)
@@ -267,50 +309,64 @@ impl Wasabi {
                     )
                 })
                 .when(m.forwarded, |d| {
-                    let label = "↪ Forwarded";
+                    let label = "Forwarded";
                     d.child(
-                        text(label)
-                            .font(SMALL)
-                            .color(color(theme::muted()))
-                            .spans(vec![Span::new(0, label.len()).italic()]),
+                        row()
+                            .center_y()
+                            .gap(4.)
+                            .child(icon(Icon::Forward, 14.).color(color(theme::muted())))
+                            .child(
+                                text(label)
+                                    .font(TextStyle::new(13., 400.).lh(18.))
+                                    .color(color(theme::muted()))
+                                    .spans(vec![Span::new(0, label.len()).italic()]),
+                            ),
                     )
                 })
                 .when_some(m.quote.as_ref(), |d, quote| {
                     let reply = m.row;
+                    // The preview is cut to fit, so it doesn't widen a short
+                    // reply's bubble by itself: ask for about its width.
+                    let chars = quote.preview.chars().count() as f32;
+                    let width = (chars * 6.2 + 30.).min(280.);
                     d.child(
                         col()
                             .key(format!("jump-to-quote-{reply}"))
                             .cursor(Cursor::Pointer)
+                            .radius(6.)
+                            .hover_fill(inset())
                             .role("button")
                             .label("Go to quoted message")
+                            .focusable(true)
                             .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.jump_to_quote(reply, tx))
-                            .child(quote_block(quote)),
+                            .child(quote_block(quote, self.quote_color(quote)).min_w(width)),
                     )
                 })
                 .when_some(m.details.link.as_ref(), |d, link| {
                     d.child(media::link_card(self, m.row, link))
                 })
-                .when(inline && !grouped, |d| d.child(media::tile(self, m, None)))
-                .when(m.kind == Kind::Document, |d| {
-                    d.child(files::document(m, row_.busy))
-                })
-                .when(compact, |d| {
+                .when(inline || grouped, |d| {
+                    let shown = if grouped {
+                        let width = (row_.width - 130.).clamp(160., 384.);
+                        media::collage(self, row_.album, width)
+                    } else {
+                        media::tile(self, m, None)
+                    };
                     d.child(
-                        row()
-                            .items_end()
-                            .justify_between()
-                            .gap(8.)
-                            .child(col().min_w(0.).shrink().child(rich_text(m.row, &body)))
-                            .child(
-                                row()
-                                    .gap(4.)
-                                    .center_y()
-                                    .when(m.starred, |d| d.child(star_mark()))
-                                    .child(meta_text(meta.clone()))
-                                    .when(m.from_me, |d| d.children(tick(Some(m.status)))),
-                            ),
+                        col()
+                            .ml(-6.)
+                            .mr(-5.)
+                            .when(media_first, |d| d.mt(-3.))
+                            .when(on_photo, |d| d.mb(-5.))
+                            .child(shown)
+                            .when(on_photo, |d| d.child(photo_meta(m, &meta))),
                     )
                 })
+                .when(m.kind == Kind::Document, |d| {
+                    d.child(files::document(m, row_.busy).when(media_first, |d| d.mt(-3.)))
+                })
+                .children(interactive::header(m))
+                .when(compact, |d| d.child(timed_text(m, &body, meta.clone())))
                 .when(
                     !compact
                         && (!inline || m.body.is_some())
@@ -328,6 +384,7 @@ impl Wasabi {
                         })
                     },
                 )
+                .children(interactive::footer(m))
                 .children(m.poll.as_ref().map(|p| poll_block(m.row, p)))
                 .children(plugin.notes.iter().map(|(note, by)| {
                     col()
@@ -352,21 +409,18 @@ impl Wasabi {
                 .when(
                     (!grouped
                         && m.has_original
-                        && matches!(
-                            m.kind,
-                            Kind::Image | Kind::Sticker | Kind::Video | Kind::Audio
-                        ))
+                        && (matches!(m.kind, Kind::Video | Kind::Audio)
+                            || (row_.busy && matches!(m.kind, Kind::Image | Kind::Sticker))))
                         || (row_.once || (row_.busy && m.kind == Kind::ViewOnce)),
                     |d| d.child(files::actions(m, row_.busy)),
                 )
-                .when(!compact, |d| {
-                    let resend = m.from_me
-                        && m.has_original
-                        && m.kind != Kind::Text
-                        && matches!(m.status, Status::Failed | Status::Unknown);
+                .when(!compact && !on_photo, |d| {
                     let at = m.row;
                     d.child(
                         row()
+                            .mb(-4.)
+                            // A voice note's clock sits close under it.
+                            .when(m.kind == Kind::Voice, |d| d.mt(-6.))
                             .center_y()
                             .justify_end()
                             .gap(4.)
@@ -405,13 +459,7 @@ impl Wasabi {
                             }),
                     )
                 })
-                .when(grouped, |d| {
-                    d.child(col().mx(-5.).mb(-3.).mt(4.).child(media::collage(
-                        self,
-                        row_.album,
-                        (row_.width - 130.).clamp(160., 384.),
-                    )))
-                });
+                .children(self.interactive_buttons(m));
         if retryable {
             let at = m.row;
             bubble = bubble
@@ -431,26 +479,33 @@ impl Wasabi {
             let at = m.row;
             let button = |id: &'static str, label: &'static str, name: Icon| {
                 el().key(format!("{id}-{at}"))
-                    .px(4.)
+                    .size(28., 28.)
+                    .radius(14.)
+                    .center()
+                    .fill(surface())
+                    .shadow(1., 2., color(0x000000).alpha(0.1))
+                    .hover_fill(color(theme::selected()))
                     .cursor(Cursor::Pointer)
                     .role("button")
                     .label(label)
                     .focusable(true)
                     .hover_group()
-                    .child(icon(name, 15.).group_color(color(theme::accent())))
+                    .child(
+                        icon(name, 16.)
+                            .color(color(theme::muted()))
+                            .group_color(color(theme::text())),
+                    )
             };
             let message = m.clone();
-            let actions = if row_.width < 530. || grouped {
-                col()
-            } else {
-                row()
-            };
+            // Stacked only beside a collage, which is tall enough for it.
+            let actions = if grouped { col() } else { row() };
             actions
                 .gap(4.)
                 .items_start()
                 .self_center()
                 .group_opacity(0., 1.)
-                .when(!deleted, |d| {
+                // A narrow chat keeps only the menu, which has these too.
+                .when(!deleted && row_.width >= 500., |d| {
                     d.child(
                         button("react", "React", Icon::FaceSlightlySmiling).on_press(
                             move |s: &mut Wasabi, tx: &mut Tx| {
@@ -480,7 +535,12 @@ impl Wasabi {
             })
             .min_w(0.)
             .shrink()
-            .max_w_frac(if grouped { 0.91 } else { 0.65 })
+            // A narrow chat can't spare as much.
+            .max_w_frac(match row_.width {
+                _ if grouped => 0.91,
+                w if w < 500. => 0.8,
+                _ => 0.65,
+            })
             .when(m.from_me, |d| d.items_end())
             .when(!m.from_me, |d| d.items_start())
             .child(bubble)
@@ -493,10 +553,15 @@ impl Wasabi {
                 d.child(
                     row().justify_center().py(8.).child(
                         el().px(12.)
-                            .py(4.)
+                            .h(24.)
+                            .center()
                             .radius(6.)
                             .shadow(1., 1., color(0x000000).alpha(0.1))
-                            .fill(color(theme::chrome()))
+                            .fill(if dark() {
+                                color(theme::chrome())
+                            } else {
+                                surface()
+                            })
                             .child(
                                 text(day_label(m.ts))
                                     .font(style(12., 600.))
@@ -528,6 +593,39 @@ impl Wasabi {
                     }),
             )
     }
+}
+
+/// Whether the colours in use are dark ones.
+fn dark() -> bool {
+    theme::current().text > 0x888888
+}
+
+/// A faint panel set into a bubble: quotes, link cards, documents.
+pub(super) fn inset() -> rune::Color {
+    color(0x000000).alpha(if dark() { 0.2 } else { 0.05 })
+}
+
+/// What floats over the wallpaper: white in light, raised in dark.
+pub(super) fn surface() -> rune::Color {
+    color(if dark() {
+        theme::raised()
+    } else {
+        theme::panel()
+    })
+}
+
+/// A sender's name colour, always the same for the same person.
+fn sender_color(id: &str) -> rune::Color {
+    let hue = id
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
+        % 360;
+    let colors = if dark() {
+        [0xa998ff, 0x79c9ff, 0x64d5bb, 0xff9e99, 0xffbb74, 0xfca7df]
+    } else {
+        [0x7738c2, 0x0068a0, 0x007768, 0xc44231, 0x955800, 0xaf316c]
+    };
+    color(colors[hue as usize % colors.len()])
 }
 
 /// The key of the list row at `ix`.
@@ -624,7 +722,7 @@ fn poll_block(at: i64, poll: &crate::model::Poll) -> El {
                 .key(format!("poll-{at}-{ix}"))
                 .cursor(Cursor::Pointer)
                 .radius(6.)
-                .hover(color(0xffffff).alpha(10. / 255.))
+                .hover_fill(inset())
                 .role("button")
                 .label(o.name.clone())
                 .focusable(true)
@@ -685,43 +783,47 @@ fn poll_block(at: i64, poll: &crate::model::Poll) -> El {
 }
 
 /// The quoted message shown at the top of a reply.
-pub(super) fn quote_block(q: &crate::model::Quote) -> El {
-    col()
+pub(super) fn quote_block(q: &crate::model::Quote, tint: rune::Color) -> El {
+    row()
         .my(2.)
-        .pl(8.)
-        .pr(12.)
-        .py(4.)
         .radius(6.)
-        .border_sides([0., 0., 0., 2.], color(theme::accent()))
-        .fill(color(theme::bg()))
-        .children(
-            q.author
-                .clone()
-                .map(|a| text(a).font(style(12., 600.)).color(color(theme::accent()))),
-        )
+        .clip_rounded(6.)
+        .fill(inset())
+        .child(el().w(4.).fill(tint))
         .child(
-            text(q.preview.clone())
-                .font(SMALL)
-                .color(color(theme::muted()))
-                .truncate(),
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .pl(8.)
+                .pr(12.)
+                .py(4.)
+                .children(q.author.clone().map(|a| {
+                    text(a)
+                        .font(TextStyle::new(13., 500.).lh(18.))
+                        .color(tint)
+                        .truncate()
+                }))
+                .child(
+                    text(q.preview.clone())
+                        .font(TextStyle::new(13., 400.).lh(18.))
+                        .color(color(theme::muted()))
+                        .truncate(),
+                ),
         )
 }
 
-/// A ✕ that goes muted to full colour under the pointer.
+/// A round ✕ button.
 fn dismiss(key: &'static str, label: &'static str) -> El {
     el().key(key)
-        .px(8.)
+        .size(32., 32.)
+        .radius(16.)
+        .center()
         .cursor(Cursor::Pointer)
-        .hover_group()
+        .hover_fill(color(theme::selected()))
         .role("button")
         .label(label)
         .focusable(true)
-        .child(
-            text("✕")
-                .font(BODY)
-                .color(color(theme::muted()))
-                .group_color(color(theme::text())),
-        )
+        .child(icon(Icon::X, 20.).color(color(theme::muted())))
 }
 
 /// Above the message box: what went wrong, and ✕.
@@ -729,6 +831,7 @@ pub(super) fn problem_bar(problem: SharedString) -> El {
     row()
         .center_y()
         .gap(12.)
+        .pl(10.)
         .child(
             text(problem.to_string())
                 .font(BODY)
@@ -753,21 +856,26 @@ pub(super) fn compose_bar(m: &Message, editing: bool) -> El {
     row()
         .key(format!("compose-{}-{editing}", m.row))
         .center_y()
-        .gap(12.)
+        .gap(8.)
+        .px(4.)
         .transition(Transition::offset(0., 8.).combined(Transition::opacity()))
         .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .child(quote_block(&crate::model::Quote {
-                    msg_id: m.msg_id.clone(),
-                    author: Some(if editing {
-                        "Editing message".to_owned()
-                    } else {
-                        format!("Replying to {author}")
-                    }),
-                    preview,
-                })),
+            col().grow(1.).min_w(0.).child(
+                quote_block(
+                    &crate::model::Quote {
+                        msg_id: m.msg_id.clone(),
+                        author: Some(if editing {
+                            "Editing message".to_owned()
+                        } else {
+                            format!("Replying to {author}")
+                        }),
+                        preview,
+                    },
+                    color(theme::accent()),
+                )
+                .radius(14.)
+                .clip_rounded(14.),
+            ),
         )
         .child(
             dismiss("cancel-compose", "Cancel")
@@ -837,16 +945,16 @@ pub(super) fn reaction_glyph(emoji: &str) -> El {
         }))
 }
 
-/// The reactions under a bubble: one pill per emoji, ours outlined.
+/// The reactions under a bubble: one pill per emoji, ours shaded.
 fn reaction_pills(m: &Message) -> Option<El> {
     if m.reactions.is_empty() {
         return None;
     }
     Some(
         row()
-            .gap(4.)
+            .gap(2.)
             .flex_wrap()
-            .mt(-2.)
+            .mt(-5.)
             .px(8.)
             .children(m.reactions.iter().enumerate().map(|(i, r)| {
                 let message = m.clone();
@@ -854,27 +962,25 @@ fn reaction_pills(m: &Message) -> Option<El> {
                 row()
                     .key(format!("reaction-{}-{i}", m.row))
                     .center_y()
-                    .gap(6.)
-                    .px(8.)
-                    .h(28.)
-                    .shadow(1., 3., color(0x000000).alpha(0.1))
-                    .radius(14.)
-                    .border(
-                        1.,
-                        color(if r.mine {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        }),
-                    )
-                    .fill(color(theme::raised()))
+                    .gap(4.)
+                    .px(5.)
+                    .h(24.)
+                    .shadow(1., 2., color(0x000000).alpha(0.1))
+                    .radius(12.)
+                    .border(2., color(theme::bg()))
+                    .fill(if r.mine {
+                        color(theme::selected())
+                    } else {
+                        color(theme::bubble_in())
+                    })
+                    .hover_fill(color(theme::selected()))
                     .cursor(Cursor::Pointer)
                     .role("button")
                     .label(format!("{} {}", r.emoji, r.count))
                     .focusable(true)
                     .press_scale(0.96)
                     .on_press(move |s: &mut Wasabi| toggle_reaction(&message, &emoji, &s.commands))
-                    .child(reaction_glyph(&r.emoji))
+                    .child(reaction_glyph(&r.emoji).font(style(13., 400.)))
                     .when(r.count > 1, |d| {
                         d.child(
                             text(r.count.to_string())
@@ -892,7 +998,17 @@ pub(super) const REVOKE_WINDOW_SECS: i64 = 48 * 3600;
 
 /// Message text with WhatsApp formatting applied and links clickable.
 pub(super) fn rich_text(_row: i64, source: &str) -> El {
-    let f = crate::format::parse(source);
+    formatted(source, 0)
+}
+
+/// [`rich_text`] with `room` unbreakable spaces after it.
+fn formatted(source: &str, room: usize) -> El {
+    let mut f = crate::format::parse(source);
+    if room > 0 {
+        // The plain space lets the room wrap to a line of its own.
+        f.text.push(' ');
+        f.text.extend(std::iter::repeat_n('\u{a0}', room));
+    }
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     for (range, m) in &f.runs {
@@ -907,7 +1023,7 @@ pub(super) fn rich_text(_row: i64, source: &str) -> El {
             strikes.push((range.start, range.end, None));
         }
         if m.mono {
-            span = span.bg(color(0xffffff).alpha(20. / 255.), 0.);
+            span = span.mono().bg(color(theme::text()).alpha(0.08), 2.);
         }
         if m.link {
             let link = color(theme::link());
@@ -934,6 +1050,64 @@ pub(super) fn rich_text(_row: i64, source: &str) -> El {
     })
 }
 
+/// A message's text with its time at the bottom right, on the last line.
+fn timed_text(m: &Message, body: &str, meta: String) -> El {
+    // Digits and letters of 11 px are about 5.6 wide, a space 3.4.
+    let width = meta.chars().count() as f32 * 5.6
+        + if m.starred { 15. } else { 0. }
+        + if m.from_me { 20. } else { 0. }
+        + 6.;
+    let time = row()
+        .gap(4.)
+        .center_y()
+        .when(m.starred, |d| d.child(star_mark()))
+        .child(meta_text(meta))
+        .when(m.from_me, |d| d.children(tick(Some(m.status))));
+    // Right-to-left text ends on the left, where the time would cover it.
+    if right_to_left(body) {
+        return col()
+            .child(rich_text(m.row, body))
+            .child(row().justify_end().mb(-4.).child(time));
+    }
+    col()
+        .child(formatted(body, (width / 3.4).ceil() as usize))
+        .child(time.pin(None, None, Some(0.), Some(-4.)))
+}
+
+/// Whether the first letter is Hebrew or Arabic.
+fn right_to_left(text: &str) -> bool {
+    text.chars().find(|c| c.is_alphabetic()).is_some_and(
+        |c| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'),
+    )
+}
+
+/// The time over the bottom corner of a photo without a caption.
+fn photo_meta(m: &Message, meta: &str) -> El {
+    let white = color(0xffffff);
+    row()
+        .pin(None, None, Some(5.), Some(5.))
+        .h(18.)
+        .px(5.)
+        .radius(9.)
+        .center_y()
+        .gap(3.)
+        .fill(color(0x000000).alpha(0.45))
+        .when(m.starred, |d| d.child(star_mark().color(white)))
+        .child(meta_text(meta.to_owned()).color(white))
+        .when(m.from_me, |d| {
+            let read = matches!(m.status, Status::Read | Status::Played);
+            let tint = if read { color(theme::read()) } else { white };
+            d.children(match m.status {
+                Status::Sent => Some(icon(Icon::Check, 15.).color(tint)),
+                Status::Delivered | Status::Read | Status::Played => {
+                    Some(icon(Icon::CheckCheck, 15.).color(tint))
+                }
+                Status::Queued => Some(icon(Icon::Clock, 12.).color(tint)),
+                _ => None,
+            })
+        })
+}
+
 /// Starred messages show a small star before their time, as on the phone.
 pub(super) fn star_mark() -> El {
     icon(Icon::Star, 11.).mt(1.)
@@ -952,7 +1126,7 @@ pub(super) fn tick(status: Option<Status>) -> Option<El> {
     Some(row().center_y().child(match mark {
         "✓" => icon(Icon::Check, 16.).color(color(tint)),
         "✓✓" => icon(Icon::CheckCheck, 16.).color(color(tint)),
-        "🕓" => icon(Icon::Clock, 13.),
+        "🕓" => icon(Icon::Clock, 13.).color(color(tint)),
         _ => text(mark).font(style(11., 400.)).color(color(tint)),
     }))
 }
@@ -963,34 +1137,5 @@ pub(super) fn avatar(name: &str) -> El {
 }
 
 pub(super) fn avatar_size(name: &str, diameter: f32) -> El {
-    let initial: String = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "#".into());
-    let hue = name
-        .bytes()
-        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
-        % 360;
-    el().size(diameter, diameter)
-        .radius(diameter / 2.)
-        .center()
-        .fill(dim(hue as f32))
-        .child(
-            text(initial)
-                .font(style(diameter * 0.38, 600.))
-                .color(color(0xffffff)),
-        )
-}
-
-/// The colour at `hue` degrees, 35% saturated and 32% light.
-fn dim(hue: f32) -> rune::Color {
-    let (s, l) = (0.35, 0.32);
-    let channel = |n: f32| {
-        let k = (n + hue / 30.) % 12.;
-        let a = s * f32::min(l, 1. - l);
-        let v = l - a * (k - 3.).min(9. - k).clamp(-1., 1.);
-        (v * 255.).round() as u8
-    };
-    rune::Color::srgb_u8(channel(0.), channel(8.), channel(4.))
+    super::portrait::placeholder("", name, diameter)
 }

@@ -117,20 +117,20 @@ impl Wasabi {
     /// Floats above the composer card while the newest message is out of view.
     pub(super) fn latest_button(&self) -> El {
         el().key("latest")
-            .pin(None, Some(-54.), Some(4.), None)
-            .size(38., 38.)
-            .radius(19.)
+            .pin(None, Some(-60.), Some(4.), None)
+            .size(42., 42.)
+            .radius(21.)
             .center()
             .shadow(4., 6., color(0x000000).alpha(0.1))
-            .fill(color(theme::panel()))
+            .fill(thread::surface())
             .cursor(Cursor::Pointer)
-            .hover_fill(color(theme::raised()))
+            .hover_fill(color(theme::selected()))
             .press_scale(0.96)
             .role("button")
             .label("Latest messages")
             .focusable(true)
             .transition(Transition::offset(0., 10.).combined(Transition::opacity()))
-            .child(icon(Icon::ChevronDown, 21.))
+            .child(icon(Icon::ChevronDown, 24.).color(color(theme::muted())))
             .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                 if let Some(thread) = &s.thread {
                     s.highlight = None;
@@ -141,7 +141,7 @@ impl Wasabi {
 
     pub(super) fn header_padding(&self) -> f32 {
         // Leave room for the window controls until the panel covers them.
-        if self.info.open { 14. } else { 106. }
+        if self.info.open { 14. } else { 112. }
     }
 
     pub(super) fn thread_header(&self, thread: &Thread, compact: bool) -> El {
@@ -170,7 +170,7 @@ impl Wasabi {
         if !names.is_empty() {
             title = title.child(
                 text(names)
-                    .font(SMALL)
+                    .font(rune::TextStyle::new(13., 400.).lh(18.))
                     .color(color(theme::muted()))
                     .truncate(),
             );
@@ -178,7 +178,7 @@ impl Wasabi {
         let name = row()
             .key("thread-name")
             .center_y()
-            .gap(15.)
+            .gap(if compact { 10. } else { 15. })
             .min_w(0.)
             .shrink()
             .when(!channel, |d| {
@@ -199,12 +199,18 @@ impl Wasabi {
             .pr(self.header_padding())
             .gap(4.)
             .child(name)
-            .child(frame::drag(el().grow(1.).min_w(15.).h_full()))
+            .child(frame::drag(
+                el().grow(1.).min_w(if compact { 0. } else { 15. }).h_full(),
+            ))
             .when(!compact && !channel, |d| {
                 d.children([Icon::Video, Icon::Phone].map(|name| {
                     el().size(40., 40.)
                         .center()
                         .opacity(0.5)
+                        .label(match name {
+                            Icon::Video => "Video call (not available)",
+                            _ => "Voice call (not available)",
+                        })
                         .child(icon(name, 22.))
                 }))
             })
@@ -242,7 +248,9 @@ pub(super) fn wallpaper(width: f32, height: f32) -> El {
     });
     let cols = (width / 174.).ceil() as usize;
     let rows = (height / 160.).ceil() as usize;
-    let tint = color(theme::text()).alpha(0.039);
+    // Light needs less: dark lines on cream read stronger.
+    let dark = theme::current().text > 0x888888;
+    let tint = color(theme::text()).alpha(if dark { 0.03 } else { 0.028 });
     el().size(width, height)
         .clip_soft(0.)
         .children((0..rows * cols).map(|i| {

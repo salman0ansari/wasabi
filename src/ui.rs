@@ -12,6 +12,7 @@ pub(crate) mod frame;
 mod fuzzy;
 mod icons;
 mod info;
+mod interactive;
 mod keys;
 mod layout;
 mod link;
@@ -125,6 +126,8 @@ pub struct Wasabi {
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
     prompt: Option<prompt::Prompt>,
+    /// Business messages: the open list and what was just pressed.
+    interactive: interactive::State,
     plugins: plugins::PluginsView,
     /// Messages hidden by a plugin that the user chose to see.
     revealed: std::collections::HashSet<i64>,
@@ -345,6 +348,7 @@ impl Wasabi {
             info: Default::default(),
             poll_form: None,
             prompt: None,
+            interactive: Default::default(),
             plugins: Default::default(),
             revealed: Default::default(),
             picker: Picker {
@@ -393,6 +397,7 @@ impl Wasabi {
             }
         }
         let any = !changed.is_empty();
+        self.interactive.keep_for(self.selected.as_deref());
         for (key, text) in changed {
             self.field_changed(key, text, tx);
         }
@@ -472,6 +477,7 @@ impl Wasabi {
             overlay,
             self.poll_form_view(),
             self.prompt_view(),
+            self.list_dialog_view(),
         ];
         el().key("root")
             .size(width, height)

@@ -111,18 +111,18 @@ impl Wasabi {
         let armed = self.selecting.as_ref().is_some_and(|s| s.armed);
         let action = |id: &'static str, name: Icon, label: &'static str, enabled: bool| {
             el().key(id)
-                .size(36., 36.)
-                .radius(18.)
+                .size(40., 40.)
+                .radius(20.)
                 .center()
                 .label(label)
-                .child(icon(name, 20.).color(color(if enabled {
+                .child(icon(name, 24.).color(color(if enabled {
                     theme::text()
                 } else {
                     theme::muted()
                 })))
                 .when(enabled, |d| {
                     d.cursor(Cursor::Pointer)
-                        .hover_fill(color(theme::raised()))
+                        .hover_fill(color(theme::selected()))
                         .role("button")
                         .focusable(true)
                 })
@@ -165,8 +165,9 @@ impl Wasabi {
                     .radius(16.)
                     .center()
                     .cursor(Cursor::Pointer)
-                    .hover_fill(color(theme::raised()))
+                    .hover_fill(color(theme::selected()))
                     .role("button")
+                    .label("Confirm delete")
                     .focusable(true)
                     .child(
                         text(if count == 1 {

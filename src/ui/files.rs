@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::media::{self, Abort};
 use super::rt::{BODY, SMALL, Task, When, color, style};
+use super::thread::inset;
 use super::{Icon, Wasabi, icon, theme};
 use crate::model::{Kind, MediaKey, Message};
 use crate::paths::Paths;
@@ -235,6 +236,7 @@ pub(super) fn actions(m: &Message, busy: bool) -> El {
         el().key(format!("{id}-{}", m.row))
             .cursor(Cursor::Pointer)
             .hover_group()
+            .role("button")
             .focusable(true)
             .label(label)
             .child(
@@ -321,10 +323,15 @@ pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -
                     .on_press(move |_: &mut Wasabi| p.cycle_speed()),
             )
         }
-        None => el().size(46., 46.).child(photo).child(
-            el().pin(Some(-2.), None, None, Some(-2.))
-                .child(icon(Icon::Mic, 16.).color(color(theme::accent()))),
-        ),
+        None => {
+            let badge = el().child(icon(Icon::Mic, 16.).color(color(theme::accent())));
+            // On the side facing the waveform.
+            el().size(46., 46.).child(photo).child(if m.from_me {
+                badge.pin(None, None, Some(-3.), Some(-2.))
+            } else {
+                badge.pin(Some(-3.), None, None, Some(-2.))
+            })
+        }
     };
     let toggle = {
         let (message, player) = (m.clone(), player.cloned());
@@ -388,7 +395,8 @@ pub(super) fn voice(m: &Message, player: Option<&playback::Player>, photo: El) -
                 .center()
                 .cursor(Cursor::Pointer)
                 .radius(16.)
-                .hover_fill(color(theme::raised()))
+                .hover_fill(inset())
+                .role("button")
                 .focusable(true)
                 .label(if playing { "Pause" } else { "Play" })
                 .on_press(toggle)
@@ -452,14 +460,17 @@ pub(super) fn document(m: &Message, busy: bool) -> El {
         .collect::<Vec<_>>()
         .join(" • ");
     let message = m.clone();
+    let label = if busy { "Cancel" } else { "Save" };
     row()
-        .w(300.)
-        .max_w_full()
-        .padding(8.)
-        .radius(8.)
-        .fill(color(0x000000).alpha(0.14))
+        .w(306.)
+        .ml(-6.)
+        .mr(-5.)
+        .px(10.)
+        .py(8.)
+        .radius(6.)
+        .fill(inset())
         .center_y()
-        .gap(12.)
+        .gap(10.)
         .child(icon(Icon::FileText, 30.).color(tint))
         .child(
             col()
@@ -468,23 +479,26 @@ pub(super) fn document(m: &Message, busy: bool) -> El {
                 .child(text(name).font(BODY).color(color(theme::text())).truncate())
                 .child(
                     text(facts)
-                        .font(style(11., 400.))
+                        .font(style(12., 400.))
                         .color(color(theme::muted())),
                 ),
         )
         .when(m.has_original, |d| {
             d.child(
                 el().key(format!("save-document-{}", m.row))
-                    .size(34., 34.)
-                    .radius(17.)
-                    .border(1., color(theme::muted()))
+                    .size(32., 32.)
+                    .radius(16.)
                     .center()
                     .cursor(Cursor::Pointer)
-                    .hover_fill(color(theme::raised()))
+                    .hover_fill(inset())
+                    .role("button")
                     .focusable(true)
-                    .label(if busy { "Cancel" } else { "Save" })
+                    .label(label)
                     .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.get_file(&message, true, tx))
-                    .child(icon(if busy { Icon::X } else { Icon::Download }, 17.)),
+                    .child(
+                        icon(if busy { Icon::X } else { Icon::Download }, 20.)
+                            .color(color(theme::muted())),
+                    ),
             )
         })
 }

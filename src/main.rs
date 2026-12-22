@@ -96,6 +96,9 @@ fn main() {
             app_tx,
         )
     };
+    // Rune loads its layer effects once something asks for them. Fading dialogs
+    // need them without asking, which stops debug builds.
+    drop(rune::el().transition(rune::Transition::scale(0.99)));
     let mut app = rune::App::new_with(spec, init)
         .app_id("wasabi")
         // The view draws its own frame, title area and window buttons.

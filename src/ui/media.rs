@@ -960,16 +960,17 @@ pub(super) fn tile(app: &Wasabi, message: &Message, bounds: Option<(f32, f32)>) 
         .clip_rounded(6.)
         .when(!sticker, |d| d.fill(color(theme::bg())))
         .when_some(seen.pixels.clone(), |d, pixels| {
-            let fit = if bounds.is_some() {
-                SurfaceFit::Fill
-            } else {
+            // Photos fill their box, cropped, as in WhatsApp.
+            let fit = if sticker && bounds.is_none() {
                 SurfaceFit::Fit
+            } else {
+                SurfaceFit::Fill
             };
             // Fades in once decoded, as WhatsApp's photos do.
             d.child(
                 el().key(format!("photo-in-{}", key.row))
                     .pin(Some(0.), Some(0.), Some(0.), Some(0.))
-                    .radius(10.)
+                    .radius(6.)
                     .pixels_fit(&pixels, fit)
                     .transition(Transition::opacity()),
             )
@@ -1023,12 +1024,18 @@ pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCar
         .key(format!("link-card-{message}"))
         .cursor(Cursor::Pointer)
         .center_y()
-        .gap(8.)
-        .padding(8.)
+        .gap(10.)
+        .ml(-6.)
+        .mr(-5.)
+        .mt(-3.)
+        .mb(2.)
+        .px(10.)
+        .py(8.)
         .radius(6.)
-        .fill(color(0x000000).alpha(0.25))
-        .w(314.)
-        .max_w_full()
+        .fill(super::thread::inset())
+        .hover_fill(color(theme::text()).alpha(0.1))
+        .w(320.)
+        .role("button")
         .focusable(true)
         .label(link.url.clone())
         .on_press(move |_: &mut Wasabi, tx: &mut Tx| {
@@ -1042,9 +1049,14 @@ pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCar
             app.load_link(slot.clone(), bytes.clone());
             Seen::default()
         });
-        card = card.child(el().size(56., 56.).when_some(seen.pixels, |d, pixels| {
-            d.pixels_fit(&pixels, SurfaceFit::Fit)
-        }));
+        card = card.child(
+            el().size(56., 56.)
+                .radius(6.)
+                .clip_rounded(6.)
+                .when_some(seen.pixels, |d, pixels| {
+                    d.child(el().size(56., 56.).pixels_fit(&pixels, SurfaceFit::Fill))
+                }),
+        );
     }
     let line = |label: &str| text(label.to_owned()).truncate();
     card.child(
@@ -1055,7 +1067,7 @@ pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCar
             .when(!link.title.is_empty(), |d| {
                 d.child(
                     line(&link.title)
-                        .font(style(14., 600.))
+                        .font(style(14., 500.))
                         .color(color(theme::text())),
                 )
             })
@@ -1066,7 +1078,7 @@ pub(super) fn link_card(app: &Wasabi, message: i64, link: &crate::model::LinkCar
                         .color(color(theme::muted())),
                 )
             })
-            .child(line(&link.host).font(SMALL).color(color(theme::link()))),
+            .child(line(&link.host).font(SMALL).color(color(theme::muted()))),
     )
 }
 

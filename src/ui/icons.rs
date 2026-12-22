@@ -72,6 +72,7 @@ icons! {
     CircleMinus = "circle-minus",
     TailIn = "tail-in",
     TailOut = "tail-out",
+    List = "list",
 }
 
 /// An icon in the muted colour; `.color(..)` changes it.
