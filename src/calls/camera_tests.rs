@@ -440,6 +440,7 @@ fn delays_and_processor_use() {
     println!("sending with {} of {program:?}", encoder.name());
     let asked = Instant::now();
     let (capture, source, seen) = test_camera();
+    seen.recv_timeout(Duration::from_secs(10)).unwrap();
     println!("start to first frame: {:?}", asked.elapsed());
     let units = source.timed_frames().unwrap();
     let decoded = Arc::new(Mutex::new(Vec::new()));
@@ -513,13 +514,6 @@ fn delays_and_processor_use() {
         .map(|d| d.as_secs_f64() * 1000.)
         .collect();
     let shown = decoded.lock().unwrap().clone();
-    println!(
-        "DBG {} {} {:?} {:?}",
-        shown.len(),
-        sent.len(),
-        shown.first().map(|s| s.duration_since(sent[0])),
-        ms(&sent, &shown).iter().take(12).collect::<Vec<_>>()
-    );
     println!("camera frame to access unit: {}", spread(encode));
     println!(
         "access unit to decoded frame: {}",
