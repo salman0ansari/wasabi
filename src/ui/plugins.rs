@@ -338,8 +338,9 @@ impl Wasabi {
             return;
         }
         self.plugins.remove_armed = None;
-        if let Err(e) = crate::registry::remove(id) {
-            self.problem = Some(format!("Couldn't remove the plugin: {e:#}").into());
+        match crate::registry::remove(id) {
+            Ok(()) => crate::plugins::request(Request::Forget(id.to_owned())),
+            Err(e) => self.problem = Some(format!("Couldn't remove the plugin: {e:#}").into()),
         }
         self.plugins.grants.0.remove(id);
         self.save_plugin_grants();
