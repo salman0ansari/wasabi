@@ -255,7 +255,7 @@ impl Wasabi {
                     })
                     .when(nothing, |d| {
                         d.child(
-                            text("No receipts yet. Phones that read it will show here.")
+                            text("No receipts yet. For messages sent before wasabi was linked, check Message info on your phone.")
                                 .font(BODY)
                                 .color(color(theme::muted()))
                                 .wrap()

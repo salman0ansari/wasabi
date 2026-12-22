@@ -975,13 +975,14 @@ impl Store {
         let mut out: Vec<MemberReceipt> = self
             .conn
             .prepare_cached(
-                "SELECT r.member, COALESCE(ct.full_name, ct.push_name), r.delivered,
-                        COALESCE(r.read, r.played)
+                "SELECT COALESCE(a.canonical, r.member), COALESCE(ct.full_name, ct.push_name),
+                        MIN(r.delivered), MIN(COALESCE(r.read, r.played))
                  FROM messages m
                  JOIN receipts r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
                  LEFT JOIN aliases a ON a.alias = r.member
                  LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, r.member)
-                 WHERE m.row = ?1 AND m.sender_jid = 'me'",
+                 WHERE m.row = ?1 AND m.sender_jid = 'me'
+                 GROUP BY COALESCE(a.canonical, r.member)",
             )?
             .query_map([row], |r| {
                 let jid: String = r.get(0)?;
@@ -2065,6 +2066,9 @@ impl Writer<'_> {
             // history carries the phone's own count.
             if m.count_unread && m.from_me && !is_update(&chat) {
                 self.read_upto(&chat, m.ts - 1, m.ts)?;
+            }
+            if m.from_me {
+                self.settle_receipts(&chat, &m.msg_id)?;
             }
         }
         Ok(inserted)
@@ -3310,6 +3314,10 @@ impl Writer<'_> {
         ts: i64,
     ) -> Result<()> {
         let chat = self.resolve(chat)?;
+        // Our own other devices say they got it too: that isn't a member.
+        if self.is_me(member)? {
+            return Ok(());
+        }
         let member = self.resolve(member)?;
         let column = match status {
             Status::Delivered => "delivered",
@@ -3317,44 +3325,80 @@ impl Writer<'_> {
             Status::Played => "played",
             _ => return Ok(()),
         };
-        // A read or played message was delivered too.
+        // A read or played message was delivered too. Kept even before the
+        // message itself, which can come later when catching up.
         let sql = format!(
             "INSERT INTO receipts (chat_jid, msg_id, member, delivered, {column})
-             SELECT ?1, ?2, ?3, ?4, ?4 WHERE EXISTS
-                 (SELECT 1 FROM messages WHERE chat_jid = ?1 AND sender_jid = 'me' AND msg_id = ?2)
+             SELECT ?1, ?2, ?3, ?4, ?4 WHERE NOT EXISTS
+                 (SELECT 1 FROM messages WHERE chat_jid = ?1 AND sender_jid <> 'me' AND msg_id = ?2)
              ON CONFLICT (chat_jid, msg_id, member) DO UPDATE
                  SET {column} = COALESCE({column}, excluded.{column}),
                      delivered = COALESCE(delivered, excluded.delivered)"
         );
-        let members: i64 = self.tx.query_row(
-            "SELECT count(*) FROM members m WHERE m.chat_jid = ?1
-             AND m.jid NOT IN (SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid'))",
-            [&chat],
-            |r| r.get(0),
-        )?;
         for id in msg_ids {
             self.tx.execute(&sql, params![chat, id, member, ts])?;
-            if members == 0 {
-                continue;
-            }
-            let (delivered, read): (i64, i64) = self.tx.query_row(
-                "SELECT count(delivered), count(read) FROM receipts
-                 WHERE chat_jid = ?1 AND msg_id = ?2",
+            self.settle_receipts(&chat, id)?;
+        }
+        Ok(())
+    }
+
+    /// The other person's receipt for our messages in a one-to-one chat. One
+    /// that comes before its message is kept for when it arrives.
+    pub fn peer_receipt(
+        &self,
+        chat: &str,
+        msg_ids: &[String],
+        status: Status,
+        ts: i64,
+    ) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        self.apply_receipt(&chat, msg_ids, status)?;
+        for id in msg_ids {
+            let known: bool = self.tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1 AND msg_id = ?2)",
                 params![chat, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )?;
-            let all = if read >= members {
-                Some(Status::Read)
-            } else if delivered >= members {
-                Some(Status::Delivered)
-            } else {
-                None
-            };
-            if let Some(all) = all {
-                self.apply_receipt(&chat, std::slice::from_ref(id), all)?;
+            if !known {
+                self.member_receipt(&chat, std::slice::from_ref(id), &chat, status, ts)?;
             }
         }
         Ok(())
+    }
+
+    /// Move our message's ticks to what its receipts add up to.
+    fn settle_receipts(&self, chat: &str, id: &str) -> Result<()> {
+        let members: i64 = if chat.ends_with("@g.us") {
+            self.tx.query_row(
+                "SELECT count(*) FROM members m WHERE m.chat_jid = ?1
+                 AND m.jid NOT IN (SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid'))",
+                [chat],
+                |r| r.get(0),
+            )?
+        } else {
+            1
+        };
+        if members == 0 {
+            return Ok(());
+        }
+        // Someone may have answered under both their addresses.
+        let (delivered, read): (i64, i64) = self.tx.query_row(
+            "SELECT count(d), count(rd) FROM (
+                 SELECT MIN(r.delivered) AS d, MIN(COALESCE(r.read, r.played)) AS rd
+                 FROM receipts r LEFT JOIN aliases a ON a.alias = r.member
+                 WHERE r.chat_jid = ?1 AND r.msg_id = ?2
+                 GROUP BY COALESCE(a.canonical, r.member))",
+            params![chat, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let all = if read >= members {
+            Status::Read
+        } else if delivered >= members {
+            Status::Delivered
+        } else {
+            return Ok(());
+        };
+        self.apply_receipt(chat, &[id.to_owned()], all)
     }
 
     pub fn apply_receipt(&self, chat: &str, msg_ids: &[String], status: Status) -> Result<()> {
@@ -4189,6 +4233,69 @@ mod tests {
         assert_eq!(receipts.len(), 2);
         assert_eq!(receipts[0].read, Some(12));
         assert!(receipts.iter().all(|r| r.delivered.is_some()));
+    }
+
+    #[test]
+    fn receipts_wait_for_their_message() {
+        let mut s = store();
+        let ids = ["M1".to_owned()];
+        s.write(|w| {
+            w.set_meta("own_pn", "99999999@s.whatsapp.net")?;
+            w.set_members(G, &[(A.into(), false), (B.into(), false)])?;
+            w.member_receipt(G, &ids, A, Status::Read, 10)?;
+            w.member_receipt(G, &ids, B, Status::Delivered, 11)?;
+            // Another device of ours is not a reader.
+            w.member_receipt(G, &ids, "99999999@s.whatsapp.net", Status::Delivered, 9)?;
+            w.insert_message(&msg(G, ME, "M1", 1, "sent from the phone"))?;
+            w.peer_receipt(A, &ids, Status::Read, 12)?;
+            w.insert_message(&msg(A, ME, "M1", 1, "sent from the phone"))
+        })
+        .unwrap();
+        let group = &s.messages(G, None, 5).unwrap()[0];
+        assert_eq!(group.status, Status::Delivered);
+        let receipts = s.receipts(group.row).unwrap();
+        assert_eq!(
+            receipts.iter().map(|r| r.read).collect::<Vec<_>>(),
+            [Some(10), None]
+        );
+        assert_eq!(s.messages(A, None, 5).unwrap()[0].status, Status::Read);
+        // A message of someone else's never gets readers.
+        s.write(|w| {
+            w.insert_message(&msg(G, A, "M2", 2, "theirs"))?;
+            w.member_receipt(G, &["M2".to_owned()], B, Status::Read, 13)
+        })
+        .unwrap();
+        let left: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM receipts WHERE msg_id = 'M2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn one_person_under_two_addresses_is_one_reader() {
+        let mut s = store();
+        let ids = ["M1".to_owned()];
+        s.write(|w| {
+            w.set_members(G, &[(A.into(), false), (B.into(), false)])?;
+            w.insert_message(&msg(G, ME, "M1", 1, "hello"))?;
+            w.member_receipt(G, &ids, "777@lid", Status::Delivered, 5)?;
+            w.add_alias("777@lid", A)?;
+            w.member_receipt(G, &ids, A, Status::Read, 6)
+        })
+        .unwrap();
+        let m = &s.messages(G, None, 5).unwrap()[0];
+        assert_eq!(m.status, Status::Sent, "the other member hasn't got it");
+        let receipts = s.receipts(m.row).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            (receipts[0].delivered, receipts[0].read),
+            (Some(5), Some(6))
+        );
     }
 
     #[test]

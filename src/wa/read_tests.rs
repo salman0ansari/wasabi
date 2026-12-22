@@ -311,3 +311,36 @@ fn an_older_database_gains_the_read_marks() {
     read_on_phone(&mut db, PN, ReceiptType::ReadSelf, &["a", "b"], 30);
     assert_eq!(unread(&db, PN), 0);
 }
+
+/// History says who in a group has read our message.
+#[test]
+fn history_brings_group_readers() {
+    let mut key = wa::MessageKey::default();
+    key.id = Some("M".into());
+    key.from_me = Some(true);
+    let mut receipt = wa::UserReceipt::default();
+    receipt.user_jid = PN.into();
+    receipt.receipt_timestamp = Some(20);
+    receipt.read_timestamp = Some(30);
+    let mut info = wa::WebMessageInfo::default();
+    info.key = MessageField::some(key);
+    info.message = MessageField::some(wa::Message::text("hello all"));
+    info.message_timestamp = Some(10);
+    info.user_receipt = vec![receipt];
+    let mut entry = wa::HistorySyncMsg::default();
+    entry.message = MessageField::some(info);
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.into();
+    conv.messages = vec![entry];
+    let mut page = wa::HistorySync::default();
+    page.conversations = vec![conv];
+    let mut db = store();
+    db.write(|w| ingest_history(w, &page)).unwrap();
+    let row = db.messages(GROUP, None, 5).unwrap()[0].row;
+    let receipts = db.receipts(row).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        (receipts[0].delivered, receipts[0].read),
+        (Some(20), Some(30))
+    );
+}

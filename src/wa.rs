@@ -2152,7 +2152,9 @@ fn on_event(
                 return Ok(None);
             }
             let ids: Vec<String> = r.message_ids.iter().map(|id| id.to_string()).collect();
-            store.write(|w| w.apply_receipt(&jid(&r.source.chat), &ids, status))?;
+            store.write(|w| {
+                w.peer_receipt(&jid(&r.source.chat), &ids, status, r.timestamp.as_secs())
+            })?;
             changed();
         }
         Event::HistorySync(lazy) => {
@@ -2396,6 +2398,22 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
             )?;
             if info.starred == Some(true) {
                 w.set_starred(&chat, id, true)?;
+            }
+            // Who in the group has it, as the phone knew at the time.
+            if from_me && chat.ends_with("@g.us") {
+                for r in &info.user_receipt {
+                    let ids = [id.to_owned()];
+                    let member = norm(&r.user_jid);
+                    for (status, ts) in [
+                        (Status::Delivered, r.receipt_timestamp),
+                        (Status::Read, r.read_timestamp),
+                        (Status::Played, r.played_timestamp),
+                    ] {
+                        if let Some(ts) = ts.filter(|&ts| ts > 0) {
+                            w.member_receipt(&chat, &ids, &member, status, ts)?;
+                        }
+                    }
+                }
             }
             // Votes on this poll as of the sync, already decrypted.
             if !info.poll_updates.is_empty()
