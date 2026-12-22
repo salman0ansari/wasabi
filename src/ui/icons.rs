@@ -74,6 +74,10 @@ icons! {
     TailIn = "tail-in",
     TailOut = "tail-out",
     List = "list",
+    Lock = "lock",
+    Key = "key",
+    Database = "database",
+    Keyboard = "keyboard",
 }
 
 /// An icon in the muted colour; `.color(..)` changes it.

@@ -3,6 +3,7 @@
 //!
 //! This is the only module that sees whatsapp-rust types.
 
+pub mod account;
 mod channels;
 mod contact;
 mod details;
@@ -96,6 +97,8 @@ pub enum Command {
         chat: String,
         secs: u32,
     },
+    /// Something the Settings page asks about our own account.
+    Account(account::Request),
     /// Unlink this device and delete all local data.
     Logout,
     /// Send a text message to a chat, optionally as a reply to a stored message.
@@ -352,10 +355,10 @@ async fn supervise(
     paths: Paths,
     mut commands: UnboundedReceiver<Command>,
     ui: UiSender<Update>,
-    cache_cap: i64,
+    mut cache_cap: i64,
 ) {
     loop {
-        let end = session(&paths, &mut commands, &ui, cache_cap).await;
+        let end = session(&paths, &mut commands, &ui, &mut cache_cap).await;
         match end {
             Ok(End::Quit) => return,
             Ok(End::LoggedOut) => {
@@ -390,8 +393,10 @@ async fn session(
     paths: &Paths,
     commands: &mut UnboundedReceiver<Command>,
     ui: &UiSender<Update>,
-    cache_cap: i64,
+    cap: &mut i64,
 ) -> Result<End> {
+    // Changed from Settings while the session runs, and kept for the next.
+    let mut cache_cap = *cap;
     paths.create_private()?;
     let mut store = Store::open(&paths.app_db)?;
     store.write(|w| w.trim_media(cache_cap))?;
@@ -666,6 +671,19 @@ async fn session(
                     if online && looking {
                         tokio::spawn(send_typing(client.clone(), chat, on));
                     }
+                }
+                Some(Command::Account(request)) => {
+                    account::handle(request, account::Session {
+                        store: &mut store,
+                        media: &mut media,
+                        cache_cap: &mut cache_cap,
+                        client: &client,
+                        online,
+                        ui,
+                        paths,
+                        done: &done_tx,
+                    })?;
+                    *cap = cache_cap;
                 }
                 Some(Command::Logout) => {
                     let report = client.logout().await;

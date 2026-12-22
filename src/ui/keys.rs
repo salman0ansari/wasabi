@@ -82,6 +82,13 @@ impl Keys {
         Keys(keys)
     }
 
+    /// Every shortcut in use, with its keys as Rune writes them.
+    pub(super) fn list(&self) -> impl Iterator<Item = (String, &Shortcut)> {
+        self.0
+            .iter()
+            .map(|(chord, shortcut)| (chord.to_string(), shortcut))
+    }
+
     fn find(&self, event: &KeyEvent, tx: &Tx) -> Option<Shortcut> {
         self.0
             .iter()
@@ -113,6 +120,9 @@ impl Wasabi {
                     return true;
                 }
             }
+        }
+        if self.enter_picks_mention(event, tx) {
+            return true;
         }
         match self.keys.find(event, tx) {
             Some(shortcut) => {

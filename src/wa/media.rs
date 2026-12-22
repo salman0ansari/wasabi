@@ -37,6 +37,10 @@ pub(super) struct Loaded {
 }
 
 impl Loader {
+    pub fn set_cap(&mut self, cap: i64) {
+        self.cap = cap;
+    }
+
     pub fn new(cap: i64) -> Self {
         Self {
             cap,

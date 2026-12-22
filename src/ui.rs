@@ -20,6 +20,7 @@ mod link;
 mod media;
 mod mention;
 mod nav;
+mod options;
 mod photo;
 mod picker;
 mod plugins;
@@ -27,6 +28,8 @@ mod poll;
 mod popup;
 mod portrait;
 mod prefs;
+mod privacy;
+mod profile;
 mod prompt;
 mod rt;
 mod select;
@@ -107,6 +110,8 @@ pub struct Wasabi {
     /// Bumped per keystroke, so only the last pause saves a draft.
     draft_seq: u64,
     settings: Settings,
+    /// Where the Settings page is, and what it has asked WhatsApp.
+    prefs: prefs::State,
     has_tray: bool,
     phone: PhoneLink,
     opener: notify::Opener,
@@ -288,6 +293,7 @@ impl Wasabi {
         });
 
         theme::apply(theme::load(settings.dark_mode));
+        prefs::apply(&settings);
         let mut this = Wasabi {
             app,
             window: Cell::new((1360., 920.)),
@@ -325,6 +331,7 @@ impl Wasabi {
             drafts: Default::default(),
             draft_seq: 0,
             settings,
+            prefs: Default::default(),
             has_tray,
             phone: PhoneLink {
                 active: false,
@@ -381,6 +388,8 @@ impl Wasabi {
             &mut self.picker.filter,
             &mut self.phone.input,
             &mut self.info.contact.filter,
+            &mut self.prefs.search,
+            &mut self.prefs.profile.input,
         ];
         if let Some(form) = &mut self.poll_form {
             fields.extend(form.fields());
@@ -443,7 +452,8 @@ impl Wasabi {
                     self.choose(choice, tx);
                 }
             }
-            "search" => {}
+            "search" | "settings-search" => {}
+            "settings-edit" => self.save_profile_field(tx),
             _ if self.prompt.is_some() => self.answer(tx),
             _ if self.poll_form.is_some() => self.poll_submitted(key, tx),
             _ => self.plugin_field_submitted(key, text, tx),
@@ -463,6 +473,7 @@ impl Wasabi {
         let (width, height) = cx.window_size();
         self.window.set((width, height));
         self.maximized.set(cx.is_maximized());
+        self.follow_system(cx.system_dark());
         // Named, or Rune takes one screen for another and slides its parts over.
         let body = match &self.link {
             Link::Pairing { qr } => self.render_link(qr.clone()).key("link"),
@@ -514,7 +525,7 @@ impl Wasabi {
             .size(space, height)
             .clip_soft(0.)
             .on_drop_files(|s: &mut Wasabi, paths, tx| s.drop_files(paths.to_vec(), tx))
-            .when(self.thread.is_some(), |d| {
+            .when(self.thread.is_some() && self.settings.wallpaper, |d| {
                 d.child(layout::wallpaper(space, height).absolute(0., 0.))
             })
             .child(self.render_thread(space));
@@ -589,8 +600,17 @@ fn day(ts: i64) -> chrono::NaiveDate {
     local(ts).date_naive()
 }
 
+/// The time of day as the clock setting has it.
 fn short_clock(ts: i64) -> String {
-    local(ts).format("%-I:%M %P").to_string()
+    local(ts).format(clock_format()).to_string()
+}
+
+fn clock_format() -> &'static str {
+    if prefs::clock_24h() {
+        "%H:%M"
+    } else {
+        "%-I:%M %P"
+    }
 }
 
 fn short_time(ts: i64) -> String {

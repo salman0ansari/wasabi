@@ -1,0 +1,434 @@
+//! The Account, Chats, Notifications, Storage and Keyboard shortcut pages.
+
+use rune::{El, Tx, col, el, row, text};
+
+use super::keys::Shortcut;
+use super::prefs::{Confirm, Load, radio, segmented, setting, switch, two_lines};
+use super::rt::{When, color, list_row, pill_button, style};
+use super::updates::heading;
+use super::{Icon, Wasabi, icon, muted, read, theme};
+use crate::settings::{Preview, TextSize};
+use crate::wa::account::Request;
+
+/// Media cache limits to choose from, in MiB.
+const LIMITS: [u32; 6] = [0, 128, 256, 512, 1024, 2048];
+
+/// How much downloaded media there is.
+pub(super) type Storage = Load<u64>;
+
+fn limit_label(mib: u32) -> String {
+    match mib {
+        0 => "Keep none".into(),
+        m if m >= 1024 && m % 1024 == 0 => format!("{} GB", m / 1024),
+        m => format!("{m} MB"),
+    }
+}
+
+fn size_label(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024. * 1024.);
+    if bytes == 0 {
+        "Nothing".into()
+    } else if mib < 1. {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{mib:.1} MB")
+    }
+}
+
+/// What a shortcut in the keymap does.
+fn action_label(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "palette" => "Command palette",
+        "cancel" => "Close or go back",
+        "search" => "Search chats",
+        "next_chat" => "Next chat",
+        "previous_chat" => "Previous chat",
+        "archive_chat" => "Archive or unarchive chat",
+        "mute_chat" => "Mute or unmute chat",
+        "mark_unread" => "Mark chat as unread",
+        "pin_chat" => "Pin or unpin chat",
+        _ => return None,
+    })
+}
+
+/// "ctrl+shift+]" as it's written on keys.
+fn keys_label(chord: &str) -> String {
+    chord
+        .split('+')
+        .map(|part| {
+            let mut letters = part.chars();
+            match letters.next() {
+                Some(first) => first.to_uppercase().chain(letters).collect(),
+                None => "+".to_owned(),
+            }
+        })
+        .collect::<Vec<String>>()
+        .join("+")
+}
+
+impl Wasabi {
+    pub(super) fn account_page(&self) -> El {
+        let armed = self.unlink_armed;
+        let number = self.own_jid.as_deref().map(crate::store::display_jid);
+        col()
+            .child(
+                setting("Linked number", None)
+                    .child(muted(number.unwrap_or_else(|| "Unknown".into()))),
+            )
+            .child(
+                col().px(10.).child(
+                    list_row()
+                        .key("unlink")
+                        .py(16.)
+                        .gap(20.)
+                        .label("Unlink this device")
+                        .hover_fill(color(theme::raised()))
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| s.unlink(tx))
+                        .child(icon(Icon::LogOut, 24.).color(color(theme::danger())))
+                        .child(
+                            col().grow(1.).min_w(0.).child(
+                                text(if armed {
+                                    "Click again to unlink and delete everything here"
+                                } else {
+                                    "Unlink this device"
+                                })
+                                .font(style(16., if armed { 600. } else { 400. }))
+                                .color(color(theme::danger()))
+                                .wrap(),
+                            ),
+                        ),
+                ),
+            )
+    }
+
+    pub(super) fn chats_page(&self) -> El {
+        let s = &self.settings;
+        let dark = self.dark();
+        let system = s.follow_system;
+        col()
+            .child(heading("Appearance"))
+            .child(setting("Theme", None))
+            .child(row().px(20.).pb(8.).child(segmented(
+                "theme",
+                [
+                    ("Light", !system && !dark),
+                    ("Dark", !system && dark),
+                    ("System", system),
+                ],
+                |this, i, _tx| this.choose_theme(i),
+            )))
+            .child(
+                setting("Wallpaper pattern", Some("The doodles behind a chat")).child(
+                    switch("wallpaper", "Wallpaper pattern", s.wallpaper).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.wallpaper = !w.settings.wallpaper;
+                            w.save_settings();
+                        },
+                    ),
+                ),
+            )
+            .child(setting("Message text size", None))
+            .child(row().px(20.).pb(8.).child(segmented(
+                "text-size",
+                [
+                    ("Small", s.text_size == TextSize::Small),
+                    ("Normal", s.text_size == TextSize::Normal),
+                    ("Large", s.text_size == TextSize::Large),
+                ],
+                |this, i, _tx| {
+                    this.settings.text_size =
+                        [TextSize::Small, TextSize::Normal, TextSize::Large][i];
+                    this.save_settings();
+                },
+            )))
+            .child(setting("Clock", None))
+            .child(row().px(20.).pb(8.).child(segmented(
+                "clock",
+                [("12-hour", !s.clock_24h), ("24-hour", s.clock_24h)],
+                |this, i, _tx| {
+                    this.settings.clock_24h = i == 1;
+                    this.save_settings();
+                },
+            )))
+            .child(heading("Typing"))
+            .child(setting(
+                "Send with",
+                Some(if s.ctrl_enter_sends {
+                    "Enter starts a new line"
+                } else {
+                    "Shift+Enter starts a new line"
+                }),
+            ))
+            .child(row().px(20.).pb(8.).child(segmented(
+                "send-with",
+                [
+                    ("Enter", !s.ctrl_enter_sends),
+                    ("Ctrl+Enter", s.ctrl_enter_sends),
+                ],
+                |this, i, _tx| {
+                    this.settings.ctrl_enter_sends = i == 1;
+                    this.save_settings();
+                },
+            )))
+    }
+
+    /// Light, Dark or System.
+    fn choose_theme(&mut self, i: usize) {
+        self.settings.follow_system = i == 2;
+        if i < 2 {
+            self.settings.dark_mode = i == 1;
+        }
+        self.set_theme(theme::load(self.dark()));
+        self.save_settings();
+    }
+
+    pub(super) fn notifications_page(&self) -> El {
+        let s = &self.settings;
+        let on = s.notifications;
+        col()
+            .child(
+                setting("Message notifications", Some(if on { "On" } else { "Off" })).child(
+                    switch("notifications", "Message notifications", on).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.notifications = !w.settings.notifications;
+                            w.save_settings();
+                        },
+                    ),
+                ),
+            )
+            .when(on, |d| {
+                let preview = s.notification_preview;
+                d.child(
+                    setting("Group notifications", Some("New messages in groups")).child(
+                        switch("notify-groups", "Group notifications", s.notify_groups).on_press(
+                            |w: &mut Wasabi| {
+                                w.settings.notify_groups = !w.settings.notify_groups;
+                                w.save_settings();
+                            },
+                        ),
+                    ),
+                )
+                .child(heading("Show in notifications"))
+                .child(
+                    col().px(10.).children(
+                        [
+                            (Preview::Full, "Chat, sender and message"),
+                            (Preview::SenderOnly, "Only who it's from"),
+                            (Preview::Hidden, "Only \u{201c}New message\u{201d}"),
+                        ]
+                        .map(|(choice, label)| {
+                            radio(format!("preview-{choice:?}"), label, preview == choice).on_press(
+                                move |w: &mut Wasabi| {
+                                    w.settings.notification_preview = choice;
+                                    w.save_settings();
+                                },
+                            )
+                        }),
+                    ),
+                )
+            })
+            .when(self.has_tray, |d| {
+                let keeps = s.close_to_tray;
+                d.child(heading("Window")).child(
+                    setting(
+                        "Close to tray",
+                        Some(if keeps {
+                            "Closing the window keeps wasabi connected"
+                        } else {
+                            "Closing the window quits wasabi"
+                        }),
+                    )
+                    .child(
+                        switch("close-to-tray", "Close to tray", keeps)
+                            .on_press(|s: &mut Wasabi, tx: &mut Tx| s.toggle_close_to_tray(tx)),
+                    ),
+                )
+            })
+    }
+
+    pub(super) fn load_storage(&mut self) {
+        if !matches!(self.prefs.storage, Load::Ready(_)) {
+            self.prefs.storage = Load::Loading;
+        }
+        let paths = self.paths.clone();
+        self.work(
+            move || read(&paths, |s| s.media_bytes()).map_err(|e| e.to_string()),
+            |this, bytes, _tx| {
+                this.prefs.storage = match bytes {
+                    Ok(bytes) => Load::Ready(bytes),
+                    Err(e) => Load::Failed(e),
+                };
+            },
+        )
+        .detach();
+    }
+
+    fn set_cache_limit(&mut self, mib: u32) {
+        self.settings.media_cache_mib = mib;
+        self.save_settings();
+        self.ask_account(
+            move |reply| Request::CacheLimit(mib, reply),
+            |this, _, _tx| this.load_storage(),
+        );
+    }
+
+    fn clear_media(&mut self) {
+        self.prefs.confirm = None;
+        self.prefs.storage = Load::Loading;
+        self.ask_account(Request::ClearMedia, |this, answer, _tx| match answer {
+            Ok(()) => this.load_storage(),
+            Err(e) => this.prefs.storage = Load::Failed(e),
+        });
+    }
+
+    pub(super) fn storage_page(&self) -> El {
+        let used = match &self.prefs.storage {
+            Load::Ready(bytes) => size_label(*bytes),
+            Load::Failed(e) => format!("Couldn't load. {e}"),
+            _ => "Loading…".into(),
+        };
+        let now = self.settings.media_cache_mib;
+        let mut limits = LIMITS.to_vec();
+        // A size written in the settings file is shown too.
+        if !limits.contains(&now) {
+            limits.push(now);
+            limits.sort_unstable();
+        }
+        let actions = col().px(20.).py(8.).gap(8.);
+        col()
+            .child(
+                row()
+                    .px(20.)
+                    .py(10.)
+                    .child(two_lines("Downloaded media", used)),
+            )
+            .child(if self.prefs.confirm == Some(Confirm::ClearMedia) {
+                actions
+                    .child(muted("Clear downloaded photos and files? Your messages stay.").wrap())
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(8.)
+                            .child(
+                                pill_button("clear-cancel", "Cancel", None)
+                                    .on_press(|s: &mut Wasabi| s.prefs.confirm = None),
+                            )
+                            .child(
+                                pill_button("clear-ok", "Clear", Some(theme::danger()))
+                                    .on_press(|s: &mut Wasabi| s.clear_media()),
+                            ),
+                    )
+            } else {
+                actions.child(
+                    row().child(
+                        pill_button("clear-media", "Clear downloaded media", None)
+                            .on_press(|s: &mut Wasabi| s.prefs.confirm = Some(Confirm::ClearMedia)),
+                    ),
+                )
+            })
+            .child(heading("Keep at most"))
+            .child(col().px(10.).children(limits.into_iter().map(|mib| {
+                radio(format!("limit-{mib}"), limit_label(mib), mib == now)
+                    .on_press(move |s: &mut Wasabi| s.set_cache_limit(mib))
+            })))
+            .child(
+                col().px(20.).py(8.).child(
+                    muted("A smaller size removes the oldest downloads. Messages stay.").wrap(),
+                ),
+            )
+    }
+
+    pub(super) fn shortcuts_page(&self) -> El {
+        // Each thing done, with every key for it, in the keymap's order.
+        let mut lines: Vec<(String, Vec<String>)> = Vec::new();
+        for (chord, shortcut) in self.keys.list() {
+            let what = match shortcut {
+                Shortcut::App(action) => action_label(action).unwrap_or(action).to_owned(),
+                Shortcut::Plugin { plugin, id } => self
+                    .plugins
+                    .commands
+                    .iter()
+                    .find(|c| c.plugin == *plugin && c.id == *id)
+                    .map_or_else(|| format!("{plugin}: {id}"), |c| c.title.clone()),
+            };
+            match lines.iter_mut().find(|(w, _)| *w == what) {
+                Some((_, keys)) => keys.push(keys_label(&chord)),
+                None => lines.push((what, vec![keys_label(&chord)])),
+            }
+        }
+        let send = if self.settings.ctrl_enter_sends {
+            [("Send message", "Ctrl+Enter"), ("New line", "Enter")]
+        } else {
+            [("Send message", "Enter"), ("New line", "Shift+Enter")]
+        };
+        col()
+            .child(heading("Anywhere"))
+            .children(lines.into_iter().map(|(what, keys)| shortcut(what, keys)))
+            .child(heading("Writing"))
+            .children(send.map(|(what, keys)| shortcut(what.to_owned(), vec![keys.to_owned()])))
+            .child(heading("Photos and Status"))
+            .child(shortcut(
+                "Previous and next".into(),
+                vec!["Left".into(), "Right".into()],
+            ))
+            .child(
+                col()
+                    .px(20.)
+                    .py(12.)
+                    .child(muted("Change these in ~/.config/wasabi/keymap.toml.").wrap()),
+            )
+    }
+}
+
+fn shortcut(what: String, keys: Vec<String>) -> El {
+    row()
+        .px(20.)
+        .py(6.)
+        .gap(12.)
+        .center_y()
+        .child(
+            text(what)
+                .font(style(14., 400.))
+                .color(color(theme::text()))
+                .wrap()
+                .grow(1.)
+                .min_w(0.),
+        )
+        .child(
+            col()
+                .items_end()
+                .gap(4.)
+                .children(keys.into_iter().map(|k| {
+                    el().px(8.)
+                        .py(2.)
+                        .radius(6.)
+                        .border(1., color(theme::border()))
+                        .fill(color(theme::raised()))
+                        .child(text(k).font(style(12., 600.)).color(color(theme::muted())))
+                })),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_keymap_action_has_a_name() {
+        for (action, _) in crate::keymap::DEFAULTS {
+            assert!(action_label(action).is_some(), "{action}");
+        }
+        assert_eq!(keys_label("ctrl+shift+]"), "Ctrl+Shift+]");
+        assert_eq!(keys_label("escape"), "Escape");
+    }
+
+    #[test]
+    fn sizes_are_readable() {
+        assert_eq!(limit_label(0), "Keep none");
+        assert_eq!(limit_label(256), "256 MB");
+        assert_eq!(limit_label(2048), "2 GB");
+        assert_eq!(size_label(0), "Nothing");
+        assert_eq!(size_label(2048), "2 KB");
+        assert_eq!(size_label(3 * 1024 * 1024 / 2), "1.5 MB");
+    }
+}

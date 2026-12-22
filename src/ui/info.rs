@@ -209,15 +209,7 @@ impl Wasabi {
             .as_ref()
             .filter(|(jid, _)| jid == chat)
             .map(|(_, info)| info.clone());
-        let when = |ts: i64| {
-            chrono::DateTime::from_timestamp(ts, 0)
-                .map(|d| {
-                    d.with_timezone(&chrono::Local)
-                        .format("%-d %b, %-I:%M %P")
-                        .to_string()
-                })
-                .unwrap_or_default()
-        };
+        let when = |ts: i64| format!("{} {}", local(ts).format("%-d %b,"), short_clock(ts));
         let body = match (&self.info.receipts, info) {
             (Some((_, receipts)), _) => {
                 let line = |r: &MemberReceipt, ts: i64| {

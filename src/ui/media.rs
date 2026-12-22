@@ -773,13 +773,11 @@ fn top_bar(m: Option<Message>) -> El {
             .clone()
             .unwrap_or_else(|| crate::store::display_jid(&m.sender_jid))
     };
-    let when = chrono::DateTime::from_timestamp(m.ts, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%d/%m/%Y at %-I:%M %P")
-                .to_string()
-        })
-        .unwrap_or_default();
+    let when = format!(
+        "{} at {}",
+        super::local(m.ts).format("%d/%m/%Y"),
+        super::short_clock(m.ts)
+    );
     // View-once photos are only looked at.
     let kept = matches!(m.kind, Kind::Image | Kind::Sticker);
     let (reply, forward, save) = (m.clone(), m.clone(), m);
