@@ -158,7 +158,7 @@ impl Wasabi {
                 .role("button")
                 .label(label)
                 .focusable(true)
-                .child(icon(name, 22.).color(color(theme::text())))
+                .child(icon(name, 20.).color(color(theme::text())))
         };
         let names = self.member_line();
         let mut title = col().min_w(0.).shrink().child(
@@ -211,7 +211,7 @@ impl Wasabi {
                             Icon::Video => "Video call (not available)",
                             _ => "Voice call (not available)",
                         })
-                        .child(icon(name, 22.))
+                        .child(icon(name, 20.))
                 }))
             })
             .child(

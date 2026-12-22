@@ -168,7 +168,7 @@ impl Wasabi {
                     .child(
                         // Search also finds people there's no chat with yet.
                         el().key("new-chat")
-                            .size(40., 40.)
+                            .size(36., 36.)
                             .center()
                             .radius(999.)
                             .role("button")
@@ -178,7 +178,7 @@ impl Wasabi {
                             .fill(color(theme::accent()))
                             .hover_brightness(1.08)
                             .press_scale(0.96)
-                            .child(icon(Icon::Plus, 24.).color(color(theme::panel())))
+                            .child(icon(Icon::Plus, 20.).color(color(theme::panel())))
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| {
                                 tx.focus(s.search.input.key, false)
                             }),

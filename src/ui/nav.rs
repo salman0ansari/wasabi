@@ -54,7 +54,7 @@ fn item(key: &'static str, label: &'static str, name: Icon, selected: bool) -> E
         .press_scale(0.96)
         .when(selected, |d| d.fill(color(theme::selected())))
         .when(!selected, |d| d.hover_fill(color(theme::raised())))
-        .child(icon(name, 24.).color(color(if selected {
+        .child(icon(name, 20.).color(color(if selected {
             theme::text()
         } else {
             theme::muted()
@@ -69,7 +69,9 @@ impl Wasabi {
             .h_full()
             .fill(color(theme::chrome()))
             .items_center()
-            .py(10.)
+            // Level with the title beside it.
+            .pt(12.)
+            .pb(10.)
             .gap(4.)
             .child(
                 item(
@@ -196,17 +198,18 @@ impl Wasabi {
 
     pub(super) fn filters(&self) -> El {
         use Filter::*;
+        // How many chats wait there, where that says something.
+        let waiting = |filter: Filter| match filter {
+            Unread | Favourites => self
+                .chats
+                .iter()
+                .filter(|c| !c.archived && c.unread > 0 && filter.matches(c))
+                .count(),
+            _ => 0,
+        };
         let chip = |label: &'static str, filter: Filter| {
             let selected = filter == self.chat_filter;
-            // How many chats wait there, where that says something.
-            let count = match filter {
-                Unread | Favourites => self
-                    .chats
-                    .iter()
-                    .filter(|c| !c.archived && c.unread > 0 && filter.matches(c))
-                    .count(),
-                _ => 0,
-            };
+            let count = waiting(filter);
             let tint = color(if selected {
                 theme::on_chosen()
             } else {
@@ -245,7 +248,14 @@ impl Wasabi {
         // A narrow list has no room for the fourth chip: it joins the others.
         let width = self.window.get().0;
         let list = layout::Layout::new(width, self.placement.inbox, self.placement.info).inbox;
-        let narrow = list < 372.;
+        // The counts take room too: a gap and about 7 px a digit.
+        let counts: f32 = [Unread, Favourites]
+            .map(waiting)
+            .into_iter()
+            .filter(|&n| n > 0)
+            .map(|n| 4. + 7. * n.to_string().len() as f32)
+            .sum();
+        let narrow = list < 384. + counts;
         let extra = matches!(self.chat_filter, Pinned | Muted | Direct)
             || (narrow && self.chat_filter == Groups);
         let more = extra || self.more_filters;

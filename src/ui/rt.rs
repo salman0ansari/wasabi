@@ -189,7 +189,7 @@ pub(crate) fn round_button(key: &'static str, label: &'static str, name: Icon) -
         .cursor(Cursor::Pointer)
         .hover_fill(color(theme::raised()))
         .press_scale(0.96)
-        .child(icon(name, 24.).color(color(theme::text())))
+        .child(icon(name, 20.).color(color(theme::text())))
 }
 
 /// The top of every side panel: 64 high, the title large. Buttons for the
