@@ -232,20 +232,24 @@ while [ "$cut" -lt $((size - 1)) ]; do
 done
 expect "cut off at $tried places, it does nothing" ok ""
 
-# A system we don't make: a made-up `uname` says so.
+# A system we don't make: a made-up `uname` says so. BusyBox's shell runs its
+# own whatever the PATH says, so there it can't be made up.
+new_home
 mkdir -p "$work/fake"
 printf '#!/bin/sh\ncase $1 in -s) echo FreeBSD ;; *) echo x86_64 ;; esac\n' >"$work/fake/uname"
 chmod 755 "$work/fake/uname"
 usual_path=$PATH
 PATH="$work/fake:$usual_path"
-installer
+if [ "$($run_with -c 'uname -s')" = FreeBSD ]; then
+    installer
+    expect "an unsupported system" no "" "Linux and macOS"
+    printf '#!/bin/sh\ncase $1 in -s) echo Linux ;; *) echo riscv64 ;; esac\n' >"$work/fake/uname"
+    installer
+    expect "an unsupported processor" no "" "isn't made for this processor"
+else
+    echo "skipped: unsupported systems, as $run_with has its own uname"
+fi
 PATH=$usual_path
-expect "an unsupported system" no "" "Linux and macOS"
-printf '#!/bin/sh\ncase $1 in -s) echo Linux ;; *) echo riscv64 ;; esac\n' >"$work/fake/uname"
-PATH="$work/fake:$usual_path"
-installer
-PATH=$usual_path
-expect "an unsupported processor" no "" "isn't made for this processor"
 
 if [ "$os" = linux ]; then
     release 3.0.0 99.0

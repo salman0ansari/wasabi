@@ -42,7 +42,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # shellcheck comes with the runner.
       - run: shellcheck packaging/*.sh site/install
+      # It also checks the scripts in the workflows, where word splitting of
+      # $PACKAGES is meant.
       - name: actionlint
+        env:
+          SHELLCHECK_OPTS: --exclude=SC2086
         run: |
           curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
