@@ -668,6 +668,7 @@ fn annex_b(mut units: &[u8], length: usize, sets: &[u8]) -> Option<Vec<u8>> {
     (!au.is_empty()).then_some(au)
 }
 
-#[cfg(test)]
+// Written around a Linux camera so far.
+#[cfg(all(test, target_os = "linux"))]
 #[path = "camera_tests.rs"]
 mod tests;
