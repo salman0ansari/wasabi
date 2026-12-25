@@ -278,6 +278,11 @@ fn dropping_it_releases_the_camera_before_returning() {
     let (capture, source, _seen) = test_camera();
     let units = source.timed_frames().unwrap();
     unit(&units);
+    // Units left lying ask for a keyframe, which replaces the encoder, and
+    // looking a process up takes a while on some systems.
+    let taking = units.clone();
+    thread::spawn(move || while taking.recv_blocking().is_ok() {});
+    thread::sleep(RESTART_EVERY * 2);
     let (camera, encoder) = running(&capture);
     let (camera, encoder) = (child(camera), child(encoder));
     drop(capture);
