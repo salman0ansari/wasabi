@@ -46,7 +46,7 @@ function Install-Wasabi {
     New-Item -ItemType Directory $work | Out-Null
     try {
         $Version = $Version -replace '^v', ''
-        if (-not $Version) { $Version = Find-Version $api $downloads $work $Pre }
+        if (-not $Version) { $Version = Find-Version $api $downloads $work -Pre:$Pre }
         if ($Version -notmatch '^[0-9A-Za-z._+-]+$') { throw "That isn't a version number: $Version" }
 
         $name = "wasabi-$Version-x86_64-windows"
@@ -72,8 +72,6 @@ function Install-Wasabi {
         Expand-Archive $zip $unpacked
         $new = Join-Path $unpacked $name
         if (-not (Test-Path "$new\wasabi.exe")) {
-            Get-ChildItem -Recurse $unpacked | ForEach-Object { Write-Host "DEBUG $($_.FullName)" }
-            Write-Host "DEBUG new=$new zip=$zip"
             throw "The download doesn't hold what was expected. Nothing was installed."
         }
         Copy-App $new $folder
