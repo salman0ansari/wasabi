@@ -307,7 +307,7 @@ async fn transfer(
         }
         Kind::Video if once => {
             let copy =
-                tokio::task::spawn_blocking(move || crate::video::private_copy(&file.bytes, None))
+                tokio::task::spawn_blocking(move || crate::video::Private::new(&file.bytes, None))
                     .await??;
             let shown = key.clone();
             app.update_if(move |this, _| {

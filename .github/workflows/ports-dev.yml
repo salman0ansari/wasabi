@@ -1,0 +1,129 @@
+# Temporary: Windows and macOS while they are being ported. To be folded into
+# ci.yml and dropped.
+name: Ports (dev)
+
+on:
+  push:
+    branches: [port-core, port-camera]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ports-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - run: |
+          rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ports
+          cache-on-failure: true
+      - run: cargo clippy --locked --all-targets --keep-going -- -D warnings
+      - run: |
+          for plugin in plugins/*/; do
+            (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
+          done
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo build --locked
+      # The program itself, shut off from the network: it must never reach
+      # WhatsApp from here. Each block is tried before it's trusted.
+      - name: Start it (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          # Internet sockets only: wasabi's own socket is a Unix one.
+          offline='(version 1)(allow default)(deny network* (remote ip))(deny network* (local ip))'
+          if sandbox-exec -p "$offline" curl -sS -m 10 -o /dev/null https://example.com; then
+            echo "the network isn't blocked" >&2; exit 1
+          fi
+          mkdir -p shots
+          WASABI_DATA="$RUNNER_TEMP/data" sandbox-exec -p "$offline" target/debug/wasabi >shots/log.txt 2>&1 &
+          sleep 25
+          screencapture -x shots/window.png || echo "no screenshot"
+          # A second start must hand over to the first and leave.
+          WASABI_DATA="$RUNNER_TEMP/data" sandbox-exec -p "$offline" target/debug/wasabi >shots/second.txt 2>&1
+          kill -0 %1
+          kill %1
+          cat shots/log.txt shots/second.txt
+      - name: Start it (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-NetFirewallProfile -All -Enabled True
+          function Block($program) {
+            New-NetFirewallRule -DisplayName "offline $program" -Direction Outbound -Action Block -Program $program | Out-Null
+          }
+          $probe = Join-Path $env:RUNNER_TEMP 'probe.exe'
+          Copy-Item "$env:SystemRoot\System32\curl.exe" $probe
+          Block $probe
+          & $probe -sS -m 10 -o NUL https://example.com
+          if ($LASTEXITCODE -eq 0) { throw "the network isn't blocked" }
+          $global:LASTEXITCODE = 0
+          # And the names of WhatsApp's servers lead nowhere, to be sure.
+          $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+          foreach ($name in 'web.whatsapp.com', 'g.whatsapp.net', 'mmg.whatsapp.net', 'pps.whatsapp.net') {
+            Add-Content $hosts "`n0.0.0.0 $name`n:: $name"
+          }
+          $exe = (Resolve-Path target\debug\wasabi.exe).Path
+          Block $exe
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $env:WASABI_DATA = Join-Path $env:RUNNER_TEMP 'data'
+          $first = Start-Process $exe -PassThru -RedirectStandardError shots\log.txt
+          Start-Sleep 25
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $shot = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $shot.Save("$PWD\shots\window.png")
+          # A second start must hand over to the first and leave.
+          $second = Start-Process $exe -PassThru -Wait -RedirectStandardError shots\second.txt
+          Get-Content shots\log.txt, shots\second.txt
+          if ($second.ExitCode -ne 0) { throw "the second start failed" }
+          if ($first.HasExited) { throw "the first one is gone" }
+          Stop-Process $first
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: start-${{ matrix.os }}
+          path: shots
+          if-no-files-found: ignore
+
+  intel-mac:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ports-intel
+          cache-on-failure: true
+      - run: cargo build --locked --target x86_64-apple-darwin

@@ -1,9 +1,9 @@
-//! Desktop notifications for new messages (freedesktop Notifications).
+//! Desktop notifications for new messages and calls.
 
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::settings::{Preview, Settings};
-use crate::store::{About, Notice, STATUS};
+use crate::store::{About, Notice};
 
 /// What clicking a notification asks the app to do.
 pub type Opener = UnboundedSender<crate::AppEvent>;
@@ -117,15 +117,6 @@ pub fn test() -> Shown {
     }
 }
 
-/// Ask the desktop for its new message sound, or for silence.
-fn sound_hint(sound: bool) -> notify_rust::Hint {
-    if sound {
-        notify_rust::Hint::SoundName("message-new-instant".into())
-    } else {
-        notify_rust::Hint::SuppressSound(true)
-    }
-}
-
 /// A notification about a call from `name`, as the preview setting has it.
 /// `what` is "Incoming voice call", "Missed video call" and so on.
 pub fn call(name: &str, what: &str, preview: Preview) -> (String, String) {
@@ -135,115 +126,30 @@ pub fn call(name: &str, what: &str, preview: Preview) -> (String, String) {
     }
 }
 
-/// The notification of a call ringing now. Dropping it takes it away.
+/// The notification of a call ringing now. Dropping it takes it away where
+/// the system can.
 pub struct Ringing(#[allow(dead_code)] futures::channel::oneshot::Sender<()>);
 
-/// Show an incoming call, with buttons to answer and decline it.
-pub fn ring((title, body): (String, String), call: u64, opener: Opener) -> Ringing {
-    let (keep, gone) = futures::channel::oneshot::channel::<()>();
-    let spawned = std::thread::Builder::new()
-        .name("wasabi-ringing".into())
-        .spawn(move || {
-            let shown = notify_rust::Notification::new()
-                .appname("wasabi")
-                .summary(&title)
-                .body(&escape(&body))
-                .hint(notify_rust::Hint::Category("call.incoming".into()))
-                .hint(notify_rust::Hint::DesktopEntry("wasabi".into()))
-                // Stays up until it stops ringing; wasabi rings itself.
-                .hint(notify_rust::Hint::SuppressSound(true))
-                .urgency(notify_rust::Urgency::Critical)
-                .timeout(notify_rust::Timeout::Never)
-                .action("answer", "Answer")
-                .action("decline", "Decline")
-                .action("default", "Open")
-                .show();
-            let handle = match shown {
-                Ok(h) => h,
-                Err(e) => {
-                    log::warn!("could not show a call notification: {e}");
-                    return;
-                }
-            };
-            futures::executor::block_on(async {
-                let answered = handle.wait_for_action_async(|response| {
-                    use notify_rust::NotificationResponse as R;
-                    let event = match response {
-                        R::Default => crate::AppEvent::Open,
-                        R::Action(a) if a == "answer" => crate::AppEvent::AnswerCall(call),
-                        R::Action(a) if a == "decline" => crate::AppEvent::DeclineCall(call),
-                        _ => return,
-                    };
-                    let _ = opener.unbounded_send(event);
-                });
-                let answered = std::pin::pin!(answered);
-                if let futures::future::Either::Right(_) =
-                    futures::future::select(answered, gone).await
-                {
-                    handle.close_async().await;
-                }
-            });
-        });
-    if let Err(e) = spawned {
-        log::warn!("could not start a notification thread: {e}");
-    }
-    Ringing(keep)
+/// The `CFBundleIdentifier` in an app's `Info.plist`.
+#[cfg(any(target_os = "macos", test))]
+fn bundle_id(plist: &str) -> Option<&str> {
+    let after = plist.split_once("<key>CFBundleIdentifier</key>")?.1;
+    let value = after.trim_start().strip_prefix("<string>")?;
+    Some(value.split_once("</string>")?.0.trim())
 }
 
-/// Show a notification. A click opens its chat (or just the window).
-pub fn show(n: Shown, sound: bool, opener: Opener) {
-    // Waiting for a click blocks, so each notification gets a short-lived
-    // thread that ends when the notification is closed or times out.
-    let spawned = std::thread::Builder::new()
-        .name("wasabi-notify".into())
-        .spawn(move || {
-            let mut notification = notify_rust::Notification::new();
-            notification
-                .appname("wasabi")
-                .summary(&n.title)
-                .body(&escape(&n.body))
-                .hint(notify_rust::Hint::Category("im.received".into()))
-                .hint(notify_rust::Hint::DesktopEntry("wasabi".into()))
-                .hint(sound_hint(sound))
-                .action("default", "Open");
-            let status = n.open_chat.as_deref() == Some(STATUS);
-            // One chat: a button to answer it, with the cursor in its box.
-            if n.open_chat.is_some() && !status {
-                notification.action("reply", "Reply");
-            }
-            let handle = match notification.show() {
-                Ok(h) => h,
-                Err(e) => {
-                    log::warn!("could not show a notification: {e}");
-                    return;
-                }
-            };
-            handle.wait_for_action(|action| {
-                let event = match (action, n.open_chat) {
-                    ("default", _) if status => crate::AppEvent::Updates,
-                    ("default", Some(chat)) => crate::AppEvent::OpenChat(chat),
-                    ("default", None) => crate::AppEvent::Open,
-                    ("reply", Some(chat)) => crate::AppEvent::ReplyTo(chat),
-                    _ => return,
-                };
-                let _ = opener.unbounded_send(event);
-            });
-        });
-    if let Err(e) = spawned {
-        log::warn!("could not start a notification thread: {e}");
-    }
-}
+// How each system is asked: freedesktop on Linux has hints and can take a
+// notification back; Windows and macOS have neither.
+#[cfg_attr(target_os = "linux", path = "notify/linux.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "notify/native.rs")]
+mod system;
 
-/// Notification bodies may be read as markup: show message text literally.
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
+pub use system::{ring, show};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::STATUS;
 
     fn notice(chat: &str, sender: Option<&str>, text: &str) -> Notice {
         Notice {
@@ -316,12 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn sound_is_asked_for_or_held_back() {
-        assert_eq!(
-            sound_hint(true),
-            notify_rust::Hint::SoundName("message-new-instant".into())
-        );
-        assert_eq!(sound_hint(false), notify_rust::Hint::SuppressSound(true));
+    fn the_bundle_names_itself() {
+        let plist =
+            "<dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>in.example.app</string>\n</dict>";
+        assert_eq!(bundle_id(plist), Some("in.example.app"));
+        assert_eq!(bundle_id("<dict></dict>"), None);
     }
 
     #[test]
@@ -369,10 +274,5 @@ mod tests {
             call("Asha", "Incoming voice call", Preview::Hidden),
             ("wasabi".into(), "Incoming voice call".into())
         );
-    }
-
-    #[test]
-    fn markup_is_shown_literally() {
-        assert_eq!(escape("<b>1 & 2</b>"), "&lt;b&gt;1 &amp; 2&lt;/b&gt;");
     }
 }

@@ -1,5 +1,5 @@
-//! App shortcuts. WhatsApp Desktop's by default; `~/.config/wasabi/keymap.toml`
-//! changes any of them, one action per line:
+//! App shortcuts. WhatsApp Desktop's by default, with Cmd for Ctrl on macOS;
+//! `keymap.toml` in the config folder changes any of them, one action per line:
 //!
 //! ```toml
 //! palette = "ctrl-p"
@@ -21,17 +21,31 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+/// `k` with the main shortcut key.
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+    ($k:literal) => {
+        concat!("cmd-", $k)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+    ($k:literal) => {
+        concat!("ctrl-", $k)
+    };
+}
+
 /// Every action that can have a shortcut, with its default keys.
 pub const DEFAULTS: &[(&str, &[&str])] = &[
-    ("palette", &["ctrl-k"]),
+    ("palette", &[primary!("k")]),
     ("cancel", &["escape"]),
-    ("search", &["ctrl-f"]),
-    ("next_chat", &["ctrl-tab", "ctrl-shift-]"]),
-    ("previous_chat", &["ctrl-shift-tab", "ctrl-shift-["]),
-    ("archive_chat", &["ctrl-e"]),
-    ("mute_chat", &["ctrl-shift-m"]),
-    ("mark_unread", &["ctrl-shift-u"]),
-    ("pin_chat", &["ctrl-shift-p"]),
+    ("search", &[primary!("f")]),
+    ("next_chat", &["ctrl-tab", primary!("shift-]")]),
+    ("previous_chat", &["ctrl-shift-tab", primary!("shift-[")]),
+    ("archive_chat", &[primary!("e")]),
+    ("mute_chat", &[primary!("shift-m")]),
+    ("mark_unread", &[primary!("shift-u")]),
+    ("pin_chat", &[primary!("shift-p")]),
 ];
 
 const PLUGIN: &str = "plugin.";
@@ -132,7 +146,7 @@ mod tests {
     fn defaults_apply_without_a_file() {
         let (bindings, problems) = resolve(None);
         assert!(problems.is_empty());
-        assert_eq!(keys_of(&bindings, "palette"), ["ctrl-k"]);
+        assert_eq!(keys_of(&bindings, "palette"), [primary!("k")]);
         assert_eq!(keys_of(&bindings, "next_chat").len(), 2);
     }
 
@@ -149,7 +163,7 @@ mod tests {
         assert_eq!(keys_of(&bindings, "next_chat"), ["alt-down"]);
         assert!(keys_of(&bindings, "archive_chat").is_empty());
         // Untouched actions keep their defaults.
-        assert_eq!(keys_of(&bindings, "search"), ["ctrl-f"]);
+        assert_eq!(keys_of(&bindings, "search"), [primary!("f")]);
         assert_eq!(problems, ["unknown action \"fly\""]);
     }
 
@@ -171,7 +185,7 @@ mod tests {
     #[test]
     fn a_broken_file_keeps_the_defaults() {
         let (bindings, problems) = resolve(Some("palette = "));
-        assert_eq!(keys_of(&bindings, "palette"), ["ctrl-k"]);
+        assert_eq!(keys_of(&bindings, "palette"), [primary!("k")]);
         assert_eq!(problems.len(), 1);
     }
 }

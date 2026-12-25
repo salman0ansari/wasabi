@@ -335,26 +335,77 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.write_all(bytes)?;
     tmp.persist_noclobber(path)
         .context("Choose a new file name")?;
+    #[cfg(windows)]
+    mark_downloaded(path);
     Ok(())
 }
 
+/// Mark a file as from the internet, as browsers do, so that Windows asks
+/// before running what someone else sent.
+#[cfg(windows)]
+fn mark_downloaded(path: &Path) {
+    let mut mark = path.as_os_str().to_owned();
+    mark.push(":Zone.Identifier");
+    // Only NTFS can carry the mark.
+    if let Err(e) = std::fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n") {
+        log::warn!("could not mark a saved file as downloaded: {e}");
+    }
+}
+
+/// What the files made for the system's player start with.
+const PLAYING: &str = if cfg!(target_os = "linux") {
+    ".tmp"
+} else {
+    "playing-"
+};
+
 /// The system player needs a path. Keep one private copy while the chat
-/// is open and drop it on navigation. Never route a document to xdg-open.
-pub fn system_video(account: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+/// is open and drop it on navigation. Only an MP4, under that name, is ever
+/// handed to another program: nothing someone sent is opened as itself.
+pub fn system_video(account: &Path, bytes: &[u8]) -> Result<tempfile::TempPath> {
     ensure!(
         bytes.get(4..8) == Some(b"ftyp"),
         "Save this video to open its format manually"
     );
     let mut tmp = tempfile::Builder::new()
+        .prefix(PLAYING)
         .suffix(".mp4")
         .tempfile_in(account)?;
     tmp.write_all(bytes)?;
+    // Closed first: Windows players won't open a file that's open for writing.
+    let tmp = tmp.into_temp_path();
+    open_in_player(&tmp)?;
+    Ok(tmp)
+}
+
+#[cfg(target_os = "linux")]
+fn open_in_player(path: &Path) -> Result<()> {
     let status = Command::new("xdg-open")
-        .arg(tmp.path())
+        .arg(path)
         .stdin(Stdio::null())
         .status()?;
     ensure!(status.success(), "Could not open the system video player");
-    Ok(tmp)
+    Ok(())
+}
+
+/// Asked of the system itself, never through a command line.
+#[cfg(not(target_os = "linux"))]
+fn open_in_player(path: &Path) -> Result<()> {
+    rune::open_path(path).context("Could not open the system video player")
+}
+
+/// Delete the player's copies left by a crash, or by a player that still had
+/// one open when it was dropped.
+#[cfg(not(target_os = "linux"))]
+pub fn sweep(account: &Path) {
+    let Ok(files) = std::fs::read_dir(account) else {
+        return;
+    };
+    for entry in files.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(PLAYING) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn filename(input: &str) -> String {
@@ -366,15 +417,45 @@ pub fn filename(input: &str) -> String {
         .collect();
     let name = cleaned.trim_matches(['.', ' ']);
     if name.is_empty() {
-        "attachment".into()
-    } else {
-        name.to_owned()
+        return "attachment".into();
     }
+    #[cfg(windows)]
+    let name = windows_name(name);
+    #[cfg(not(windows))]
+    let name = name.to_owned();
+    name
+}
+
+/// Windows takes some names for devices and some characters for other
+/// things: `a.txt:b` would write a hidden stream of `a.txt`.
+#[cfg(any(windows, test))]
+fn windows_name(name: &str) -> String {
+    let name = name.replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let device = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d))
+        || matches!(
+            stem.to_ascii_lowercase().as_str().split_at_checked(3),
+            Some((
+                "com" | "lpt",
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            ))
+        );
+    if device { format!("_{name}") } else { name }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn names_windows_would_misread_are_changed() {
+        assert_eq!(windows_name("a.txt:b?.exe"), "a.txt_b_.exe");
+        assert_eq!(windows_name("NUL.pdf"), "_NUL.pdf");
+        assert_eq!(windows_name("com1"), "_com1");
+        assert_eq!(windows_name("common.txt"), "common.txt");
+    }
+
     #[test]
     fn names_stay_local_and_saves_do_not_overwrite() {
         assert_eq!(filename("../../etc/../a\\b\u{202e}.txt"), "b.txt");
