@@ -72,6 +72,8 @@ function Install-Wasabi {
         Expand-Archive $zip $unpacked
         $new = Join-Path $unpacked $name
         if (-not (Test-Path "$new\wasabi.exe")) {
+            Get-ChildItem -Recurse $unpacked | ForEach-Object { Write-Host "DEBUG $($_.FullName)" }
+            Write-Host "DEBUG new=$new zip=$zip"
             throw "The download doesn't hold what was expected. Nothing was installed."
         }
         Copy-App $new $folder
