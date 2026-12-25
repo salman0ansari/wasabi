@@ -9,6 +9,9 @@ work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 
 "$ffmpeg" -hide_banner -devices
+# The flv writer adds it by itself when an encoder gives no parameter sets up
+# front, as Windows' may.
+"$ffmpeg" -hide_banner -bsfs | grep extract_extradata || { echo "extract_extradata wasn't built" >&2; exit 1; }
 "$ffmpeg" -hide_banner -loglevel error -nostdin -f lavfi -i testsrc2=size=640x480:rate=30 -frames:v 30 \
     -an -vf scale=640:360:force_original_aspect_ratio=increase,crop=640:360 -pix_fmt rgba -f rawvideo \
     "$work/frames"
