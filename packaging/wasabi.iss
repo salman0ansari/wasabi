@@ -29,5 +29,9 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 [Icons]
 Name: "{userprograms}\wasabi"; Filename: "{app}\wasabi.exe"
 
+[Registry]
+; wasabi notes itself here so Windows shows its notifications; forget it again.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\wasabi"; Flags: dontcreatekey uninsdeletekey
+
 [Run]
 Filename: "{app}\wasabi.exe"; Description: "Start wasabi"; Flags: nowait postinstall skipifsilent

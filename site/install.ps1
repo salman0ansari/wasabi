@@ -172,6 +172,8 @@ function Remove-Wasabi([string]$folder, [string]$menu) {
         if ((Test-Path $dir) -and -not (Get-ChildItem -Force $dir)) { Remove-Item $dir }
     }
     Remove-Item -Force "$menu\wasabi.lnk" -ErrorAction SilentlyContinue
+    # Where wasabi notes itself so Windows shows its notifications.
+    Remove-Item -Recurse -Force 'HKCU:\Software\Classes\AppUserModelId\wasabi' -ErrorAction SilentlyContinue
     Write-Host "wasabi is removed from $folder."
 }
 
