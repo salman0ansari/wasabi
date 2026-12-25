@@ -7,8 +7,10 @@ $name = "wasabi-$version-x86_64-windows"
 
 function Test-Programs([string]$folder) {
     foreach ($program in 'ffmpeg.exe', 'ffprobe.exe') {
-        & "$folder\$program" -version | Select-Object -First 1
+        # All of it is read first: stopping the program early fails it.
+        $said = & "$folder\$program" -version
         if ($LASTEXITCODE -ne 0) { throw "$program doesn't run" }
+        Write-Host @($said)[0]
     }
     if (-not (Test-Path "$folder\wasabi.exe")) { throw 'wasabi.exe is missing' }
 }
