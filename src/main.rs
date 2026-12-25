@@ -131,7 +131,7 @@ fn main() {
     // macOS ends the process itself on Cmd+Q: `run` doesn't return.
     #[cfg(target_os = "macos")]
     {
-        app = app.on_quit(|s: &mut ui::Wasabi, _| s.hang_up());
+        app = app.on_quit(|s: &mut ui::Wasabi, _| s.end_calls());
     }
     if let Some(saved) = placement.saved() {
         app = app.window_placement(saved);

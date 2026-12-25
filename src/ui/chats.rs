@@ -841,7 +841,7 @@ impl Wasabi {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn hang_up(&self) {
+    pub fn end_calls(&self) {
         crate::wa::hang_up(&self.commands);
     }
 
