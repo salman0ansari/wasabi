@@ -31,7 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Windows'
-        run: choco install ffmpeg --no-progress -y
+        # Chocolatey's `ffmpeg` on PATH is a stand-in that starts the real one:
+        # stopping it would leave the real one running. Put that first.
+        run: |
+          choco install ffmpeg --no-progress -y
+          echo 'C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin' >>"$GITHUB_PATH"
       - if: runner.os == 'macOS'
         run: brew install ffmpeg
       - run: |
