@@ -9,6 +9,7 @@ prefix=${PREFIX:-$HOME/.local}
 files="bin/wasabi
 lib/wasabi/ffmpeg
 lib/wasabi/ffprobe
+lib/wasabi/uninstall.sh
 share/applications/wasabi.desktop
 share/icons/hicolor/scalable/apps/wasabi.svg
 share/icons/hicolor/128x128/apps/wasabi.png"
