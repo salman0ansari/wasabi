@@ -128,6 +128,11 @@ fn main() {
         .on_placement(ui::Wasabi::moved)
         .on_close(ui::Wasabi::closed);
     app = ui::frame::window(tray::attach(app, tray_events));
+    // macOS ends the process itself on Cmd+Q: `run` doesn't return.
+    #[cfg(target_os = "macos")]
+    {
+        app = app.on_quit(|s: &mut ui::Wasabi, _| s.hang_up());
+    }
     if let Some(saved) = placement.saved() {
         app = app.window_placement(saved);
     }
@@ -171,9 +176,5 @@ fn main() {
     log::info!("app started, opening window");
     app.run();
     // A call under way is hung up properly before the process goes.
-    let (done, ended) = std::sync::mpsc::channel();
-    let hang_up = wa::Command::Call(wa::CallCommand::ShutDown(done));
-    if quitting.send(hang_up).is_ok() {
-        let _ = ended.recv_timeout(std::time::Duration::from_millis(1500));
-    }
+    wa::hang_up(&quitting);
 }

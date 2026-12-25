@@ -2048,6 +2048,17 @@ async fn stop(running: BotHandle) {
     }
 }
 
+/// End a call under way, and wait a moment for it to be said.
+pub fn hang_up(commands: &UnboundedSender<Command>) {
+    let (done, ended) = std::sync::mpsc::channel();
+    if commands
+        .send(Command::Call(CallCommand::ShutDown(done)))
+        .is_ok()
+    {
+        let _ = ended.recv_timeout(Duration::from_millis(1500));
+    }
+}
+
 pub(crate) fn wipe(paths: &Paths) -> Result<()> {
     if paths.account.exists() {
         remove_account(&paths.account)?;

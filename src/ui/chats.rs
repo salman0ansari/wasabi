@@ -840,6 +840,11 @@ impl Wasabi {
         self.has_tray && self.settings.close_to_tray
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn hang_up(&self) {
+        crate::wa::hang_up(&self.commands);
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub fn tray_failed(&mut self) {
         self.has_tray = false;
