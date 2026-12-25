@@ -93,7 +93,7 @@ pub enum Choice {
     Default,
     Device(PathBuf),
     /// A test picture in place of a camera.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     Test,
 }
 
