@@ -23,6 +23,9 @@ function New-Release([string]$version) {
         Set-Content "$stage\$file" $file
     }
     Compress-Archive -Path $stage -DestinationPath "$dir\$name.zip"
+    Get-ChildItem -Recurse $stage | ForEach-Object { Write-Host "STAGE $($_.Name) $($_.Length)" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::OpenRead("$dir\$name.zip").Entries | ForEach-Object { Write-Host "ZIP $($_.FullName)" }
     $hash = (Get-FileHash -Algorithm SHA256 "$dir\$name.zip").Hash.ToLower()
     Set-Content -Encoding ASCII "$dir\SHA256SUMS" "$hash  $name.zip"
 }
