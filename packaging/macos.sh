@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the macOS downloads in target/dist: wasabi.app as a .dmg and a .tar.gz,
-# for the processor this runs on. Needs rsvg-convert (brew install librsvg).
+# for the processor this runs on. Needs Apple's developer tools (and nasm on
+# Intel).
 # WASABI_BIN packages a program that is already built (to try the packaging).
 #
 # The app is signed ad hoc, which needs no account, but macOS still doesn't
@@ -37,11 +38,7 @@ cp target/ffmpeg/ffmpeg target/ffmpeg/ffprobe "$app/Contents/Resources/"
 chmod 755 "$app/Contents/MacOS/wasabi" "$app/Contents/Resources/ffmpeg" "$app/Contents/Resources/ffprobe"
 cp LICENSE-MIT LICENSE-APACHE assets/Inter-LICENSE.txt assets/Lucide-LICENSE.txt \
     target/ffmpeg/FFmpeg-LICENSE.txt "$app/Contents/Resources/licenses/"
-for size in 16 32 128 256 512; do
-    rsvg-convert -w $size -h $size assets/icon.svg -o "$stage/icon.iconset/icon_${size}x$size.png"
-    rsvg-convert -w $((size * 2)) -h $((size * 2)) assets/icon.svg \
-        -o "$stage/icon.iconset/icon_${size}x$size@2x.png"
-done
+swift packaging/icon.swift assets/icon.svg "$stage/icon.iconset"
 iconutil -c icns "$stage/icon.iconset" -o "$app/Contents/Resources/wasabi.icns"
 sed "s/@VERSION@/$version/g" packaging/Info.plist >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
