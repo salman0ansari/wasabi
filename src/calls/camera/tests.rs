@@ -51,6 +51,18 @@ fn unit(source: &async_channel::Receiver<TimedVideoFrame>) -> TimedVideoFrame {
     }
 }
 
+/// The `ffmpeg` that Chocolatey's `ffmpeg` on the path only launches.
+#[cfg(windows)]
+pub(super) fn behind_the_launcher() -> Option<OsString> {
+    let tools = Path::new(r"C:\ProgramData\chocolatey\lib\ffmpeg\tools");
+    std::fs::read_dir(tools)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join(r"bin\ffmpeg.exe"))
+        .find(|path| path.is_file())
+        .map(Into::into)
+}
+
 /// When the process of this number began; empty if there is none. Numbers are
 /// given out again at once on some systems, so one alone doesn't say which.
 #[cfg(target_os = "linux")]

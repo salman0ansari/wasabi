@@ -362,25 +362,35 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
     })?;
     let said = Arc::new(Mutex::new(Vec::new()));
     let kept = said.clone();
-    let listener = thread::spawn(move || {
+    let (heard, all_said) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
         let mut errors = errors;
         let mut start = (&mut errors).take(SAID);
         let mut piece = [0; 1024];
         while let Ok(n @ 1..) = start.read(&mut piece) {
             lock(&kept).extend_from_slice(&piece[..n]);
         }
+        let _ = heard.send(());
         // The rest is drained, so it can't block.
         io::copy(&mut errors, &mut io::sink())
     });
     let (first, opened) = mpsc::sync_channel(1);
     let camera = shared.clone();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let given_up = abandoned.clone();
     thread::spawn(move || {
         // When the next frame to use is due: cameras give more than we send.
         let mut due = Instant::now();
         let mut open = false;
         loop {
             let mut rgba = vec![0; (WIDTH * HEIGHT * 4) as usize];
-            if output.read_exact(&mut rgba).is_err() {
+            // Killing what was started isn't always enough: a launcher (as
+            // Chocolatey's on Windows) leaves the real `ffmpeg` running until
+            // its pipe closes, and so the camera on.
+            if output.read_exact(&mut rgba).is_err()
+                || camera.closed.load(Relaxed)
+                || given_up.load(Relaxed)
+            {
                 break;
             }
             if !std::mem::replace(&mut open, true) {
@@ -406,8 +416,10 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
     let Err(e) = opened.recv_timeout(system::OPENING) else {
         return Ok(());
     };
+    abandoned.store(true, Relaxed);
     shared.camera.kill();
-    let _ = listener.join();
+    // Not waited for without end, for the same reason.
+    let _ = all_said.recv_timeout(Duration::from_millis(500));
     let said = String::from_utf8_lossy(&lock(&said)).into_owned();
     Err(Failure {
         said,
@@ -610,9 +622,16 @@ fn lists(program: &OsStr, list: &str, word: &str) -> bool {
 }
 
 /// The `ffmpeg`s to try: ours, then the system's.
-fn programs() -> [OsString; 2] {
+fn programs() -> Vec<OsString> {
     let ours = crate::ffmpeg::command("ffmpeg").get_program().to_owned();
-    [ours, "ffmpeg".into()]
+    #[cfg_attr(not(all(test, windows)), allow(unused_mut))]
+    let mut programs = vec![ours, "ffmpeg".into()];
+    // Tests end processes and look for them: not through a launcher.
+    #[cfg(all(test, windows))]
+    if let Some(real) = tests::behind_the_launcher() {
+        programs.insert(0, real);
+    }
+    programs
 }
 
 /// An `ffmpeg` that can do this: on Linux ours only decodes, so the system's
