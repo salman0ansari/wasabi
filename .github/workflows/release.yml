@@ -137,7 +137,7 @@ jobs:
           rustup default stable 2>/dev/null || rustup toolchain install stable --profile minimal
           exe=; if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
           echo 'fn main() {}' | rustc - -o "standin$exe"
-          if [ "$RUNNER_OS" != Linux ]; then echo "WASABI_BIN=$PWD/standin$exe" >>"$GITHUB_ENV"; fi
+          if [ "$RUNNER_OS" != Linux ]; then here=$PWD; if [ "$RUNNER_OS" = Windows ]; then here=$(pwd -W); fi; echo "WASABI_BIN=$here/standin$exe" >>"$GITHUB_ENV"; fi
       - run: .\packaging\windows.ps1
       - run: .\packaging\try-download.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -180,7 +180,7 @@ jobs:
           rustup default stable 2>/dev/null || rustup toolchain install stable --profile minimal
           exe=; if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
           echo 'fn main() {}' | rustc - -o "standin$exe"
-          if [ "$RUNNER_OS" != Linux ]; then echo "WASABI_BIN=$PWD/standin$exe" >>"$GITHUB_ENV"; fi
+          if [ "$RUNNER_OS" != Linux ]; then here=$PWD; if [ "$RUNNER_OS" = Windows ]; then here=$(pwd -W); fi; echo "WASABI_BIN=$here/standin$exe" >>"$GITHUB_ENV"; fi
       - run: sh packaging/macos.sh
       - run: sh packaging/test-ffmpeg.sh
       - run: sh packaging/try-download.sh
