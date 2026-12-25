@@ -24,10 +24,15 @@ MINGW*) encoder=h264_mf ;;
 esac
 "$ffmpeg" -hide_banner -encoders | grep "$encoder" >/dev/null || { echo "$encoder wasn't built" >&2; exit 1; }
 # Whether it encodes depends on the machine; a virtual one may not.
-if "$ffmpeg" -hide_banner -loglevel error -nostdin -f rawvideo -pixel_format rgba -video_size 640x360 \
-    -framerate 20 -i "$work/frames" -vf format=nv12 -c:v "$encoder" -b:v 600k -g 40 -bf 0 -f flv "$work/out.flv" &&
-    [ -s "$work/out.flv" ]; then
+encode() {
+    "$ffmpeg" -hide_banner -loglevel error -nostdin -f rawvideo -pixel_format rgba -video_size 640x360 \
+        -framerate 20 -i "$work/frames" -vf format=nv12 -c:v "$encoder" "$@" -b:v 600k -g 40 -bf 0 \
+        -f flv -y "$work/out.flv" && [ -s "$work/out.flv" ]
+}
+if encode; then
     echo "$encoder encodes here."
+elif [ "$encoder" = h264_videotoolbox ] && encode -allow_sw 1; then
+    echo "::warning::$encoder encodes here only with -allow_sw 1: there is no hardware encoder"
 else
     echo "::warning::$encoder is built in but did not encode on this machine"
 fi
