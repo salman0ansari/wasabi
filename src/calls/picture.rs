@@ -271,6 +271,7 @@ impl Picture {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn decoder_id(&self) -> u32 {
         self.shared.decoder.id().unwrap_or_default()
     }
