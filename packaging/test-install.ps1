@@ -18,14 +18,12 @@ function New-Release([string]$version) {
     $stage = "$work\stage\$version\$name"
     Remove-Item -Recurse -Force $dir, $stage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $dir, "$stage\licenses" | Out-Null
-    Set-Content -NoNewline "$stage\wasabi.exe" $version
+    [IO.File]::WriteAllText("$stage\wasabi.exe", $version)
+    Write-Host "STAGE $(Test-Path "$stage\wasabi.exe") $(@(Get-ChildItem $stage).Name -join ', ')"
     foreach ($file in 'ffmpeg.exe', 'ffprobe.exe', 'licenses\FFmpeg-LICENSE.txt') {
         Set-Content "$stage\$file" $file
     }
     Compress-Archive -Path $stage -DestinationPath "$dir\$name.zip"
-    Get-ChildItem -Recurse $stage | ForEach-Object { Write-Host "STAGE $($_.Name) $($_.Length)" }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::OpenRead("$dir\$name.zip").Entries | ForEach-Object { Write-Host "ZIP $($_.FullName)" }
     $hash = (Get-FileHash -Algorithm SHA256 "$dir\$name.zip").Hash.ToLower()
     Set-Content -Encoding ASCII "$dir\SHA256SUMS" "$hash  $name.zip"
 }
