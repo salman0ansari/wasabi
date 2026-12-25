@@ -5,6 +5,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 ffmpeg=$PWD/target/ffmpeg/ffmpeg
+# wasabi hands a file over as `fd:` on Windows and macOS. Inputs are listed
+# first, up to "Output:".
+"$ffmpeg" -hide_banner -protocols | tr -d '\r' | sed -n '/^Input:/,/^Output:/p' | grep -x ' *fd' >/dev/null ||
+    { echo "the fd protocol wasn't built" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 

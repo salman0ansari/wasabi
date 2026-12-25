@@ -44,7 +44,7 @@ tar -C "$build" --strip-components=1 -xf "$out/$source"
 set -- \
     --disable-everything --disable-autodetect --disable-network \
     --disable-doc --disable-debug --disable-ffplay \
-    --enable-protocol=file,pipe \
+    --enable-protocol=file,pipe,fd \
     --enable-bsf=extract_extradata \
     --enable-demuxer=mov,matroska,mp3,aac,wav,flac,ogg,amr,h264,rawvideo \
     --enable-parser=h264,hevc,h263,mpeg4video,vp8,vp9,aac,amr,mpegaudio,opus,vorbis,flac,mjpeg \
