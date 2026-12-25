@@ -3,17 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE-*"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE-*"]
   workflow_dispatch:
+  # A release is tested with the same jobs before it is drafted.
+  workflow_call:
 
 permissions:
   contents: read
 
+# A newer push makes the run before it pointless, on main too.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,24 +29,81 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           rustup toolchain install stable --profile minimal -c rustfmt
           rustup default stable
       - run: cargo fmt --check
 
-  check:
+  lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # shellcheck comes with the runner.
+      - run: shellcheck packaging/*.sh site/install
+      - name: actionlint
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/actionlint.tar.gz" actionlint
+          "$RUNNER_TEMP/actionlint"
+
+  installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Linux'
+        run: |
+          command -v busybox >/dev/null || sudo apt-get install -y --no-install-recommends busybox
+          sh packaging/test-install.sh dash
+          sh packaging/test-install.sh bash
+          sh packaging/test-install.sh "busybox sh"
+      - if: runner.os == 'macOS'
+        run: |
+          sh packaging/test-install.sh sh
+          sh packaging/test-install.sh bash
+          sh packaging/test-install.sh dash
+      # Windows PowerShell 5.1, which every PC has, and PowerShell 7.
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: .\packaging\test-install.ps1
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\packaging\test-install.ps1
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The system's ffmpeg, so that the video and call tests really run.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES ffmpeg nasm
+      - if: runner.os == 'macOS'
+        run: brew install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+      - if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
       - run: |
           rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: check
+          # Other branches read main's cache; saving their own would push it out.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           # Target folders are relative to their workspace.
           workspaces: |
             . -> target
@@ -53,39 +113,25 @@ jobs:
             plugins/clean-links -> ../../target/plugins
             plugins/word-filter -> ../../target/plugins
             plugins/keep-deleted -> ../../target/plugins
+      # After the Rust cache, so that it is saved before that one tidies target/.
+      - if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg.sh') }}
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The plugin host's tests are skipped unless the plugins are built.
-      - run: |
+      - shell: bash
+        run: |
           for plugin in plugins/*/; do
             (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
           done
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
       - run: cargo test --locked
-
-  build:
-    needs: [fmt, check]
-    # Remove this `if` if you also want to build release tarballs on PRs.
-    if: github.event_name != 'pull_request'
-    # The oldest supported Ubuntu: the binary needs its glibc or newer.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
-      - run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release
-      # Assembly for the small ffmpeg that ships in the tarball.
-      - run: sudo apt-get install -y --no-install-recommends nasm
-      - run: sh packaging/tarball.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wasabi-x86_64-linux
-          path: |
-            target/dist/*.tar.gz*
-            target/dist/ffmpeg-*.tar.xz
-          if-no-files-found: error
+      # Video and calls once more, with the small ffmpeg that is shipped.
+      - if: runner.os == 'Linux'
+        run: |
+          sh packaging/ffmpeg.sh
+          sh packaging/test-ffmpeg.sh
+          WASABI_FFMPEG=$PWD/target/ffmpeg cargo test --locked -- video:: calls::
