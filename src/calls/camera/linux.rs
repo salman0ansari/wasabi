@@ -15,6 +15,8 @@ pub(super) const ENCODERS: &[Encoder] = &[
     Encoder::Nvenc,
     Encoder::Vaapi,
 ];
+/// A camera that never answers says nothing about the others.
+pub(super) const NEXT_AFTER_SILENCE: bool = true;
 /// How long a camera may take to give its first frame.
 pub(super) const OPENING: Duration = Duration::from_secs(4);
 

@@ -285,7 +285,10 @@ fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'
             why = system::failed(&failure.said, failure.timed_out);
             // It never answered: asking another way would only wait again.
             if failure.timed_out {
-                break;
+                if system::NEXT_AFTER_SILENCE {
+                    break;
+                }
+                return Err(why);
             }
             if again && let Some(other) = system::other_input(&camera, &failure.said) {
                 inputs.push_front(other);

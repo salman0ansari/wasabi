@@ -10,6 +10,9 @@ use super::{Camera, Choice, Encoder};
 
 pub(super) const DEVICE: &str = "avfoundation";
 pub(super) const ENCODERS: &[Encoder] = &[Encoder::VideoToolbox, Encoder::X264, Encoder::OpenH264];
+/// Silence here is the question to the person, left unanswered: every other
+/// camera would wait on it as long.
+pub(super) const NEXT_AFTER_SILENCE: bool = false;
 /// The first time, macOS asks the person, and no picture comes until they
 /// answer. Turning the camera off still stops it at once.
 pub(super) const OPENING: Duration = Duration::from_secs(60);

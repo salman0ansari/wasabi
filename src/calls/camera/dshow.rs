@@ -17,6 +17,8 @@ pub(super) const ENCODERS: &[Encoder] = &[
     Encoder::X264,
     Encoder::OpenH264,
 ];
+/// A camera that never answers says nothing about the others.
+pub(super) const NEXT_AFTER_SILENCE: bool = true;
 /// DirectShow cameras can be slow to start.
 pub(super) const OPENING: Duration = Duration::from_secs(10);
 const NOT_OPENED: &str =
