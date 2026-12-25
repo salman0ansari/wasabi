@@ -1,11 +1,15 @@
 //! wasabi: a fast WhatsApp desktop client.
 
+// The Windows program opens no console; see `logging` for where it writes.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod calls;
 mod ffmpeg;
 mod format;
 mod icon;
 mod instance;
 mod keymap;
+mod logging;
 mod media;
 mod model;
 mod notify;
@@ -37,17 +41,15 @@ pub enum AppEvent {
     DeclineCall(u64),
     /// Open the Updates page.
     Updates,
+    /// The tray icon couldn't be shown after all.
+    #[cfg(not(target_os = "linux"))]
+    NoTray,
     Quit,
 }
 
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::default()
-            .default_filter_or("info,whatsapp_rust=warn,wacore=warn,zbus=warn,tracing=warn"),
-    )
-    .init();
-
     let paths = paths::Paths::new();
+    logging::init(&paths);
     // Before anything connects: two sessions on one account cut each other off.
     let claimed = paths
         .create_private()
@@ -63,6 +65,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Now that no other wasabi is using them.
+    #[cfg(not(target_os = "linux"))]
+    {
+        video::sweep();
+        playback::sweep(&paths.account);
+    }
     let settings = settings::Settings::load();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
     let commands = wa::start(paths.clone(), ui_tx.clone(), settings.media_cache_mib);
@@ -73,6 +81,7 @@ fn main() {
         let _ = opener.unbounded_send(AppEvent::Open);
     });
     let quitting = commands.clone();
+    let tray_events = app_tx.clone();
     let has_tray = tray::start(app_tx.clone());
     log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
@@ -110,15 +119,6 @@ fn main() {
     drop(rune::el().transition(rune::Transition::scale(0.99)));
     let mut app = rune::App::new_with(spec, init)
         .app_id("wasabi")
-        // The view draws its own frame, title area and window buttons.
-        .window_options({
-            let mut options = rune::WindowOptions::default();
-            // Opaque, so Rune can draw the first frame without waiting for
-            // the graphics card. A transparent window stays blank until then.
-            options.borderless = true;
-            options.min_size = Some((760., 560.));
-            options
-        })
         // Quitting is always decided here: on close (per the setting) or from the tray.
         .keep_running()
         // In the tray, hold no graphics memory.
@@ -127,6 +127,7 @@ fn main() {
         .on_focus(ui::Wasabi::set_looking)
         .on_placement(ui::Wasabi::moved)
         .on_close(ui::Wasabi::closed);
+    app = ui::frame::window(tray::attach(app, tray_events));
     if let Some(saved) = placement.saved() {
         app = app.window_placement(saved);
     }
@@ -157,6 +158,8 @@ fn main() {
                         window.open();
                         window.update(|s, tx| s.show_updates(tx));
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    AppEvent::NoTray => window.update(|s, _| s.tray_failed()),
                     AppEvent::Quit => window.quit(),
                 }
             }

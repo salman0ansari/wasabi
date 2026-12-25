@@ -840,6 +840,11 @@ impl Wasabi {
         self.has_tray && self.settings.close_to_tray
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn tray_failed(&mut self) {
+        self.has_tray = false;
+    }
+
     pub(super) fn toggle_close_to_tray(&mut self, _tx: &mut Tx) {
         self.settings.close_to_tray = !self.settings.close_to_tray;
         if let Err(e) = self.settings.save() {

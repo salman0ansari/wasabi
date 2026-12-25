@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 /// The smallest window, in points.
 const MIN: (f32, f32) = (760., 560.);
+/// The height of the title area where the system keeps a frame.
+const TITLE: f32 = 29.;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,7 +39,9 @@ impl Default for Placement {
 
 impl Placement {
     fn path() -> Option<std::path::PathBuf> {
-        Some(dirs::state_dir()?.join("wasabi/window.toml"))
+        // Only Linux has a folder for state.
+        let folder = dirs::state_dir().or_else(dirs::data_local_dir)?;
+        Some(folder.join("wasabi/window.toml"))
     }
 
     pub fn load() -> Self {
@@ -130,6 +134,23 @@ impl Placement {
         if let Err(e) = result {
             log::warn!("Could not save window position: {e}");
         }
+    }
+}
+
+/// The window itself: the view draws the title area and window buttons.
+pub(crate) fn window(app: rune::App<Wasabi>) -> rune::App<Wasabi> {
+    let mut options = rune::WindowOptions::default();
+    // Opaque, so Rune can draw the first frame without waiting for the
+    // graphics card. A transparent window stays blank until then.
+    options.min_size = Some(MIN);
+    // Windows and macOS keep their own frame (shadow, snapping, the window
+    // menu) under a title area of ours, with their buttons left out.
+    options.borderless = cfg!(target_os = "linux");
+    let app = app.window_options(options);
+    if cfg!(target_os = "linux") {
+        app
+    } else {
+        app.titlebar(rune::Titlebar::new(TITLE).controls(false))
     }
 }
 
