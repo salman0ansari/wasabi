@@ -148,7 +148,7 @@ impl Wasabi {
             async move {
                 let data = result.await.unwrap_or(Err(LoadError::Unavailable))?;
                 tokio::task::spawn_blocking(move || {
-                    video::private_copy(&data.bytes, Some(&account))
+                    video::Private::new(&data.bytes, Some(&account))
                         .map_err(|_| LoadError::Unavailable)
                 })
                 .await
@@ -161,7 +161,7 @@ impl Wasabi {
         }
     }
 
-    fn gif_arrived(&mut self, row: i64, file: Result<std::fs::File, LoadError>) {
+    fn gif_arrived(&mut self, row: i64, file: Result<video::Private, LoadError>) {
         let app = self.app.clone();
         let Some(gif) = self.gifs.0.get_mut(&row) else {
             return;
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn one_loads_at_a_time_and_few_play() {
         let playing = || {
-            let file = Arc::new(tempfile::tempfile().unwrap());
+            let file = Arc::new(video::Private::new(&[], None).unwrap());
             let options = video::Options {
                 looped: true,
                 volume: 0.,

@@ -111,7 +111,7 @@ pub struct Wasabi {
     active: Option<files::Active>,
     attachment: Option<attach::Draft>,
     once: Rc<std::collections::HashSet<MediaKey>>,
-    video: Option<(MediaKey, tempfile::NamedTempFile)>,
+    video: Option<(MediaKey, tempfile::TempPath)>,
     /// First click on Unlink arms it; the second click unlinks.
     unlink_armed: bool,
     composer: TextField,
@@ -596,7 +596,7 @@ impl Wasabi {
 /// file it was opened on, so a database replaced after unlinking is reopened.
 struct Reader {
     path: std::path::PathBuf,
-    /// Device and inode of the file it was opened on.
+    /// Which file it was opened on, see [`file_id`].
     file: (u64, u64),
     store: Store,
 }
@@ -606,11 +606,10 @@ fn read<T: Default>(
     paths: &Paths,
     f: impl FnOnce(&Store) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    use std::os::unix::fs::MetadataExt;
     let Ok(file) = std::fs::metadata(&paths.app_db) else {
         return Ok(T::default());
     };
-    let id = (file.dev(), file.ino());
+    let id = file_id(&file);
     let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(&*reader, Some(r) if r.path == paths.app_db && r.file == id) {
         *reader = Some(Reader {
@@ -627,6 +626,27 @@ fn read<T: Default>(
         return Ok(T::default());
     }
     f(store).inspect_err(|e| log::error!("read failed: {e:#}"))
+}
+
+/// Tells a database from one made in its place.
+#[cfg(unix)]
+fn file_id(file: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (file.dev(), file.ino())
+}
+
+/// Windows won't delete an open file, so the reader is closed before the
+/// database is (see [`close_reader`]) and this need not tell much apart.
+#[cfg(windows)]
+fn file_id(file: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::windows::fs::MetadataExt;
+    (file.creation_time(), 0)
+}
+
+/// Let go of the database, for it to be deleted.
+#[cfg(windows)]
+pub(crate) fn close_reader() {
+    *READER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn centered(child: El) -> El {
@@ -677,5 +697,28 @@ fn day_label(ts: i64) -> String {
         0 => "Today".into(),
         1 => "Yesterday".into(),
         _ => local(ts).format("%A, %-d %B %Y").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unlinking, with the window still holding its connection.
+    #[test]
+    fn an_open_database_can_be_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = dir.path().join("account");
+        std::fs::create_dir(&account).unwrap();
+        let paths = Paths {
+            wa_db: account.join("whatsapp.db"),
+            app_db: account.join("wasabi.db"),
+            account,
+            root: dir.path().to_owned(),
+        };
+        drop(Store::open(&paths.app_db).unwrap());
+        read(&paths, |_| Ok(())).unwrap();
+        crate::wa::wipe(&paths).unwrap();
+        assert!(!paths.account.exists());
     }
 }

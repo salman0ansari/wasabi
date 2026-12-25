@@ -5,18 +5,24 @@
 //!
 //! The bytes are someone else's: they go to a file with no name, the
 //! demuxer is forced from their first bytes (so a playlist can't name other
-//! files), and only `file` and `pipe` may be opened.
+//! files), and ffmpeg may open nothing but that and its pipe.
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::io::Read;
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+
+// Where the video's bytes are kept, and how ffmpeg reads them.
+#[cfg_attr(target_os = "linux", path = "video/linux.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "video/handed.rs")]
+mod input;
+pub use input::Private;
+#[cfg(not(target_os = "linux"))]
+pub use input::sweep;
+use input::{INPUT, PROTOCOLS};
 
 /// Frames are never bigger than this, long side by short side.
 pub const MAX_LONG: u32 = 1280;
@@ -26,25 +32,6 @@ const MAX_FPS: f64 = 30.;
 const FRAMES_AHEAD: usize = 3;
 /// How long ffmpeg may say nothing before the file counts as broken.
 const STALL: Duration = Duration::from_secs(10);
-
-/// Where the video's bytes are kept while it plays: a file that has no
-/// name, so nothing is left behind however wasabi ends. In memory if it can
-/// be; `fallback` is used otherwise, when the file may touch a disk.
-pub fn private_copy(bytes: &[u8], fallback: Option<&Path>) -> Result<File> {
-    let mut file = tempfile::tempfile_in("/dev/shm").or_else(|e| match fallback {
-        Some(dir) => tempfile::tempfile_in(dir),
-        None => Err(e),
-    })?;
-    file.write_all(bytes)?;
-    Ok(file)
-}
-
-/// All of a [`private_copy`], whatever has read it since.
-pub fn contents(file: &File) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; usize::try_from(file.metadata()?.len())?];
-    file.read_exact_at(&mut bytes, 0)?;
-    Ok(bytes)
-}
 
 /// The ffmpeg demuxer for these first bytes.
 fn demuxer(head: &[u8]) -> Option<&'static str> {
@@ -187,13 +174,10 @@ const SAFE: [&str; 6] = [
     "-v",
     "error",
     "-protocol_whitelist",
-    "file,pipe",
+    PROTOCOLS,
     "-max_pixels",
     "36000000",
 ];
-/// The file is on standard input. Reopening it this way lets ffmpeg seek,
-/// and gives each child its own position.
-const INPUT: &str = "file:/proc/self/fd/0";
 
 fn probe_args(demuxer: &str) -> Vec<String> {
     let mut args: Vec<String> = SAFE.map(String::from).into();
@@ -291,13 +275,13 @@ impl Procs {
         self: &Arc<Self>,
         program: &str,
         args: Vec<String>,
-        file: &File,
+        file: &Private,
     ) -> Result<(ChildStdout, Proc)> {
         let mut children = lock(&self.0);
         ensure!(!children.stopped, "Closed");
         let mut child = crate::ffmpeg::command(program)
             .args(args)
-            .stdin(Stdio::from(file.try_clone()?))
+            .stdin(file.stdin()?)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -316,7 +300,7 @@ impl Procs {
     }
 }
 
-fn probe(procs: &Arc<Procs>, file: &File, demuxer: &str) -> Result<Info> {
+fn probe(procs: &Arc<Procs>, file: &Private, demuxer: &str) -> Result<Info> {
     let (out, proc) = procs.spawn("ffprobe", probe_args(demuxer), file)?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -529,7 +513,7 @@ pub struct Status {
 }
 
 struct Shared {
-    file: Arc<File>,
+    file: Arc<Private>,
     procs: Arc<Procs>,
     gain: Arc<Gain>,
     status: Mutex<Status>,
@@ -569,7 +553,7 @@ pub struct Options {
 /// Play `file`, giving each frame as RGBA to `show`. `changed` is called
 /// when [`Playback::status`] has something new.
 pub fn play(
-    file: Arc<File>,
+    file: Arc<Private>,
     options: Options,
     show: impl FnMut(u32, u32, Vec<u8>) + Send + 'static,
     changed: impl Fn() + Send + 'static,
@@ -606,7 +590,7 @@ pub fn play(
 pub fn play_sound(bytes: &[u8], stop: &mpsc::Receiver<()>) -> Result<bool> {
     let demuxer = sound_demuxer(bytes).context("This format can't be played here")?;
     let shared = Arc::new(Shared {
-        file: Arc::new(private_copy(bytes, None)?),
+        file: Arc::new(Private::new(bytes, None)?),
         procs: Default::default(),
         gain: Arc::new(Gain {
             paused: AtomicBool::new(false),
@@ -839,9 +823,8 @@ fn run(
     mut show: impl FnMut(u32, u32, Vec<u8>),
     changed: &dyn Fn(),
 ) -> Result<()> {
-    let mut head = [0; 12];
-    let read = shared.file.read_at(&mut head, 0)?;
-    let demuxer = demuxer(&head[..read]).context("This format can't be played here")?;
+    let head = shared.file.head()?;
+    let demuxer = demuxer(&head).context("This format can't be played here")?;
     let looped = options.looped;
     let info = probe(&shared.procs, &shared.file, demuxer)?.within(options.longest);
     lock(&shared.status).info = Some(info);
@@ -989,8 +972,8 @@ mod tests {
         ] {
             let joined = args.join(" ");
             assert!(joined.starts_with("-nostdin "));
-            assert!(joined.contains("-protocol_whitelist file,pipe"));
-            assert!(joined.contains("-ss 2.500 -f mov -i file:/proc/self/fd/0"));
+            assert!(joined.contains(&format!("-protocol_whitelist {PROTOCOLS}")));
+            assert!(joined.contains(&format!("-ss 2.500 -f mov -i {INPUT}")));
             assert!(joined.ends_with("pipe:1"));
         }
         assert!(
@@ -1060,7 +1043,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let file = private_copy(&std::fs::read(&path).unwrap(), None).unwrap();
+        let file = Private::new(&std::fs::read(&path).unwrap(), None).unwrap();
         let (tx, frames) = mpsc::channel();
         let playing = play(
             Arc::new(file),
@@ -1096,7 +1079,7 @@ mod tests {
         if !has_ffmpeg() {
             return;
         }
-        let file = private_copy(b"\0\0\0\x18ftypmp42 and then nonsense", None).unwrap();
+        let file = Private::new(b"\0\0\0\x18ftypmp42 and then nonsense", None).unwrap();
         let options = Options {
             looped: false,
             volume: 1.,
