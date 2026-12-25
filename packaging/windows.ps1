@@ -39,11 +39,17 @@ try {
             Sort-Object FullName | Select-Object -Last 1
         if (-not $rc) { throw 'rc.exe from the Windows SDK was not found' }
         Run $rc.FullName /nologo /fo $resource (Join-Path $work 'wasabi.rc')
+        # The C runtime goes into the .exe: a fresh Windows has no
+        # VCRUNTIME140.dll, and wasabi wouldn't start. RUSTFLAGS and not the
+        # argument below, so that the C code in the dependencies agrees.
+        $env:RUSTFLAGS = '-C target-feature=+crt-static'
         # Not through Run: a PowerShell function would take the `--` for itself.
         cargo rustc --release --locked --bin wasabi -- -C "link-arg=$resource"
         if ($LASTEXITCODE -ne 0) { throw "cargo failed ($LASTEXITCODE)" }
         $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
         $bin = "$target\release\wasabi.exe"
+        $bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $bin)))
+        if ($bytes -match 'VCRUNTIME140') { throw 'wasabi.exe still needs VCRUNTIME140.dll' }
     }
 
     Copy-Item $bin "$stage\wasabi.exe"
