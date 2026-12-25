@@ -204,6 +204,10 @@ impl Wasabi {
             if width > across || height > down {
                 let (_, _, width, height) = self.placement.fit((x as f32, y as f32, across, down));
                 tx.resize_window((width, height));
+                // Windows and macOS leave it where it opened, which can be
+                // partly off a small screen.
+                #[cfg(not(target_os = "linux"))]
+                tx.center_window();
             }
         }
         self.placement.capture(&window);
