@@ -114,9 +114,9 @@ impl Wasabi {
             rune::Key::Backspace => self.smileys.restore(&mut self.composer.edit),
             key => {
                 let space = matches!(key, rune::Key::Text(t) if &**t == " ");
-                // Enter only starts a new line with the right Shift or Ctrl.
+                // Enter only starts a new line with the right Shift or Ctrl (Cmd).
                 let line = *key == rune::Key::Enter
-                    && (mods.shift || self.settings.ctrl_enter_sends && !mods.ctrl);
+                    && (mods.shift || self.settings.ctrl_enter_sends && !mods.cmd);
                 // Shift on the way to the next character changes nothing.
                 if matches!(key, rune::Key::Text(_) | rune::Key::Enter) {
                     self.smileys.last = None;
