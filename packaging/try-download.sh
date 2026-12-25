@@ -22,8 +22,9 @@ fi
 port=8137
 python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$work/site" >/dev/null 2>&1 &
 server=$!
-sleep 2
 url=http://127.0.0.1:$port
+# It can take a while to start on macOS.
+curl -sf -o /dev/null --retry 60 --retry-delay 1 --retry-connrefused "$url/"
 
 install_it() {
     env -u PREFIX -u XDG_DATA_HOME -u WASABI_DATA HOME="$work/the home" WASABI_APPS="$work/the apps" \

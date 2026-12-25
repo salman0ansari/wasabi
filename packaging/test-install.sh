@@ -91,9 +91,10 @@ python=$(command -v python3 || command -v python)
 "$python" -I "$work/serve.py" "$site" "$work/port" &
 server=$!
 n=0
+# Python looks up this computer's name as it starts, which takes macOS a while.
 while [ ! -s "$work/port" ]; do
     n=$((n + 1))
-    [ $n -lt 100 ] || { echo "the test server didn't start" >&2; exit 1; }
+    [ $n -lt 600 ] || { echo "the test server didn't start" >&2; exit 1; }
     sleep 0.1
 done
 url=http://127.0.0.1:$(cat "$work/port")
