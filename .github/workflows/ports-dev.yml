@@ -42,14 +42,17 @@ jobs:
           key: ports
           cache-on-failure: true
       - run: cargo clippy --locked --all-targets --keep-going -- -D warnings
-      - run: |
+      - if: ${{ !cancelled() }}
+        run: |
           for plugin in plugins/*/; do
             (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
           done
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
-      - run: cargo test --locked --no-fail-fast
-      - run: cargo build --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo build --locked
       # The program itself, shut off from the network: it must never reach
       # WhatsApp from here. Each block is tried before it's trusted.
       - name: Start it (macOS)
