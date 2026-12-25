@@ -276,7 +276,12 @@ fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'
             let Err(failure) = open(shared, &program, &input) else {
                 return Ok((program, encoder));
             };
-            log::warn!("call camera: {}", failure.said.trim());
+            let silent = if failure.timed_out {
+                "no picture in time "
+            } else {
+                ""
+            };
+            log::warn!("call camera: {silent}{}", failure.said.trim());
             why = system::failed(&failure.said, failure.timed_out);
             // It never answered: asking another way would only wait again.
             if failure.timed_out {

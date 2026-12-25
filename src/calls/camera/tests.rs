@@ -935,3 +935,27 @@ fn the_list_is_kept_and_looked_up_again_behind() {
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+/// The system's own list, printed to compare with what the parsers expect.
+/// Listing opens nothing.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn the_systems_list_of_cameras_can_be_asked_for() {
+    let input = if cfg!(windows) { "dummy" } else { "" };
+    let Some(said) = listing::ask(system::DEVICE, input) else {
+        report(&format!("no ffmpeg here has {}", system::DEVICE));
+        return;
+    };
+    for line in said.lines() {
+        report(&format!("listed: {line}"));
+    }
+    let found = system::found(None).unwrap();
+    report(&format!("to try: {found:?}"));
+    let cameras = cameras();
+    report(&format!("cameras: {cameras:?}"));
+    assert!(
+        cameras
+            .iter()
+            .all(|c| !c.name.starts_with("Capture screen"))
+    );
+}
