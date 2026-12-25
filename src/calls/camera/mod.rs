@@ -622,16 +622,9 @@ fn lists(program: &OsStr, list: &str, word: &str) -> bool {
 }
 
 /// The `ffmpeg`s to try: ours, then the system's.
-fn programs() -> Vec<OsString> {
+fn programs() -> [OsString; 2] {
     let ours = crate::ffmpeg::command("ffmpeg").get_program().to_owned();
-    #[cfg_attr(not(all(test, windows)), allow(unused_mut))]
-    let mut programs = vec![ours, "ffmpeg".into()];
-    // Tests end processes and look for them: not through a launcher.
-    #[cfg(all(test, windows))]
-    if let Some(real) = tests::behind_the_launcher() {
-        programs.insert(0, real);
-    }
-    programs
+    [ours, "ffmpeg".into()]
 }
 
 /// An `ffmpeg` that can do this: on Linux ours only decodes, so the system's
