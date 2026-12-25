@@ -39,7 +39,9 @@ try {
             Sort-Object FullName | Select-Object -Last 1
         if (-not $rc) { throw 'rc.exe from the Windows SDK was not found' }
         Run $rc.FullName /nologo /fo $resource (Join-Path $work 'wasabi.rc')
-        Run cargo rustc --release --locked --bin wasabi -- -C "link-arg=$resource"
+        # Not through Run: a PowerShell function would take the `--` for itself.
+        cargo rustc --release --locked --bin wasabi -- -C "link-arg=$resource"
+        if ($LASTEXITCODE -ne 0) { throw "cargo failed ($LASTEXITCODE)" }
         $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
         $bin = "$target\release\wasabi.exe"
     }
