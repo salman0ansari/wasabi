@@ -1,18 +1,21 @@
-//! Our camera: frames from V4L2 for the preview, and H.264 access units for
-//! the call. Two `ffmpeg` children: one holds the camera and gives raw frames,
-//! the other encodes them. A keyframe on demand is a new encoder (its first
-//! frame is one), which leaves the camera alone.
+//! Our camera: frames for the preview, and H.264 access units for the call.
+//! Two `ffmpeg` children: one holds the camera and gives raw frames, the other
+//! encodes them. A keyframe on demand is a new encoder (its first frame is
+//! one), which leaves the camera alone.
+//!
+//! How a camera is listed and asked for differs by system: one module each.
 //!
 //! The camera is opened by [`Capture::start`] and nothing else, and dropping
 //! the [`Capture`] has released it by the time it returns. Nothing of the
 //! picture is ever logged.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +24,28 @@ use wacore::voip::h264::{au_has_idr, nal_unit_type, split_annexb};
 use whatsapp_rust::async_channel;
 use whatsapp_rust::voip::{TimedVideoFrame, VideoSource};
 
-use super::picture::{Frame, Latest, Proc};
+use super::picture::{Frame, Latest, Proc, lock};
+
+// The other systems' are built for the tests too: what they read of a list of
+// cameras is checked everywhere.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod avfoundation;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod dshow;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod linux;
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod listing;
+
+#[cfg(target_os = "macos")]
+use avfoundation as system;
+#[cfg(windows)]
+use dshow as system;
+#[cfg(not(any(windows, target_os = "macos")))]
+use linux as system;
 
 /// What is sent: well within what WhatsApp takes (1280x720 at 20 fps).
 pub const WIDTH: u32 = 640;
@@ -34,8 +58,8 @@ const KEYFRAME_EVERY: &str = "40";
 const UNITS: usize = 2;
 /// The encoder isn't restarted for a keyframe more often than this.
 const RESTART_EVERY: Duration = Duration::from_millis(500);
-/// How long a camera may take to give its first frame.
-const OPENING: Duration = Duration::from_secs(4);
+/// As much of what a camera's `ffmpeg` says as is kept, to see why it failed.
+const SAID: u64 = 16 * 1024;
 const MAX_TAG: usize = 4 * 1024 * 1024;
 
 const NO_CAMERA: &str = "No camera found";
@@ -44,47 +68,22 @@ const NOT_OPENED: &str = "The camera couldn’t be opened";
 const STOPPED: &str = "The camera stopped";
 const NOT_ENCODED: &str = "Video couldn’t be encoded";
 
+#[derive(Clone, Debug)]
 pub struct Camera {
     pub name: String,
+    /// What opens it.
     pub path: PathBuf,
 }
 
-/// The cameras plugged in. Looks only at what the system says about them:
-/// none is opened.
+/// The cameras plugged in: none is opened. Where finding out means running a
+/// program, this is the last answer, looked up again in the background.
 pub fn cameras() -> Vec<Camera> {
-    cameras_in(Path::new("/sys/class/video4linux"), Path::new("/dev"))
-}
-
-fn cameras_in(system: &Path, devices: &Path) -> Vec<Camera> {
-    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-    let mut found: Vec<(u32, Camera)> = std::fs::read_dir(system)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file = entry.file_name().into_string().ok()?;
-            let number = file.strip_prefix("video")?.parse().ok()?;
-            // A camera's further nodes carry only data about its pictures.
-            if read(entry.path().join("index")).trim() != "0" {
-                return None;
-            }
-            let path = devices.join(&file);
-            path.exists().then(|| {
-                let name = read(entry.path().join("name")).trim().to_owned();
-                (number, Camera { name, path })
-            })
-        })
-        .collect();
-    found.sort_by_key(|(number, _)| *number);
-    found.into_iter().map(|(_, camera)| camera).collect()
+    system::cameras()
 }
 
 /// The camera by this name, or whichever works if it isn't there.
 pub fn choice(name: &str) -> Choice {
-    cameras()
-        .into_iter()
-        .find(|c| c.name == name)
-        .map_or(Choice::Default, |c| Choice::Device(c.path))
+    system::choice(name)
 }
 
 /// Which camera to open.
@@ -237,30 +236,70 @@ impl Capture {
     }
 }
 
+/// No console window for a child of a program that has none.
+#[cfg(windows)]
+fn quiet(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn quiet(_: &mut Command) {}
+
 /// Open the camera and find what encodes for it.
 fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'static str> {
-    let inputs: Vec<Option<PathBuf>> = match choice {
-        Choice::Default => cameras().into_iter().map(|c| Some(c.path)).collect(),
-        Choice::Device(path) => vec![Some(path)],
-        Choice::Test => vec![None],
+    let wanted = match choice {
+        Choice::Default => None,
+        Choice::Device(path) => Some(path),
+        Choice::Test => {
+            let (program, encoder) = tools(false).ok_or(NO_FFMPEG)?;
+            return match open(shared, &program, &test_input()) {
+                Ok(()) => Ok((program, encoder)),
+                Err(_) => Err(NOT_OPENED),
+            };
+        }
     };
-    let real = inputs.first().ok_or(NO_CAMERA)?.is_some();
-    let (program, encoder) = tools(real).ok_or(NO_FFMPEG)?;
-    for input in inputs {
-        match open(shared, &program, input.as_deref()) {
-            Ok(()) => return Ok((program, encoder)),
-            // Turned off meanwhile: no other camera may be opened.
-            Err(_) if shared.closed.load(Relaxed) => break,
-            Err(e) => {
-                log::warn!("call camera: {e:#}");
-                shared.camera.kill();
+    let cameras = system::found(wanted).ok_or(NO_FFMPEG)?;
+    if cameras.is_empty() {
+        return Err(NO_CAMERA);
+    }
+    let (program, encoder) = tools(true).ok_or(NO_FFMPEG)?;
+    let mut why = NOT_OPENED;
+    for camera in cameras {
+        let mut inputs = VecDeque::from(system::inputs(&camera));
+        let mut again = true;
+        while let Some(input) = inputs.pop_front() {
+            // Turned off meanwhile: nothing more may be opened.
+            if shared.closed.load(Relaxed) {
+                return Err(why);
+            }
+            let Err(failure) = open(shared, &program, &input) else {
+                return Ok((program, encoder));
+            };
+            log::warn!("call camera: {}", failure.said.trim());
+            why = system::failed(&failure.said, failure.timed_out);
+            // It never answered: asking another way would only wait again.
+            if failure.timed_out {
+                break;
+            }
+            if again && let Some(other) = system::other_input(&camera, &failure.said) {
+                inputs.push_front(other);
+                again = false;
             }
         }
     }
-    Err(NOT_OPENED)
+    Err(why)
 }
 
-fn camera_args(input: Option<&Path>) -> Vec<OsString> {
+/// A test picture, at the rate a camera gives.
+fn test_input() -> Vec<OsString> {
+    ["-re", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30"]
+        .map(OsString::from)
+        .into()
+}
+
+fn camera_args(input: &[OsString]) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-hide_banner",
         "-loglevel",
@@ -275,27 +314,7 @@ fn camera_args(input: Option<&Path>) -> Vec<OsString> {
     ]
     .map(OsString::from)
     .into();
-    match input {
-        // A size every camera has; it gives the nearest it can.
-        Some(path) => {
-            args.extend(
-                [
-                    "-f",
-                    "v4l2",
-                    "-framerate",
-                    "30",
-                    "-video_size",
-                    "640x480",
-                    "-i",
-                ]
-                .map(OsString::from),
-            );
-            args.push(path.into());
-        }
-        None => args.extend(
-            ["-re", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30"].map(OsString::from),
-        ),
-    }
+    args.extend_from_slice(input);
     let filter = format!(
         "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}"
     );
@@ -322,12 +341,33 @@ fn camera_args(input: Option<&Path>) -> Vec<OsString> {
     args
 }
 
+/// Why a camera gave no picture.
+struct Failure {
+    said: String,
+    timed_out: bool,
+}
+
 /// Start the camera and wait for its first frame.
-fn open(shared: &Arc<Shared>, program: &OsStr, input: Option<&Path>) -> Result<()> {
+fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(), Failure> {
     let mut command = Command::new(program);
     command.args(camera_args(input));
-    let (_, mut output, mut errors) = shared.camera.spawn(command, false)?;
-    thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
+    quiet(&mut command);
+    let (_, mut output, errors) = shared.camera.spawn(command, false).map_err(|e| Failure {
+        said: format!("{e:#}"),
+        timed_out: false,
+    })?;
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let kept = said.clone();
+    let listener = thread::spawn(move || {
+        let mut errors = errors;
+        let mut start = (&mut errors).take(SAID);
+        let mut piece = [0; 1024];
+        while let Ok(n @ 1..) = start.read(&mut piece) {
+            lock(&kept).extend_from_slice(&piece[..n]);
+        }
+        // The rest is drained, so it can't block.
+        io::copy(&mut errors, &mut io::sink())
+    });
     let (first, opened) = mpsc::sync_channel(1);
     let camera = shared.clone();
     thread::spawn(move || {
@@ -359,24 +399,32 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: Option<&Path>) -> Result<(
             camera.give_up(Some(STOPPED));
         }
     });
-    opened.recv_timeout(OPENING).context(NOT_OPENED)
+    let Err(e) = opened.recv_timeout(system::OPENING) else {
+        return Ok(());
+    };
+    shared.camera.kill();
+    let _ = listener.join();
+    let said = String::from_utf8_lossy(&lock(&said)).into_owned();
+    Err(Failure {
+        said,
+        timed_out: e == mpsc::RecvTimeoutError::Timeout,
+    })
 }
 
+/// Which of these are tried, and in what order, is each system's.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
 enum Encoder {
     X264,
     OpenH264,
     Nvenc,
     Vaapi,
+    Qsv,
+    Amf,
+    MediaFoundation,
+    VideoToolbox,
 }
 
-/// Least delay first.
-const ENCODERS: [Encoder; 4] = [
-    Encoder::X264,
-    Encoder::OpenH264,
-    Encoder::Nvenc,
-    Encoder::Vaapi,
-];
 const RENDER_DEVICE: &str = "/dev/dri/renderD128";
 
 impl Encoder {
@@ -386,6 +434,10 @@ impl Encoder {
             Encoder::OpenH264 => "libopenh264",
             Encoder::Nvenc => "h264_nvenc",
             Encoder::Vaapi => "h264_vaapi",
+            Encoder::Qsv => "h264_qsv",
+            Encoder::Amf => "h264_amf",
+            Encoder::MediaFoundation => "h264_mf",
+            Encoder::VideoToolbox => "h264_videotoolbox",
         }
     }
 
@@ -447,61 +499,128 @@ impl Encoder {
                 "-async_depth",
                 "1",
             ],
+            Encoder::Qsv => &[
+                "-vf",
+                "format=nv12",
+                "-preset",
+                "veryfast",
+                "-profile:v",
+                "baseline",
+                "-async_depth",
+                "1",
+            ],
+            Encoder::Amf => &[
+                "-vf",
+                "format=nv12",
+                "-usage",
+                "ultralowlatency",
+                "-rc",
+                "cbr",
+                "-profile:v",
+                "constrained_baseline",
+            ],
+            // Its profile is Baseline unless another is asked for.
+            Encoder::MediaFoundation => &[
+                "-vf",
+                "format=nv12",
+                "-rate_control",
+                "cbr",
+                "-flags",
+                "+low_delay",
+            ],
+            // `allow_sw`: virtual machines and some old Macs have no other.
+            Encoder::VideoToolbox => &[
+                "-vf",
+                "format=nv12",
+                "-profile:v",
+                "constrained_baseline",
+                "-realtime",
+                "1",
+                "-allow_sw",
+                "1",
+            ],
         };
         let mut args = vec!["-c:v", self.name()];
         args.extend(own);
-        args.extend([
-            "-b:v",
-            BITRATE,
-            "-maxrate",
-            BITRATE,
-            "-bufsize",
-            "300k",
-            "-g",
-            KEYFRAME_EVERY,
-            "-bf",
-            "0",
-        ]);
+        args.extend(["-b:v", BITRATE]);
+        // VideoToolbox takes a limit as a promise it can't always make.
+        if self != Encoder::VideoToolbox {
+            args.extend(["-maxrate", BITRATE, "-bufsize", "300k"]);
+        }
+        args.extend(["-g", KEYFRAME_EVERY, "-bf", "0"]);
         args
     }
 
     /// Whether it really encodes here: being built in says nothing about the
-    /// hardware.
+    /// hardware. It is run as for a call, on a few black pictures.
     fn works(self, program: &OsStr) -> bool {
-        Command::new(program)
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-            .args(self.device())
-            .args(["-f", "lavfi", "-i", "color=size=640x360:rate=20"])
-            .args(["-frames:v", "3"])
-            .args(self.args())
-            .args(["-f", "flv", "-"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+        let mut keyframe = false;
+        read_flv(&self.try_out(program, 3)[..], |au| {
+            keyframe |= au_has_idr(&au)
+        });
+        keyframe
+    }
+
+    /// The FLV it makes of `frames` black pictures; empty if it can't.
+    fn try_out(self, program: &OsStr, frames: usize) -> Vec<u8> {
+        let mut command = Command::new(program);
+        command
+            .args(encoder_args(self))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        quiet(&mut command);
+        let Ok(mut child) = command.spawn() else {
+            return Vec::new();
+        };
+        let input = child.stdin.take();
+        let writer = thread::spawn(move || {
+            let picture = vec![0; (WIDTH * HEIGHT * 4) as usize];
+            if let Some(mut input) = input {
+                for _ in 0..frames {
+                    if input.write_all(&picture).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let out = child.wait_with_output();
+        let _ = writer.join();
+        out.ok()
+            .filter(|out| out.status.success())
+            .map_or_else(Vec::new, |out| out.stdout)
     }
 }
 
 /// Whether `ffmpeg -<list>` names `word`.
 fn lists(program: &OsStr, list: &str, word: &str) -> bool {
-    Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(["-hide_banner", list])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    quiet(&mut command);
+    command
         .output()
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(word))
 }
 
-/// An `ffmpeg` that can do this: ours only decodes, so the system's is tried
-/// after it.
-fn tools(camera: bool) -> Option<(OsString, Encoder)> {
+/// The `ffmpeg`s to try: ours, then the system's.
+fn programs() -> [OsString; 2] {
     let ours = crate::ffmpeg::command("ffmpeg").get_program().to_owned();
-    [ours, "ffmpeg".into()].into_iter().find_map(|program| {
-        if camera && !lists(&program, "-devices", "v4l2") {
+    [ours, "ffmpeg".into()]
+}
+
+/// An `ffmpeg` that can do this: on Linux ours only decodes, so the system's
+/// is tried after it.
+fn tools(camera: bool) -> Option<(OsString, Encoder)> {
+    programs().into_iter().find_map(|program| {
+        if camera && !lists(&program, "-devices", system::DEVICE) {
             return None;
         }
-        let encoder = ENCODERS
-            .into_iter()
+        let encoder = system::ENCODERS
+            .iter()
+            .copied()
             .find(|e| lists(&program, "-encoders", e.name()) && e.works(&program))?;
         Some((program, encoder))
     })
@@ -578,6 +697,7 @@ fn spawn_encoder(shared: &Arc<Shared>, program: &OsStr, encoder: Encoder) -> Res
     let epoch = shared.epoch.fetch_add(1, Relaxed) + 1;
     let mut command = Command::new(program);
     command.args(encoder_args(encoder));
+    quiet(&mut command);
     let (input, output, mut errors) = shared.encoder.spawn(command, true)?;
     thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
     let units = shared.clone();
@@ -618,15 +738,38 @@ pub(super) fn read_flv(mut from: impl Read, mut unit: impl FnMut(Vec<u8>)) -> Op
             continue;
         }
         match body[1] {
-            0 => (sets, length) = parameter_sets(&body[5..])?,
+            0 => {
+                // An encoder that doesn't say its parameter sets at the start
+                // leaves this empty, and another follows.
+                if let Some(record) = parameter_sets(&body[5..]) {
+                    (sets, length) = record;
+                }
+            }
             1 => {
-                if let Some(au) = annex_b(&body[5..], length, &sets) {
+                // With no record yet, the muxer passes such an encoder's
+                // units on as they are, start codes and all.
+                let au = if sets.is_empty() && starts_a_unit(&body[5..]) {
+                    Some(four_byte_codes(&body[5..]))
+                } else {
+                    annex_b(&body[5..], length, &sets)
+                };
+                if let Some(au) = au {
                     unit(au);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn starts_a_unit(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+}
+
+fn four_byte_codes(data: &[u8]) -> Vec<u8> {
+    split_annexb(data)
+        .flat_map(|nal| [&[0, 0, 0, 1], nal].concat())
+        .collect()
 }
 
 /// The parameter sets (in Annex-B form) and the size of a length field, from

@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::io::Cursor;
+use std::path::Path;
 
 use wacore::voip::AnnexBAuSplitter;
 
@@ -49,8 +50,31 @@ fn unit(source: &async_channel::Receiver<TimedVideoFrame>) -> TimedVideoFrame {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn gone(pid: u32) -> bool {
     !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn gone(pid: u32) -> bool {
+    !Command::new("ps")
+        .args(["-p", &pid.to_string()])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(windows)]
+fn gone(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/NH", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    !String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .any(|word| word == pid.to_string())
 }
 
 /// Mean difference per byte.
@@ -63,6 +87,7 @@ fn difference(a: &[u8], b: &[u8]) -> u64 {
         / a.len() as u64
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn lists_capture_devices_without_opening_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -84,13 +109,16 @@ fn lists_capture_devices_without_opening_them() {
             std::fs::write(devices.join(node), b"").unwrap();
         }
     }
-    let found = cameras_in(&system, &devices);
+    let found = linux::cameras_in(&system, &devices);
     let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["First", "Second"]);
     assert_eq!(found[0].path, devices.join("video2"));
-    assert!(cameras_in(&dir.path().join("none"), &devices).is_empty());
+    assert!(linux::cameras_in(&dir.path().join("none"), &devices).is_empty());
 }
 
+/// Only where a path is opened as it is: elsewhere an unknown one means any
+/// camera, and a test must open none.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_camera_that_is_not_there_is_said_in_plain_words() {
     if !can_encode() {
@@ -151,7 +179,12 @@ fn sends_what_the_library_wants_and_it_decodes() {
         for nal in split_annexb(&unit.data) {
             if nal_unit_type(nal) == 7 {
                 // Constrained Baseline, level 3.1.
-                assert_eq!((nal[1], nal[2] & 0x40, nal[3]), (66, 0x40, 31));
+                // The others choose the level and flags themselves.
+                if cfg!(target_os = "linux") {
+                    assert_eq!((nal[1], nal[2] & 0x40, nal[3]), (66, 0x40, 31));
+                }
+                assert_eq!(nal[1], 66);
+                assert!(nal[3] <= 31, "level {}", nal[3]);
             }
         }
         if count == 0 {
@@ -403,6 +436,7 @@ fn a_bare_stream_splits_the_same_however_it_is_cut() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Processor time a process has used, in seconds (100 ticks a second).
 fn used(pid: u32) -> f64 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -421,6 +455,7 @@ fn used(pid: u32) -> f64 {
     (ticks(11) + ticks(12)) / 100.
 }
 
+#[cfg(target_os = "linux")]
 fn spread(mut ms: Vec<f64>) -> String {
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
@@ -433,9 +468,11 @@ fn spread(mut ms: Vec<f64>) -> String {
 }
 
 /// `cargo test -- --ignored --nocapture delays`
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "a measurement, not a check"]
 fn delays_and_processor_use() {
+    use std::sync::Mutex;
     let (program, encoder) = tools(false).unwrap();
     println!("sending with {} of {program:?}", encoder.name());
     let asked = Instant::now();
@@ -578,4 +615,323 @@ fn delays_and_processor_use() {
         (used(picture.decoder_id()) - before[0]) / seconds * 100.,
         (used(mine) - before[1]) / seconds * 100.,
     );
+}
+
+/// Written past the test harness, so that it shows on a passing run too.
+fn report(line: &str) {
+    let _ = writeln!(io::stderr(), "call camera: {line}");
+}
+
+#[test]
+fn every_encoder_that_works_here_gives_units_we_can_send() {
+    let mut worked = 0;
+    for program in programs() {
+        for &encoder in system::ENCODERS {
+            if !lists(&program, "-encoders", encoder.name()) {
+                continue;
+            }
+            if !encoder.works(&program) {
+                report(&format!("{} does not run here", encoder.name()));
+                continue;
+            }
+            let flv = encoder.try_out(&program, 50);
+            let mut units = Vec::new();
+            read_flv(Cursor::new(flv), |au| units.push(au));
+            // `ffmpeg` may spend the first picture on finding what it is fed.
+            assert!(matches!(units.len(), 49 | 50), "{}", encoder.name());
+            for (i, au) in units.iter().enumerate() {
+                assert!(au.starts_with(&[0, 0, 0, 1]));
+                let has = |kind| split_annexb(au).any(|n| nal_unit_type(n) == kind);
+                // A keyframe every two seconds, and no sooner is needed.
+                if i % 40 == 0 {
+                    assert!(au_has_idr(au), "{} {i}", encoder.name());
+                }
+                assert!(!au_has_idr(au) || has(7) && has(8), "{}", encoder.name());
+            }
+            let sps = split_annexb(&units[0])
+                .find(|n| nal_unit_type(n) == 7)
+                .unwrap();
+            let kinds: Vec<u8> = split_annexb(&units[0]).map(nal_unit_type).collect();
+            report(&format!(
+                "{} runs: profile {}, constraints {:#04x}, level {}, first unit {kinds:?}",
+                encoder.name(),
+                sps[1],
+                sps[2],
+                sps[3],
+            ));
+            assert_eq!(sps[1], 66, "{}", encoder.name());
+            worked += 1;
+        }
+        if worked > 0 {
+            break;
+        }
+    }
+    let chosen = tools(false).map(|(_, e)| e.name());
+    report(&format!("sends with {chosen:?}"));
+    assert_eq!(worked > 0, chosen.is_some());
+}
+
+/// An FLV stream of these video tags.
+fn flv(tags: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut out = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+    for (kind, data) in tags {
+        let body = [&[0x17, *kind, 0, 0, 0], *data].concat();
+        out.push(9);
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&[0; 7]);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&(body.len() as u32 + 11).to_be_bytes());
+    }
+    out
+}
+
+/// What the muxer writes for an encoder that doesn't say its parameter sets
+/// ahead (some of Media Foundation's).
+#[test]
+fn takes_units_from_an_encoder_that_says_its_sets_late() {
+    let inline: &[u8] = &[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 9];
+    let want = [
+        0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 9,
+    ];
+    // An empty record, then units as they are.
+    let got = read_all(&flv(&[(0, &[]), (1, inline)])[..]);
+    assert_eq!(got, [want.to_vec()]);
+    // A record that comes later, then units by their lengths.
+    let record: &[u8] = &[1, 66, 0xc0, 31, 0xff, 0xe1, 0, 2, 0x67, 1, 1, 0, 2, 0x68, 2];
+    let got = read_all(&flv(&[(0, &[]), (0, record), (1, &[0, 0, 0, 2, 0x65, 9])])[..]);
+    assert_eq!(got, [want.to_vec()]);
+    // With a record, four bytes of length that look like a start code are one.
+    let got = read_all(&flv(&[(0, record), (1, &[0, 0, 0, 1, 0x41])])[..]);
+    assert_eq!(got, [vec![0, 0, 0, 1, 0x41]]);
+}
+
+/// Slices, delimiters and supplemental data all stay in one unit.
+#[test]
+fn keeps_every_part_of_a_picture_together() {
+    let record: &[u8] = &[1, 66, 0xc0, 31, 0xff, 0xe1, 0, 2, 0x67, 1, 1, 0, 2, 0x68, 2];
+    let parts = [[0x09, 0xf0], [0x06, 5], [0x65, 1], [0x65, 2]];
+    let data: Vec<u8> = parts
+        .iter()
+        .flat_map(|p| [&[0, 0, 0, 2], &p[..]].concat())
+        .collect();
+    let got = read_all(&flv(&[(0, record), (1, &data)])[..]);
+    let types: Vec<u8> = split_annexb(&got[0]).map(nal_unit_type).collect();
+    assert_eq!(types, [7, 8, 9, 6, 5, 5]);
+}
+
+/// A child nobody listens to any more must end, or a killed wasabi would
+/// leave the camera on.
+#[test]
+fn the_camera_ends_when_its_pipe_closes() {
+    let Some((program, encoder)) = tools(false) else {
+        return;
+    };
+    let mut capture = Command::new(&program);
+    capture
+        .args(camera_args(&test_input()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = capture.spawn().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    output
+        .read_exact(&mut vec![0; (WIDTH * HEIGHT * 4) as usize])
+        .unwrap();
+    drop(output);
+    ends(child);
+    // The encoder's input and output both go.
+    let mut encode = Command::new(&program);
+    encode
+        .args(encoder_args(encoder))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = encode.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(&vec![0; (WIDTH * HEIGHT * 4) as usize])
+        .unwrap();
+    drop((input, child.stdout.take()));
+    ends(child);
+}
+
+fn ends(mut child: std::process::Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("still running");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Written after `ffmpeg`'s libavdevice/dshow.c.
+const DSHOW: &str = concat!(
+    "[dshow @ 000001f2a9c4e500] \"Integrated Camera\" (video)\r\n",
+    "[dshow @ 000001f2a9c4e500]   Alternative name \"@device_pnp_\\\\?\\usb#vid_04f2&pid_b6d9&mi_00#6&1a2b&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global\"\r\n",
+    "[dshow @ 000001f2a9c4e500] \"OBS Virtual Camera\" (none)\r\n",
+    "[dshow @ 000001f2a9c4e500]   Alternative name \"@device_sw_{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}\"\r\n",
+    "[in#0 @ 000001f2a9c4e500] \"Caméra \"HD\" : 网络摄像头\" (video, audio)\r\n",
+    "[in#0 @ 000001f2a9c4e500]   Alternative name \"@device_pnp_one\"\r\n",
+    "[in#0 @ 000001f2a9c4e500] \"Integrated Camera\" (video)\r\n",
+    "[in#0 @ 000001f2a9c4e500]   Alternative name \"@device_pnp_two\"\r\n",
+    "[dshow @ 000001f2a9c4e500] \"Mikrofon (Realtek Audio)\" (audio)\r\n",
+    "[dshow @ 000001f2a9c4e500]   Alternative name \"@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{1}\"\r\n",
+    "[dshow @ 000001f2a9c4e500] \"マイク\" (none)\r\n",
+    "[dshow @ 000001f2a9c4e500]   Alternative name \"@device_cm_{33D9A762-90C8-11D0-BD43-00A0C911CE86}\\wave_{2}\"\r\n",
+    "[in#0 @ 000001f2a9c4e500] Error opening input: Immediate exit requested\r\n",
+    "Error opening input file dummy.\r\n",
+);
+
+#[test]
+fn finds_the_cameras_in_what_windows_lists() {
+    let found = dshow::parse(DSHOW);
+    let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Integrated Camera",
+            "OBS Virtual Camera",
+            "Caméra \"HD\" : 网络摄像头",
+            "Integrated Camera 2"
+        ]
+    );
+    assert_eq!(found[3].path, Path::new("@device_pnp_two"));
+    // Real cameras before software ones; a chosen one alone, by name or by
+    // what opens it.
+    let all = dshow::order(found.clone(), None);
+    assert!(all[3].to_string_lossy().starts_with("@device_sw"));
+    for wanted in ["Integrated Camera 2", "@device_pnp_two"] {
+        let chosen = dshow::order(found.clone(), Some(Path::new(wanted)));
+        assert_eq!(chosen, [PathBuf::from("@device_pnp_two")]);
+    }
+    assert_eq!(dshow::order(found, Some(Path::new("Unplugged"))), all);
+    assert!(dshow::parse("Could not enumerate video devices (or none found).").is_empty());
+}
+
+#[test]
+fn reads_the_older_windows_list_too() {
+    let found = dshow::parse(
+        "[dshow @ 01] DirectShow video devices (some may be both video and audio devices)\n\
+         [dshow @ 01]  \"USB-Kamera\"\n\
+         [dshow @ 01]     Alternative name \"@device_pnp_usb\"\n\
+         [dshow @ 01] DirectShow audio devices\n\
+         [dshow @ 01]  \"Mikrofon\"\n\
+         [dshow @ 01]     Alternative name \"@device_cm_x\"\n",
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, Path::new("@device_pnp_usb"));
+}
+
+#[test]
+fn asks_windows_for_common_modes_and_then_any() {
+    let inputs = dshow::inputs(Path::new("@device_pnp_one"));
+    assert_eq!(inputs.len(), 3);
+    for input in &inputs {
+        assert_eq!(input.last().unwrap(), "video=@device_pnp_one");
+    }
+    assert!(!inputs[2].contains(&"-video_size".into()));
+}
+
+/// Written after `ffmpeg`'s libavdevice/avfoundation.m.
+const AVF: &str = "\
+[AVFoundation indev @ 0x7f8] AVFoundation video devices:
+[AVFoundation indev @ 0x7f8] [0] FaceTime HDカメラ
+[AVFoundation indev @ 0x7f8] [1] Caméra de « Zoë » : iPhone
+[AVFoundation indev @ 0x7f8] [2] 4K Webcam
+[AVFoundation indev @ 0x7f8] [3] FaceTime HDカメラ
+[AVFoundation indev @ 0x7f8] [4] Capture screen 0
+[AVFoundation indev @ 0x7f8] [5] Capture screen 1
+[AVFoundation indev @ 0x7f8] AVFoundation audio devices:
+[AVFoundation indev @ 0x7f8] [0] MacBook Proのマイク
+[in#0 @ 0x600] Error opening input: Input/output error
+";
+
+#[test]
+fn finds_the_cameras_in_what_macos_lists_and_never_a_screen() {
+    let found = avfoundation::parse(AVF);
+    let numbers: Vec<u32> = found.iter().map(|f| f.0).collect();
+    assert_eq!(numbers, [0, 1, 2, 3]);
+    let all = avfoundation::order(&found, None);
+    // By name, except where a name can't say which.
+    let want = [
+        "default",
+        "FaceTime HDカメラ",
+        "Caméra de « Zoë » ",
+        "2",
+        "3",
+    ];
+    assert_eq!(all, want.map(PathBuf::from));
+    let chosen = avfoundation::order(&found, Some(Path::new("FaceTime HDカメラ 2")));
+    assert_eq!(chosen, [PathBuf::from("3")]);
+    assert_eq!(
+        avfoundation::order(&found, Some(Path::new("Unplugged"))),
+        all
+    );
+    assert!(avfoundation::order(&[], None).is_empty());
+    let input = avfoundation::inputs(&all[1]).remove(0);
+    assert_eq!(input.last().unwrap(), "FaceTime HDカメラ:none");
+}
+
+#[test]
+fn takes_a_mode_the_mac_camera_says_it_has() {
+    let said = "\
+[avfoundation @ 0x1] Selected framerate (30.000000) is not supported by the device.
+[avfoundation @ 0x1] Supported modes:
+[avfoundation @ 0x1]   320x240@[15.000000 30.000000]fps
+[avfoundation @ 0x1]   1920x1080@[15.000000 30.000030]fps
+[avfoundation @ 0x1]   1280x720@[15.000000 30.000030]fps
+[avfoundation @ 0x1]   640x480@[5.000000 10.000000]fps
+[in#0 @ 0x2] Error opening input: Input/output error
+";
+    let input = avfoundation::other_input(Path::new("X"), said).unwrap();
+    let after = |option: &str| {
+        let at = input.iter().position(|a| a == option).unwrap();
+        input[at + 1].clone()
+    };
+    assert_eq!(after("-video_size"), "1280x720");
+    assert_eq!(after("-framerate"), "30.000030");
+    // Only small ones: the biggest of them.
+    let small = "  160x120@[30.000000 30.000000]fps\n  320x240@[30.000000 30.000000]fps\n";
+    let input = avfoundation::other_input(Path::new("X"), small).unwrap();
+    assert!(input.contains(&"320x240".into()));
+    assert!(avfoundation::other_input(Path::new("X"), "No such device").is_none());
+}
+
+#[test]
+fn a_mac_that_refuses_says_where_to_allow_it() {
+    let refused = "[avfoundation @ 0x1] Failed to create AV capture input device: Cannot use X";
+    assert!(avfoundation::failed(refused, false).contains("Privacy & Security"));
+    assert!(avfoundation::failed("", true).contains("Privacy & Security"));
+    assert_eq!(avfoundation::failed("Device not found", false), NOT_OPENED);
+}
+
+#[test]
+fn the_list_is_kept_and_looked_up_again_behind() {
+    static LISTED: listing::Listed = listing::Listed::new();
+    let camera = |name: &str| Camera {
+        name: name.into(),
+        path: name.into(),
+    };
+    let one = vec![camera("one")];
+    let first = LISTED.get(move || one);
+    assert_eq!(first[0].name, "one");
+    let (go, wait) = mpsc::channel::<()>();
+    let two = vec![camera("two")];
+    let asked = Instant::now();
+    // The old answer at once, while the new one is looked up.
+    let again = LISTED.get(move || {
+        let _ = wait.recv();
+        two
+    });
+    assert_eq!(again[0].name, "one");
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    go.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while LISTED.get(Vec::new).first().is_none_or(|c| c.name != "two") {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
 }
