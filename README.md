@@ -7,12 +7,12 @@
 
 # wasabi
 
-**A fast WhatsApp desktop client for Linux, written in Rust.**
+**A fast WhatsApp desktop client for Linux, macOS and Windows, written in Rust.**
 
 Native and GPU-drawn. No browser, no Electron.
 
 ![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-dea584?logo=rust&logoColor=white)
-![Linux](https://img.shields.io/badge/linux-X11%20%7C%20Wayland-39d891?logo=linux&logoColor=white)
+![Systems](https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS%20%7C%20Windows-39d891)
 ![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)
 
 [Features](#features) · [Install](#install) · [Configuration](#configuration) · [Plugins](#plugins)
@@ -40,18 +40,60 @@ wasabi links to your phone like WhatsApp Web does, using
 
 ## Install
 
-Build from source. You need Rust 1.95+, `cmake` and a Vulkan driver.
+These commands work from the first release on; there is none yet.
+
+**Linux and macOS**
+
+```sh
+curl -fsSL https://wasabi.hisalman.in/install | sh
+```
+
+**Windows** (in PowerShell)
+
+```powershell
+irm https://wasabi.hisalman.in/install.ps1 | iex
+```
+
+Run the same command again to update. To remove wasabi, keeping your chats:
+
+```sh
+curl -fsSL https://wasabi.hisalman.in/install | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://wasabi.hisalman.in/install.ps1))) -Uninstall
+```
+
+Every download is also on the
+[releases page](https://github.com/salman0ansari/wasabi/releases), with its
+checksum in `SHA256SUMS`.
+
+| System | Needs |
+| --- | --- |
+| Linux | x86_64 or ARM, glibc 2.35 or newer (Ubuntu 22.04 and later), a Vulkan driver |
+| macOS | 13 or newer, Apple or Intel chip |
+| Windows | 10 or newer, 64-bit |
+
+The macOS and Windows programs aren't signed, because signing costs money.
+
+- **macOS:** the command above just works. If you download the `.dmg` in a
+  browser instead, macOS refuses to open the app the first time. Try to open it,
+  then choose **System Settings → Privacy & Security → Open Anyway**.
+- **Windows:** if you download the setup program in a browser, SmartScreen says
+  "Windows protected your PC". Choose **More info → Run anyway**.
+
+### From source
+
+You need Rust 1.95+ and `cmake`. On Linux, also a Vulkan driver.
 
 ```sh
 git clone https://github.com/salman0ansari/wasabi
 cd wasabi
-./packaging/tarball.sh
-./target/dist/wasabi-*-linux/install.sh
+cargo run --release
 ```
 
-This adds wasabi to your app menu, under `~/.local`. Run `install.sh
---uninstall` to remove it. To try it without installing, use
-`cargo run --release`.
+On Linux, `./packaging/tarball.sh` and then
+`./target/dist/wasabi-*-linux/install.sh` add it to your app menu.
 
 Then link it from WhatsApp on your phone: **Settings → Linked devices**, and
 scan the QR code (or link with your phone number instead).
@@ -60,11 +102,14 @@ scan the QR code (or link with your phone number instead).
 
 | | |
 | --- | --- |
-| Data | `~/.local/share/wasabi/` (override with `$WASABI_DATA`) |
+| Data | Linux `~/.local/share/wasabi/`, macOS `~/Library/Application Support/wasabi/`, Windows `%LOCALAPPDATA%\wasabi\` (override with `$WASABI_DATA`) |
 | Settings | `~/.config/wasabi/settings.toml` |
 | Theme | `~/.config/wasabi/theme.toml` |
 | Shortcuts | `~/.config/wasabi/keymap.toml` |
 | Plugins | `~/.config/wasabi/plugins/` |
+
+The other paths are Linux's. On macOS they are in
+`~/Library/Application Support/wasabi/`, on Windows in `%APPDATA%\wasabi\`.
 
 Unlinking deletes everything wasabi stored for that account.
 
