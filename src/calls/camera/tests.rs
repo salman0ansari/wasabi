@@ -51,31 +51,41 @@ fn unit(source: &async_channel::Receiver<TimedVideoFrame>) -> TimedVideoFrame {
     }
 }
 
+/// When the process of this number began; empty if there is none. Numbers are
+/// given out again at once on some systems, so one alone doesn't say which.
 #[cfg(target_os = "linux")]
-fn gone(pid: u32) -> bool {
-    !Path::new(&format!("/proc/{pid}")).exists()
+fn born(pid: u32) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let fields = stat.rsplit(')').next().unwrap_or_default();
+    fields.split_whitespace().nth(19).unwrap_or_default().into()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn gone(pid: u32) -> bool {
-    !Command::new("ps")
-        .args(["-p", &pid.to_string()])
-        .stdout(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+fn born(pid: u32) -> String {
+    let mut command = Command::new("ps");
+    command.args(["-o", "lstart=", "-p", &pid.to_string()]);
+    let out = command.output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().into()
 }
 
 #[cfg(windows)]
-fn gone(pid: u32) -> bool {
-    let out = Command::new("tasklist")
-        .args(["/NH", "/FI", &format!("PID eq {pid}")])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    !String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .any(|word| word == pid.to_string())
+fn born(pid: u32) -> String {
+    let ask = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).StartTime.Ticks");
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &ask]);
+    let out = command.output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().into()
+}
+
+/// A child to be seen gone later.
+fn child(pid: u32) -> (u32, String) {
+    let born = born(pid);
+    assert!(!born.is_empty(), "not running");
+    (pid, born)
+}
+
+fn gone((pid, was): &(u32, String)) -> bool {
+    born(*pid) != *was
 }
 
 /// Mean difference per byte.
@@ -269,8 +279,9 @@ fn dropping_it_releases_the_camera_before_returning() {
     let units = source.timed_frames().unwrap();
     unit(&units);
     let (camera, encoder) = running(&capture);
+    let (camera, encoder) = (child(camera), child(encoder));
     drop(capture);
-    assert!(gone(camera) && gone(encoder));
+    assert!(gone(&camera) && gone(&encoder));
     while units.try_recv().is_ok() {}
     assert!(units.is_closed());
 }
@@ -283,9 +294,12 @@ fn an_encoder_that_dies_is_replaced_starting_from_a_keyframe() {
     let (capture, source, _seen) = test_camera();
     let units = source.timed_frames().unwrap();
     unit(&units);
-    let first = capture.shared.encoder.id().unwrap();
+    // Counted rather than told by its number, which the next may be given.
+    let first = capture.shared.epoch.load(Relaxed);
     capture.shared.encoder.kill();
-    while capture.shared.encoder.id().is_none_or(|id| id == first) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while capture.shared.epoch.load(Relaxed) == first {
+        assert!(Instant::now() < deadline, "not replaced");
         unit(&units);
     }
     while !au_has_idr(&unit(&units).data) {}
@@ -297,7 +311,7 @@ fn a_call_letting_go_of_the_source_turns_the_camera_off() {
         return;
     }
     let (capture, source, seen) = test_camera();
-    let (camera, _) = running(&capture);
+    let camera = child(running(&capture).0);
     drop(source);
     loop {
         match seen.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -305,7 +319,7 @@ fn a_call_letting_go_of_the_source_turns_the_camera_off() {
             Seen::Preview(..) => {}
         }
     }
-    assert!(gone(camera));
+    assert!(gone(&camera));
     assert!(capture.shared.encoder.id().is_none());
 }
 
