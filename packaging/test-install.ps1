@@ -19,7 +19,6 @@ function New-Release([string]$version) {
     Remove-Item -Recurse -Force $dir, $stage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $dir, "$stage\licenses" | Out-Null
     [IO.File]::WriteAllText("$stage\wasabi.exe", $version)
-    Write-Host "STAGE $(Test-Path "$stage\wasabi.exe") $(@(Get-ChildItem $stage).Name -join ', ')"
     foreach ($file in 'ffmpeg.exe', 'ffprobe.exe', 'licenses\FFmpeg-LICENSE.txt') {
         Set-Content "$stage\$file" $file
     }
