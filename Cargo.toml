@@ -16,7 +16,6 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 futures = "0.3"
 getrandom = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-ksni = "0.3"
 linkify = "0.12"
 log = "0.4"
 nucleo-matcher = "0.3"
@@ -45,6 +44,10 @@ whatsapp-rust = { version = "=0.8.0", features = ["voip"] }
 # Plugins: WASM components, sandboxed, called synchronously on their own thread.
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "parallel-compilation"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
+
+# The tray on Linux (D-Bus). Windows and macOS use Rune's own.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
 
 [dev-dependencies]
 # The library's fake server, to test calls without a network.

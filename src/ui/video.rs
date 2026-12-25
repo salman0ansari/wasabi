@@ -1,6 +1,5 @@
 //! Videos: their picture in a bubble, and playing one in the full-window
 //! viewer that photos use.
-use std::fs::File;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,7 +42,7 @@ enum State {
     Loading {
         _task: Option<Task>,
     },
-    Playing(Box<Playback>, Arc<File>),
+    Playing(Box<Playback>, Arc<video::Private>),
     Failed(String),
 }
 
@@ -150,7 +149,7 @@ impl Wasabi {
             async move {
                 let data = result.await.ok()?.ok()?;
                 tokio::task::spawn_blocking(move || {
-                    video::private_copy(&data.bytes, Some(&account)).ok()
+                    video::Private::new(&data.bytes, Some(&account)).ok()
                 })
                 .await
                 .ok()?
@@ -172,7 +171,7 @@ impl Wasabi {
     }
 
     /// The file is here: play it.
-    pub(super) fn start_video(&mut self, key: &MediaKey, file: File) {
+    pub(super) fn start_video(&mut self, key: &MediaKey, file: video::Private) {
         let app = self.app.clone();
         let Some(video) = self.video_at(key) else {
             return;
@@ -232,7 +231,7 @@ impl Wasabi {
         let (file, paths) = (file.clone(), self.paths.clone());
         self.work(
             move || {
-                let bytes = video::contents(&file)?;
+                let bytes = file.contents()?;
                 crate::playback::system_video(&paths.account, &bytes)
             },
             move |this, opened, _| match opened {

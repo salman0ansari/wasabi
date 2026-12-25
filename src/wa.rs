@@ -2048,11 +2048,42 @@ async fn stop(running: BotHandle) {
     }
 }
 
-fn wipe(paths: &Paths) -> Result<()> {
+/// End a call under way, and wait a moment for it to be said.
+pub fn hang_up(commands: &UnboundedSender<Command>) {
+    let (done, ended) = std::sync::mpsc::channel();
+    if commands
+        .send(Command::Call(CallCommand::ShutDown(done)))
+        .is_ok()
+    {
+        let _ = ended.recv_timeout(Duration::from_millis(1500));
+    }
+}
+
+pub(crate) fn wipe(paths: &Paths) -> Result<()> {
     if paths.account.exists() {
-        std::fs::remove_dir_all(&paths.account)?;
+        remove_account(&paths.account)?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn remove_account(account: &std::path::Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(account)
+}
+
+/// Windows deletes nothing that is still open: close the window's reader,
+/// and give whatever else is finishing a moment.
+#[cfg(windows)]
+fn remove_account(account: &std::path::Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        crate::ui::close_reader();
+        match std::fs::remove_dir_all(account) {
+            Err(_) if tries < 50 => std::thread::sleep(Duration::from_millis(100)),
+            done => return done,
+        }
+        tries += 1;
+    }
 }
 
 fn on_event(

@@ -61,12 +61,35 @@ fn action_label(action: &str) -> Option<&'static str> {
     })
 }
 
+/// The other way to send, with the main shortcut key.
+const SEND_KEYS: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
+
+/// Where the shortcuts can be changed, as it's told to people.
+fn keymap_file() -> String {
+    if cfg!(target_os = "linux") {
+        "~/.config/wasabi/keymap.toml".into()
+    } else {
+        crate::keymap::path().display().to_string()
+    }
+}
+
 /// "ctrl+shift+]" as it's written on keys.
 fn keys_label(chord: &str) -> String {
     chord
         .split('+')
         .map(|part| {
             let mut letters = part.chars();
+            if cfg!(target_os = "macos") {
+                match part {
+                    "cmd" | "super" | "mod" => return "Cmd".to_owned(),
+                    "alt" => return "Option".to_owned(),
+                    _ => {}
+                }
+            }
             match letters.next() {
                 Some(first) => first.to_uppercase().chain(letters).collect(),
                 None => "+".to_owned(),
@@ -224,7 +247,7 @@ impl Wasabi {
                 "send-with",
                 [
                     ("Enter", !s.ctrl_enter_sends),
-                    ("Ctrl+Enter", s.ctrl_enter_sends),
+                    (SEND_KEYS, s.ctrl_enter_sends),
                 ],
                 |this, i, _tx| {
                     this.settings.ctrl_enter_sends = i == 1;
@@ -585,7 +608,7 @@ impl Wasabi {
             }
         }
         let send = if self.settings.ctrl_enter_sends {
-            [("Send message", "Ctrl+Enter"), ("New line", "Enter")]
+            [("Send message", SEND_KEYS), ("New line", "Enter")]
         } else {
             [("Send message", "Enter"), ("New line", "Shift+Enter")]
         };
@@ -603,7 +626,7 @@ impl Wasabi {
                 col()
                     .px(20.)
                     .py(12.)
-                    .child(muted("Change these in ~/.config/wasabi/keymap.toml.").wrap()),
+                    .child(muted(format!("Change these in {}.", keymap_file())).wrap()),
             )
     }
 }
