@@ -98,8 +98,13 @@ jobs:
         run: brew install ffmpeg
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
+      # Chocolatey's `ffmpeg` on PATH is a stand-in that starts the real one:
+      # stopping it would leave the real one running. Put that first.
       - if: runner.os == 'Windows'
-        run: choco install ffmpeg -y --no-progress
+        shell: bash
+        run: |
+          choco install ffmpeg -y --no-progress
+          echo 'C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin' >>"$GITHUB_PATH"
       - run: |
           rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
           rustup default stable
