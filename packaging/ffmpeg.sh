@@ -66,7 +66,7 @@ Darwin)
     ;;
 MINGW*)
     # Linked whole, so no DLLs have to come with it.
-    set -- "$@" --enable-w32threads --enable-mediafoundation \
+    set -- "$@" --enable-w32threads --enable-mediafoundation --enable-d3d11va \
         --enable-indev=dshow,lavfi --enable-encoder=h264_mf --extra-ldflags=-static
     ;;
 esac
