@@ -678,12 +678,12 @@ impl Store {
         Ok(store)
     }
 
-    /// Whether the schema has been created yet.
+    /// Whether the schema has been created and brought up to date.
     pub fn is_ready(&self) -> Result<bool> {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        Ok(version > 0)
+        Ok(version >= MIGRATIONS.len() as i64)
     }
 
     /// Open a read-only connection for the UI.
