@@ -3,7 +3,6 @@
 //! touches the disk. Playback stops if the owning UI task goes away.
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -380,6 +379,7 @@ pub fn system_video(account: &Path, bytes: &[u8]) -> Result<tempfile::TempPath> 
 
 #[cfg(target_os = "linux")]
 fn open_in_player(path: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
     let status = Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())
