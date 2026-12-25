@@ -107,6 +107,8 @@ pub(super) fn parse(said: &str) -> Vec<(u32, String)> {
             && let Ok(number) = number.parse()
             && !name.starts_with("Capture screen")
         {
+            // Newer builds add what tells a device apart after its name.
+            let name = name.split_once("  [uid:").map_or(name, |(name, _)| name);
             found.push((number, name.to_owned()));
         }
     }

@@ -887,6 +887,25 @@ fn finds_the_cameras_in_what_macos_lists_and_never_a_screen() {
     assert_eq!(input.last().unwrap(), "FaceTime HDカメラ:none");
 }
 
+/// `ffmpeg` 9.1 (Homebrew's) says more after each name.
+#[test]
+fn leaves_off_what_newer_builds_add_to_a_mac_cameras_name() {
+    let found = avfoundation::parse(
+        "[AVFoundation indev @ 0x7] AVFoundation video devices:
+[AVFoundation indev @ 0x7] [0] FaceTime HD Camera  [uid:EAB7A68F] [serial:CC2]
+[AVFoundation indev @ 0x7] [1] USB Camera [2]  [uid:0x14100000046d0825]
+[AVFoundation indev @ 0x7] [2] Capture screen 0
+",
+    );
+    assert_eq!(
+        found,
+        [
+            (0, "FaceTime HD Camera".to_owned()),
+            (1, "USB Camera [2]".to_owned())
+        ]
+    );
+}
+
 #[test]
 fn takes_a_mode_the_mac_camera_says_it_has() {
     let said = "\
