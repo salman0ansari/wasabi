@@ -162,8 +162,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # rsvg-convert makes the icon, nasm the Intel assembly in ffmpeg.
-      - run: brew install librsvg nasm
+      # nasm: the Intel assembly in ffmpeg.
+      - if: matrix.arch == 'x86_64'
+        run: brew install nasm
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
       - run: |
