@@ -1,0 +1,30 @@
+#!/bin/sh
+# Try the ffmpeg in target/ffmpeg the way wasabi uses it for the camera: a made
+# up picture in, raw frames out, and those encoded with the system's H.264
+# encoder where ours has one. No camera is opened.
+set -eu
+cd "$(dirname "$0")/.."
+ffmpeg=$PWD/target/ffmpeg/ffmpeg
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+
+"$ffmpeg" -hide_banner -devices
+"$ffmpeg" -hide_banner -loglevel error -nostdin -f lavfi -i testsrc2=size=640x480:rate=30 -frames:v 30 \
+    -an -vf scale=640:360:force_original_aspect_ratio=increase,crop=640:360 -pix_fmt rgba -f rawvideo \
+    "$work/frames"
+[ "$(($(wc -c <"$work/frames")))" = $((30 * 640 * 360 * 4)) ] || { echo "wrong frames" >&2; exit 1; }
+
+case $(uname -s) in
+Darwin) encoder=h264_videotoolbox ;;
+MINGW*) encoder=h264_mf ;;
+*) echo "Frames are right. Ours has no H.264 encoder on Linux."; exit 0 ;;
+esac
+"$ffmpeg" -hide_banner -encoders | grep "$encoder" >/dev/null || { echo "$encoder wasn't built" >&2; exit 1; }
+# Whether it encodes depends on the machine; a virtual one may not.
+if "$ffmpeg" -hide_banner -loglevel error -nostdin -f rawvideo -pixel_format rgba -video_size 640x360 \
+    -framerate 20 -i "$work/frames" -vf format=nv12 -c:v "$encoder" -b:v 600k -g 40 -bf 0 -f flv "$work/out.flv" &&
+    [ -s "$work/out.flv" ]; then
+    echo "$encoder encodes here."
+else
+    echo "::warning::$encoder is built in but did not encode on this machine"
+fi
