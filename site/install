@@ -1,0 +1,301 @@
+#!/bin/sh
+# Install wasabi on Linux or macOS, for you alone. Never needs sudo.
+#
+#   curl -fsSL https://wasabi.hisalman.in/install | sh
+#   curl -fsSL https://wasabi.hisalman.in/install | sh -s -- --uninstall
+#
+# Everything is in functions and the last line starts them, so a download that
+# was cut off runs nothing.
+set -eu
+
+# WASABI_API and WASABI_DOWNLOADS exist for tests; only https, or http on this
+# computer, is accepted.
+repo=salman0ansari/wasabi
+api=${WASABI_API:-https://api.github.com/repos/$repo/releases}
+downloads=${WASABI_DOWNLOADS:-https://github.com/$repo/releases/download}
+tmp=
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+die() { printf 'wasabi: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    say "Install or update wasabi:  curl -fsSL https://wasabi.hisalman.in/install | sh"
+    say "With options:              curl -fsSL https://wasabi.hisalman.in/install | sh -s -- <options>"
+    say "  --version X   install version X"
+    say "  --pre         take the newest version, even an early one"
+    say "  --uninstall   remove wasabi; your chats are kept"
+    say "  --help        show this"
+}
+
+cleanup() {
+    if [ -n "$tmp" ]; then rm -rf "$tmp"; fi
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "This needs '$1'. Install it and try again."
+}
+
+# Whether an address is http on this computer, as the tests use.
+local_address() {
+    case $1 in http://*) ;; *) return 1 ;; esac
+    host=${1#http://}
+    host=${host%%/*}
+    case $host in
+    localhost | 127.0.0.1) return 0 ;;
+    localhost:* | 127.0.0.1:*)
+        case ${host#*:} in '' | *[!0-9]*) return 1 ;; esac
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+# Download $1 to $2. Fails with 4 if there is no such file, so that a missing
+# one and a broken connection aren't taken for each other.
+fetch() {
+    protocols='=https'
+    if local_address "$1"; then
+        protocols='=http'
+    else
+        case $1 in https://*) ;; *) die "Only https addresses are allowed, not $1" ;; esac
+    fi
+    status=$(curl -sSL --proto "$protocols" --proto-redir "$protocols" --retry 2 \
+        -w '%{http_code}' -o "$2" "$1") || die "Couldn't download $1"
+    case $status in
+    200) return 0 ;;
+    404) return 4 ;;
+    403 | 429) die "GitHub is turning requests away for now. Try again later, or use --version." ;;
+    *) die "Couldn't download $1 (answer $status)" ;;
+    esac
+}
+
+# The tags named in a GitHub answer, newest first.
+tags() {
+    tr ',' '\n' <"$1" |
+        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([0-9A-Za-z._+-]*\)".*/\1/p'
+}
+
+system() {
+    os=$(uname -s)
+    arch=$(uname -m)
+    case $arch in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) die "wasabi isn't made for this processor ($arch)." ;;
+    esac
+    case $os in
+    Linux) os=linux ;;
+    Darwin)
+        os=macos
+        # A terminal running under Rosetta says x86_64 on an Apple chip.
+        if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then
+            arch=aarch64
+        fi
+        major=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
+        if [ -n "$major" ] && [ "$major" -lt 13 ]; then
+            die "wasabi needs macOS 13 or newer."
+        fi
+        ;;
+    *) die "wasabi's installer works on Linux and macOS, not $os. For Windows see https://wasabi.hisalman.in" ;;
+    esac
+}
+
+archive_name() { say "wasabi-$1-$arch-$os.tar.gz"; }
+
+# Sets $version to the newest release that has checksums: a full one, or an
+# early one if there is no full one or --pre was given.
+newest() {
+    version=
+    if [ "$pre" = no ]; then
+        if fetch "$api/latest" "$tmp/latest"; then
+            tag=$(tags "$tmp/latest" | head -n 1)
+            version=${tag#v}
+            if [ -n "$version" ]; then return 0; fi
+        fi
+    fi
+    if fetch "$api?per_page=30" "$tmp/releases"; then
+        for tag in $(tags "$tmp/releases"); do
+            if fetch "$downloads/$tag/SHA256SUMS" "$tmp/SHA256SUMS"; then
+                version=${tag#v}
+                return 0
+            fi
+        done
+    fi
+    die "No release of wasabi is out yet."
+}
+
+checksum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    else
+        shasum -a 256 "$1"
+    fi | cut -d' ' -f1
+}
+
+# Download the archive of $version into $tmp, check it, and unpack it.
+download() {
+    name=$(archive_name "$version")
+    say "Downloading wasabi $version for $os ($arch)"
+    fetch "$downloads/v$version/SHA256SUMS" "$tmp/SHA256SUMS" ||
+        die "Version $version has no SHA256SUMS, so it can't be checked. Nothing was installed."
+    want=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
+    [ -n "$want" ] ||
+        die "Version $version has no download for this system ($name). Nothing was installed."
+    fetch "$downloads/v$version/$name" "$tmp/$name" ||
+        die "$name is missing from version $version. Nothing was installed."
+    [ "$(checksum "$tmp/$name")" = "$want" ] ||
+        die "$name doesn't match its checksum. Nothing was installed."
+    mkdir "$tmp/unpacked"
+    tar -C "$tmp/unpacked" -xzf "$tmp/$name" || die "Couldn't unpack $name."
+}
+
+# Whether version $1 is older than $2, both like 2.35.
+older() {
+    [ "${1%%.*}" -lt "${2%%.*}" ] ||
+        { [ "${1%%.*}" -eq "${2%%.*}" ] && [ "${1#*.}" -lt "${2#*.}" ]; }
+}
+
+check_linux() {
+    folder=$1
+    if [ -f "$folder/GLIBC" ]; then
+        want=$(cat "$folder/GLIBC")
+        have=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')
+        [ -n "$have" ] ||
+            die "wasabi needs a Linux with glibc $want or newer; this one uses something else."
+        if older "$have" "$want"; then
+            die "wasabi needs glibc $want or newer, and this system has $have. Nothing was installed."
+        fi
+    fi
+    missing=$(ldd "$folder/bin/wasabi" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
+    if [ -n "$missing" ]; then
+        warn "wasabi won't start until these libraries are installed: $missing"
+    fi
+    if ! has_vulkan; then
+        warn "no Vulkan library was found. wasabi draws with Vulkan: install your graphics card's Vulkan driver."
+    fi
+}
+
+has_vulkan() {
+    { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null; } | grep libvulkan.so.1 >/dev/null && return 0
+    for f in /usr/lib/libvulkan.so.1 /usr/lib/*/libvulkan.so.1 /usr/lib64/libvulkan.so.1; do
+        [ -e "$f" ] && return 0
+    done
+    return 1
+}
+
+install_linux() {
+    folder=$tmp/unpacked/wasabi-$version-$arch-linux
+    [ -f "$folder/install.sh" ] && [ -f "$folder/bin/wasabi" ] ||
+        die "The download doesn't hold what was expected. Nothing was installed."
+    check_linux "$folder"
+    PREFIX=$prefix sh "$folder/install.sh" >/dev/null
+    say "wasabi $version is installed. Start it from your app menu, or run: $prefix/bin/wasabi"
+    case :${PATH:-}: in
+    *":$prefix/bin:"*) ;;
+    *) say "$prefix/bin isn't on your PATH, so typing just 'wasabi' won't find it." ;;
+    esac
+}
+
+uninstall_linux() {
+    remover=$prefix/lib/wasabi/uninstall.sh
+    if [ ! -f "$remover" ]; then
+        say "wasabi isn't installed in $prefix."
+    else
+        PREFIX=$prefix sh "$remover" --uninstall >/dev/null
+        say "wasabi is removed from $prefix."
+    fi
+    say "Your chats are kept, in ${WASABI_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/wasabi}"
+}
+
+# Whether $1 is our app, and not another that happens to be called wasabi.
+ours() {
+    grep '<string>in.hisalman.wasabi</string>' "$1/Contents/Info.plist" >/dev/null 2>&1
+}
+
+# Where the app is, or where it should go.
+apps_folder() {
+    if [ -n "${WASABI_APPS:-}" ]; then
+        say "$WASABI_APPS"
+    elif ours "$HOME/Applications/wasabi.app" || [ ! -w /Applications ]; then
+        say "$HOME/Applications"
+    else
+        say /Applications
+    fi
+}
+
+install_macos() {
+    new=$tmp/unpacked/wasabi.app
+    { [ -d "$new" ] && ours "$new"; } ||
+        die "The download doesn't hold what was expected. Nothing was installed."
+    apps=$(apps_folder)
+    mkdir -p "$apps"
+    app=$apps/wasabi.app
+    if [ -e "$app" ] && ! ours "$app"; then
+        die "$app is some other app. Move it away and try again."
+    fi
+    # Copied in beside the old one first, so a failure leaves that one as it was.
+    rm -rf "$app.new" "$app.old"
+    cp -R "$new" "$app.new" || { rm -rf "$app.new"; die "Couldn't write to $apps."; }
+    if [ -e "$app" ]; then mv "$app" "$app.old"; fi
+    mv "$app.new" "$app"
+    rm -rf "$app.old"
+    say "wasabi $version is installed in $apps. Open it from there, or run: open -a \"$app\""
+}
+
+uninstall_macos() {
+    found=no
+    for apps in ${WASABI_APPS:+"$WASABI_APPS"} /Applications "$HOME/Applications"; do
+        if [ -n "${WASABI_APPS:-}" ] && [ "$apps" != "$WASABI_APPS" ]; then continue; fi
+        if ours "$apps/wasabi.app"; then
+            rm -rf "$apps/wasabi.app"
+            say "Removed $apps/wasabi.app"
+            found=yes
+        fi
+    done
+    [ "$found" = yes ] || say "wasabi isn't installed."
+    say "Your chats are kept, in ${WASABI_DATA:-$HOME/Library/Application Support/wasabi}"
+}
+
+main() {
+    action=install
+    version=
+    pre=no
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --uninstall) action=uninstall ;;
+        --pre) pre=yes ;;
+        --version)
+            [ $# -gt 1 ] || die "--version needs a number, like --version 1.2.0"
+            shift
+            version=${1#v}
+            ;;
+        --version=*) version=${1#--version=}; version=${version#v} ;;
+        -h | --help) usage; return 0 ;;
+        *) die "Unknown option $1 (see --help)" ;;
+        esac
+        shift
+    done
+    case $version in *[!0-9A-Za-z._+-]*) die "That isn't a version number: $version" ;; esac
+    [ -n "${HOME:-}" ] || die "HOME isn't set."
+    prefix=${PREFIX:-$HOME/.local}
+    system
+    if [ "$action" = uninstall ]; then
+        "uninstall_$os"
+        return 0
+    fi
+    need curl
+    need tar
+    need gzip
+    need awk
+    command -v sha256sum >/dev/null 2>&1 || need shasum
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/wasabi.XXXXXX") || die "Couldn't make a temporary folder."
+    if [ -z "$version" ]; then newest; fi
+    download
+    "install_$os"
+}
+
+# Braces, so that half of this line is an error and not a command.
+{ main "$@"; }
