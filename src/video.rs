@@ -104,7 +104,7 @@ fn fit(width: f64, height: f64) -> (u32, u32) {
 fn ratio(value: &str) -> Option<f64> {
     let (a, b) = value.split_once(['/', ':'])?;
     let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-    (a > 0. && b > 0.).then(|| a / b)
+    (a > 0. && b > 0.).then_some(a / b)
 }
 
 /// Read what `ffprobe` printed about the file.

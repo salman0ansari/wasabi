@@ -305,63 +305,6 @@ pub enum Link {
     Offline,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ticks_only_move_forward() {
-        assert!(Status::Sent.can_advance_to(Status::Delivered));
-        assert!(Status::Delivered.can_advance_to(Status::Read));
-        assert!(!Status::Read.can_advance_to(Status::Delivered));
-        assert!(!Status::Read.can_advance_to(Status::Read));
-    }
-
-    #[test]
-    fn uncertain_sends_resolve_only_on_evidence() {
-        assert!(Status::Unknown.can_advance_to(Status::Delivered));
-        assert!(!Status::Unknown.can_advance_to(Status::Queued));
-        assert!(!Status::Delivered.can_advance_to(Status::Unknown));
-        assert!(Status::Queued.can_advance_to(Status::Unknown));
-    }
-
-    #[test]
-    fn kind_round_trips() {
-        for k in [
-            Kind::Text,
-            Kind::Voice,
-            Kind::Event,
-            Kind::Call,
-            Kind::Deleted,
-            Kind::Unsupported,
-        ] {
-            assert_eq!(Kind::parse(k.as_str()), k);
-        }
-    }
-
-    #[test]
-    fn phone_numbers_are_cleaned_up() {
-        assert_eq!(
-            phone_digits("+91 98765-43210").as_deref(),
-            Some("919876543210")
-        );
-        assert_eq!(
-            phone_digits(" (555) 123.4567 ").as_deref(),
-            Some("5551234567")
-        );
-        assert_eq!(phone_digits("12345"), None);
-        assert_eq!(phone_digits("+1 555 abc 4567"), None);
-        assert_eq!(phone_digits("91+9876543210"), None);
-        assert_eq!(phone_digits("1234567890123456"), None);
-    }
-
-    #[test]
-    fn pair_codes_are_split_in_two() {
-        assert_eq!(format_pair_code("ABCD1234"), "ABCD-1234");
-        assert_eq!(format_pair_code("ABC"), "ABC");
-    }
-}
-
 /// Small fields used by a chat row. Download keys stay in the adapter.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Details {
@@ -518,4 +461,61 @@ pub struct LinkCard {
     pub title: String,
     pub description: String,
     pub thumbnail: Option<std::sync::Arc<[u8]>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_only_move_forward() {
+        assert!(Status::Sent.can_advance_to(Status::Delivered));
+        assert!(Status::Delivered.can_advance_to(Status::Read));
+        assert!(!Status::Read.can_advance_to(Status::Delivered));
+        assert!(!Status::Read.can_advance_to(Status::Read));
+    }
+
+    #[test]
+    fn uncertain_sends_resolve_only_on_evidence() {
+        assert!(Status::Unknown.can_advance_to(Status::Delivered));
+        assert!(!Status::Unknown.can_advance_to(Status::Queued));
+        assert!(!Status::Delivered.can_advance_to(Status::Unknown));
+        assert!(Status::Queued.can_advance_to(Status::Unknown));
+    }
+
+    #[test]
+    fn kind_round_trips() {
+        for k in [
+            Kind::Text,
+            Kind::Voice,
+            Kind::Event,
+            Kind::Call,
+            Kind::Deleted,
+            Kind::Unsupported,
+        ] {
+            assert_eq!(Kind::parse(k.as_str()), k);
+        }
+    }
+
+    #[test]
+    fn phone_numbers_are_cleaned_up() {
+        assert_eq!(
+            phone_digits("+91 98765-43210").as_deref(),
+            Some("919876543210")
+        );
+        assert_eq!(
+            phone_digits(" (555) 123.4567 ").as_deref(),
+            Some("5551234567")
+        );
+        assert_eq!(phone_digits("12345"), None);
+        assert_eq!(phone_digits("+1 555 abc 4567"), None);
+        assert_eq!(phone_digits("91+9876543210"), None);
+        assert_eq!(phone_digits("1234567890123456"), None);
+    }
+
+    #[test]
+    fn pair_codes_are_split_in_two() {
+        assert_eq!(format_pair_code("ABCD1234"), "ABCD-1234");
+        assert_eq!(format_pair_code("ABC"), "ABC");
+    }
 }
