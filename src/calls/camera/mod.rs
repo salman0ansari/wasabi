@@ -669,5 +669,4 @@ fn annex_b(mut units: &[u8], length: usize, sets: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[path = "camera_tests.rs"]
 mod tests;
