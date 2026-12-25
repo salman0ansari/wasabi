@@ -60,7 +60,7 @@ jobs:
       # The program itself, shut off from the network: it must never reach
       # WhatsApp from here. Each block is tried before it's trusted.
       - name: Start it (macOS)
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
           # Internet sockets only: wasabi's own socket is a Unix one.
           offline='(version 1)(allow default)(deny network* (remote ip))(deny network* (local ip))'
@@ -77,7 +77,7 @@ jobs:
           kill %1
           cat shots/log.txt shots/second.txt
       - name: Start it (Windows)
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
