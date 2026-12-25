@@ -20,7 +20,7 @@ $stage = Join-Path $work $name
 New-Item -ItemType Directory -Force $stage, "$stage\licenses", $dist | Out-Null
 try {
     $icon = Join-Path $work 'wasabi.ico'
-    Run magick -background none -density 384 assets\icon.svg -define icon:auto-resize=256,64,48,32,16 $icon
+    Run magick -background none -density 384 assets\icon.svg -define 'icon:auto-resize=256,64,48,32,16' $icon
 
     if ($env:WASABI_BIN) {
         $bin = $env:WASABI_BIN

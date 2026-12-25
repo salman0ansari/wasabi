@@ -45,6 +45,7 @@ set -- \
     --disable-everything --disable-autodetect --disable-network \
     --disable-doc --disable-debug --disable-ffplay \
     --enable-protocol=file,pipe \
+    --enable-bsf=extract_extradata \
     --enable-demuxer=mov,matroska,mp3,aac,wav,flac,ogg,amr,h264,rawvideo \
     --enable-parser=h264,hevc,h263,mpeg4video,vp8,vp9,aac,amr,mpegaudio,opus,vorbis,flac,mjpeg \
     --enable-decoder=h264,hevc,h263,mpeg4,vp8,vp9,mjpeg,rawvideo,wrapped_avframe \
