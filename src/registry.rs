@@ -301,7 +301,11 @@ mod tests {
             beside("https://example.com/r/index.toml", "p/x.wasm"),
             "https://example.com/r/p/x.wasm"
         );
-        assert_eq!(beside("/home/a/index.toml", "x.wasm"), "/home/a/x.wasm");
+        // As paths: Windows joins with its own separator.
+        assert_eq!(
+            Path::new(&beside("/home/a/index.toml", "x.wasm")),
+            Path::new("/home/a/x.wasm")
+        );
         assert_eq!(
             beside("/home/a/index.toml", "https://cdn.example.com/x.wasm"),
             "https://cdn.example.com/x.wasm"
