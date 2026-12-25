@@ -417,7 +417,7 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
 
 /// Which of these are tried, and in what order, is each system's.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 enum Encoder {
     X264,
     OpenH264,

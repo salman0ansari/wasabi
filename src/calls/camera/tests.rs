@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Mutex;
 
 use wacore::voip::AnnexBAuSplitter;
 
@@ -436,8 +437,8 @@ fn a_bare_stream_splits_the_same_however_it_is_cut() {
     }
 }
 
-#[cfg(target_os = "linux")]
-/// Processor time a process has used, in seconds (100 ticks a second).
+/// Processor time a process has used, in seconds (100 ticks a second). Only
+/// Linux says; elsewhere it reads as none.
 fn used(pid: u32) -> f64 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let fields: Vec<&str> = stat
@@ -455,7 +456,6 @@ fn used(pid: u32) -> f64 {
     (ticks(11) + ticks(12)) / 100.
 }
 
-#[cfg(target_os = "linux")]
 fn spread(mut ms: Vec<f64>) -> String {
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
@@ -468,11 +468,9 @@ fn spread(mut ms: Vec<f64>) -> String {
 }
 
 /// `cargo test -- --ignored --nocapture delays`
-#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "a measurement, not a check"]
 fn delays_and_processor_use() {
-    use std::sync::Mutex;
     let (program, encoder) = tools(false).unwrap();
     println!("sending with {} of {program:?}", encoder.name());
     let asked = Instant::now();
