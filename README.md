@@ -40,8 +40,6 @@ wasabi links to your phone like WhatsApp Web does, using
 
 ## Install
 
-These commands work from the first release on; there is none yet.
-
 **Linux and macOS**
 
 ```sh
