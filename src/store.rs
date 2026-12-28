@@ -1192,7 +1192,8 @@ impl Store {
                     EXISTS (SELECT 1 FROM stars s WHERE s.chat_jid = m.chat_jid AND s.msg_id = m.msg_id),
                     EXISTS (SELECT 1 FROM pins p WHERE p.chat_jid = m.chat_jid AND p.msg_id = m.msg_id
                             AND p.until > CAST(strftime('%s', 'now') AS INTEGER)),
-                    m.hd IS NOT NULL
+                    m.hd IS NOT NULL,
+                    (SELECT g.name FROM chats g WHERE g.jid = m.reply_chat)
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
@@ -1237,7 +1238,13 @@ impl Store {
                     details,
                     edited: r.get(9)?,
                     status: Status::from_i64(r.get(10)?),
-                    quote: quote_from_row(r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
+                    quote: quote_from_row(
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(21)?,
+                    ),
                     reactions: Vec::new(),
                     poll: None,
                     plugin: None,
@@ -3821,6 +3828,7 @@ fn quote_from_row(
     sender: Option<String>,
     preview: Option<String>,
     name: Option<String>,
+    group: Option<String>,
 ) -> Option<Quote> {
     let author = match sender.as_deref() {
         Some(ME) => Some("You".to_owned()),
@@ -3830,6 +3838,7 @@ fn quote_from_row(
     Some(Quote {
         msg_id: id?,
         author,
+        group,
         preview: preview.unwrap_or_default(),
     })
 }
@@ -4974,7 +4983,18 @@ mod tests {
         assert_eq!(q.preview, "question?");
         assert_eq!(q.raw.as_deref(), Some(&b"raw"[..]));
         let reply = s.messages(A, None, 10).unwrap()[1].clone();
-        assert_eq!(reply.quote.unwrap().preview, "question?");
+        let shown = reply.quote.unwrap();
+        assert_eq!((shown.preview.as_str(), &shown.group), ("question?", &None));
+        s.write(|w| {
+            w.set_contact(A, Some("Asha"), None)?;
+            w.tx.execute("UPDATE chats SET name = 'Hike' WHERE jid = ?1", [G])?;
+            w.queue_text(A, "X2", "and here", 4, Some(reply.row))
+        })
+        .unwrap();
+        let shown = s.messages(A, None, 10).unwrap();
+        let heading = |ix: usize| shown[ix].quote.as_ref().unwrap().heading();
+        assert_eq!(heading(1).as_deref(), Some("Asha · Hike"));
+        assert_eq!(heading(2).as_deref(), Some("You"));
         assert_eq!(
             s.quoted_location(A, reply.row).unwrap(),
             Some((G.to_owned(), quoted, 2))

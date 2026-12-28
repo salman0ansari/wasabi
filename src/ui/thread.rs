@@ -430,8 +430,11 @@ impl Wasabi {
                 let reply = m.row;
                 // The preview is cut to fit, so it doesn't widen a short
                 // reply's bubble by itself: ask for about its width.
-                let chars = quote.preview.chars().count() as f32;
-                let width = (chars * 6.2 + 30.).min(280.);
+                let wide = |s: &str, each: f32| s.chars().count() as f32 * each + 30.;
+                let heading = quote.group.as_ref().and_then(|_| quote.heading());
+                let width = wide(&quote.preview, 6.2)
+                    .max(heading.map_or(0., |h| wide(&h, 7.4)))
+                    .min(280.);
                 d.child(
                     col()
                         .key(format!("jump-to-quote-{reply}"))
@@ -943,8 +946,8 @@ pub(super) fn quote_block(q: &crate::model::Quote, tint: rune::Color) -> El {
                 .pl(8.)
                 .pr(12.)
                 .py(4.)
-                .children(q.author.clone().map(|a| {
-                    text(a)
+                .children(q.heading().map(|heading| {
+                    text(heading)
                         .font(TextStyle::new(13., 500.).lh(18.))
                         .color(tint)
                         .truncate()
@@ -1015,6 +1018,7 @@ pub(super) fn compose_bar(m: &Message, editing: bool) -> El {
                         } else {
                             format!("Replying to {author}")
                         }),
+                        group: None,
                         preview,
                     },
                     color(theme::accent()),

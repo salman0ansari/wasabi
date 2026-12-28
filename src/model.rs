@@ -131,7 +131,19 @@ pub struct Quote {
     pub msg_id: String,
     /// "You", a contact name, or a number. None if WhatsApp didn't say.
     pub author: Option<String>,
+    /// The name of the group a private reply quotes from.
+    pub group: Option<String>,
     pub preview: String,
+}
+
+impl Quote {
+    /// The line above the preview, like "Asha · Weekend hike".
+    pub fn heading(&self) -> Option<String> {
+        match (&self.author, &self.group) {
+            (Some(author), Some(group)) => Some(format!("{author} · {group}")),
+            (author, group) => author.clone().or_else(|| group.clone()),
+        }
+    }
 }
 
 /// What a message is, for rendering. Media may have a caption.
