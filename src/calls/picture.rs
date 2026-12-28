@@ -8,7 +8,7 @@
 //! and decoding starts again at the next keyframe.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -56,6 +56,15 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Start a child of a call, one at a time. macOS can't make a pipe closed to
+/// other children in one step, so one starting meanwhile may take it along:
+/// that pipe then never ends, and whoever reads or writes it waits for ever.
+pub(super) fn start_child(command: &mut Command) -> io::Result<Child> {
+    static SPAWNING: Mutex<()> = Mutex::new(());
+    let _one = lock(&SPAWNING);
+    command.spawn()
+}
+
 /// One running child, or none. Killed and reaped when replaced, stopped or
 /// dropped; once stopped it can't be started again.
 #[derive(Default)]
@@ -76,12 +85,11 @@ impl Proc {
         let mut slot = lock(&self.0);
         ensure!(!slot.stopped, "Closed");
         end(&mut slot.child);
-        let mut child = command
+        command
             .stdin(if input { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("ffmpeg couldn't be started")?;
+            .stderr(Stdio::piped());
+        let mut child = start_child(&mut command).context("ffmpeg couldn't be started")?;
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         slot.child = Some(child);
         Ok((
