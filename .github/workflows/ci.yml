@@ -104,7 +104,7 @@ jobs:
         shell: bash
         run: |
           choco install ffmpeg -y --no-progress
-          echo 'C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin' >>"$GITHUB_PATH"
+          printf '%s\n' 'C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin' >>"$GITHUB_PATH"
       - run: |
           rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
           rustup default stable
