@@ -448,6 +448,9 @@ async fn session(
     paths.create_private()?;
     let mut store = Store::open(&paths.app_db)?;
     store.write(|w| w.trim_media(cache_cap))?;
+    // The window reads nothing from a database still being brought up to date,
+    // and may have looked before this one was.
+    let _ = ui.unbounded_send(Update::DataChanged);
     let mut media = media::Loader::new(cache_cap);
     let portraits = portrait::Portraits::new(&paths.account);
     let mut files = files::Files::default();
