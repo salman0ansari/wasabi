@@ -434,6 +434,15 @@ pub struct MemberReceipt {
     pub read: Option<i64>,
 }
 
+/// Someone who reacted to a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reactor {
+    /// Their jid, or [`ME`].
+    pub jid: String,
+    pub name: String,
+    pub emoji: String,
+}
+
 /// An encrypted poll vote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingVote {
@@ -1062,6 +1071,34 @@ impl Store {
             )
         });
         Ok(out)
+    }
+
+    /// Who reacted to the message at `row`: us first, then the newest.
+    pub fn reactors(&self, row: i64) -> Result<Vec<Reactor>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT COALESCE(a.canonical, r.reactor), COALESCE(ct.full_name, ct.push_name),
+                    r.emoji
+             FROM messages m
+             JOIN reactions r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
+             LEFT JOIN aliases a ON a.alias = r.reactor
+             LEFT JOIN contacts ct ON ct.jid = COALESCE(a.canonical, r.reactor)
+             WHERE m.row = ?1 AND r.emoji != ''
+             ORDER BY r.reactor = 'me' DESC, r.ts DESC",
+        )?;
+        let rows = st.query_map([row], |r| {
+            let jid: String = r.get(0)?;
+            let name: Option<String> = r.get(1)?;
+            Ok(Reactor {
+                name: match name {
+                    _ if jid == ME => "You".to_owned(),
+                    Some(name) => name,
+                    None => display_jid(&jid),
+                },
+                jid,
+                emoji: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Membership and admin status, as last fetched. None means we
@@ -4967,6 +5004,21 @@ mod tests {
             .map(|r| (r.emoji.as_str(), r.count, r.mine))
             .collect();
         assert_eq!(r, vec![("👍", 1, false), ("😂", 1, false)]);
+        // Who they are, ours first and the ones taken back left out.
+        s.write(|w| {
+            w.set_contact(A, Some("Asha"), None)?;
+            w.react(G, "1", ME, true, "👍", 31)
+        })
+        .unwrap();
+        let who: Vec<_> = s
+            .reactors(m[0].row)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.name, r.emoji))
+            .collect();
+        assert_eq!(who.len(), 3);
+        assert_eq!(who[0], ("You".to_owned(), "👍".to_owned()));
+        assert_eq!(who[1], ("Asha".to_owned(), "😂".to_owned()));
     }
 
     #[test]

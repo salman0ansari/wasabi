@@ -1,9 +1,12 @@
 //! Floating menus live above the lists so they don't change row heights.
 use super::sidebar::mute_choices;
-use super::thread::{EDIT_WINDOW_SECS, QUICK_REACTIONS, REVOKE_WINDOW_SECS, toggle_reaction};
+use super::thread::{
+    EDIT_WINDOW_SECS, QUICK_REACTIONS, REVOKE_WINDOW_SECS, reaction_glyph, toggle_reaction,
+};
 use super::*;
 use crate::media::Pick;
 use crate::model::ComposeKind;
+use crate::store::Reactor;
 use rune::{Key, Transition};
 
 pub(super) enum Target {
@@ -14,10 +17,19 @@ pub(super) enum Target {
     Attach,
     Message(i64),
     Reactions(i64),
+    Reactors(Reactors),
     /// The viewer's menu: what its bar has no button for.
     Viewer(i64),
     /// How long to pin what the viewer shows.
     ViewerPin(i64),
+}
+
+/// Who reacted to a message.
+pub(super) struct Reactors {
+    row: i64,
+    people: Vec<Reactor>,
+    /// Only those with this emoji.
+    only: Option<String>,
 }
 
 pub(super) struct Popup {
@@ -110,7 +122,7 @@ impl Popup {
             }
             Target::Main => return app.main_options(),
             Target::Message(row) => return app.message_options(*row),
-            Target::Reactions(_) | Target::ViewerPin(_) => return vec![],
+            Target::Reactions(_) | Target::Reactors(_) | Target::ViewerPin(_) => return vec![],
             Target::Header => app.selected_chat(),
             Target::Chat(jid) => app.chats.iter().find(|c| &c.jid == jid),
         };
@@ -540,6 +552,7 @@ impl Wasabi {
             .on_secondary_press(|s: &mut Wasabi, _, tx| s.dismiss_popup(tx));
         let layer = el().key("popup-layer").size(width, height).child(backdrop);
         Some(match popup.target {
+            Target::Reactors(ref who) => layer.child(self.reactors_card(popup, who)),
             Target::Reactions(row) => {
                 let m = self.popup_message(row)?;
                 layer.child(self.quick_reactions(popup, m, None))
@@ -561,6 +574,164 @@ impl Wasabi {
             }
             _ => layer.child(self.menu_card(popup)?),
         })
+    }
+
+    /// List who reacted to a message, by its reactions.
+    pub(super) fn show_reactors(&mut self, row: i64, x: f32, y: f32) {
+        let paths = self.paths.clone();
+        let chat = self.selected.clone();
+        self.work(
+            move || read(&paths, |s| s.reactors(row)),
+            move |this, people, tx| match people {
+                // Unless something else was opened meanwhile.
+                Ok(people)
+                    if !people.is_empty() && this.popup.is_none() && this.selected == chat =>
+                {
+                    let only = None;
+                    let target = Target::Reactors(Reactors { row, people, only });
+                    this.show_popup(target, x, y, tx);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("could not list reactions: {e:#}"),
+            },
+        )
+        .detach();
+    }
+
+    fn reactors_card(&self, popup: &Popup, who: &Reactors) -> El {
+        const ROW: f32 = 56.;
+        let width = 320.;
+        let view = self.window.get();
+        let shown: Vec<&Reactor> = who
+            .people
+            .iter()
+            .filter(|p| who.only.as_ref().is_none_or(|e| *e == p.emoji))
+            .collect();
+        // As tall as the whole list, so choosing an emoji doesn't move it.
+        let list = (ROW * who.people.len() as f32).min(ROW * 5.5);
+        let height = 48. + list + 10.;
+        let below = popup.y + 14.;
+        let top = if below + height > view.1 {
+            popup.y - 14. - height
+        } else {
+            below
+        };
+        let mut tabs = vec![(None, format!("All {}", who.people.len()))];
+        for (emoji, count) in tally(&who.people) {
+            let label = format!("{emoji} {count}");
+            tabs.push((Some(emoji), label));
+        }
+        // One kind only: choosing it would change nothing.
+        if tabs.len() == 2 {
+            tabs.truncate(1);
+        }
+        col()
+            .key("reactors")
+            .absolute(
+                fit(popup.x - width / 2., width, view.0),
+                fit(top, height, view.1),
+            )
+            .size(width, height)
+            .radius(16.)
+            .padding(4.)
+            .border(1., color(theme::border()))
+            .shadow(4., 12., color(0).alpha(0.25))
+            .fill(color(theme::panel()))
+            .hit()
+            .on_press(|_: &mut Wasabi| {})
+            .transition(Transition::opacity().combined(Transition::offset(0., 8.)))
+            .child(
+                row()
+                    .h(48.)
+                    .px(8.)
+                    .gap(4.)
+                    .center_y()
+                    .clip_x()
+                    .children(tabs.into_iter().map(|(emoji, label)| {
+                        let chosen = who.only == emoji;
+                        row()
+                            .key(format!("reactors-{label}"))
+                            .role("button")
+                            .label(label.clone())
+                            .focusable(true)
+                            .h(32.)
+                            .px(10.)
+                            .radius(16.)
+                            .center_y()
+                            .cursor(Cursor::Pointer)
+                            .when(chosen, |d| d.fill(color(theme::selected())))
+                            .hover_fill(color(theme::raised()))
+                            .child(text(label).font(BODY).color(color(theme::text())))
+                            .on_press(move |s: &mut Wasabi| {
+                                if let Some(Popup {
+                                    target: Target::Reactors(who),
+                                    ..
+                                }) = &mut s.popup
+                                {
+                                    who.only = emoji.clone();
+                                }
+                            })
+                    })),
+            )
+            .child(
+                col()
+                    .key("reactors-list")
+                    .h(list)
+                    .scroll(ScrollSpec::default())
+                    .children(shown.into_iter().map(|p| self.reactor_row(who.row, p, ROW))),
+            )
+    }
+
+    fn reactor_row(&self, message: i64, p: &Reactor, height: f32) -> El {
+        let mine = p.jid == crate::store::ME;
+        let emoji = p.emoji.clone();
+        row()
+            .key(format!("reactor-{}", p.jid))
+            .h(height)
+            .px(12.)
+            .gap(12.)
+            .center_y()
+            .radius(12.)
+            .child(if mine {
+                self.own_photo(36.)
+            } else {
+                self.portrait(&p.jid, &p.name, 36.)
+            })
+            .child(
+                col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .child(
+                        text(p.name.clone())
+                            .font(BODY)
+                            .color(color(theme::text()))
+                            .truncate(),
+                    )
+                    .when(mine, |d| {
+                        d.child(
+                            text("Click to remove")
+                                .font(SMALL)
+                                .color(color(theme::muted())),
+                        )
+                    }),
+            )
+            .child(reaction_glyph(&p.emoji).font(style(20., 400.)))
+            .when(mine, |d| {
+                d.role("button")
+                    .label("Remove your reaction")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(color(theme::raised()))
+                    .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                        s.dismiss_popup(tx);
+                        // As it is now: it may have changed since.
+                        if let Some(m) = s.popup_message(message)
+                            && m.reactions.iter().any(|r| r.mine && r.emoji == emoji)
+                        {
+                            toggle_reaction(m, &emoji, &s.commands);
+                        }
+                    })
+            })
     }
 
     /// The row of quick reactions. With a menu (`beside`, its top-left),
@@ -709,6 +880,19 @@ impl Wasabi {
     }
 }
 
+/// How many chose each emoji, the most chosen first.
+fn tally(people: &[Reactor]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for p in people {
+        match out.iter_mut().find(|(emoji, _)| *emoji == p.emoji) {
+            Some((_, count)) => *count += 1,
+            None => out.push((p.emoji.clone(), 1)),
+        }
+    }
+    out.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    out
+}
+
 fn move_cursor(cursor: Option<usize>, key: &str, count: usize) -> Option<usize> {
     if count == 0 {
         return None;
@@ -764,7 +948,7 @@ fn menu_frame(popup: &Popup, count: usize, extra: f32, view: (f32, f32)) -> (f32
         Target::Header => (x + 16. - width, 54.),
         Target::Viewer(_) | Target::ViewerPin(_) => (x + 16. - width, 60.),
         Target::Main => (x + 16. - width, y + 18.),
-        Target::Chat(_) | Target::Message(_) | Target::Reactions(_) => (x, y),
+        Target::Chat(_) | Target::Message(_) | Target::Reactions(_) | Target::Reactors(_) => (x, y),
         // Opens up from the attach button, its left edge on the button's.
         Target::Attach => (x - 20., y - 24. - height),
     };
@@ -778,6 +962,18 @@ fn fit(position: f32, size: f32, available: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reactions_are_counted_by_emoji() {
+        let people = ["😂", "👍", "❤️", "👍"].map(|emoji| Reactor {
+            jid: String::new(),
+            name: String::new(),
+            emoji: emoji.into(),
+        });
+        let counts = tally(&people);
+        assert_eq!(counts[0], ("👍".to_owned(), 2));
+        assert_eq!(counts.len(), 3);
+    }
 
     #[test]
     fn menu_navigation_wraps_without_an_implicit_selection() {

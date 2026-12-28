@@ -1104,8 +1104,7 @@ fn reaction_pills(m: &Message) -> Option<El> {
             .mt(-5.)
             .px(8.)
             .children(m.reactions.iter().enumerate().map(|(i, r)| {
-                let message = m.clone();
-                let emoji = r.emoji.clone();
+                let message = m.row;
                 row()
                     .key(format!("reaction-{}-{i}", m.row))
                     .center_y()
@@ -1126,7 +1125,10 @@ fn reaction_pills(m: &Message) -> Option<El> {
                     .label(format!("{} {}", r.emoji, r.count))
                     .focusable(true)
                     .press_scale(0.96)
-                    .on_press(move |s: &mut Wasabi| toggle_reaction(&message, &emoji, &s.commands))
+                    .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                        let (x, y) = press_at(tx);
+                        s.show_reactors(message, x, y);
+                    })
                     .child(reaction_glyph(&r.emoji).font(style(13., 400.)))
                     .when(r.count > 1, |d| {
                         d.child(
