@@ -85,7 +85,8 @@ impl Wasabi {
         };
         match &gif.state {
             State::Playing { playback, ready } => {
-                let hidden = self.viewer.is_some() || self.status.is_some();
+                let hidden =
+                    self.viewer.is_some() || self.status.is_some() || self.call_screen_open();
                 playback.set_paused(hidden || !self.focused);
                 if *ready {
                     Look::Moving(gif.pixels.clone())
