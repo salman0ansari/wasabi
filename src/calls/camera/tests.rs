@@ -64,8 +64,8 @@ fn born(pid: u32) -> String {
 fn born(pid: u32) -> String {
     let mut command = Command::new("ps");
     command.args(["-o", "lstart=", "-p", &pid.to_string()]);
-    let out = command.output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().into()
+    let ran = run(command, 0, ANSWER).expect("an answer");
+    String::from_utf8_lossy(&ran.out).trim().into()
 }
 
 #[cfg(windows)]
@@ -73,8 +73,8 @@ fn born(pid: u32) -> String {
     let ask = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).StartTime.Ticks");
     let mut command = Command::new("powershell");
     command.args(["-NoProfile", "-NonInteractive", "-Command", &ask]);
-    let out = command.output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().into()
+    let ran = run(command, 0, ANSWER).expect("an answer");
+    String::from_utf8_lossy(&ran.out).trim().into()
 }
 
 /// A child to be seen gone later.
@@ -348,17 +348,17 @@ fn read_all(from: impl Read) -> Vec<Vec<u8>> {
 
 #[test]
 fn takes_units_from_flv_however_it_is_cut() {
-    let out = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
         .arg("testsrc2=size=320x240:rate=20")
         .args(["-frames:v", "50", "-pix_fmt", "yuv420p", "-c:v", "libx264"])
         .args(["-tune", "zerolatency", "-profile:v", "baseline", "-g", "10"])
-        .args(["-f", "flv", "-"])
-        .output();
-    let Some(out) = out.ok().filter(|o| o.status.success()) else {
+        .args(["-f", "flv", "-"]);
+    let Some(ran) = run(command, 0, ANSWER).filter(|ran| ran.succeeded) else {
         return;
     };
-    let whole = read_all(&out.stdout[..]);
+    let whole = read_all(&ran.out[..]);
     assert_eq!(whole.len(), 50);
     for (i, au) in whole.iter().enumerate() {
         assert!(au.starts_with(&[0, 0, 0, 1]));
@@ -367,12 +367,12 @@ fn takes_units_from_flv_however_it_is_cut() {
         assert_eq!(has(7) && has(8), i % 10 == 0, "{i}");
     }
     for seed in 1..50 {
-        assert_eq!(read_all(Cut(&out.stdout, Random(seed))), whole);
+        assert_eq!(read_all(Cut(&ran.out, Random(seed))), whole);
     }
     // Cut short or damaged, it gives what it can and ends without a fuss.
     let mut random = Random(3);
     for _ in 0..2000 {
-        let mut bytes = out.stdout[..random.next(4000)].to_vec();
+        let mut bytes = ran.out[..random.next(4000)].to_vec();
         for _ in 0..random.next(8) {
             if !bytes.is_empty() {
                 let at = random.next(bytes.len());
@@ -749,12 +749,20 @@ fn the_camera_ends_when_its_pipe_closes() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = capture.spawn().unwrap();
+    let mut child = start_child(&mut capture).unwrap();
     let mut output = child.stdout.take().unwrap();
-    output
-        .read_exact(&mut vec![0; (WIDTH * HEIGHT * 4) as usize])
-        .unwrap();
-    drop(output);
+    let (first, read) = mpsc::channel();
+    thread::spawn(move || {
+        let whole = output.read_exact(&mut vec![0; (WIDTH * HEIGHT * 4) as usize]);
+        // Dropped here: from now nobody reads.
+        drop(output);
+        let _ = first.send(whole.is_ok());
+    });
+    let whole = read.recv_timeout(Duration::from_secs(10));
+    if whole != Ok(true) {
+        let _ = child.kill();
+    }
+    assert_eq!(whole, Ok(true), "no picture");
     ends(child);
     // The encoder's input and output both go.
     let mut encode = Command::new(&program);
@@ -763,12 +771,16 @@ fn the_camera_ends_when_its_pipe_closes() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = encode.spawn().unwrap();
+    let mut child = start_child(&mut encode).unwrap();
     let mut input = child.stdin.take().unwrap();
-    input
-        .write_all(&vec![0; (WIDTH * HEIGHT * 4) as usize])
-        .unwrap();
-    drop((input, child.stdout.take()));
+    let output = child.stdout.take();
+    let (fed, written) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = input.write_all(&vec![0; (WIDTH * HEIGHT * 4) as usize]);
+        drop((input, output));
+        let _ = fed.send(());
+    });
+    let _ = written.recv_timeout(Duration::from_secs(10));
     ends(child);
 }
 
@@ -994,4 +1006,39 @@ fn the_systems_list_of_cameras_can_be_asked_for() {
             .iter()
             .all(|c| !c.name.starts_with("Capture screen"))
     );
+}
+
+#[test]
+fn a_child_that_does_not_end_is_not_waited_for() {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i"]);
+    command.args(["color=size=16x16", "-f", "null", "-"]);
+    let asked = Instant::now();
+    assert!(run(command, 0, Duration::from_millis(500)).is_none());
+    assert!(asked.elapsed() < Duration::from_secs(5));
+}
+
+/// An encoder held still stands for one that hangs.
+#[cfg(unix)]
+#[test]
+fn an_encoder_that_gives_nothing_is_replaced() {
+    if !can_encode() {
+        return;
+    }
+    let (capture, source, _seen) = test_camera();
+    let units = source.timed_frames().unwrap();
+    unit(&units);
+    let first = capture.shared.epoch.load(Relaxed);
+    let pid = capture.shared.encoder.id().unwrap().to_string();
+    let mut hold = Command::new("kill");
+    hold.args(["-STOP", &pid]);
+    assert!(run(hold, 0, ANSWER).unwrap().succeeded);
+    let deadline = Instant::now() + STUCK * 3;
+    while capture.shared.epoch.load(Relaxed) == first {
+        assert!(Instant::now() < deadline, "not replaced");
+        let _ = units.try_recv();
+        thread::sleep(Duration::from_millis(5));
+    }
+    // What the old one left, then the new one's first.
+    while !au_has_idr(&unit(&units).data) {}
 }

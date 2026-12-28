@@ -2,12 +2,12 @@
 //! looked up again in the background, so that asking for it doesn't wait.
 
 use std::ffi::OsString;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::{Camera, lists, programs, quiet};
+use super::{ANSWER, Camera, lists, programs, run};
 use crate::calls::picture::lock;
 
 /// How long the very first question waits for an answer.
@@ -72,13 +72,10 @@ pub(super) fn ask(device: &str, input: &str) -> Option<String> {
     let mut command = Command::new(program);
     command
         .args(["-hide_banner", "-loglevel", "info", "-nostdin"])
-        .args(["-f", device, "-list_devices", "true", "-i", input])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    quiet(&mut command);
+        .args(["-f", device, "-list_devices", "true", "-i", input]);
     // It always "fails": there is nothing to read.
-    let out = command.output().ok()?;
-    Some(String::from_utf8_lossy(&out.stderr).into_owned())
+    let ran = run(command, 0, ANSWER)?;
+    Some(String::from_utf8_lossy(&ran.said).into_owned())
 }
 
 /// Number cameras of the same name, so that each can be chosen.

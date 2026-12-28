@@ -24,7 +24,7 @@ use wacore::voip::h264::{au_has_idr, nal_unit_type, split_annexb};
 use whatsapp_rust::async_channel;
 use whatsapp_rust::voip::{TimedVideoFrame, VideoSource};
 
-use super::picture::{Frame, Latest, Proc, lock};
+use super::picture::{Frame, Latest, Proc, lock, start_child};
 
 // The other systems' are built for the tests too: what they read of a list of
 // cameras is checked everywhere.
@@ -60,6 +60,10 @@ const UNITS: usize = 2;
 const RESTART_EVERY: Duration = Duration::from_millis(500);
 /// As much of what a camera's `ffmpeg` says as is kept, to see why it failed.
 const SAID: u64 = 16 * 1024;
+/// As long as `ffmpeg` may take to answer a question or try an encoder.
+const ANSWER: Duration = Duration::from_secs(15);
+/// An encoder fed pictures that gives nothing for this long is stuck.
+const STUCK: Duration = Duration::from_secs(5);
 const MAX_TAG: usize = 4 * 1024 * 1024;
 
 const NO_CAMERA: &str = "No camera found";
@@ -143,6 +147,8 @@ struct Shared {
     /// Encoders that stopped since one last gave a unit.
     failures: AtomicU32,
     started: Instant,
+    /// When the encoder was started or last gave a unit.
+    heard: Mutex<Instant>,
     on_event: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -163,7 +169,22 @@ impl Shared {
         }
     }
 
+    /// End an encoder that takes pictures and gives nothing: writing to it
+    /// would wait with it. Another is started, or after a few, none.
+    fn unstick(&self) {
+        let mut heard = lock(&self.heard);
+        if heard.elapsed() >= STUCK {
+            *heard = Instant::now();
+            drop(heard);
+            if !self.closed.load(Relaxed) {
+                log::warn!("call camera: the encoder gives nothing");
+                self.encoder.kill();
+            }
+        }
+    }
+
     fn deliver(&self, data: Vec<u8>) {
+        *lock(&self.heard) = Instant::now();
         self.failures.store(0, Relaxed);
         if self.broken.load(Relaxed) && !au_has_idr(&data) {
             return;
@@ -220,6 +241,7 @@ impl Capture {
             broken: AtomicBool::new(false),
             failures: AtomicU32::new(0),
             started: Instant::now(),
+            heard: Mutex::new(Instant::now()),
             on_event: Box::new(on_event),
         });
         let opening = shared.clone();
@@ -411,6 +433,7 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
                 rgba: rgba.clone(),
             }));
             camera.raw.put(rgba);
+            camera.unstick();
         }
         if open {
             camera.give_up(Some(STOPPED));
@@ -583,45 +606,87 @@ impl Encoder {
     /// The FLV it makes of `frames` black pictures; empty if it can't.
     fn try_out(self, program: &OsStr, frames: usize) -> Vec<u8> {
         let mut command = Command::new(program);
-        command
-            .args(encoder_args(self))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        quiet(&mut command);
-        let Ok(mut child) = command.spawn() else {
-            return Vec::new();
-        };
-        let input = child.stdin.take();
-        let writer = thread::spawn(move || {
+        command.args(encoder_args(self));
+        run(command, frames, ANSWER)
+            .filter(|ran| ran.succeeded)
+            .map_or_else(Vec::new, |ran| ran.out)
+    }
+}
+
+/// What a child that ran to its end wrote.
+struct Ran {
+    succeeded: bool,
+    out: Vec<u8>,
+    /// Read only where the cameras are listed by asking.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    said: Vec<u8>,
+}
+
+/// Run a child to its end, feeding it `pictures` black ones; `None` if it
+/// can't be started or hasn't ended within `limit`, when it is killed.
+fn run(mut command: Command, pictures: usize, limit: Duration) -> Option<Ran> {
+    let deadline = Instant::now() + limit;
+    command
+        .stdin(if pictures > 0 {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    quiet(&mut command);
+    let mut child = start_child(&mut command).ok()?;
+    if let Some(mut input) = child.stdin.take() {
+        thread::spawn(move || {
             let picture = vec![0; (WIDTH * HEIGHT * 4) as usize];
-            if let Some(mut input) = input {
-                for _ in 0..frames {
-                    if input.write_all(&picture).is_err() {
-                        break;
-                    }
+            for _ in 0..pictures {
+                if input.write_all(&picture).is_err() {
+                    break;
                 }
             }
         });
-        let out = child.wait_with_output();
-        let _ = writer.join();
-        out.ok()
-            .filter(|out| out.status.success())
-            .map_or_else(Vec::new, |out| out.stdout)
     }
+    let out = all_of(child.stdout.take()?);
+    let said = all_of(child.stderr.take()?);
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let read = out
+        .recv_timeout(left())
+        .and_then(|out| Ok((out, said.recv_timeout(left())?)));
+    let mut status = None;
+    while read.is_ok() && status.is_none() && !left().is_zero() {
+        status = child.try_wait().ok()?;
+        if status.is_none() {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let (Ok((out, said)), Some(status)) = (read, status) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    Some(Ran {
+        succeeded: status.success(),
+        out,
+        said,
+    })
+}
+
+/// Everything a pipe gives, once it ends.
+fn all_of(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (send, all) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    all
 }
 
 /// Whether `ffmpeg -<list>` names `word`.
 fn lists(program: &OsStr, list: &str, word: &str) -> bool {
     let mut command = Command::new(program);
-    command
-        .args(["-hide_banner", list])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    quiet(&mut command);
-    command
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(word))
+    command.args(["-hide_banner", list]);
+    run(command, 0, ANSWER).is_some_and(|ran| String::from_utf8_lossy(&ran.out).contains(word))
 }
 
 /// The `ffmpeg`s to try: ours, then the system's.
@@ -718,6 +783,7 @@ fn spawn_encoder(shared: &Arc<Shared>, program: &OsStr, encoder: Encoder) -> Res
     command.args(encoder_args(encoder));
     quiet(&mut command);
     let (input, output, mut errors) = shared.encoder.spawn(command, true)?;
+    *lock(&shared.heard) = Instant::now();
     thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
     let units = shared.clone();
     thread::spawn(move || {
