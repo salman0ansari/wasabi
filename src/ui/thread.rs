@@ -661,7 +661,7 @@ impl Wasabi {
             .when(m.from_me, |d| d.items_end())
             .when(!m.from_me, |d| d.items_start())
             .child(bubble)
-            .children(reaction_pills(m));
+            .children(reaction_pills(m, self.chat_background()));
 
         col()
             .w_full()
@@ -1093,7 +1093,7 @@ pub(super) fn reaction_glyph(emoji: &str) -> El {
 }
 
 /// The reactions under a bubble: one pill per emoji, ours shaded.
-fn reaction_pills(m: &Message) -> Option<El> {
+fn reaction_pills(m: &Message, behind: u32) -> Option<El> {
     if m.reactions.is_empty() {
         return None;
     }
@@ -1113,7 +1113,7 @@ fn reaction_pills(m: &Message) -> Option<El> {
                     .h(24.)
                     .shadow(1., 2., color(0x000000).alpha(0.1))
                     .radius(12.)
-                    .border(2., color(theme::bg()))
+                    .border(2., color(behind))
                     .fill(if r.mine {
                         color(theme::selected())
                     } else {

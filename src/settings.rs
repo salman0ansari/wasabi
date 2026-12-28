@@ -16,6 +16,8 @@ pub struct Settings {
     pub follow_system: bool,
     /// The doodles behind an open chat.
     pub wallpaper: bool,
+    /// The colour behind an open chat.
+    pub chat_colour: ChatColour,
     /// Ctrl+Enter sends and Enter starts a new line, instead of Enter sending.
     pub ctrl_enter_sends: bool,
     /// The size of message text.
@@ -78,6 +80,62 @@ pub enum TextSize {
     Large,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatColour {
+    /// The theme's own.
+    #[default]
+    Default,
+    Green,
+    Teal,
+    Blue,
+    Violet,
+    Rose,
+    Amber,
+    Grey,
+}
+
+impl ChatColour {
+    pub const ALL: [ChatColour; 8] = [
+        ChatColour::Default,
+        ChatColour::Green,
+        ChatColour::Teal,
+        ChatColour::Blue,
+        ChatColour::Violet,
+        ChatColour::Rose,
+        ChatColour::Amber,
+        ChatColour::Grey,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatColour::Default => "Default",
+            ChatColour::Green => "Green",
+            ChatColour::Teal => "Teal",
+            ChatColour::Blue => "Blue",
+            ChatColour::Violet => "Violet",
+            ChatColour::Rose => "Rose",
+            ChatColour::Amber => "Amber",
+            ChatColour::Grey => "Grey",
+        }
+    }
+
+    /// The colour in a light or dark theme; None for the theme's own.
+    pub fn shade(self, dark: bool) -> Option<u32> {
+        let (light, night) = match self {
+            ChatColour::Default => return None,
+            ChatColour::Green => (0xdcebd9, 0x15201a),
+            ChatColour::Teal => (0xd3e9e6, 0x12201f),
+            ChatColour::Blue => (0xd9e6f2, 0x141c26),
+            ChatColour::Violet => (0xe5dff1, 0x1c1826),
+            ChatColour::Rose => (0xf3dfe2, 0x24181b),
+            ChatColour::Amber => (0xf5e7cb, 0x221c12),
+            ChatColour::Grey => (0xe4e6e8, 0x1b1d1f),
+        };
+        Some(if dark { night } else { light })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -85,6 +143,7 @@ impl Default for Settings {
             dark_mode: false,
             follow_system: false,
             wallpaper: true,
+            chat_colour: ChatColour::Default,
             ctrl_enter_sends: false,
             text_size: TextSize::Normal,
             clock_24h: false,
@@ -167,6 +226,7 @@ mod tests {
         assert!(s.wallpaper && s.notifications && s.notify_groups);
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
+        assert_eq!(s.chat_colour, ChatColour::Default);
         assert!(!s.headphones_noted);
         assert!(s.camera.is_empty());
         assert!(s.notification_sound);

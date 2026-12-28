@@ -1,14 +1,14 @@
 //! The Account, Chats, Notifications, Storage and Keyboard shortcut pages.
 
-use rune::{El, Tx, col, el, row, text};
+use rune::{Cursor, El, Tx, col, el, row, text};
 
 use super::keys::Shortcut;
 use super::prefs::{Confirm, Load, radio, segmented, setting, switch, two_lines};
 use super::rt::{When, color, list_row, pill_button, style};
 use super::updates::heading;
-use super::{Icon, Wasabi, muted, read, theme};
+use super::{Icon, Wasabi, icon, muted, read, theme};
 use crate::model::Kind;
-use crate::settings::{Preview, TextSize};
+use crate::settings::{ChatColour, Preview, TextSize};
 use crate::wa::{Command, account::Request};
 
 /// Media cache limits to choose from, in MiB.
@@ -149,6 +149,43 @@ impl Wasabi {
             )
     }
 
+    fn colour_choices(&self) -> El {
+        row()
+            .px(20.)
+            .pb(12.)
+            .gap(10.)
+            .flex_wrap()
+            .children(ChatColour::ALL.map(|choice| {
+                let chosen = self.settings.chat_colour == choice;
+                let shade = choice.shade(theme::is_dark()).unwrap_or_else(theme::bg);
+                el().key(format!("chat-colour-{}", choice.label()))
+                    .role("button")
+                    .label(format!("{} chat background", choice.label()))
+                    .focusable(true)
+                    .size(36., 36.)
+                    .radius(18.)
+                    .center()
+                    .fill(color(shade))
+                    .border(
+                        if chosen { 2. } else { 1. },
+                        color(if chosen {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        }),
+                    )
+                    .cursor(Cursor::Pointer)
+                    .press_scale(0.96)
+                    .when(chosen, |d| {
+                        d.child(icon(Icon::Check, 18.).color(color(theme::accent())))
+                    })
+                    .on_press(move |s: &mut Wasabi| {
+                        s.settings.chat_colour = choice;
+                        s.save_settings();
+                    })
+            }))
+    }
+
     pub(super) fn chats_page(&self) -> El {
         let s = &self.settings;
         let dark = self.dark();
@@ -175,6 +212,8 @@ impl Wasabi {
                     ),
                 ),
             )
+            .child(setting("Chat background", Some(s.chat_colour.label())))
+            .child(self.colour_choices())
             .child(setting("Message text size", None))
             .child(row().px(20.).pb(8.).child(segmented(
                 "text-size",

@@ -561,6 +561,14 @@ impl Wasabi {
             .children(frame::edges(!self.maximized.get()))
     }
 
+    /// The colour behind an open chat.
+    fn chat_background(&self) -> u32 {
+        self.settings
+            .chat_colour
+            .shade(theme::is_dark())
+            .unwrap_or_else(theme::bg)
+    }
+
     fn render_main(&self) -> El {
         let (width, height) = self.window.get();
         let l = layout::Layout::new(width, self.placement.inbox, self.placement.info);
@@ -572,6 +580,9 @@ impl Wasabi {
             .size(space, height)
             .clip_soft(0.)
             .on_drop_files(|s: &mut Wasabi, paths, tx| s.drop_files(paths.to_vec(), tx))
+            .when(self.thread.is_some(), |d| {
+                d.fill(color(self.chat_background()))
+            })
             .when(self.thread.is_some() && self.settings.wallpaper, |d| {
                 d.child(layout::wallpaper(space, height).absolute(0., 0.))
             })
