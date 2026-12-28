@@ -99,7 +99,7 @@ pub struct Call {
     /// The chat it is with.
     pub chat: String,
     pub direction: Direction,
-    /// The offer was for a video call.
+    /// A video call: offered as one, or switched to one since.
     pub video: bool,
     pub phase: Phase,
     pub muted: bool,
@@ -122,6 +122,13 @@ pub struct Call {
 }
 
 impl Call {
+    /// They agreed to video, or began sending it.
+    fn show_video(&mut self) {
+        self.video = true;
+        self.video_on = true;
+        self.their_camera = true;
+    }
+
     pub fn active(&self) -> bool {
         !matches!(self.phase, Phase::Ended(_))
     }
@@ -654,8 +661,7 @@ impl Calls {
         }
         if call.ask == Some(Ask::Theirs) {
             call.ask = None;
-            call.video_on = true;
-            call.their_camera = true;
+            call.show_video();
         }
         // There is nothing to ask until the call is on.
         if !call.video_on && call.phase != Phase::Connected {
@@ -708,14 +714,12 @@ impl Calls {
             PeerVideo::Accepts => {
                 if ours {
                     call.ask = None;
-                    call.video_on = true;
-                    call.their_camera = true;
+                    call.show_video();
                 }
             }
             PeerVideo::On => {
                 call.ask = None;
-                call.video_on = true;
-                call.their_camera = true;
+                call.show_video();
             }
             PeerVideo::Off => {
                 call.their_camera = false;

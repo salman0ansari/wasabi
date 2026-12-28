@@ -428,6 +428,21 @@ fn turning_the_camera_on_in_a_voice_call_asks_them() {
 }
 
 #[test]
+fn a_voice_call_that_switched_is_kept_as_a_video_call() {
+    for (what, video) in [(PeerVideo::Accepts, true), (PeerVideo::Refuses, false)] {
+        let (mut calls, seq) = connected_voice_call();
+        calls.camera(seq, true);
+        calls.peer_video(seq, what);
+        assert_eq!(records(&calls.hang_up(seq, 160))[0].video, video);
+    }
+    // Video that ended again was still a video call.
+    let (mut calls, seq) = connected_voice_call();
+    calls.peer_video(seq, PeerVideo::On);
+    calls.peer_video(seq, PeerVideo::Ended);
+    assert!(records(&calls.hang_up(seq, 160))[0].video);
+}
+
+#[test]
 fn their_asking_is_answered_by_a_press_or_not_at_all() {
     let (mut calls, seq) = connected_voice_call();
     calls.peer_video(seq, PeerVideo::Asks);
