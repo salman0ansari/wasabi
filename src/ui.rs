@@ -621,7 +621,7 @@ fn read<T: Default>(
     let Some(Reader { store, .. }) = reader.as_ref() else {
         return Ok(T::default());
     };
-    // The WhatsApp thread creates the schema; until then there's nothing to read.
+    // The WhatsApp thread migrates the schema; until then there's nothing to read.
     if !store.is_ready()? {
         return Ok(T::default());
     }

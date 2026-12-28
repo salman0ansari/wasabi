@@ -1637,7 +1637,8 @@ mod tests {
         let task = tokio::spawn(animate(delays, animate_rx, hovered, move |at| {
             seen.lock().unwrap().push(at);
         }));
-        let wait = || tokio::time::sleep(Duration::from_millis(60));
+        // Long enough for three frames on Windows, whose timers tick every 16 ms.
+        let wait = || tokio::time::sleep(Duration::from_millis(200));
         let taken = || std::mem::take(&mut *shown.lock().unwrap());
         wait().await;
         assert!(taken().is_empty());
