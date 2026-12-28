@@ -43,7 +43,7 @@ enum Action {
     Poll,
     Compose(ComposeKind),
     /// Open the chat with whoever sent it.
-    MessagePrivately,
+    ReplyPrivately,
     Reply,
     React,
     Copy,
@@ -236,6 +236,13 @@ impl Wasabi {
         if m.kind != Kind::Deleted && !call {
             if self.attachment.is_none() {
                 rows.push((Icon::Reply, "Reply", Action::Reply));
+                if !m.from_me && m.chat_jid.ends_with("@g.us") {
+                    rows.push((
+                        Icon::MessageSquare,
+                        "Reply privately",
+                        Action::ReplyPrivately,
+                    ));
+                }
             }
             rows.push((Icon::FaceSlightlySmiling, "React", Action::React));
         }
@@ -298,21 +305,15 @@ impl Wasabi {
     }
 
     fn viewer_options(&self, row: i64) -> Vec<(Icon, &'static str, Action)> {
-        let mut rows: Vec<_> = self
-            .message_options(row)
+        self.message_options(row)
             .into_iter()
-            .filter(|(_, _, a)| matches!(a, Action::Receipts | Action::Delete(_)))
-            .collect();
-        let theirs = |m: &Message| !m.from_me && m.chat_jid.ends_with("@g.us");
-        if self.popup_message(row).is_some_and(theirs) {
-            let private = (
-                Icon::MessageSquare,
-                "Message privately",
-                Action::MessagePrivately,
-            );
-            rows.insert(0, private);
-        }
-        rows
+            .filter(|(_, _, a)| {
+                matches!(
+                    a,
+                    Action::ReplyPrivately | Action::Receipts | Action::Delete(_)
+                )
+            })
+            .collect()
     }
 
     /// Whether this message could be pinned, or unpinned.
@@ -459,9 +460,9 @@ impl Wasabi {
                     self.viewer = None;
                     self.show_receipts(row, tx);
                 }
-                Action::MessagePrivately => {
+                Action::ReplyPrivately => {
                     self.viewer = None;
-                    self.message_member(m.sender_jid);
+                    self.reply_privately(m);
                 }
                 Action::Star(starred) => {
                     let _ = self.commands.send(Command::Star { row, starred });

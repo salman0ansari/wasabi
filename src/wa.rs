@@ -1207,6 +1207,8 @@ fn quoting(
     } else {
         q.sender.clone()
     });
+    // A private reply says which group the message was in.
+    context.remote_jid = q.chat.clone();
     // Quote the original as it was sent, or failing that its text.
     let original = q
         .raw
@@ -2950,6 +2952,12 @@ fn quote_of(message: &wa::Message) -> Option<NewQuote> {
         msg_id,
         sender: context.participant.as_deref().map(norm),
         preview,
+        // Only a group's message can be answered in another chat.
+        chat: context
+            .remote_jid
+            .as_deref()
+            .map(norm)
+            .filter(|chat| chat.ends_with("@g.us")),
     })
 }
 
@@ -3731,7 +3739,19 @@ mod tests {
         assert_eq!(q.msg_id, "ABC");
         assert_eq!(q.sender.as_deref(), Some("111@s.whatsapp.net"));
         assert_eq!(q.preview, "the original");
+        assert_eq!(q.chat, None);
         assert!(quote_of(&wa::Message::text("not a reply")).is_none());
+
+        // Answered privately: it says which group the original is in.
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("ABC".into());
+        context.participant = Some("111@s.whatsapp.net".into());
+        context.remote_jid = Some("123-456@g.us".into());
+        let reply = wa::Message::text_with_context("a reply", context);
+        assert_eq!(
+            quote_of(&reply).unwrap().chat.as_deref(),
+            Some("123-456@g.us")
+        );
     }
 
     #[test]

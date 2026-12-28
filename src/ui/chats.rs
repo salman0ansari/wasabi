@@ -313,24 +313,32 @@ impl Wasabi {
         let task = self.work(
             move || {
                 read(&paths, |s| {
-                    let Some((row, ts)) = s.quoted_location(&jid, reply)? else {
+                    let Some((chat, row, ts)) = s.quoted_location(&jid, reply)? else {
                         return Ok(None);
                     };
                     let mut pages = Vec::new();
+                    // A private reply: the quoted message is in its group.
+                    if chat != jid {
+                        return Ok(Some((Some((chat, ts)), row, pages)));
+                    }
                     while (ts, row) < before {
                         let page = s.messages(&jid, Some(before), PAGE)?;
                         let Some(first) = page.first() else { break };
                         before = (first.ts, first.row);
                         pages.push(page);
                     }
-                    Ok(Some((row, pages)))
+                    Ok(Some((None, row, pages)))
                 })
             },
             |this, result, tx| {
+                if let Ok(Some((Some((chat, ts)), row, _))) = result {
+                    this.open_chat_at(chat, Some((row, ts)), tx);
+                    return;
+                }
                 let Some(thread) = &mut this.thread else {
                     return;
                 };
-                let Ok(Some((row, pages))) = result else {
+                let Ok(Some((_, row, pages))) = result else {
                     this.problem = Some("Original message unavailable".into());
                     return;
                 };

@@ -305,6 +305,7 @@ fn an_older_database_gains_the_read_marks() {
          ALTER TABLE messages DROP COLUMN hd;
          ALTER TABLE media_cache DROP COLUMN hd;
          DROP TABLE security_changes;
+         ALTER TABLE messages DROP COLUMN reply_chat;
          PRAGMA user_version = 23;",
     )
     .unwrap();

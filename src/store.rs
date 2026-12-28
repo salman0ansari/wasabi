@@ -416,6 +416,9 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO thread_versions VALUES (NEW.chat_jid, 1) ON CONFLICT(chat_jid) DO UPDATE SET v = v + 1;
     END;
     ",
+    // 27: the group a private reply quotes from; null for a reply to its own
+    // chat.
+    "ALTER TABLE messages ADD COLUMN reply_chat TEXT;",
 ];
 
 /// The migration after which saved HD pairs are joined.
@@ -545,6 +548,8 @@ pub struct NewQuote {
     /// The quoted message's author: a jid, or [`ME`].
     pub sender: Option<String>,
     pub preview: String,
+    /// The group it was said in, when replied to privately.
+    pub chat: Option<String>,
 }
 
 /// What a [`Notice`] tells of.
@@ -627,6 +632,8 @@ pub struct OutQuote {
     pub preview: String,
     /// The quoted message as WhatsApp sent it, when stored.
     pub raw: Option<Vec<u8>>,
+    /// The group it was said in, for a private reply.
+    pub chat: Option<String>,
 }
 
 /// The parts of a chat the user can switch.
@@ -1463,20 +1470,22 @@ impl Store {
         }))
     }
 
-    /// Resolve a quote in its own chat. If an older reply lacks a sender,
-    /// only a unique match is safe to navigate to.
-    pub fn quoted_location(&self, chat: &str, reply: i64) -> Result<Option<(i64, i64)>> {
+    /// Where the message a reply quotes is: its chat, row and time. That is
+    /// the reply's own chat, or for a private reply the group it came from.
+    /// If an older reply lacks a sender, only a unique match is safe to
+    /// navigate to.
+    pub fn quoted_location(&self, chat: &str, reply: i64) -> Result<Option<(String, i64, i64)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT min(m.row), min(m.ts)
+                "SELECT m.chat_jid, min(m.row), min(m.ts)
              FROM messages r JOIN messages m
-             ON m.chat_jid=r.chat_jid AND m.msg_id=r.reply_id
+             ON m.chat_jid=COALESCE(r.reply_chat, r.chat_jid) AND m.msg_id=r.reply_id
              AND (r.reply_sender IS NULL OR r.reply_sender=m.sender_jid)
              WHERE r.row=?1 AND r.chat_jid=?2 AND m.row<>r.row
              HAVING count(*)=1",
                 params![reply, chat],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
     }
@@ -2195,8 +2204,9 @@ impl Writer<'_> {
         };
         let inserted = self.tx.execute(
             "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw,
-                                   reply_id, reply_sender, reply_preview, forwarded, twin_of)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                   reply_id, reply_sender, reply_preview, forwarded, twin_of,
+                                   reply_chat)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
             params![
                 chat,
@@ -2213,13 +2223,15 @@ impl Writer<'_> {
                 quote.map(|q| &q.preview),
                 m.forwarded,
                 twin.as_ref().map(|(parent, _)| parent),
+                quote.and_then(|q| q.chat.as_ref()).filter(|c| **c != chat),
             ],
         )? == 1;
         if !inserted && !revoked && kind == Kind::ViewOnce {
             // A more complete copy can reveal that an old import was private.
             self.tx.execute(
                 "UPDATE messages SET kind = 'view_once', raw = NULL, body = NULL,
-                     reply_id = NULL, reply_sender = NULL, reply_preview = NULL, edited = 0
+                     reply_id = NULL, reply_sender = NULL, reply_preview = NULL, reply_chat = NULL,
+                     edited = 0
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
                 params![chat, sender, m.msg_id],
             )?;
@@ -2760,7 +2772,8 @@ impl Writer<'_> {
             Some(row) => self
                 .tx
                 .query_row(
-                    "SELECT msg_id, sender_jid, kind, body, raw FROM messages WHERE row = ?1",
+                    "SELECT msg_id, sender_jid, kind, body, raw, chat_jid
+                     FROM messages WHERE row = ?1",
                     [row],
                     |r| {
                         let mut kind = Kind::parse(&r.get::<_, String>(2)?);
@@ -2778,6 +2791,7 @@ impl Writer<'_> {
                             msg_id: r.get(0)?,
                             sender: Some(r.get(1)?),
                             preview: preview(kind, body.as_deref()),
+                            chat: Some(r.get(5)?),
                         })
                     },
                 )
@@ -2914,10 +2928,10 @@ impl Writer<'_> {
         let mut st = self.tx.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, COALESCE(m.body, ''),
                     m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind,
-                    (SELECT value FROM meta WHERE key = 'timer:' || m.chat_jid)
+                    (SELECT value FROM meta WHERE key = 'timer:' || m.chat_jid), m.reply_chat
              FROM outbox o
              JOIN messages m ON m.row = o.row
-             LEFT JOIN messages q ON q.chat_jid = m.chat_jid
+             LEFT JOIN messages q ON q.chat_jid = COALESCE(m.reply_chat, m.chat_jid)
                  AND q.sender_jid = m.reply_sender AND q.msg_id = m.reply_id
              WHERE o.attempted = 0 ORDER BY m.row",
         )?;
@@ -2930,6 +2944,7 @@ impl Writer<'_> {
                     sender,
                     preview: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
                     raw: r.get(7)?,
+                    chat: r.get(12)?,
                 }),
                 _ => None,
             };
@@ -4833,6 +4848,7 @@ mod tests {
             msg_id: id.into(),
             sender: Some(sender.into()),
             preview: "the original".into(),
+            chat: None,
         };
         s.write(|w| {
             w.set_meta("own_pn", "555@s.whatsapp.net")?;
@@ -4866,6 +4882,7 @@ mod tests {
                 msg_id: "same".into(),
                 sender: Some(B.into()),
                 preview: "second".into(),
+                chat: None,
             });
             w.insert_message(&m)?;
             m.msg_id = "unknown".into();
@@ -4876,7 +4893,7 @@ mod tests {
         let messages = s.messages(G, None, 10).unwrap();
         assert_eq!(
             s.quoted_location(G, messages[2].row).unwrap(),
-            Some((messages[1].row, 3))
+            Some((G.to_owned(), messages[1].row, 3))
         );
         assert_eq!(s.quoted_location(A, messages[2].row).unwrap(), None);
         assert_eq!(s.quoted_location(G, messages[3].row).unwrap(), None);
@@ -4895,9 +4912,36 @@ mod tests {
         assert_eq!((q.msg_id.as_str(), q.sender.as_str()), ("Q1", A));
         assert_eq!(q.preview, "question?");
         assert_eq!(q.raw.as_deref(), Some(&b"raw"[..]));
+        assert_eq!(q.chat, None);
         // And the reply shows its quote locally right away.
         let shown = s.messages(A, None, 10).unwrap()[1].quote.clone().unwrap();
         assert_eq!(shown.preview, "question?");
+    }
+
+    #[test]
+    fn a_private_reply_quotes_from_its_group() {
+        let mut s = store();
+        // The same id in their own chat isn't what is quoted.
+        s.write(|w| {
+            w.insert_message(&msg(A, A, "Q1", 1, "something else"))?;
+            w.insert_message(&msg(G, A, "Q1", 2, "question?"))
+        })
+        .unwrap();
+        let quoted = s.messages(G, None, 10).unwrap()[0].row;
+        s.write(|w| w.queue_text(A, "X1", "answer", 3, Some(quoted)))
+            .unwrap();
+        let out = s.write(|w| w.outbox_pending()).unwrap();
+        assert_eq!(out[0].chat_jid, A);
+        let q = out[0].quote.clone().unwrap();
+        assert_eq!((q.chat.as_deref(), q.sender.as_str()), (Some(G), A));
+        assert_eq!(q.preview, "question?");
+        assert_eq!(q.raw.as_deref(), Some(&b"raw"[..]));
+        let reply = s.messages(A, None, 10).unwrap()[1].clone();
+        assert_eq!(reply.quote.unwrap().preview, "question?");
+        assert_eq!(
+            s.quoted_location(A, reply.row).unwrap(),
+            Some((G.to_owned(), quoted, 2))
+        );
     }
 
     #[test]

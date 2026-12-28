@@ -571,6 +571,26 @@ impl Wasabi {
         .detach();
     }
 
+    /// Answer a group's message in the chat with who wrote it, quoting it.
+    pub(super) fn reply_privately(&mut self, message: Message) {
+        let paths = self.paths.clone();
+        let from = self.selected.clone();
+        let sender = message.sender_jid.clone();
+        self.work(
+            move || read(&paths, |s| s.canonical(&sender)),
+            move |this, chat, tx| match chat {
+                // Unless another chat was opened meanwhile.
+                Ok(chat) if !chat.is_empty() && this.selected == from => {
+                    this.go_to_chat(chat, tx);
+                    this.start_reply(message, tx);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("could not open a member's chat: {e:#}"),
+            },
+        )
+        .detach();
+    }
+
     /// The group's members under a search box; tapping one shows what can
     /// be done.
     pub(super) fn member_list(&self, info: &GroupInfo, admin: bool) -> El {
