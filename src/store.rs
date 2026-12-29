@@ -2673,25 +2673,14 @@ impl Writer<'_> {
     /// one stored doesn't undo it.
     pub fn set_pin(&self, chat: &str, msg_id: &str, ts: i64, until: Option<i64>) -> Result<()> {
         let chat = self.resolve(chat)?;
-        let newer: bool = self.tx.one(
-            "SELECT NOT EXISTS (SELECT 1 FROM pins WHERE chat_jid = ?1 AND msg_id = ?2 AND ts > ?3)",
-            params![chat, msg_id, ts],
-            |r| r.get(0),
+        // An unpin must also remember its time. Otherwise an older pin
+        // replayed during sync would bring it back. Unpin wins a tie.
+        self.tx.run(
+            "INSERT INTO pins (chat_jid, msg_id, ts, until) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (chat_jid, msg_id) DO UPDATE SET ts = ?3, until = ?4
+             WHERE ?3 > pins.ts OR (?3 = pins.ts AND ?4 = 0 AND pins.until != 0)",
+            params![chat, msg_id, ts, until.unwrap_or(0)],
         )?;
-        if !newer {
-            return Ok(());
-        }
-        match until {
-            Some(until) => self.tx.run(
-                "INSERT INTO pins (chat_jid, msg_id, ts, until) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (chat_jid, msg_id) DO UPDATE SET ts = ?3, until = ?4",
-                params![chat, msg_id, ts, until],
-            )?,
-            None => self.tx.run(
-                "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
-                params![chat, msg_id],
-            )?,
-        };
         Ok(())
     }
 
@@ -3697,6 +3686,17 @@ impl Writer<'_> {
              ON CONFLICT (jid) DO UPDATE SET cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts)",
             params![chat, upto],
         )?;
+        // Stars and pins may precede a newer message. Only discard those
+        // whose message we actually have and are about to remove.
+        for table in ["stars", "pins"] {
+            self.tx.run(
+                &format!(
+                    "DELETE FROM {table} WHERE chat_jid = ?1 AND
+                     (SELECT MAX(ts) FROM messages WHERE chat_jid = ?1 AND msg_id = {table}.msg_id) <= ?2"
+                ),
+                params![chat, upto],
+            )?;
+        }
         self.tx.run(
             "DELETE FROM messages WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
@@ -3718,7 +3718,8 @@ impl Writer<'_> {
             self.tx.run(
                 &format!(
                     "DELETE FROM {table} WHERE chat_jid = ?1
-                     AND {id} NOT IN (SELECT msg_id FROM messages WHERE chat_jid = ?1)"
+                     AND NOT EXISTS (SELECT 1 FROM messages
+                         WHERE chat_jid = ?1 AND msg_id = {table}.{id})"
                 ),
                 [&chat],
             )?;
@@ -4271,12 +4272,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unpin_survives_replayed_and_out_of_order_events() {
+        let mut s = store();
+        s.write(|w| {
+            w.set_pin(A, "id", 20, None)?;
+            w.set_pin(A, "id", 10, Some(100))?;
+            w.insert_message(&msg(A, A, "id", 1, "text"))?;
+            w.set_pin(A, "id", 20, Some(100))
+        })
+        .unwrap();
+        assert!(s.pinned(A, 50).unwrap().is_none());
+        s.write(|w| w.set_pin(A, "id", 30, Some(100))).unwrap();
+        assert!(s.pinned(A, 50).unwrap().is_some());
+        s.write(|w| w.set_pin(A, "id", 30, None)).unwrap();
+        assert!(s.pinned(A, 50).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_partial_clear_preserves_annotations_that_arrived_before_a_newer_message() {
+        let mut s = store();
+        s.write(|w| {
+            w.set_starred(A, "late", true)?;
+            w.set_pin(A, "late", 40, Some(100))?;
+            w.clear_chat(A, 20, false)?;
+            w.insert_message(&msg(A, A, "late", 30, "after"))
+        })
+        .unwrap();
+        assert_eq!(s.starred(5).unwrap().len(), 1);
+        assert_eq!(s.pinned(A, 50).unwrap().unwrap().ts, 30);
+    }
+
+    #[test]
     fn cleared_chats_stay_cleared_and_deleted_ones_leave_the_list() {
         let mut s = store();
         s.write(|w| {
             w.insert_message(&msg(A, A, "1", 1, "old"))?;
             w.insert_message(&msg(A, A, "2", 2, "old too"))?;
             w.react(A, "1", B, false, "👍", 1000)?;
+            w.set_starred(A, "1", true)?;
+            w.set_pin(A, "1", 1, Some(100))?;
+            w.set_pin(A, "3", 2, Some(100))?;
             w.insert_message(&msg(A, A, "3", 5, "newer than the clear"))?;
             w.set_favorites(&[A.to_owned()])?;
             w.clear_chat(A, 2, false)
@@ -4290,6 +4325,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(bodies(&s), ["newer than the clear"]);
+        assert_eq!(s.pinned(A, 10).unwrap().unwrap().ts, 5);
+        assert_eq!(
+            s.conn
+                .one("SELECT COUNT(*) FROM pins", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            s.conn
+                .one("SELECT COUNT(*) FROM stars", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         let chat = &s.chats().unwrap()[0];
         assert_eq!((chat.unread, chat.favorite), (1, true));
         // History arriving later can't bring the cleared ones back.
