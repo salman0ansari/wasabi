@@ -9,7 +9,8 @@ impl Wasabi {
             None => el()
                 .size(264., 264.)
                 .center()
-                .child(muted("Waiting for a code…")),
+                // White in both themes, as the code needs it.
+                .child(muted("Waiting for a code…").color(color(theme::LIGHT.muted))),
         };
         centered(
             col()
