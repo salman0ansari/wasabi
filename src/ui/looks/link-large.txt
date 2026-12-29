@@ -1,0 +1,14 @@
+fill 0 0 1920 1080 r0 #f5f1eb/100
+text 894 264 #0a0a0a/100 "Link wasabi"
+text 763 324 #ad6200/100 "wasabi is an unofficial WhatsApp client. It isn't made or "
+text 763 344 #ad6200/100 "approved by WhatsApp or Meta, and using it could get your "
+text 763 364 #ad6200/100 "account restricted."
+fill 816 405 288 288 r16 #ffffff/100
+text 894 554 #636261/100 "Waiting for a code…"
+text 811 728 #636261/100 "1. Open WhatsApp on your phone"
+text 811 752 #636261/100 "2. Settings → Linked devices → Link a device"
+text 811 776 #636261/100 "3. Point your phone at this code"
+text 852 826 #187a4c/100 "Link with phone number instead"
+icon 1828 24 15 15
+icon 1857 24 15 15
+icon 1886 24 15 15

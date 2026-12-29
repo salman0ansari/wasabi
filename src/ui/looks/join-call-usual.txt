@@ -1,0 +1,76 @@
+fill 0 0 1280 800 r0 #f5f1eb/100
+fill 0 0 64 800 r0 #f7f5f3/100
+fill 12 12 40 40 r20 #f0eeec/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 676 20 20
+icon 22 720 20 20
+icon 18 758 28 28
+fill 64 0 512 800 r0 #ffffff/100
+text 85 39 #0a0a0a/100 "Chats"
+icon 481 22 20 20
+fill 519 14 36 36 r18 #187a4c/100
+icon 527 22 20 20
+fill 85 66 470 40 r20 #f0eeec/100
+icon 101 77 18 18
+text 133 91 #636261/100 "Search or start new chat"
+fill 85 116 42 32 r16 #d9fdd3/100
+text 97 137 #15603e/100 "All"
+text 147 137 #636261/100 "Unread"
+text 200 137 #636261/100 "2"
+text 239 137 #636261/100 "Favourites"
+text 342 137 #636261/100 "Groups"
+icon 422 124 16 16
+fill 88 170 48 48 r24 #c8efd0/100
+icon 99 181 26 26
+text 151 189 #0a0a0a/100 "Walking club"
+text 495 187 #187a4c/100 "05/03/24"
+text 151 212 #636261/100 "Both"
+icon 511 200 15 15
+fill 530 197 20 20 r10 #187a4c/100
+text 536 211 #ffffff/100 "2"
+fill 88 246 48 48 r24 #c8efcc/100
+text 99 276 #1d7227/100 "ME"
+text 151 265 #0a0a0a/100 "Mia Example"
+text 497 263 #636261/100 "05/03/24"
+text 151 288 #636261/100 "Photo: The view"
+fill 88 322 48 48 r24 #efd6c8/100
+text 102 352 #723c1d/100 "LS"
+text 151 341 #0a0a0a/100 "Lee Sample"
+text 495 339 #187a4c/100 "03/03/24"
+text 151 364 #187a4c/100 "Draft:"
+text 192 364 #636261/100 "You’re wel"
+fill 530 349 20 20 r10 #187a4c/100
+text 537 363 #ffffff/100 "1"
+fill 576 0 704 800 r0 #f7f5f3/100
+icon 904 281 48 48
+text 895 358 #0a0a0a/100 "wasabi"
+text 822 388 #636261/100 "Select a chat to start messaging"
+fill 770 425 64 64 r16 #ffffff/100
+icon 790 445 24 24
+text 771 514 #636261/100 "New chat"
+fill 854 425 64 64 r16 #ffffff/100
+icon 874 445 24 24
+text 850 514 #636261/100 "New group"
+fill 938 425 64 64 r16 #ffffff/100
+icon 958 445 24 24
+text 946 514 #636261/100 "Starred"
+fill 1022 425 64 64 r16 #ffffff/100
+icon 1042 445 24 24
+text 1027 514 #636261/100 "Settings"
+fill 576 0 1 800 r0 #e5e4e2/100
+icon 1188 24 15 15
+icon 1217 24 15 15
+icon 1246 24 15 15
+fill 0 0 1280 800 r0 #000000/60
+fill 430 268 420 264 r16 #ffffff/100
+text 454 311 #0a0a0a/100 "Join this call?"
+text 454 349 #636261/100 "Your microphone turns on when you join."
+text 478 395 #187a4c/100 "Test microphone"
+text 647 395 #187a4c/100 "Test speaker"
+text 454 447 #636261/100 "Hear yourself as others would. Nothing is sent or kept."
+text 670 493 #187a4c/100 "Cancel"
+fill 749 468 77 40 r20 #187a4c/100
+text 773 493 #ffffff/100 "Join"

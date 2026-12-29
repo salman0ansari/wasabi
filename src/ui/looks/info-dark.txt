@@ -1,0 +1,225 @@
+fill 0 0 1280 800 r0 #161717/100
+fill 0 0 64 800 r0 #1d1f1f/100
+fill 12 12 40 40 r20 #2d2e2e/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 676 20 20
+icon 22 720 20 20
+icon 18 758 28 28
+fill 64 0 512 800 r0 #161717/100
+text 85 39 #fafafa/100 "Chats"
+icon 481 22 20 20
+fill 519 14 36 36 r18 #21c063/100
+icon 527 22 20 20
+fill 85 66 470 40 r20 #2d2e2e/100
+icon 101 77 18 18
+text 133 91 #a2a2a2/100 "Search or start new chat"
+fill 85 116 42 32 r16 #103529/100
+text 97 137 #d9fdd3/100 "All"
+text 147 137 #a2a2a2/100 "Unread"
+text 200 137 #a2a2a2/100 "2"
+text 239 137 #a2a2a2/100 "Favourites"
+text 342 137 #a2a2a2/100 "Groups"
+icon 422 124 16 16
+fill 88 170 48 48 r24 #23482b/100
+icon 99 181 26 26
+text 151 189 #fafafa/100 "Walking club"
+text 495 187 #21c063/100 "05/03/24"
+text 151 212 #a2a2a2/100 "Both"
+icon 511 200 15 15
+fill 530 197 20 20 r10 #21c063/100
+text 536 211 #161717/100 "2"
+fill 75 234 490 72 r12 #2d2e2e/100
+fill 88 246 48 48 r24 #234827/100
+text 99 276 #92e89c/100 "ME"
+text 151 265 #fafafa/100 "Mia Example"
+text 497 263 #a2a2a2/100 "05/03/24"
+text 151 288 #a2a2a2/100 "Photo: The view"
+fill 88 322 48 48 r24 #483123/100
+text 102 352 #e8b192/100 "LS"
+text 151 341 #fafafa/100 "Lee Sample"
+text 495 339 #21c063/100 "03/03/24"
+text 151 364 #21c063/100 "Draft:"
+text 192 364 #a2a2a2/100 "You’re wel"
+fill 530 349 20 20 r10 #21c063/100
+text 537 363 #161717/100 "1"
+fill 576 0 704 800 r0 #161717/100
+icon 576 -7 174 174
+icon 750 -7 174 174
+icon 924 -7 174 174
+icon 1098 -7 174 174
+icon 1272 -7 174 174
+icon 576 153 174 174
+icon 750 153 174 174
+icon 924 153 174 174
+icon 1098 153 174 174
+icon 1272 153 174 174
+icon 576 313 174 174
+icon 750 313 174 174
+icon 924 313 174 174
+icon 1098 313 174 174
+icon 1272 313 174 174
+icon 576 473 174 174
+icon 750 473 174 174
+icon 924 473 174 174
+icon 1098 473 174 174
+icon 1272 473 174 174
+icon 576 633 174 174
+icon 750 633 174 174
+icon 924 633 174 174
+icon 1098 633 174 174
+icon 1272 633 174 174
+fill 576 0 704 64 r0 #161717/100
+fill 592 12 40 40 r20 #234827/100
+text 601 37 #92e89c/100 "ME"
+text 647 38 #fafafa/100 "Mia Example"
+icon 1104 22 20 20
+icon 1148 22 20 20
+icon 1192 22 20 20
+icon 1236 22 20 20
+fill 855 70 146 28 r14 #242626/100
+text 867 88 #21c063/100 "Load older messages"
+fill 848 101 160 25 r6 #1d1f1f/100
+text 860 118 #a2a2a2/100 "Tuesday, 5 March 2024"
+fill 618 134 187 34 r0 #242626/100
+icon 610 134 16 16
+text 627 155 #fafafa/100 "Perfect! \u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}"
+text 713 160 #a2a2a2/100 "Edited · 8:02 am"
+fill 1023 180 215 84 r8 #144d37/100
+icon 1230 180 16 16
+fill 1032 188 198 44 r6 #000000/20
+fill 1032 188 4 44 r0 #fca7df/100
+text 1044 206 #fca7df/100 "Mia Example"
+text 1044 224 #a2a2a2/100 "Are you coming on Saturd…"
+text 1032 251 #fafafa/100 "What time? \u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}"
+text 1167 255 #a2a2a2/100 "8:05 am"
+icon 1214 244 16 16
+fill 912 266 326 67 r8 #144d37/100
+fill 915 269 320 32 r6 #000000/20
+text 925 289 #a2a2a2/100 "example.com"
+fill 950 322 176 1 r0 #53bdeb/100
+text 921 320 #fafafa/100 "See "
+text 950 320 #53bdeb/100 "https://example.com/route"
+text 1125 320 #fafafa/100 " \u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}"
+text 1167 324 #a2a2a2/100 "8:09 am"
+icon 1214 313 16 16
+fill 618 345 193 48 r0 #242626/100
+icon 610 345 16 16
+text 627 366 #a2a2a2/100 "This message was deleted"
+text 763 384 #a2a2a2/100 "8:10 am"
+fill 618 395 131 48 r8 #242626/100
+text 627 416 #fafafa/100 "Missed voice call"
+text 698 434 #a2a2a2/100 "8:20 am"
+fill 618 445 130 48 r8 #242626/100
+text 627 466 #fafafa/100 "Video call · 12:04"
+text 697 484 #a2a2a2/100 "8:40 am"
+fill 618 495 312 86 r8 #242626/100
+fill 621 498 306 53 r6 #000000/20
+icon 632 510 29 29
+text 671 521 #fafafa/100 "Document"
+text 627 568 #fafafa/100 "Route.pdf \u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}"
+text 880 572 #a2a2a2/100 "8:45 am"
+fill 618 583 317 91 r8 #242626/100
+text 627 604 #fafafa/100 "Voice message · "
+icon 632 625 22 22
+fill 672 634 3 3 r2 #a2a2a2/55
+fill 677 634 3 3 r2 #a2a2a2/55
+fill 682 634 3 3 r2 #a2a2a2/55
+fill 687 634 3 3 r2 #a2a2a2/55
+fill 692 634 3 3 r2 #a2a2a2/55
+fill 697 634 3 3 r2 #a2a2a2/55
+fill 702 634 3 3 r2 #a2a2a2/55
+fill 707 634 3 3 r2 #a2a2a2/55
+fill 712 634 3 3 r2 #a2a2a2/55
+fill 717 634 3 3 r2 #a2a2a2/55
+fill 722 634 3 3 r2 #a2a2a2/55
+fill 727 634 3 3 r2 #a2a2a2/55
+fill 732 634 3 3 r2 #a2a2a2/55
+fill 737 634 3 3 r2 #a2a2a2/55
+fill 742 634 3 3 r2 #a2a2a2/55
+fill 746 634 3 3 r2 #a2a2a2/55
+fill 751 634 3 3 r2 #a2a2a2/55
+fill 756 634 3 3 r2 #a2a2a2/55
+fill 761 634 3 3 r2 #a2a2a2/55
+fill 766 634 3 3 r2 #a2a2a2/55
+fill 771 634 3 3 r2 #a2a2a2/55
+fill 776 634 3 3 r2 #a2a2a2/55
+fill 781 634 3 3 r2 #a2a2a2/55
+fill 786 634 3 3 r2 #a2a2a2/55
+fill 791 634 3 3 r2 #a2a2a2/55
+fill 796 634 3 3 r2 #a2a2a2/55
+fill 801 634 3 3 r2 #a2a2a2/55
+fill 806 634 3 3 r2 #a2a2a2/55
+fill 811 634 3 3 r2 #a2a2a2/55
+fill 816 634 3 3 r2 #a2a2a2/55
+fill 821 634 3 3 r2 #a2a2a2/55
+fill 826 634 3 3 r2 #a2a2a2/55
+fill 831 634 3 3 r2 #a2a2a2/55
+fill 836 634 3 3 r2 #a2a2a2/55
+fill 841 634 3 3 r2 #a2a2a2/55
+fill 845 634 3 3 r2 #a2a2a2/55
+fill 850 634 3 3 r2 #a2a2a2/55
+fill 855 634 3 3 r2 #a2a2a2/55
+fill 860 634 3 3 r2 #a2a2a2/55
+fill 865 634 3 3 r2 #a2a2a2/55
+fill 665 630 12 12 r6 #21c063/100
+fill 881 613 46 46 r23 #234827/100
+text 892 641 #92e89c/100 "ME"
+icon 878 645 16 16
+text 671 666 #a2a2a2/100 "0:00"
+text 827 666 #a2a2a2/100 "8:50 am"
+fill 618 676 128 48 r8 #242626/100
+text 627 697 #fafafa/100 "Photo · The view"
+text 696 715 #a2a2a2/100 "8:55 am"
+fill 588 736 680 52 r26 #242626/100
+icon 604 752 20 20
+icon 648 752 20 20
+text 690 767 #a2a2a2/100 "Type a message"
+icon 1232 752 20 20
+fill 0 0 1280 800 r0 #000000/9
+fill 924 0 356 800 r0 #161717/100
+icon 946 22 20 20
+text 984 38 #fafafa/100 "Contact info"
+fill 1042 88 120 120 r60 #234827/100
+text 1070 163 #92e89c/100 "ME"
+text 1038 247 #fafafa/100 "Mia Example"
+text 1087 276 #a2a2a2/100 "+111"
+fill 924 302 356 8 r0 #1d1f1f/100
+text 944 339 #a2a2a2/100 "Media, links and docs"
+text 1179 339 #21c063/100 "Show all"
+icon 1236 326 16 16
+fill 944 358 102 102 r10 #242626/100
+icon 983 387 24 24
+text 957 427 #fafafa/100 "example.com"
+fill 924 472 356 8 r0 #1d1f1f/100
+text 944 509 #a2a2a2/100 "Chat background"
+fill 944 528 32 32 r16 #161717/100
+fill 984 528 32 32 r16 #15201a/100
+fill 1024 528 32 32 r16 #12201f/100
+fill 1064 528 32 32 r16 #141c26/100
+fill 1104 528 32 32 r16 #1c1826/100
+fill 1144 528 32 32 r16 #24181b/100
+fill 1184 528 32 32 r16 #221c12/100
+fill 1224 528 32 32 r16 #1b1d1f/100
+fill 924 572 356 8 r0 #1d1f1f/100
+icon 946 598 20 20
+text 988 614 #fafafa/100 "Starred messages"
+icon 1240 598 20 20
+icon 946 654 20 20
+text 988 670 #fafafa/100 "Mute notifications"
+fill 1218 653 42 22 r11 #2d2e2e/100
+fill 1220 655 19 18 r9 #ffffff/100
+icon 946 714 20 20
+text 988 722 #fafafa/100 "Disappearing messages"
+text 988 740 #a2a2a2/100 "Not known"
+icon 1240 714 20 20
+fill 924 756 356 8 r0 #1d1f1f/100
+icon 946 790 20 20
+text 988 806 #fa776b/100 "Block Mia Example"
+fill 576 0 1 800 r0 #2d2e2e/100
+fill 1177 17 103 29 r0 #161717/100
+icon 1188 24 15 15
+icon 1217 24 15 15
+icon 1246 24 15 15

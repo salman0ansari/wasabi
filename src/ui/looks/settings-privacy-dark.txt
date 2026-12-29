@@ -1,0 +1,34 @@
+fill 0 0 1280 800 r0 #161717/100
+fill 0 0 64 800 r0 #1d1f1f/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 676 20 20
+fill 12 710 40 40 r20 #2d2e2e/100
+icon 22 720 20 20
+icon 18 758 28 28
+fill 64 0 512 800 r0 #161717/100
+icon 87 22 20 20
+text 125 39 #fafafa/100 "Privacy"
+icon 308 80 24 24
+fill 576 0 704 800 r0 #1d1f1f/100
+icon 904 281 48 48
+text 895 358 #fafafa/100 "wasabi"
+text 822 388 #a2a2a2/100 "Select a chat to start messaging"
+fill 770 425 64 64 r16 #161717/100
+icon 790 445 24 24
+text 771 514 #a2a2a2/100 "New chat"
+fill 854 425 64 64 r16 #161717/100
+icon 874 445 24 24
+text 850 514 #a2a2a2/100 "New group"
+fill 938 425 64 64 r16 #161717/100
+icon 958 445 24 24
+text 946 514 #a2a2a2/100 "Starred"
+fill 1022 425 64 64 r16 #161717/100
+icon 1042 445 24 24
+text 1027 514 #a2a2a2/100 "Settings"
+fill 576 0 1 800 r0 #2d2e2e/100
+icon 1188 24 15 15
+icon 1217 24 15 15
+icon 1246 24 15 15

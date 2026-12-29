@@ -1,0 +1,49 @@
+fill 0 0 1920 1080 r0 #f5f1eb/100
+fill 0 0 64 1080 r0 #f7f5f3/100
+icon 22 22 20 20
+icon 22 66 20 20
+fill 12 100 40 40 r20 #f0eeec/100
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 956 20 20
+icon 22 1000 20 20
+icon 18 1038 28 28
+fill 64 0 512 1080 r0 #ffffff/100
+text 85 39 #0a0a0a/100 "Calls"
+fill 88 67 42 30 r15 #d9fdd3/100
+text 100 87 #15603e/100 "All"
+text 144 87 #636261/100 "Missed"
+fill 88 120 48 48 r24 #c8efcc/100
+text 99 150 #1d7227/100 "ME"
+text 151 139 #0a0a0a/100 "Mia Example"
+icon 151 150 14 14
+text 171 162 #636261/100 "05/03/24 · Video call · 12:04"
+icon 491 134 20 20
+icon 533 134 20 20
+fill 88 192 48 48 r24 #c8efcc/100
+text 99 222 #1d7227/100 "ME"
+text 151 211 #c83732/100 "Mia Example"
+icon 151 222 14 14
+text 171 234 #636261/100 "05/03/24 · Missed voice call"
+icon 491 206 20 20
+icon 533 206 20 20
+fill 576 0 1344 1080 r0 #f7f5f3/100
+icon 1224 421 48 48
+text 1215 498 #0a0a0a/100 "wasabi"
+text 1142 528 #636261/100 "Select a chat to start messaging"
+fill 1090 565 64 64 r16 #ffffff/100
+icon 1110 585 24 24
+text 1091 654 #636261/100 "New chat"
+fill 1174 565 64 64 r16 #ffffff/100
+icon 1194 585 24 24
+text 1170 654 #636261/100 "New group"
+fill 1258 565 64 64 r16 #ffffff/100
+icon 1278 585 24 24
+text 1266 654 #636261/100 "Starred"
+fill 1342 565 64 64 r16 #ffffff/100
+icon 1362 585 24 24
+text 1347 654 #636261/100 "Settings"
+fill 576 0 1 1080 r0 #e5e4e2/100
+icon 1828 24 15 15
+icon 1857 24 15 15
+icon 1886 24 15 15

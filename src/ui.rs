@@ -22,6 +22,9 @@ mod interactive;
 mod keys;
 mod layout;
 mod link;
+// Each system has window buttons of its own; one of them is enough.
+#[cfg(all(test, target_os = "linux"))]
+mod look_tests;
 mod media;
 mod mention;
 mod nav;

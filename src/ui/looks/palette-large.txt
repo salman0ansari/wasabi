@@ -1,0 +1,89 @@
+fill 0 0 1920 1080 r0 #f5f1eb/100
+fill 0 0 64 1080 r0 #f7f5f3/100
+fill 12 12 40 40 r20 #f0eeec/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 956 20 20
+icon 22 1000 20 20
+icon 18 1038 28 28
+fill 64 0 512 1080 r0 #ffffff/100
+text 85 39 #0a0a0a/100 "Chats"
+icon 481 22 20 20
+fill 519 14 36 36 r18 #187a4c/100
+icon 527 22 20 20
+fill 85 66 470 40 r20 #f0eeec/100
+icon 101 77 18 18
+text 133 91 #636261/100 "Search or start new chat"
+fill 85 116 42 32 r16 #d9fdd3/100
+text 97 137 #15603e/100 "All"
+text 147 137 #636261/100 "Unread"
+text 200 137 #636261/100 "2"
+text 239 137 #636261/100 "Favourites"
+text 342 137 #636261/100 "Groups"
+icon 422 124 16 16
+fill 88 170 48 48 r24 #c8efd0/100
+icon 99 181 26 26
+text 151 189 #0a0a0a/100 "Walking club"
+text 495 187 #187a4c/100 "05/03/24"
+text 151 212 #636261/100 "Both"
+icon 511 200 15 15
+fill 530 197 20 20 r10 #187a4c/100
+text 536 211 #ffffff/100 "2"
+fill 88 246 48 48 r24 #c8efcc/100
+text 99 276 #1d7227/100 "ME"
+text 151 265 #0a0a0a/100 "Mia Example"
+text 497 263 #636261/100 "05/03/24"
+text 151 288 #636261/100 "Photo: The view"
+fill 88 322 48 48 r24 #efd6c8/100
+text 102 352 #723c1d/100 "LS"
+text 151 341 #0a0a0a/100 "Lee Sample"
+text 495 339 #187a4c/100 "03/03/24"
+text 151 364 #187a4c/100 "Draft:"
+text 192 364 #636261/100 "You’re wel"
+fill 530 349 20 20 r10 #187a4c/100
+text 537 363 #ffffff/100 "1"
+fill 576 0 1344 1080 r0 #f7f5f3/100
+icon 1224 421 48 48
+text 1215 498 #0a0a0a/100 "wasabi"
+text 1142 528 #636261/100 "Select a chat to start messaging"
+fill 1090 565 64 64 r16 #ffffff/100
+icon 1110 585 24 24
+text 1091 654 #636261/100 "New chat"
+fill 1174 565 64 64 r16 #ffffff/100
+icon 1194 585 24 24
+text 1170 654 #636261/100 "New group"
+fill 1258 565 64 64 r16 #ffffff/100
+icon 1278 585 24 24
+text 1266 654 #636261/100 "Starred"
+fill 1342 565 64 64 r16 #ffffff/100
+icon 1362 585 24 24
+text 1347 654 #636261/100 "Settings"
+fill 576 0 1 1080 r0 #e5e4e2/100
+icon 1828 24 15 15
+icon 1857 24 15 15
+icon 1886 24 15 15
+fill 0 0 1920 1080 r0 #000000/60
+fill 730 280 460 520 r16 #ffffff/100
+text 750 314 #0a0a0a/100 "Go to a chat or command"
+icon 1148 298 20 20
+fill 746 336 428 40 r20 #f6f5f4/100
+text 762 361 #636261/100 "Type to filter"
+fill 740 384 440 56 r12 #f6f5f4/100
+icon 760 402 20 20
+text 805 417 #0a0a0a/100 "Search messages"
+icon 760 458 20 20
+text 805 473 #0a0a0a/100 "Starred messages"
+icon 760 514 20 20
+text 805 529 #0a0a0a/100 "Calls"
+icon 760 570 20 20
+text 805 585 #0a0a0a/100 "New group"
+icon 760 626 20 20
+text 805 641 #0a0a0a/100 "Plugins"
+icon 760 682 20 20
+text 805 697 #0a0a0a/100 "Join a group or call by link"
+icon 760 738 20 20
+text 805 753 #0a0a0a/100 "New video call link"
+icon 760 794 20 20
+text 805 809 #0a0a0a/100 "New voice call link"

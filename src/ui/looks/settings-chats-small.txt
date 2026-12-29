@@ -1,0 +1,64 @@
+fill 0 0 760 560 r0 #f5f1eb/100
+fill 0 0 64 560 r0 #f7f5f3/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 436 20 20
+fill 12 470 40 40 r20 #f0eeec/100
+icon 22 480 20 20
+icon 18 518 28 28
+fill 64 0 336 560 r0 #ffffff/100
+icon 87 22 20 20
+text 125 39 #0a0a0a/100 "Chats"
+text 85 89 #636261/100 "Appearance"
+text 85 131 #0a0a0a/100 "Theme"
+fill 88 150 58 30 r15 #d9fdd3/100
+text 100 170 #15603e/100 "Light"
+text 160 170 #636261/100 "Dark"
+text 218 170 #636261/100 "System"
+text 85 218 #0a0a0a/100 "Wallpaper pattern"
+text 85 239 #636261/100 "The doodles behind a chat"
+fill 339 210 40 24 r12 #187a4c/100
+fill 358 213 18 18 r9 #ffffff/100
+text 85 281 #0a0a0a/100 "Chat background"
+text 85 302 #636261/100 "Default"
+fill 85 317 32 32 r16 #f5f1eb/100
+icon 92 324 18 18
+fill 125 317 32 32 r16 #dcebd9/100
+fill 165 317 32 32 r16 #d3e9e6/100
+fill 205 317 32 32 r16 #d9e6f2/100
+fill 245 317 32 32 r16 #e5dff1/100
+fill 285 317 32 32 r16 #f3dfe2/100
+fill 325 317 32 32 r16 #f5e7cb/100
+fill 85 357 32 32 r16 #e4e6e8/100
+text 85 428 #0a0a0a/100 "Compact"
+text 85 448 #636261/100 "Smaller rows, more on the screen"
+fill 339 420 40 24 r12 #636261/100
+fill 342 423 18 18 r9 #ffffff/100
+text 85 490 #0a0a0a/100 "Reduce motion"
+text 85 511 #636261/100 "Always on when your system asks "
+text 85 531 #636261/100 "for it"
+fill 339 493 40 24 r12 #187a4c/100
+fill 358 496 18 18 r9 #ffffff/100
+text 85 573 #0a0a0a/100 "Message text size"
+fill 400 0 360 560 r0 #f7f5f3/100
+icon 556 161 48 48
+text 547 238 #0a0a0a/100 "wasabi"
+text 474 268 #636261/100 "Select a chat to start messaging"
+fill 422 305 64 64 r16 #ffffff/100
+icon 442 325 24 24
+text 423 394 #636261/100 "New chat"
+fill 506 305 64 64 r16 #ffffff/100
+icon 526 325 24 24
+text 502 394 #636261/100 "New group"
+fill 590 305 64 64 r16 #ffffff/100
+icon 610 325 24 24
+text 598 394 #636261/100 "Starred"
+fill 674 305 64 64 r16 #ffffff/100
+icon 694 325 24 24
+text 679 394 #636261/100 "Settings"
+fill 400 0 1 560 r0 #e5e4e2/100
+icon 668 24 15 15
+icon 697 24 15 15
+icon 726 24 15 15

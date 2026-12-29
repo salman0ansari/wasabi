@@ -1,0 +1,58 @@
+fill 0 0 760 560 r0 #f5f1eb/100
+fill 0 0 64 560 r0 #f7f5f3/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 436 20 20
+fill 12 470 40 40 r20 #f0eeec/100
+icon 22 480 20 20
+icon 18 518 28 28
+fill 64 0 336 560 r0 #ffffff/100
+icon 87 22 20 20
+text 125 39 #0a0a0a/100 "Storage"
+text 85 91 #0a0a0a/100 "Downloaded media"
+text 85 112 #636261/100 "Nothing"
+text 109 160 #187a4c/100 "Clear downloaded media"
+text 85 208 #636261/100 "Media auto-download"
+text 85 250 #0a0a0a/100 "Photos"
+text 85 271 #636261/100 "Load as you see them"
+fill 339 242 40 24 r12 #187a4c/100
+fill 358 245 18 18 r9 #ffffff/100
+text 85 313 #0a0a0a/100 "Audio"
+text 85 334 #636261/100 "Download when you open them"
+fill 339 305 40 24 r12 #636261/100
+fill 342 308 18 18 r9 #ffffff/100
+text 85 376 #0a0a0a/100 "Videos"
+text 85 396 #636261/100 "Download when you open them"
+fill 339 368 40 24 r12 #636261/100
+fill 342 371 18 18 r9 #ffffff/100
+text 85 438 #0a0a0a/100 "Documents"
+text 85 459 #636261/100 "Download when you open them"
+fill 339 431 40 24 r12 #636261/100
+fill 342 434 18 18 r9 #ffffff/100
+text 85 501 #0a0a0a/100 "Download photos in HD"
+text 85 522 #636261/100 "HD loads when you open a photo"
+fill 339 494 40 24 r12 #636261/100
+fill 342 497 18 18 r9 #ffffff/100
+text 85 562 #636261/100 "Keep at most"
+fill 400 0 360 560 r0 #f7f5f3/100
+icon 556 161 48 48
+text 547 238 #0a0a0a/100 "wasabi"
+text 474 268 #636261/100 "Select a chat to start messaging"
+fill 422 305 64 64 r16 #ffffff/100
+icon 442 325 24 24
+text 423 394 #636261/100 "New chat"
+fill 506 305 64 64 r16 #ffffff/100
+icon 526 325 24 24
+text 502 394 #636261/100 "New group"
+fill 590 305 64 64 r16 #ffffff/100
+icon 610 325 24 24
+text 598 394 #636261/100 "Starred"
+fill 674 305 64 64 r16 #ffffff/100
+icon 694 325 24 24
+text 679 394 #636261/100 "Settings"
+fill 400 0 1 560 r0 #e5e4e2/100
+icon 668 24 15 15
+icon 697 24 15 15
+icon 726 24 15 15

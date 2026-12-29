@@ -1,0 +1,72 @@
+fill 0 0 760 560 r0 #f5f1eb/100
+fill 0 0 64 560 r0 #f7f5f3/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 436 20 20
+fill 12 470 40 40 r20 #f0eeec/100
+icon 22 480 20 20
+icon 18 518 28 28
+fill 64 0 336 560 r0 #ffffff/100
+icon 87 22 20 20
+text 125 39 #0a0a0a/100 "Keyboard shortcuts"
+text 85 89 #636261/100 "Anywhere"
+text 85 126 #0a0a0a/100 "Command palette"
+fill 325 110 54 21 r6 #f6f5f4/100
+text 333 125 #636261/100 "Ctrl+K"
+text 85 159 #0a0a0a/100 "Close or go back"
+fill 321 143 58 21 r6 #f6f5f4/100
+text 329 158 #636261/100 "Escape"
+text 85 192 #0a0a0a/100 "Search chats"
+fill 327 176 52 21 r6 #f6f5f4/100
+text 335 191 #636261/100 "Ctrl+F"
+text 85 238 #0a0a0a/100 "Next chat"
+fill 313 209 66 22 r6 #f6f5f4/100
+text 321 224 #636261/100 "Ctrl+Tab"
+fill 295 235 84 21 r6 #f6f5f4/100
+text 303 250 #636261/100 "Ctrl+Shift+]"
+text 85 296 #0a0a0a/100 "Previous chat"
+fill 279 268 100 21 r6 #f6f5f4/100
+text 287 283 #636261/100 "Ctrl+Shift+Tab"
+fill 295 293 84 21 r6 #f6f5f4/100
+text 303 308 #636261/100 "Ctrl+Shift+["
+text 85 342 #0a0a0a/100 "Archive or unarchive chat"
+fill 326 326 53 21 r6 #f6f5f4/100
+text 334 341 #636261/100 "Ctrl+E"
+text 85 375 #0a0a0a/100 "Mute or unmute chat"
+fill 288 359 91 21 r6 #f6f5f4/100
+text 296 374 #636261/100 "Ctrl+Shift+M"
+text 85 408 #0a0a0a/100 "Mark chat as unread"
+fill 290 392 89 22 r6 #f6f5f4/100
+text 298 407 #636261/100 "Ctrl+Shift+U"
+text 85 441 #0a0a0a/100 "Pin or unpin chat"
+fill 291 426 88 21 r6 #f6f5f4/100
+text 299 441 #636261/100 "Ctrl+Shift+P"
+text 85 478 #636261/100 "Writing"
+text 85 514 #0a0a0a/100 "Send message"
+fill 332 499 47 21 r6 #f6f5f4/100
+text 340 514 #636261/100 "Enter"
+text 85 547 #0a0a0a/100 "New line"
+fill 298 532 81 21 r6 #f6f5f4/100
+text 306 547 #636261/100 "Shift+Enter"
+fill 400 0 360 560 r0 #f7f5f3/100
+icon 556 161 48 48
+text 547 238 #0a0a0a/100 "wasabi"
+text 474 268 #636261/100 "Select a chat to start messaging"
+fill 422 305 64 64 r16 #ffffff/100
+icon 442 325 24 24
+text 423 394 #636261/100 "New chat"
+fill 506 305 64 64 r16 #ffffff/100
+icon 526 325 24 24
+text 502 394 #636261/100 "New group"
+fill 590 305 64 64 r16 #ffffff/100
+icon 610 325 24 24
+text 598 394 #636261/100 "Starred"
+fill 674 305 64 64 r16 #ffffff/100
+icon 694 325 24 24
+text 679 394 #636261/100 "Settings"
+fill 400 0 1 560 r0 #e5e4e2/100
+icon 668 24 15 15
+icon 697 24 15 15
+icon 726 24 15 15

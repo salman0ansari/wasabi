@@ -1,0 +1,35 @@
+fill 0 0 760 560 r0 #f5f1eb/100
+fill 0 0 64 560 r0 #f7f5f3/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 436 20 20
+icon 22 480 20 20
+icon 18 518 28 28
+fill 64 0 336 560 r0 #ffffff/100
+icon 87 22 20 20
+text 125 39 #0a0a0a/100 "Starred"
+text 85 95 #0a0a0a/100 "Mia Example"
+text 325 93 #636261/100 "04/03/24"
+text 85 118 #636261/100 "You: I am! I’ll bring the map, the big flask a…"
+fill 400 0 360 560 r0 #f7f5f3/100
+icon 556 161 48 48
+text 547 238 #0a0a0a/100 "wasabi"
+text 474 268 #636261/100 "Select a chat to start messaging"
+fill 422 305 64 64 r16 #ffffff/100
+icon 442 325 24 24
+text 423 394 #636261/100 "New chat"
+fill 506 305 64 64 r16 #ffffff/100
+icon 526 325 24 24
+text 502 394 #636261/100 "New group"
+fill 590 305 64 64 r16 #ffffff/100
+icon 610 325 24 24
+text 598 394 #636261/100 "Starred"
+fill 674 305 64 64 r16 #ffffff/100
+icon 694 325 24 24
+text 679 394 #636261/100 "Settings"
+fill 400 0 1 560 r0 #e5e4e2/100
+icon 668 24 15 15
+icon 697 24 15 15
+icon 726 24 15 15

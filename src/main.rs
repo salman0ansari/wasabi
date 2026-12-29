@@ -49,6 +49,11 @@ pub enum AppEvent {
     Quit,
 }
 
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/InterVariable.ttf"),
+    include_bytes!("../assets/Inter-SemiBold.ttf"),
+];
+
 fn main() {
     let paths = paths::Paths::new();
     logging::init(&paths);
@@ -94,10 +99,7 @@ fn main() {
     let placement = ui::frame::Placement::load();
     let spec = rune::AppSpec {
         min_size: Some((760., 560.)),
-        fonts: &[
-            include_bytes!("../assets/InterVariable.ttf"),
-            include_bytes!("../assets/Inter-SemiBold.ttf"),
-        ],
+        fonts: FONTS,
         // Roboto where it's installed, as WhatsApp has it; else the bundled
         // Inter, by the name in its file.
         families: ("Roboto, Inter Variable", "ui-monospace"),

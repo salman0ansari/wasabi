@@ -1,0 +1,93 @@
+fill 0 0 760 560 r0 #f5f1eb/100
+fill 0 0 64 560 r0 #f7f5f3/100
+fill 12 12 40 40 r20 #f0eeec/100
+icon 22 22 20 20
+icon 22 66 20 20
+icon 22 110 20 20
+icon 22 154 20 20
+icon 22 436 20 20
+icon 22 480 20 20
+icon 18 518 28 28
+fill 64 0 336 560 r0 #ffffff/100
+text 85 39 #0a0a0a/100 "Chats"
+icon 305 22 20 20
+fill 343 14 36 36 r18 #187a4c/100
+icon 351 22 20 20
+fill 85 66 294 40 r20 #f0eeec/100
+icon 101 77 18 18
+text 133 91 #636261/100 "Search or start new chat"
+fill 85 116 42 32 r16 #d9fdd3/100
+text 97 137 #15603e/100 "All"
+text 147 137 #636261/100 "Unread"
+text 200 137 #636261/100 "2"
+text 239 137 #636261/100 "Favourites"
+icon 340 124 16 16
+fill 75 158 314 72 r12 #f0eeec/100
+fill 88 170 48 48 r24 #c8efd0/100
+icon 99 181 26 26
+text 151 189 #0a0a0a/100 "Walking club"
+text 319 187 #187a4c/100 "05/03/24"
+text 151 212 #636261/100 "Both"
+icon 335 200 15 15
+fill 354 197 20 20 r10 #187a4c/100
+text 360 211 #ffffff/100 "2"
+fill 88 246 48 48 r24 #c8efcc/100
+text 99 276 #1d7227/100 "ME"
+text 151 265 #0a0a0a/100 "Mia Example"
+text 321 263 #636261/100 "05/03/24"
+text 151 288 #636261/100 "Photo: The view"
+fill 88 322 48 48 r24 #efd6c8/100
+text 102 352 #723c1d/100 "LS"
+text 151 341 #0a0a0a/100 "Lee Sample"
+text 319 339 #187a4c/100 "03/03/24"
+text 151 364 #187a4c/100 "Draft:"
+text 192 364 #636261/100 "You’re wel"
+fill 354 349 20 20 r10 #187a4c/100
+text 361 363 #ffffff/100 "1"
+fill 400 0 360 560 r0 #f5f1eb/100
+icon 400 -7 174 174
+icon 574 -7 174 174
+icon 748 -7 174 174
+icon 400 153 174 174
+icon 574 153 174 174
+icon 748 153 174 174
+icon 400 313 174 174
+icon 574 313 174 174
+icon 748 313 174 174
+icon 400 473 174 174
+icon 574 473 174 174
+icon 748 473 174 174
+fill 400 0 360 64 r0 #ffffff/100
+fill 416 12 40 40 r20 #c8efd0/100
+icon 425 21 22 22
+text 466 38 #0a0a0a/100 "Wal…"
+icon 530 22 20 20
+icon 574 22 20 20
+icon 618 22 20 20
+fill 507 70 146 28 r14 #ffffff/100
+text 519 88 #187a4c/100 "Load older messages"
+fill 500 132 160 25 r6 #ffffff/100
+text 512 149 #636261/100 "Tuesday, 5 March 2024"
+fill 422 165 32 32 r16 #efd6c8/100
+text 431 185 #723c1d/100 "LS"
+fill 462 165 168 55 r0 #ffffff/100
+icon 454 165 16 16
+text 471 185 #7738c2/100 "Lee Sample"
+text 471 207 #0a0a0a/100 "Rain or shine? \u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}"
+text 580 211 #636261/100 "7:00 am"
+fill 422 232 32 32 r16 #c8efcc/100
+text 429 252 #1d7227/100 "ME"
+fill 462 232 106 54 r0 #ffffff/100
+icon 454 232 16 16
+text 471 252 #af316c/100 "Mia Example"
+text 471 273 #0a0a0a/100 "Both \u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}"
+text 521 278 #636261/100 "7:01 am"
+fill 412 496 336 52 r26 #ffffff/100
+icon 428 512 20 20
+icon 472 512 20 20
+text 514 527 #636261/100 "Type a message"
+icon 712 512 20 20
+fill 400 0 1 560 r0 #e5e4e2/100
+icon 668 24 15 15
+icon 697 24 15 15
+icon 726 24 15 15
