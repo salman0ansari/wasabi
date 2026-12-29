@@ -99,23 +99,23 @@ fn a_mute_chosen_while_ringing_is_said_again_once_connected() {
 #[test]
 fn nobody_answering_ends_after_the_wait() {
     let (mut calls, seq) = outgoing();
-    assert!(calls.timeout(seq, Wait::Connect).is_empty());
-    let out = calls.timeout(seq, Wait::Ring);
+    assert!(calls.timeout(seq, Wait::Connect, 110).is_empty());
+    let out = calls.timeout(seq, Wait::Ring, 110);
     assert!(out.contains(&Effect::Terminate { seq }));
     assert_eq!(records(&out)[0].outcome, Outcome::NoAnswer);
     assert_eq!(phase(&calls), Phase::Ended(End::NoAnswer));
 
     // Ringing here: it just stops, and rings on elsewhere.
     let (mut calls, seq) = incoming();
-    let out = calls.timeout(seq, Wait::Ring);
+    let out = calls.timeout(seq, Wait::Ring, 110);
     assert!(!out.iter().any(|e| matches!(e, Effect::Reject { .. })));
     assert_eq!(records(&out)[0].outcome, Outcome::Missed);
 
     // The ring timer of a call that was answered does nothing.
     let (mut calls, seq) = incoming();
     calls.accept(seq, false);
-    assert!(calls.timeout(seq, Wait::Ring).is_empty());
-    let out = calls.timeout(seq, Wait::Connect);
+    assert!(calls.timeout(seq, Wait::Ring, 110).is_empty());
+    let out = calls.timeout(seq, Wait::Connect, 110);
     assert_eq!(records(&out)[0].outcome, Outcome::Failed);
 }
 
@@ -178,7 +178,7 @@ fn late_events_from_an_earlier_call_change_nothing() {
     assert!(calls.signal("X", Signal::Ended, 103).is_empty());
     assert!(calls.connected(old, 103).is_empty());
     assert!(calls.broke(old, 103).is_empty());
-    assert!(calls.timeout(old, Wait::Ring).is_empty());
+    assert!(calls.timeout(old, Wait::Ring, 110).is_empty());
     assert!(calls.hang_up(old, 103).is_empty());
     assert!(calls.accept(old, false).is_empty());
     calls.devices(old, false, false);
@@ -205,9 +205,12 @@ enum Step {
     Video(PeerVideo),
     CameraFailed,
     AskOut,
+    Online,
+    BackOut,
+    Again,
 }
 
-const STEPS: [Step; 28] = [
+const STEPS: [Step; 31] = [
     Step::Placed,
     Step::Accept,
     Step::Decline,
@@ -236,6 +239,9 @@ const STEPS: [Step; 28] = [
     Step::Video(PeerVideo::Ended),
     Step::CameraFailed,
     Step::AskOut,
+    Step::Online,
+    Step::BackOut,
+    Step::Again,
 ];
 
 fn apply(calls: &mut Calls, seq: u64, step: Step) -> Vec<Effect> {
@@ -247,10 +253,13 @@ fn apply(calls: &mut Calls, seq: u64, step: Step) -> Vec<Effect> {
         Step::Peer(signal) => calls.signal("X", signal, 110),
         Step::Connected => calls.connected(seq, 106),
         Step::Broke => calls.broke(seq, 110),
-        Step::RingOut => calls.timeout(seq, Wait::Ring),
-        Step::ConnectOut => calls.timeout(seq, Wait::Connect),
+        Step::RingOut => calls.timeout(seq, Wait::Ring, 110),
+        Step::ConnectOut => calls.timeout(seq, Wait::Connect, 110),
         Step::Lost => calls.lost(110),
         Step::Quit => calls.shut_down(110),
+        Step::Online => calls.online(),
+        Step::BackOut => calls.timeout(seq, Wait::Back, 110),
+        Step::Again => calls.timeout(seq, Wait::Again, 112),
         Step::AcceptWithCamera => calls.accept(seq, true),
         Step::CameraOn => calls.camera(seq, true),
         Step::CameraOff => calls.camera(seq, false),
@@ -262,7 +271,7 @@ fn apply(calls: &mut Calls, seq: u64, step: Step) -> Vec<Effect> {
         Step::CameraFailed => calls.camera_failed(seq, Some("broken")),
         Step::AskOut => {
             let asks = calls.current().unwrap().asks;
-            calls.timeout(seq, Wait::Ask(asks))
+            calls.timeout(seq, Wait::Ask(asks), 110)
         }
     }
 }
@@ -285,7 +294,6 @@ fn no_order_of_events_breaks_the_rules() {
                     .any(|e| matches!(e, Effect::Camera { on: true, .. })),
                 video && start == Direction::Outgoing
             );
-            let seq = calls.current().unwrap().seq;
             let (mut lines, mut run) = (0, Vec::new());
             let mut rest = code;
             for _ in 0..4 {
@@ -297,24 +305,38 @@ fn no_order_of_events_breaks_the_rules() {
                 }
                 run.push(step);
                 let before = calls.current().unwrap().clone();
-                let out = apply(&mut calls, seq, step);
+                let out = apply(&mut calls, before.seq, step);
                 let after = calls.current().unwrap();
+                if out.iter().any(|e| matches!(e, Effect::Place { .. })) {
+                    // Called again, which is a call of its own.
+                    assert_eq!(before.phase, Phase::Reconnecting, "{run:?}");
+                    assert!(matches!(step, Step::Again), "{run:?}");
+                    lines = 0;
+                }
                 lines += records(&out).len();
-                if !before.active() {
+                let waits = after.phase == Phase::Reconnecting;
+                if waits && before.phase != after.phase {
+                    assert!(matches!(step, Step::Lost), "{run:?}");
+                    assert!(before.connected.is_some(), "{run:?}");
+                } else if !before.active() {
                     assert_eq!(after, &before, "{run:?}: an ended call changed");
                     assert!(
                         out.iter().all(|e| matches!(e, Effect::Terminate { .. })),
                         "{run:?}: {out:?}"
                     );
                 }
-                assert_eq!(lines, usize::from(!after.active()), "{run:?}: {out:?}");
+                assert_eq!(
+                    lines,
+                    usize::from(!after.active() || waits),
+                    "{run:?}: {out:?}"
+                );
                 if out.iter().any(|e| matches!(e, Effect::Answer { .. })) {
                     assert_eq!(before.phase, Phase::Incoming, "{run:?}");
                 }
                 if after.phase == Phase::Connected {
                     assert!(after.connected.is_some(), "{run:?}");
                 }
-                if !after.active() || after.phase == Phase::Incoming {
+                if !after.active() || waits || after.phase == Phase::Incoming {
                     assert!(!after.camera && after.ask.is_none(), "{run:?}");
                 }
                 // The camera is opened by a press and nothing else.
@@ -323,13 +345,13 @@ fn no_order_of_events_breaks_the_rules() {
                     .any(|e| matches!(e, Effect::Camera { on: true, .. }))
                 {
                     assert!(
-                        matches!(step, Step::CameraOn | Step::AcceptWithCamera),
+                        matches!(step, Step::CameraOn | Step::AcceptWithCamera | Step::Again),
                         "{run:?}: {out:?}"
                     );
                     assert!(after.camera, "{run:?}");
                 }
                 // And whenever it goes off in a live call, that is said.
-                if before.camera && !after.camera && after.active() {
+                if before.camera && !after.camera && after.active() && !waits {
                     assert!(
                         out.iter()
                             .any(|e| matches!(e, Effect::Camera { on: false, .. })),
@@ -413,15 +435,15 @@ fn turning_the_camera_on_in_a_voice_call_asks_them() {
     let call = calls.current().unwrap();
     assert!(call.video_on && call.camera && call.their_camera && call.ask.is_none());
     // Its timer is late now.
-    assert!(calls.timeout(seq, Wait::Ask(1)).is_empty());
+    assert!(calls.timeout(seq, Wait::Ask(1), 110).is_empty());
 
     // No answer, then a second asking that the first timer must not end.
     let (mut calls, seq) = connected_voice_call();
     calls.camera(seq, true);
     assert_eq!(calls.camera(seq, false), [OFF]);
     calls.camera(seq, true);
-    assert!(calls.timeout(seq, Wait::Ask(1)).is_empty());
-    assert_eq!(calls.timeout(seq, Wait::Ask(2)), [OFF]);
+    assert!(calls.timeout(seq, Wait::Ask(1), 110).is_empty());
+    assert_eq!(calls.timeout(seq, Wait::Ask(2), 110), [OFF]);
     let call = calls.current().unwrap();
     assert_eq!(call.problem, Some("They didn't switch to video"));
     assert!(call.ask.is_none() && !call.camera && !call.video_on);
@@ -557,7 +579,7 @@ fn a_group_nobody_joins_is_not_answered() {
     calls.start(GROUP.into(), false, 100);
     let seq = calls.current().unwrap().seq;
     calls.placed(seq, "G".into(), 100);
-    let out = calls.timeout(seq, Wait::Ring);
+    let out = calls.timeout(seq, Wait::Ring, 110);
     assert_eq!(records(&out)[0].outcome, Outcome::NoAnswer);
 }
 
@@ -612,13 +634,13 @@ fn hands_and_reactions_are_for_groups_and_reactions_go_by_themselves() {
     let second = calls.reacted(seq, "a", Some("🎉".into()));
     // The first one's time is up, not the second's; news of who is there
     // keeps it.
-    calls.timeout(seq, Wait::Reaction(1));
+    calls.timeout(seq, Wait::Reaction(1), 110);
     calls.roster(seq, vec![person("a", true)], vec![], 106);
     assert_eq!(shown(&calls).as_deref(), Some("🎉"));
     let [Effect::Timer { wait, .. }] = second[..] else {
         panic!("a timer")
     };
-    calls.timeout(seq, wait);
+    calls.timeout(seq, wait, 110);
     assert_eq!(shown(&calls), None);
 
     let mut alone = Calls::default();
@@ -755,7 +777,7 @@ fn adding_someone_makes_a_call_for_two_one_with_several() {
     calls.roster(seq, vec![person("a", true), person("b", true)], vec![], 111);
     assert!(calls.current().unwrap().inviting.is_none());
     // The wait that ran along ends nothing any more.
-    calls.timeout(seq, Wait::Invite(1));
+    calls.timeout(seq, Wait::Invite(1), 110);
     assert!(calls.current().unwrap().problem.is_none());
     // Left since: rung again rather than added.
     calls.roster(
@@ -789,7 +811,7 @@ fn adding_someone_can_fail_in_words() {
     let call = calls.current().unwrap();
     assert!(call.inviting.is_none() && call.problem.is_some());
     calls.invite(seq, "c".into(), "C".into());
-    calls.timeout(seq, Wait::Invite(2));
+    calls.timeout(seq, Wait::Invite(2), 110);
     assert_eq!(
         calls.current().unwrap().problem,
         Some("They didn\u{2019}t answer")
@@ -813,4 +835,137 @@ fn one_window_is_asked_for_by_its_number() {
             window: Some("42".into())
         }]
     );
+}
+
+/// The timers among these.
+fn waits(effects: &[Effect]) -> Vec<Wait> {
+    let wait = |e: &Effect| match e {
+        Effect::Timer { wait, .. } => Some(*wait),
+        _ => None,
+    };
+    effects.iter().filter_map(wait).collect()
+}
+
+#[test]
+fn a_call_that_lost_the_network_is_taken_up_again() {
+    let (mut calls, seq) = connected_voice_call();
+    calls.mute(seq, true);
+    let out = calls.lost(160);
+    assert!(
+        out.contains(&Effect::Release { seq }),
+        "the microphone goes"
+    );
+    assert_eq!(records(&out)[0].outcome, Outcome::Answered(60));
+    assert_eq!(waits(&out), [Wait::Back]);
+    assert_eq!(phase(&calls), Phase::Reconnecting);
+    let waiting = calls.current().unwrap().seq;
+    assert_ne!(waiting, seq, "nothing said of the old call reaches it");
+    assert!(calls.timeout(waiting, Wait::Again, 161).is_empty());
+
+    assert_eq!(waits(&calls.online()), [Wait::Again]);
+    // Gone once more before they were rung.
+    calls.lost(163);
+    assert!(calls.timeout(waiting, Wait::Again, 164).is_empty());
+    calls.online();
+    let out = calls.timeout(waiting, Wait::Again, 170);
+    let now = calls.current().unwrap();
+    assert_eq!((now.phase, now.muted), (Phase::Calling, true));
+    assert!(out.contains(&Effect::Place {
+        seq: now.seq,
+        chat: CHAT.into(),
+        video: false
+    }));
+    let seq = now.seq;
+    let out = calls.placed(seq, "Y".into(), 171);
+    assert!(out.contains(&Effect::Mute { seq, on: true }));
+}
+
+#[test]
+fn a_camera_that_was_off_stays_off_when_called_again() {
+    for camera in [true, false] {
+        let mut calls = Calls::default();
+        calls.offer("X".into(), CHAT.into(), true, 100);
+        calls.accept(1, camera);
+        calls.connected(1, 101);
+        calls.lost(110);
+        let waiting = calls.current().unwrap();
+        assert!(!waiting.camera && !waiting.can_send_video());
+        let seq = waiting.seq;
+        assert!(calls.camera(seq, true).is_empty());
+        calls.online();
+        let out = calls.timeout(seq, Wait::Again, 115);
+        let opened = |e: &Effect| matches!(e, Effect::Camera { on: true, .. });
+        assert_eq!(out.iter().any(opened), camera);
+    }
+}
+
+#[test]
+fn a_call_they_ended_is_not_taken_up_again() {
+    // The sound stops first, then the connection.
+    let (mut calls, seq) = connected_voice_call();
+    calls.broke(seq, 160);
+    assert_eq!(phase(&calls), Phase::Ended(End::Ended));
+    calls.lost(165);
+    assert_eq!(phase(&calls), Phase::Reconnecting);
+
+    // They hung up, and the connection drops for its own reasons.
+    let (mut calls, seq) = connected_voice_call();
+    calls.broke(seq, 160);
+    calls.signal("X", Signal::Ended, 161);
+    assert!(calls.lost(165).is_empty());
+    // Long after, it is another matter.
+    let (mut calls, seq) = connected_voice_call();
+    calls.broke(seq, 160);
+    assert!(calls.lost(400).is_empty());
+
+    // Word of it comes with the connection.
+    let (mut calls, _) = connected_voice_call();
+    calls.lost(160);
+    let seq = calls.current().unwrap().seq;
+    calls.online();
+    assert!(records(&calls.signal("X", Signal::Ended, 162)).is_empty());
+    assert_eq!(phase(&calls), Phase::Ended(End::Ended));
+    assert!(calls.timeout(seq, Wait::Again, 163).is_empty());
+
+    // So does our hanging up while it waits.
+    let (mut calls, _) = connected_voice_call();
+    calls.lost(160);
+    let seq = calls.current().unwrap().seq;
+    assert!(records(&calls.hang_up(seq, 162)).is_empty());
+    assert!(calls.online().is_empty());
+}
+
+#[test]
+fn waiting_for_the_network_ends_and_gives_way_to_a_caller() {
+    let (mut calls, _) = connected_voice_call();
+    calls.lost(160);
+    let seq = calls.current().unwrap().seq;
+    assert!(records(&calls.timeout(seq, Wait::Back, 220)).is_empty());
+    assert_eq!(phase(&calls), Phase::Ended(End::Lost));
+
+    let (mut calls, _) = connected_voice_call();
+    calls.lost(160);
+    let out = calls.offer("Z".into(), CHAT.into(), false, 162);
+    assert!(!out.iter().any(|e| matches!(e, Effect::Reject { .. })));
+    assert_eq!(phase(&calls), Phase::Incoming);
+}
+
+#[test]
+fn a_link_is_joined_again_but_a_group_is_not_rung_again() {
+    let mut calls = Calls::default();
+    calls.join("token".into(), false, 100);
+    calls.placed(1, "X".into(), 101);
+    calls.connected(1, 102);
+    calls.lost(110);
+    let seq = calls.current().unwrap().seq;
+    calls.online();
+    let out = calls.timeout(seq, Wait::Again, 112);
+    assert!(matches!(&out[0], Effect::Join { link, .. } if link == "token"));
+
+    let mut calls = Calls::default();
+    calls.start("1-2@g.us".into(), false, 100);
+    calls.placed(1, "X".into(), 101);
+    calls.connected(1, 102);
+    calls.lost(110);
+    assert_eq!(phase(&calls), Phase::Ended(End::Lost));
 }

@@ -777,3 +777,27 @@ async fn who_speaks_is_told_only_when_it_changes_and_ends_with_the_call() {
     assert!(rig.calls.listening.is_none());
     rig.fixture.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_change_of_network_they_are_called_again() {
+    let mut rig = Rig::new().await;
+    let first = rig.ring_them().await;
+    rig.media(Some(CallEvent::MediaConnected));
+    assert_eq!(rig.call().phase, Phase::Connected);
+
+    rig.calls.lost(&mut rig.store).unwrap();
+    assert_eq!(rig.call().phase, Phase::Reconnecting);
+    assert!(rig.calls.audio.is_none(), "the microphone is let go of");
+    assert_eq!(rig.lines().len(), 1);
+
+    let effects = rig.calls.rules.online();
+    rig.calls.run(effects, None, &mut rig.store).unwrap();
+    rig.until(|c| c.phase == Phase::Calling).await;
+    let offer = rig.fixture.next_offer().await.expect("a second offer");
+    offer.complete().unwrap();
+    rig.until(|c| c.id.is_some()).await;
+    assert_ne!(rig.call().id.as_deref(), Some(first.as_str()));
+    let seq = rig.call().seq;
+    rig.command(CallCommand::HangUp(seq));
+    rig.fixture.shutdown().await.unwrap();
+}

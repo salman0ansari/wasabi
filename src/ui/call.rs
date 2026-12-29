@@ -106,6 +106,7 @@ fn status(call: &Call, now: i64) -> String {
             "Joining… Someone may have to let you in".into()
         }
         Phase::Connecting => "Connecting…".into(),
+        Phase::Reconnecting => "Reconnecting…".into(),
         Phase::Connected => match &call.group {
             Some(group) => match group.people.iter().filter(|p| p.here).count() {
                 0 => "Waiting for others to join".into(),

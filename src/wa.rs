@@ -16,6 +16,7 @@ mod expiry;
 mod files;
 mod interactive;
 mod media;
+mod network;
 mod portrait;
 #[cfg(test)]
 mod read_tests;
@@ -532,6 +533,8 @@ async fn session(
     });
     let mut resync_running = false;
     let (mut calls, mut call_notes) = call::Calls::new(client.clone(), ui.clone());
+    let mut network = network::Watch::default();
+    let mut looked = tokio::time::Instant::now();
 
     loop {
         let now_available = files.available();
@@ -545,6 +548,18 @@ async fn session(
         tokio::select! {
             // The next turn removes it.
             () = tokio::time::sleep(expiring.unwrap_or_default()), if expiring.is_some() => {}
+            () = tokio::time::sleep_until(looked + network::every(calls.busy())), if online => {
+                looked = tokio::time::Instant::now();
+                if network.changed() {
+                    log::info!("the network changed: connecting again");
+                    online = false;
+                    let _ = ui.unbounded_send(Update::Link(Link::Offline));
+                    // The library doesn't tell of a drop that was asked for.
+                    calls.lost(&mut store)?;
+                    let client = client.clone();
+                    tokio::spawn(async move { client.reconnect_immediately().await });
+                }
+            }
             Some(step) = uploads.recv() => step.run(&mut store,cache_cap),
             result = files.next() => {
                 if let Some(completed) = result {files.finish(completed,&mut store, cache_cap);}
@@ -559,6 +574,7 @@ async fn session(
                 match &*event {
                     Event::Connected(_) => {
                         online = true;
+                        network.connected();
                         if looking {
                             tokio::spawn(send_presence(client.clone(), true));
                         }

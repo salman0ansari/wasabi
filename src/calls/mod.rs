@@ -18,6 +18,17 @@ pub const ASKING_SECS: u64 = 6;
 /// How long their asking stays up if we don't hear that they gave up.
 pub const ASKED_SECS: u64 = 30;
 
+/// How long to wait for the network to come back to a call that lost it.
+pub const BACK_SECS: u64 = 60;
+
+/// After that, how long to wait for word that the other side has hung up in
+/// the meantime.
+pub const AGAIN_SECS: u64 = 2;
+
+/// How long before the connection its sound may stop, for both to have gone
+/// by the same change of network.
+const TOGETHER: i64 = 45;
+
 /// How long a reaction stays up.
 pub const REACTION_SECS: u64 = 5;
 
@@ -51,6 +62,9 @@ pub enum Phase {
     /// Answered, the sound not yet through.
     Connecting,
     Connected,
+    /// The network went while connected. Once it is back they are called
+    /// again, or the link's call joined again.
+    Reconnecting,
     /// Over, and why. The next call may start.
     Ended(End),
 }
@@ -164,6 +178,8 @@ pub struct Call {
     pub chat: String,
     /// Set for a call with several people.
     pub group: Option<Group>,
+    /// The link it was joined by.
+    link: Option<String>,
     pub direction: Direction,
     /// A video call: offered as one, or switched to one since.
     pub video: bool,
@@ -213,8 +229,14 @@ impl Call {
     /// Whether the camera or screen can be turned on. A group's voice call
     /// can't be switched to video.
     pub fn can_send_video(&self) -> bool {
-        self.phase != Phase::Incoming
+        !matches!(self.phase, Phase::Incoming | Phase::Reconnecting)
             && (self.video_on || (self.phase == Phase::Connected && self.group.is_none()))
+    }
+
+    /// Whether it can be taken up again after a loss. A group's call can't:
+    /// that would ring everyone.
+    fn resumes(&self) -> bool {
+        self.phase == Phase::Connected && (self.group.is_none() || self.link.is_some())
     }
 
     pub fn active(&self) -> bool {
@@ -319,6 +341,10 @@ pub enum Wait {
     Reaction(u32),
     /// The person rung with this number.
     Invite(u32),
+    /// The network, to come back.
+    Back,
+    /// A moment before calling again.
+    Again,
 }
 
 impl Wait {
@@ -328,6 +354,8 @@ impl Wait {
             Wait::Ask(_) if ask == Some(Ask::Theirs) => ASKED_SECS,
             Wait::Ask(_) => ASKING_SECS,
             Wait::Reaction(_) => REACTION_SECS,
+            Wait::Back => BACK_SECS,
+            Wait::Again => AGAIN_SECS,
         }
     }
 }
@@ -440,6 +468,10 @@ pub struct Calls {
     current: Option<Call>,
     last_seq: u64,
     early: Vec<(String, Signal)>,
+    /// A call whose sound stopped, and when: the connection may follow.
+    stopped: Option<(Call, i64)>,
+    /// The connection is back, for the call that waits for it.
+    back: bool,
 }
 
 impl Calls {
@@ -454,8 +486,10 @@ impl Calls {
 
     /// Forget everything, as after unlinking.
     pub fn clear(&mut self) {
-        self.current = None;
-        self.early.clear();
+        *self = Self {
+            last_seq: self.last_seq,
+            ..Self::default()
+        };
     }
 
     fn begin(
@@ -468,10 +502,12 @@ impl Calls {
     ) -> u64 {
         self.last_seq += 1;
         self.early.clear();
+        self.stopped = None;
         self.current = Some(Call {
             seq: self.last_seq,
             id,
             group: is_group(&chat).then(Group::default),
+            link: None,
             chat,
             direction,
             video,
@@ -510,7 +546,7 @@ impl Calls {
         let Some(call) = self.current.as_mut().filter(|c| c.active()) else {
             return;
         };
-        call.phase = Phase::Ended(end);
+        let before = std::mem::replace(&mut call.phase, Phase::Ended(end));
         call.video_off();
         call.hand = false;
         call.reaction = None;
@@ -519,8 +555,9 @@ impl Calls {
         call.ask = None;
         call.problem = None;
         self.early.clear();
-        // A call by link has no chat to leave a line in.
-        if call.chat.is_empty() {
+        // A call by link has no chat to leave a line in, and one that waits
+        // for the network has left its line.
+        if call.chat.is_empty() || before == Phase::Reconnecting {
             return;
         }
         out.push(Effect::Record(Record {
@@ -569,6 +606,7 @@ impl Calls {
         let seq = self.begin(None, String::new(), Direction::Outgoing, video, now);
         if let Some(call) = self.call(seq) {
             call.phase = Phase::Connecting;
+            call.link = Some(link.clone());
             call.camera = false;
             call.group = Some(Group {
                 link: true,
@@ -612,7 +650,11 @@ impl Calls {
         {
             return Vec::new();
         }
-        if self.active().is_some() {
+        // A call that waits for the network gives way: it may be them.
+        if self
+            .active()
+            .is_some_and(|c| c.phase != Phase::Reconnecting)
+        {
             return vec![
                 Effect::Reject { id: id.clone() },
                 Effect::Record(Record {
@@ -727,11 +769,22 @@ impl Calls {
         }
     }
 
-    /// The connection to WhatsApp dropped, which takes the call with it.
+    /// The connection to WhatsApp dropped, which takes the call with it. One
+    /// that was connected waits to be taken up again.
     pub fn lost(&mut self, now: i64) -> Vec<Effect> {
         let Some(call) = self.active() else {
-            return Vec::new();
+            // Its sound went a moment before, by the same change of network.
+            let stopped = self.stopped.take();
+            return match stopped.filter(|(_, at)| now.saturating_sub(*at) <= TOGETHER) {
+                Some((call, _)) => self.wait_for_network(call),
+                None => Vec::new(),
+            };
         };
+        if call.phase == Phase::Reconnecting {
+            self.back = false;
+            return Vec::new();
+        }
+        let resume = call.resumes().then(|| call.clone());
         let (end, outcome) = match call.phase {
             Phase::Incoming => (End::Missed, Outcome::Missed),
             Phase::Connected => (End::Lost, Outcome::Answered(call.seconds(now))),
@@ -739,11 +792,80 @@ impl Calls {
         };
         let mut out = vec![Effect::Release { seq: call.seq }];
         self.end(end, outcome, &mut out);
+        if let Some(call) = resume {
+            out.extend(self.wait_for_network(call));
+        }
+        out
+    }
+
+    /// Show that the call is to go on. It gets a number of its own, so that
+    /// nothing still said about the old one reaches it.
+    fn wait_for_network(&mut self, call: Call) -> Vec<Effect> {
+        let seq = self.begin(
+            call.id,
+            call.chat,
+            Direction::Outgoing,
+            // As it was sent: a camera that was off stays off.
+            call.camera && !call.sharing,
+            call.started,
+        );
+        self.back = false;
+        if let Some(new) = &mut self.current {
+            new.phase = Phase::Reconnecting;
+            new.muted = call.muted;
+            new.group = call.group.map(|_| Group {
+                link: true,
+                ..Group::default()
+            });
+            new.link = call.link;
+            new.video_on = false;
+            new.their_camera = false;
+            new.camera = false;
+        }
+        vec![Effect::Timer {
+            seq,
+            wait: Wait::Back,
+        }]
+    }
+
+    /// Connected to WhatsApp again.
+    pub fn online(&mut self) -> Vec<Effect> {
+        match self.active() {
+            Some(call) if call.phase == Phase::Reconnecting => {
+                let seq = call.seq;
+                self.back = true;
+                vec![Effect::Timer {
+                    seq,
+                    wait: Wait::Again,
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Take up the call that waited: they are rung, or the link followed.
+    fn again(&mut self, now: i64) -> Vec<Effect> {
+        let Some(old) = self.current.take() else {
+            return Vec::new();
+        };
+        let out = match old.link {
+            Some(link) => self.join(link, old.video, now),
+            None => self.start(old.chat, old.video, now),
+        };
+        if let Some(call) = &mut self.current {
+            // Said to them once it has an id, by `placed`.
+            call.muted = old.muted;
+        }
         out
     }
 
     /// The other side, about the call with WhatsApp's `id`.
     pub fn signal(&mut self, id: &str, signal: Signal, now: i64) -> Vec<Effect> {
+        if signal == Signal::Ended {
+            // It was they who ended it, not the network.
+            self.stopped
+                .take_if(|(call, _)| call.id.as_deref() == Some(id));
+        }
         let Some(call) = self.current.as_mut().filter(|c| c.active()) else {
             return Vec::new();
         };
@@ -787,6 +909,7 @@ impl Calls {
                     Phase::Incoming => (End::Missed, Outcome::Missed),
                     Phase::Connected => (End::Ended, Outcome::Answered(call.seconds(now))),
                     Phase::Connecting => (End::Failed, Outcome::Failed),
+                    Phase::Reconnecting => (End::Ended, Outcome::Failed),
                     _ if group => (End::NoAnswer, Outcome::NoAnswer),
                     _ => (End::Declined, Outcome::Declined),
                 };
@@ -978,7 +1101,12 @@ impl Calls {
     /// Sound can pass: the call is on.
     pub fn connected(&mut self, seq: u64, now: i64) -> Vec<Effect> {
         match self.call(seq) {
-            Some(call) if !matches!(call.phase, Phase::Incoming | Phase::Connected) => {
+            Some(call)
+                if !matches!(
+                    call.phase,
+                    Phase::Incoming | Phase::Connected | Phase::Reconnecting
+                ) =>
+            {
                 call.phase = Phase::Connected;
                 call.connected = Some(now);
                 // A mute or camera off chosen while it rang has to be said
@@ -997,19 +1125,25 @@ impl Calls {
         };
         let (end, outcome) = match call.phase {
             // Nothing of ours runs yet for a call that only rings.
-            Phase::Incoming => return Vec::new(),
+            Phase::Incoming | Phase::Reconnecting => return Vec::new(),
             Phase::Connected => (End::Ended, Outcome::Answered(call.seconds(now))),
             _ => (End::Failed, Outcome::Failed),
         };
+        // Most often they hung up; if it was the network, `lost` comes next.
+        let stopped = call.resumes().then(|| (call.clone(), now));
         let mut out = vec![Effect::Terminate { seq }];
         self.end(end, outcome, &mut out);
+        self.stopped = stopped;
         out
     }
 
     /// The user's camera button. In a voice call it asks them to switch; when
     /// they have asked, it is the yes.
     pub fn camera(&mut self, seq: u64, on: bool) -> Vec<Effect> {
-        let Some(call) = self.call(seq).filter(|c| c.phase != Phase::Incoming) else {
+        let Some(call) = self
+            .call(seq)
+            .filter(|c| !matches!(c.phase, Phase::Incoming | Phase::Reconnecting))
+        else {
             return Vec::new();
         };
         if !on {
@@ -1091,7 +1225,10 @@ impl Calls {
 
     /// The other side, about video.
     pub fn peer_video(&mut self, seq: u64, what: PeerVideo) -> Vec<Effect> {
-        let Some(call) = self.call(seq).filter(|c| c.phase != Phase::Incoming) else {
+        let Some(call) = self
+            .call(seq)
+            .filter(|c| !matches!(c.phase, Phase::Incoming | Phase::Reconnecting))
+        else {
             return Vec::new();
         };
         let ours = call.ask == Some(Ask::Ours);
@@ -1175,7 +1312,8 @@ impl Calls {
         }
     }
 
-    pub fn timeout(&mut self, seq: u64, wait: Wait) -> Vec<Effect> {
+    pub fn timeout(&mut self, seq: u64, wait: Wait, now: i64) -> Vec<Effect> {
+        let back = self.back;
         let Some(call) = self.call(seq) else {
             return Vec::new();
         };
@@ -1193,6 +1331,11 @@ impl Calls {
                 out.push(Effect::Terminate { seq });
                 self.end(End::Failed, Outcome::Failed, &mut out);
             }
+            (Wait::Back, Phase::Reconnecting) => {
+                self.end(End::Lost, Outcome::Failed, &mut out);
+            }
+            // Unless it went again.
+            (Wait::Again, Phase::Reconnecting) if back => return self.again(now),
             (Wait::Reaction(n), _) => {
                 let old = |r: &mut Reaction| r.number == n;
                 call.reaction.take_if(old);

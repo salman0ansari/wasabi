@@ -413,6 +413,11 @@ impl Calls {
         self.run(effects, None, store)
     }
 
+    /// Whether a call is under way, or waits for the network.
+    pub(super) fn busy(&self) -> bool {
+        self.rules.active().is_some()
+    }
+
     fn offline(&self) -> Result<()> {
         let _ = self.ui.unbounded_send(Update::Problem(
             "You're offline. Calls need a connection.".into(),
@@ -590,6 +595,10 @@ impl Calls {
                 }
             },
             Event::Disconnected(_) => self.lost(store),
+            Event::Connected(_) => {
+                let effects = self.rules.online();
+                self.run(effects, None, store)
+            }
             _ => Ok(()),
         }
     }
@@ -732,7 +741,7 @@ impl Calls {
                 }) => self.their_video(seq, state, upgrade_token),
                 Some(_) => Vec::new(),
             },
-            Note::Timer { seq, wait } => self.rules.timeout(seq, wait),
+            Note::Timer { seq, wait } => self.rules.timeout(seq, wait, now),
             Note::Devices {
                 seq,
                 microphone,
@@ -1132,7 +1141,9 @@ impl Calls {
                 Effect::Record(record) => records.push(record),
             }
         }
-        if self.rules.active().is_none() {
+        // One that waits for the network holds no microphone or camera either.
+        let active = self.rules.active();
+        if active.is_none_or(|c| c.phase == Phase::Reconnecting) {
             self.release();
         }
         self.publish();
