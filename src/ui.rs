@@ -637,9 +637,17 @@ impl Wasabi {
                 d.fill(color(self.chat_background()))
             })
             .when(self.thread.is_some() && self.settings.wallpaper, |d| {
-                d.child(layout::wallpaper(space, height).absolute(0., 0.))
+                d.child(
+                    layout::wallpaper(space, height)
+                        .key("chat-wallpaper")
+                        .absolute(0., 0.),
+                )
             })
-            .child(self.render_thread(space));
+            .child(self.render_thread(space).key(if self.thread.is_some() {
+                "conversation"
+            } else {
+                "empty-thread"
+            }));
         row()
             .size(width, height)
             .child(self.rail().key("rail"))

@@ -390,14 +390,15 @@ impl Wasabi {
         self.highlight = at.map(|(row, _)| row);
         self.inbox.selected = self.chats.iter().position(|c| c.jid == jid);
         self.selected = Some(jid.clone());
-        self.mentions_open(&jid);
+        let group = jid.ends_with("@g.us").then(|| jid.clone());
         self.restore_draft(&jid, tx);
         if self.selected_chat().is_some_and(|c| c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
         let paths = self.paths.clone();
         let chat = jid.clone();
-        self.opening = Some(self.work(
+        self.opening = self.first_page(
+            tx,
             move || {
                 read(&paths, |s| {
                     // Read before the messages, so a change in between
@@ -416,10 +417,10 @@ impl Wasabi {
                     let security = s.security_changes(&chat)?;
                     Ok((s.chat_name(&chat)?, messages, version, pinned, security))
                 })
+                .unwrap_or_default()
             },
-            move |this, loaded, tx| {
+            move |this, (name, messages, version, pinned, security), tx| {
                 this.opening = None;
-                let (name, messages, version, pinned, security) = loaded.unwrap_or_default();
                 this.thread = Some(Thread {
                     reached_start: at.is_none() && messages.len() < PAGE,
                     jid,
@@ -441,7 +442,11 @@ impl Wasabi {
                 // Changes stored while this was read found no chat to reload.
                 this.refresh_thread();
             },
-        ));
+        );
+        // Let the page take the reader before a large member list.
+        if let Some(chat) = group {
+            self.mentions_open(&chat);
+        }
     }
 
     /// Bring a message of the open chat to the top and tint it for a moment.
@@ -1239,61 +1244,114 @@ mod tests {
         assert_eq!(inbox.archived, None);
     }
 
+    fn test_app(dir: &std::path::Path) -> rune::App<Wasabi> {
+        let spec = rune::AppSpec::without_init("test", (800., 600.), |_: &Wasabi, _| el());
+        let handle = Rc::new(std::cell::OnceCell::<rune::AppHandle<Wasabi>>::new());
+        let slot = handle.clone();
+        let paths = Paths {
+            account: dir.join("account"),
+            wa_db: dir.join("whatsapp.db"),
+            app_db: dir.join("wasabi.db"),
+            root: dir.to_owned(),
+        };
+        let app = rune::App::new_with(spec, move || {
+            Wasabi::empty(
+                slot.get().unwrap().clone(),
+                paths,
+                tokio::sync::mpsc::unbounded_channel().0,
+                Settings::default(),
+                false,
+                futures::channel::mpsc::unbounded().0,
+            )
+        });
+        let _ = handle.set(app.handle());
+        app
+    }
+
+    #[test]
+    fn slow_page_yields_to_the_window_and_only_the_latest_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut rt = app.headless_runtime((800., 600.), rune::Env::new(false, 1.));
+        let (seen, results) = std::sync::mpsc::channel();
+        let mut gates = Vec::new();
+        for page in [1, 2] {
+            let (release, gate) = std::sync::mpsc::channel();
+            gates.push(release);
+            let seen = seen.clone();
+            rt.update(move |state, tx| {
+                state.opening = state.first_page(
+                    tx,
+                    move || {
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        page
+                    },
+                    move |_, result, _| seen.send(result).unwrap(),
+                );
+                assert!(state.opening.is_some());
+            });
+        }
+        // The cancelled worker may already have dropped its gate.
+        let _ = gates[0].send(());
+        gates[1].send(()).unwrap();
+        drop(seen);
+        let start = std::time::Instant::now();
+        let mut delivered = Vec::new();
+        loop {
+            rt.frame(1. / 60.);
+            match results.try_recv() {
+                Ok(page) => delivered.push(page),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        assert_eq!(delivered, [2]);
+    }
+
     #[test]
     fn startup_uses_ready_chats_and_unlink_resets_a_pending_read() {
-        let spec = rune::AppSpec::without_init("test", (800., 600.), |_: &Wasabi, _| el());
-        let app = rune::App::new_with(spec, || unreachable!());
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_owned();
-        let paths = Paths {
-            account: root.join("account"),
-            wa_db: root.join("whatsapp.db"),
-            app_db: root.join("wasabi.db"),
-            root,
-        };
-        let mut state = Wasabi::empty(
-            app.handle(),
-            paths,
-            tokio::sync::mpsc::unbounded_channel().0,
-            Settings::default(),
-            false,
-            futures::channel::mpsc::unbounded().0,
-        );
-
-        let snapshot = || {
-            Some(Loaded {
-                chats: vec![ChatSummary {
-                    jid: "old".into(),
+        let app = test_app(dir.path());
+        let mut rt = app.headless_runtime((800., 600.), rune::Env::new(false, 1.));
+        rt.update(|state, tx| {
+            let snapshot = || {
+                Some(Loaded {
+                    chats: vec![ChatSummary {
+                        jid: "old".into(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
+                })
+            };
+            let (sender, rx) = tokio::sync::oneshot::channel();
+            assert!(sender.send(snapshot()).is_ok());
+            InitialInbox(rx).show(state);
+            assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
+            let mut update = snapshot().unwrap();
+            update.channels.push(ChatSummary {
+                jid: "news@newsletter".into(),
                 ..Default::default()
-            })
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(tx.send(snapshot()).is_ok());
-        InitialInbox(rx).show(&mut state);
-        assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
-        let mut update = snapshot().unwrap();
-        update.channels.push(ChatSummary {
-            jid: "news@newsletter".into(),
-            ..Default::default()
-        });
-        let original = state.chats.as_ptr();
-        assert!(state.show_chats(update));
-        assert_eq!(state.chats.as_ptr(), original);
-        state.page = nav::Page::Updates;
-        assert_eq!(state.inbox_chat(0).unwrap().jid, "news@newsletter");
-        state.page = nav::Page::Chats;
-        assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
+            });
+            let original = state.chats.as_ptr();
+            assert!(state.show_chats(update));
+            assert_eq!(state.chats.as_ptr(), original);
+            state.page = nav::Page::Updates;
+            assert_eq!(state.inbox_chat(0).unwrap().jid, "news@newsletter");
+            state.page = nav::Page::Chats;
+            assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        InitialInbox(rx).show(&mut state);
-        assert!(!state.chats_refresh.begin());
-        let account = state.account_generation;
-        state.apply(vec![Update::Wiped], &mut Tx::default());
-        assert!(tx.send(snapshot()).is_ok());
-        assert_ne!(account, state.account_generation);
-        assert_eq!(state.inbox_len(), 0);
-        assert!(state.chats_refresh.begin());
+            let (sender, rx) = tokio::sync::oneshot::channel();
+            InitialInbox(rx).show(state);
+            assert!(!state.chats_refresh.begin());
+            let account = state.account_generation;
+            state.apply(vec![Update::Wiped], tx);
+            assert!(sender.send(snapshot()).is_ok());
+            assert_ne!(account, state.account_generation);
+            assert_eq!(state.inbox_len(), 0);
+            assert!(state.chats_refresh.begin());
+        });
+        rt.frame(1. / 60.);
+        rt.update(|state, _| assert_eq!(state.inbox_len(), 0));
     }
 }
