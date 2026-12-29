@@ -2316,9 +2316,9 @@ impl Writer<'_> {
         }
         self.tx.run(
             "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived, cleared_ts,
-                 read_upto, read_at, marked_at, background)
+                 read_upto, read_at, marked_at, background, draft, muted_until)
              SELECT ?2, name, last_ts, unread, pinned, archived, cleared_ts,
-                 read_upto, read_at, marked_at, background FROM chats WHERE jid = ?1
+                 read_upto, read_at, marked_at, background, draft, muted_until FROM chats WHERE jid = ?1
              ON CONFLICT (jid) DO UPDATE SET
                  name = COALESCE(chats.name, excluded.name),
                  last_ts = MAX(chats.last_ts, excluded.last_ts),
@@ -2328,7 +2328,12 @@ impl Writer<'_> {
                  cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts),
                  read_upto = MAX(chats.read_upto, excluded.read_upto),
                  read_at = MAX(chats.read_at, excluded.read_at),
-                 marked_at = MAX(chats.marked_at, excluded.marked_at),
+                 marked_at = CASE WHEN MAX(chats.read_at, excluded.read_at) >
+                                       MAX(chats.marked_at, excluded.marked_at)
+                                  THEN 0 ELSE MAX(chats.marked_at, excluded.marked_at) END,
+                 draft = COALESCE(chats.draft, excluded.draft),
+                 muted_until = CASE WHEN -1 IN (chats.muted_until, excluded.muted_until)
+                                    THEN -1 ELSE MAX(chats.muted_until, excluded.muted_until) END,
                  background = COALESCE(chats.background, excluded.background)",
             params![from, to],
         )?;
@@ -5878,12 +5883,17 @@ mod tests {
             w.insert_message(&msg(A, A, "1", 10, "old"))?;
             w.insert_message(&msg(A_LID, A_LID, "2", 20, "new"))?;
             w.insert_message(&msg(A_LID, A_LID, "1", 10, "old dup"))?;
+            w.set_draft(A_LID, "unfinished")?;
+            w.set_muted(A_LID, -1)?;
+            w.set_muted(A, 1000)?;
             w.add_alias(A_LID, A)
         })
         .unwrap();
         let chats = s.chats().unwrap();
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].jid, A);
+        assert_eq!(chats[0].draft.as_deref(), Some("unfinished"));
+        assert!(chats[0].muted);
         assert_eq!(s.messages(A, None, 50).unwrap().len(), 2);
         // Later messages under the alias land in the same chat.
         s.write(|w| {
