@@ -485,16 +485,8 @@ pub fn start(ui: UiSender<Update>, wa: tokio::sync::mpsc::UnboundedSender<Comman
     std::thread::Builder::new()
         .name("wasabi-plugins".into())
         .spawn(move || {
-            let engine = match engine() {
-                Ok(engine) => engine,
-                Err(e) => {
-                    log::error!("plugins are off: {e:#}");
-                    return;
-                }
-            };
-            start_clock(&engine);
             let mut host = Host {
-                engine,
+                engine: None,
                 ui,
                 wa,
                 db,
@@ -926,7 +918,7 @@ struct Running {
 }
 
 struct Host {
-    engine: Engine,
+    engine: Option<Engine>,
     ui: UiSender<Update>,
     wa: tokio::sync::mpsc::UnboundedSender<Command>,
     db: PathBuf,
@@ -937,8 +929,20 @@ struct Host {
 
 impl Host {
     fn reload(&mut self) {
+        self.reload_grants(Grants::load());
+    }
+
+    fn reload_grants(&mut self, grants: Grants) {
         self.running.clear();
-        let grants = Grants::load();
+        if !grants.0.values().any(|g| g.enabled) {
+            // The UI already starts with the built-in commands. After a
+            // plugin has run, disabling it must also remove its menus.
+            if self.engine.is_some() {
+                self.publish_commands();
+                self.publish_compose();
+            }
+            return;
+        }
         for found in discover(&plugins_dir()) {
             let Some(grant) = grants.0.get(&found.manifest.id).filter(|g| g.enabled) else {
                 continue;
@@ -985,10 +989,20 @@ impl Host {
         }
     }
 
-    fn load(&self, found: &Found, grant: &Grant) -> Result<Running> {
-        let component = Component::from_file(&self.engine, &found.wasm)
+    fn load(&mut self, found: &Found, grant: &Grant) -> Result<Running> {
+        // Pay for Wasmtime and its deadline thread only when an enabled
+        // plugin is actually installed. Subsequent reloads reuse the engine.
+        let runtime: &Engine = match &mut self.engine {
+            Some(runtime) => runtime,
+            slot => {
+                let runtime = engine()?;
+                start_clock(&runtime);
+                slot.insert(runtime)
+            }
+        };
+        let component = Component::from_file(runtime, &found.wasm)
             .map_err(|e| anyhow::anyhow!("not a WASM component: {e}"))?;
-        let mut linker = Linker::new(&self.engine);
+        let mut linker = Linker::new(runtime);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(why)?;
         Plugin::add_to_linker::<State, HasSelf<State>>(&mut linker, |s| s).map_err(why)?;
         // Only what it both asked for and was given.
@@ -1028,7 +1042,7 @@ impl Host {
             ui: self.ui.clone(),
             wa: self.wa.clone(),
         };
-        let mut store = Store::new(&self.engine, state);
+        let mut store = Store::new(runtime, state);
         store.limiter(|s| &mut s.limits);
         // Past the time limit: carry on only by as much as was spent
         // waiting on wasabi; the plugin's own code gets the full limit.
@@ -1389,7 +1403,7 @@ mod tests {
         // No clock in this test, so no deadline either.
         let host_engine = Engine::new(&engine_config).unwrap();
         let mut host = Host {
-            engine: host_engine,
+            engine: Some(host_engine),
             ui,
             wa,
             db: dir.path().join("wasabi.db"),
@@ -1507,11 +1521,8 @@ mod tests {
         crate::store::Store::open(&dir.path().join("wasabi.db")).unwrap();
         let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, _wa_rx) = tokio::sync::mpsc::unbounded_channel();
-        let engine = engine().unwrap();
-        // The real clock, which only ticks while a call runs.
-        start_clock(&engine);
         let mut host = Host {
-            engine,
+            engine: None,
             ui,
             wa,
             db: dir.path().join("wasabi.db"),
@@ -1606,10 +1617,8 @@ mod tests {
         assert_eq!(manifest.permissions, [Permission::Messages]);
         let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
-        let engine = engine().unwrap();
-        start_clock(&engine);
         let mut host = Host {
-            engine,
+            engine: None,
             ui,
             wa,
             db: PathBuf::new(),
@@ -1674,13 +1683,15 @@ mod tests {
         let (ui, _ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, _wa_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut host = Host {
-            engine: engine().unwrap(),
+            engine: None,
             ui,
             wa,
             db,
             running: Vec::new(),
             composing: Vec::new(),
         };
+        host.reload_grants(Grants::default());
+        assert!(host.engine.is_none());
         host.forget("gone");
         assert_eq!(data::get(&file, "gone", "k"), Ok(None));
         assert_eq!(data::get(&file, "kept", "k"), Ok(Some("2".into())));
@@ -1702,10 +1713,8 @@ mod tests {
         .unwrap();
         let (ui, mut ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, mut wa_rx) = tokio::sync::mpsc::unbounded_channel();
-        let engine = engine().unwrap();
-        start_clock(&engine);
         let mut host = Host {
-            engine,
+            engine: None,
             ui,
             wa,
             db: PathBuf::new(),
@@ -1763,10 +1772,8 @@ mod tests {
         crate::store::Store::open(&dir.join("wasabi.db")).unwrap();
         let (ui, ui_rx) = futures::channel::mpsc::unbounded();
         let (wa, wa_rx) = tokio::sync::mpsc::unbounded_channel();
-        let engine = engine().unwrap();
-        start_clock(&engine);
         let mut host = Host {
-            engine,
+            engine: None,
             ui,
             wa,
             db: dir.join("wasabi.db"),
