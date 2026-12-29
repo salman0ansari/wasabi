@@ -31,6 +31,8 @@ pub enum Request {
     Unblock(String, Reply<()>),
     /// Drop every downloaded file. Messages stay.
     ClearMedia(Reply<()>),
+    /// Drop the downloaded files of these messages, which stay.
+    DropFiles(Vec<i64>, Reply<()>),
     /// How many MiB of downloaded media to keep from now on.
     CacheLimit(u32, Reply<()>),
     /// Note in the chat that this contact's security code changed: their
@@ -269,11 +271,12 @@ pub(super) fn handle(request: Request, session: Session<'_>) -> Result<()> {
             })
         }
         Request::ClearMedia(reply) => {
-            let result = session.store.write(|w| w.trim_media(0)).map_err(|e| {
-                log::warn!("could not clear media: {e:#}");
-                "Couldn't clear the media.".to_owned()
-            });
-            let _ = reply.send(result);
+            let result = session.store.write(|w| w.trim_media(0));
+            let _ = reply.send(cleaned(session.store, result));
+        }
+        Request::DropFiles(rows, reply) => {
+            let result = session.store.write(|w| w.drop_files(&rows));
+            let _ = reply.send(cleaned(session.store, result));
         }
         Request::CacheLimit(mib, reply) => {
             *session.cache_cap = i64::from(mib) * 1024 * 1024;
@@ -282,6 +285,20 @@ pub(super) fn handle(request: Request, session: Session<'_>) -> Result<()> {
             session.store.write(|w| w.trim_media(cap))?;
             let _ = reply.send(Ok(()));
         }
+    }
+    Ok(())
+}
+
+/// Files were removed, or couldn't be: what to say, once the disk has the
+/// space back.
+fn cleaned(store: &Store, result: anyhow::Result<()>) -> Result<(), String> {
+    result.map_err(|e| {
+        log::warn!("could not clear media: {e:#}");
+        "Couldn't clear the media.".to_owned()
+    })?;
+    // The space is used again by itself if this fails, on a full disk say.
+    if let Err(e) = store.give_back() {
+        log::warn!("could not shrink the database: {e:#}");
     }
     Ok(())
 }

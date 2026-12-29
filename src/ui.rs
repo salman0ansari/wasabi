@@ -42,6 +42,7 @@ mod select;
 mod share;
 mod sidebar;
 mod smiley;
+mod storage;
 mod theme;
 mod thread;
 mod updates;
@@ -155,6 +156,8 @@ pub struct Wasabi {
     starred: Rc<Vec<SearchHit>>,
     /// The Calls page.
     history: history::Calls,
+    /// The storage manager in Settings.
+    manager: storage::Manager,
     mentions: mention::Mentions,
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
@@ -447,6 +450,7 @@ impl Wasabi {
             selecting: None,
             starred: Rc::default(),
             history: Default::default(),
+            manager: Default::default(),
             mentions: Default::default(),
             info: Default::default(),
             poll_form: None,

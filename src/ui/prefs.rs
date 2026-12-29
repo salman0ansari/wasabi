@@ -117,8 +117,8 @@ const SECTIONS: [Section; 7] = [
         key: "settings-storage",
         icon: Icon::Database,
         title: "Storage",
-        note: "Downloaded media, auto-download",
-        also: "cache clear limit disk space quality download hd photos audio videos documents",
+        note: "Space used by chat, large files, auto-download",
+        also: "manage free usage size remove delete cache clear limit disk space quality download hd photos audio videos documents",
     },
     Section {
         sub: Sub::Shortcuts,
@@ -200,6 +200,7 @@ impl Wasabi {
     pub(super) fn reset_settings(&mut self) {
         self.prefs.sub = None;
         self.prefs.confirm = None;
+        self.close_files();
         self.prefs.search.set("");
         self.prefs.privacy.choosing = None;
         self.leave_profile();
@@ -233,6 +234,7 @@ impl Wasabi {
         }
         let stepped = self.prefs.confirm.take().is_some()
             || self.leave_profile()
+            || self.close_files()
             || self.prefs.privacy.choosing.take().is_some()
             || self.prefs.sub.take().is_some();
         if stepped {
@@ -318,6 +320,7 @@ impl Wasabi {
                 .find(|s| s.sub == sub)
                 .map_or("Settings", |s| s.title),
         };
+        let files = self.files_title().filter(|_| sub == Some(Sub::Storage));
         // The Profile button on the rail opens a page with nothing behind it.
         let back = (sub.is_some() && !profile_page).then(|| {
             round_button("settings-back", "Back", Icon::ArrowLeft).on_press(
@@ -326,6 +329,13 @@ impl Wasabi {
                 },
             )
         });
+        if let Some(title) = files {
+            return col()
+                .grow(1.)
+                .min_h(0.)
+                .child(header(back, title))
+                .child(self.files_page().grow(1.).min_h(0.));
+        }
         let body = match sub {
             None => self.settings_list(),
             Some(Sub::Profile) => self.profile_page(),

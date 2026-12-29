@@ -143,6 +143,7 @@ impl Wasabi {
         self.status = None;
         self.starred = Rc::default();
         self.history = Default::default();
+        self.manager = Default::default();
         self.revealed.clear();
         self.drafts.clear();
         self.typing = None;

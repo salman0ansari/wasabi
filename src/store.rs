@@ -31,6 +31,7 @@ mod sql;
 pub use calls::CallEntry;
 pub use search::was_stopped;
 use sql::Sql;
+pub use usage::{ChatUsage, StoredFile};
 
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
 use crate::settings::ChatColour;
@@ -513,3 +514,4 @@ pub fn display_jid(jid: &str) -> String {
 pub(crate) mod migration_tests;
 #[cfg(test)]
 mod tests;
+mod usage;

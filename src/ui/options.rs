@@ -34,12 +34,14 @@ fn limit_label(mib: u32) -> String {
     }
 }
 
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     let mib = bytes as f64 / (1024. * 1024.);
     if bytes == 0 {
         "Nothing".into()
     } else if mib < 1. {
         format!("{} KB", bytes.div_ceil(1024))
+    } else if mib >= 1024. {
+        format!("{:.1} GB", mib / 1024.)
     } else {
         format!("{mib:.1} MB")
     }
@@ -540,6 +542,7 @@ impl Wasabi {
     }
 
     pub(super) fn load_storage(&mut self) {
+        self.load_usage();
         if !matches!(self.prefs.storage, Load::Ready(_)) {
             self.prefs.storage = Load::Loading;
         }
@@ -662,6 +665,7 @@ impl Wasabi {
                     ),
                 )
             })
+            .children(self.largest_link())
             .child(heading("Media auto-download"))
             .child(self.auto_switch(Auto::Photos))
             .child(self.auto_switch(Auto::Audio))
@@ -700,6 +704,7 @@ impl Wasabi {
                     muted("A smaller size removes the oldest downloads. Messages stay.").wrap(),
                 ),
             )
+            .child(self.usage_list())
     }
 
     pub(super) fn shortcuts_page(&self) -> El {
