@@ -47,7 +47,7 @@ impl Inbox {
 
 /// What the chat list and the Updates page show.
 #[derive(Default)]
-pub(super) struct Loaded {
+struct Loaded {
     chats: Vec<ChatSummary>,
     own_jid: Option<String>,
     own_name: Option<String>,
@@ -56,8 +56,38 @@ pub(super) struct Loaded {
     blocked: std::collections::HashSet<String>,
 }
 
-pub(super) fn load(paths: &Paths) -> anyhow::Result<Loaded> {
-    read(paths, |s| {
+/// Start the first read while the window and renderer are being set up.
+/// A slow disk or a busy database must never hold up the first frame.
+pub(crate) struct InitialInbox(tokio::sync::oneshot::Receiver<Option<Loaded>>);
+
+impl InitialInbox {
+    pub(crate) fn start(paths: Paths) -> Self {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        background().spawn_blocking(move || {
+            let _ = tx.send(load(&paths).ok());
+        });
+        Self(rx)
+    }
+
+    pub(super) fn show(mut self, app: &mut Wasabi) {
+        if let Ok(loaded) = self.0.try_recv() {
+            if let Some(loaded) = loaded {
+                app.show_chats(loaded);
+            }
+            return;
+        }
+        // Join the normal refresh sequence so a newer update wins. The
+        // account check in wait also discards this result after unlink.
+        app.chats_refresh.begin();
+        app.wait(self.0, |this, result, _| {
+            this.finish_chats(result.ok().flatten());
+        })
+        .detach();
+    }
+}
+
+fn load(paths: &Paths) -> anyhow::Result<Loaded> {
+    read_on(&INBOX, paths, |s| {
         Ok(Loaded {
             chats: s.chats()?,
             own_jid: s.meta("own_pn")?.or(s.meta("own_lid")?),
@@ -208,18 +238,20 @@ impl Wasabi {
         let paths = self.paths.clone();
         self.reread(
             move || load(&paths),
-            |this, loaded, _tx| {
-                if this.chats_refresh.end() {
-                    this.reload_chats();
-                }
-                // What's showing is better than nothing.
-                loaded.is_some_and(|loaded| this.show_chats(loaded))
-            },
+            |this, loaded, _tx| this.finish_chats(loaded),
         );
     }
 
+    fn finish_chats(&mut self, loaded: Option<Loaded>) -> bool {
+        if self.chats_refresh.end() {
+            self.reload_chats();
+        }
+        // Keep what's showing on a failed read.
+        loaded.is_some_and(|loaded| self.show_chats(loaded))
+    }
+
     /// Returns whether anything is different.
-    pub(super) fn show_chats(&mut self, loaded: Loaded) -> bool {
+    fn show_chats(&mut self, loaded: Loaded) -> bool {
         let same = self.chats == loaded.chats
             && self.own_jid == loaded.own_jid
             && self.own_name == loaded.own_name
@@ -1187,5 +1219,51 @@ mod tests {
         assert_eq!(inbox.rows, [0, 1]);
         assert_eq!(inbox.selected, None);
         assert_eq!(inbox.archived, None);
+    }
+
+    #[test]
+    fn startup_uses_ready_chats_and_unlink_resets_a_pending_read() {
+        let spec = rune::AppSpec::without_init("test", (800., 600.), |_: &Wasabi, _| el());
+        let app = rune::App::new_with(spec, || unreachable!());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let paths = Paths {
+            account: root.join("account"),
+            wa_db: root.join("whatsapp.db"),
+            app_db: root.join("wasabi.db"),
+            root,
+        };
+        let mut state = Wasabi::empty(
+            app.handle(),
+            paths,
+            tokio::sync::mpsc::unbounded_channel().0,
+            Settings::default(),
+            false,
+            futures::channel::mpsc::unbounded().0,
+        );
+
+        let snapshot = || {
+            Some(Loaded {
+                chats: vec![ChatSummary {
+                    jid: "old".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(tx.send(snapshot()).is_ok());
+        InitialInbox(rx).show(&mut state);
+        assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        InitialInbox(rx).show(&mut state);
+        assert!(!state.chats_refresh.begin());
+        let account = state.account_generation;
+        state.apply(vec![Update::Wiped], &mut Tx::default());
+        assert!(tx.send(snapshot()).is_ok());
+        assert_ne!(account, state.account_generation);
+        assert_eq!(state.inbox_len(), 0);
+        assert!(state.chats_refresh.begin());
     }
 }

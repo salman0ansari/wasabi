@@ -65,6 +65,7 @@ use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::store::{SearchHit, Store};
 use crate::wa::{ChatAction, Command, Update};
+pub(crate) use chats::InitialInbox;
 use icons::{Icon, icon};
 use rt::{BODY, SMALL, SharedString, Task, TextField, When, color, style};
 
@@ -342,6 +343,7 @@ impl Wasabi {
         paths: Paths,
         commands: UnboundedSender<Command>,
         mut updates: UnboundedReceiver<Update>,
+        inbox: InitialInbox,
         settings: Settings,
         has_tray: bool,
         opener: notify::Opener,
@@ -363,9 +365,7 @@ impl Wasabi {
         prefs::apply(&settings);
         let mut this = Self::empty(app, paths, commands, settings, has_tray, opener);
         this.watch_config();
-        // Read before the first frame, so it opens on the chats.
-        let chats = chats::load(&this.paths).unwrap_or_default();
-        this.show_chats(chats);
+        inbox.show(&mut this);
         this
     }
 
@@ -664,6 +664,9 @@ struct Reader {
 }
 type Slot = std::sync::Mutex<Option<Reader>>;
 static READER: Slot = Slot::new(None);
+/// A full inbox read can take longer than a frame. Leave the foreground
+/// reader free for opening a conversation and paging through its history.
+static INBOX: Slot = Slot::new(None);
 /// Searching reads far more than anything else, so it has a connection of its
 /// own: a chat opens at once while a search is still running.
 static SEARCHER: Slot = Slot::new(None);
@@ -730,7 +733,7 @@ fn file_id(file: &std::fs::Metadata) -> (u64, u64) {
 /// Let go of the database, for it to be deleted.
 #[cfg(windows)]
 pub(crate) fn close_readers() {
-    for slot in [&READER, &SEARCHER] {
+    for slot in [&READER, &INBOX, &SEARCHER] {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
@@ -845,6 +848,7 @@ mod tests {
         drop(Store::open(&paths.app_db).unwrap());
         read(&paths, |_| Ok(())).unwrap();
         read_aside(&paths, |_| Ok(())).unwrap();
+        read_on(&INBOX, &paths, |_| Ok(())).unwrap();
         crate::wa::wipe(&paths).unwrap();
         assert!(!paths.account.exists());
     }
