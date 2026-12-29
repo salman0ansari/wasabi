@@ -213,6 +213,7 @@ impl Wasabi {
         self.smileys = Default::default();
         self.search = Default::default();
         self.picker = Default::default();
+        self.emoji_tabs = Default::default();
         self.phone = Default::default();
         self.new_chat = Default::default();
         self.info = Default::default();

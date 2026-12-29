@@ -10,6 +10,7 @@ pub(super) struct Mentions {
     members: Rc<Vec<Member>>,
     /// What follows the "@" being typed, lowercase.
     query: Option<String>,
+    suggestions: Vec<Member>,
     /// Names picked in this message, with whom they stand for.
     picked: Vec<(String, String)>,
     /// We're an admin of this group, so can delete others' messages.
@@ -19,6 +20,46 @@ pub(super) struct Mentions {
 
 /// The most names offered at once.
 const SHOWN: usize = 6;
+
+impl Mentions {
+    fn set_query(&mut self, query: Option<String>) {
+        if self.query != query {
+            self.query = query;
+            self.rank();
+        }
+    }
+
+    fn rank(&mut self) {
+        self.suggestions = self
+            .query
+            .as_deref()
+            .map(|q| self.matching(q))
+            .unwrap_or_default();
+    }
+
+    /// Members matching a query, best first.
+    fn matching(&self, query: &str) -> Vec<Member> {
+        if query.is_empty() {
+            return self.members.iter().take(SHOWN).cloned().collect();
+        }
+        let mut fuzzy = super::fuzzy::Fuzzy::new(query);
+        let mut found: Vec<(u32, &Member)> = self
+            .members
+            .iter()
+            .filter_map(|m| {
+                // A typed number finds the member, after any name matches.
+                let by_number = m.jid.starts_with(query).then_some(0);
+                fuzzy.score(&m.name).or(by_number).map(|score| (score, m))
+            })
+            .collect();
+        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        found
+            .into_iter()
+            .take(SHOWN)
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+}
 
 impl Wasabi {
     /// A chat was opened: for a group, get its members.
@@ -58,11 +99,14 @@ impl Wasabi {
                 Some((members, admin)) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
                     let now = &mut this.mentions;
                     let (includes_me, admin) = (admin.is_some(), admin.unwrap_or(false));
-                    let same = *now.members == members
-                        && (now.includes_me, now.admin) == (includes_me, admin);
-                    now.members = Rc::new(members);
+                    let changed = *now.members != members;
+                    if changed {
+                        now.members = Rc::new(members);
+                        now.rank();
+                    }
+                    let role_changed = (now.includes_me, now.admin) != (includes_me, admin);
                     (now.includes_me, now.admin) = (includes_me, admin);
-                    !same
+                    changed || role_changed
                 }
                 _ => false,
             },
@@ -93,28 +137,7 @@ impl Wasabi {
             .then(|| mention_query(text))
             .flatten()
             .map(str::to_lowercase);
-        self.mentions.query = query;
-    }
-
-    /// Members matching a query, best first.
-    fn matching(&self, query: &str) -> Vec<Member> {
-        let mut fuzzy = super::fuzzy::Fuzzy::new(query);
-        let mut found: Vec<(u32, &Member)> = self
-            .mentions
-            .members
-            .iter()
-            .filter_map(|m| {
-                // A typed number finds the member, after any name matches.
-                let by_number = m.jid.starts_with(query).then_some(0);
-                fuzzy.score(&m.name).or(by_number).map(|score| (score, m))
-            })
-            .collect();
-        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        found
-            .into_iter()
-            .take(SHOWN)
-            .map(|(_, m)| m.clone())
-            .collect()
+        self.mentions.set_query(query);
     }
 
     /// Put a member's name in place of the "@…" being typed.
@@ -123,7 +146,7 @@ impl Wasabi {
         self.mentions
             .picked
             .push((member.name.clone(), member.jid.clone()));
-        self.mentions.query = None;
+        self.mentions.set_query(None);
         self.composer.set(&text);
     }
 
@@ -136,7 +159,8 @@ impl Wasabi {
         let Some(query) = mention_query(text).map(str::to_lowercase) else {
             return false;
         };
-        match self.matching(&query).into_iter().next() {
+        self.mentions.set_query(Some(query));
+        match self.mentions.suggestions.first().cloned() {
             Some(first) => {
                 self.pick_member(text, &first, tx);
                 true
@@ -153,12 +177,11 @@ impl Wasabi {
 
     /// Names to pick from, above the composer, while "@…" is typed.
     pub(super) fn mention_list(&self) -> Option<El> {
-        let query = self.mentions.query.as_deref()?;
-        let found = self.matching(query);
+        let found = &self.mentions.suggestions;
         if found.is_empty() {
             return None;
         }
-        let rows = found.into_iter().enumerate().map(|(ix, member)| {
+        let rows = found.iter().cloned().enumerate().map(|(ix, member)| {
             row()
                 .key(format!("mention-{}", member.jid))
                 .px(12.)
@@ -225,6 +248,29 @@ fn encode(text: &str, picked: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggestions_follow_the_query_and_late_member_updates() {
+        let mut group = Mentions::default();
+        group.set_query(Some("ada".into()));
+        assert!(group.suggestions.is_empty());
+        group.members = Rc::new(
+            (0..20)
+                .map(|i| Member {
+                    jid: format!("{i}@s.whatsapp.net"),
+                    name: format!("Ada {i}"),
+                })
+                .collect(),
+        );
+        group.rank();
+        assert_eq!(group.suggestions, group.members[..SHOWN]);
+        group.set_query(Some("19".into()));
+        assert_eq!(group.suggestions, group.members[19..]);
+        group.set_query(Some(String::new()));
+        assert_eq!(group.suggestions, group.members[..SHOWN]);
+        group.set_query(None);
+        assert!(group.suggestions.is_empty());
+    }
 
     #[test]
     fn mentions_are_typed_at_the_end() {

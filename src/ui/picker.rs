@@ -197,6 +197,12 @@ impl Wasabi {
             .filter(|c| !people_only || c.jid.ends_with("@s.whatsapp.net"))
             .filter(|c| !adding || !self.in_call(&c.jid))
             .filter_map(|c| Some((fuzzy.score(&c.name)?, c)))
+            // With no query every chat ties, so the first 50 already win.
+            .take(if self.picker.query.is_empty() {
+                50
+            } else {
+                usize::MAX
+            })
             .collect();
         // The sort is stable: among equal matches the inbox order holds.
         chats.sort_by_key(|(score, _)| std::cmp::Reverse(*score));

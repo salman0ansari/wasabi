@@ -27,6 +27,28 @@ pub(super) struct EmojiTabs {
     composer: bool,
     stickers: Option<Rc<Vec<Message>>>,
     _load: Option<Task>,
+    grid: std::cell::RefCell<Option<Grid>>,
+}
+
+struct Grid {
+    query: String,
+    rows: Rc<Vec<Line>>,
+}
+
+impl EmojiTabs {
+    /// Virtual rows and the Enter key share one ranking until the input changes.
+    fn rows(&self, query: &str) -> Rc<Vec<Line>> {
+        let mut grid = self.grid.borrow_mut();
+        if let Some(current) = grid.as_ref().filter(|g| g.query == query) {
+            return current.rows.clone();
+        }
+        let rows = Rc::new(lines(query));
+        *grid = Some(Grid {
+            query: query.to_owned(),
+            rows: rows.clone(),
+        });
+        rows
+    }
 }
 
 /// Emojis per grid row.
@@ -143,8 +165,9 @@ impl Wasabi {
         if self.showing_stickers() {
             return None;
         }
-        lines(&self.picker.query)
-            .into_iter()
+        self.emoji_tabs
+            .rows(&self.picker.query)
+            .iter()
             .find_map(|line| match line {
                 Line::Emojis(row) => row.first().copied(),
                 Line::Heading(_) => None,
@@ -332,7 +355,7 @@ impl Wasabi {
     }
 
     fn emoji_grid(&self) -> El {
-        let lines = Rc::new(lines(&self.picker.query));
+        let lines = self.emoji_tabs.rows(&self.picker.query);
         if lines.is_empty() {
             return col().grow(1.).min_h(0.).px(16.).py(24.).child(
                 text("No emoji found")
@@ -400,6 +423,17 @@ impl Wasabi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_rows_are_reused_only_for_the_current_query() {
+        let tabs = EmojiTabs::default();
+        let all = tabs.rows("");
+        assert!(Rc::ptr_eq(&all, &tabs.rows("")));
+        let filtered = tabs.rows("heart");
+        assert_eq!(*filtered, lines("heart"));
+        assert!(Rc::ptr_eq(&filtered, &tabs.rows("heart")));
+        assert_eq!(*tabs.rows(""), *all);
+    }
 
     #[test]
     fn every_group_has_a_heading_and_rows() {
