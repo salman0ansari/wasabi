@@ -296,7 +296,11 @@ fn an_older_database_gains_the_read_marks() {
     // Put it back the way version 23 left it.
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP TRIGGER messages_fts_insert;
+        "DROP TRIGGER media_added;
+         DROP TRIGGER media_removed;
+         DROP TRIGGER media_replaced;
+         DROP TABLE media_usage;
+         DROP TRIGGER messages_fts_insert;
          DROP TRIGGER messages_fts_delete;
          DROP TRIGGER messages_fts_update;
          DROP TABLE fts_held;

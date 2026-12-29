@@ -459,6 +459,24 @@ const MIGRATIONS: &[&str] = &[
     ",
     // 30: a chat's own background, by the label of its colour.
     "ALTER TABLE chats ADD COLUMN background TEXT;",
+    // 31: track bytes in the same transaction as the blobs, including deletes
+    // cascaded from messages. An LRU hit changes only 'used'.
+    "
+    CREATE TABLE media_usage (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        bytes INTEGER NOT NULL CHECK (bytes >= 0)
+    );
+    INSERT INTO media_usage SELECT 1, COALESCE(SUM(length(data)), 0) FROM media_cache;
+    CREATE TRIGGER media_added AFTER INSERT ON media_cache BEGIN
+        UPDATE media_usage SET bytes = bytes + length(new.data);
+    END;
+    CREATE TRIGGER media_removed AFTER DELETE ON media_cache BEGIN
+        UPDATE media_usage SET bytes = bytes - length(old.data);
+    END;
+    CREATE TRIGGER media_replaced AFTER UPDATE OF data ON media_cache BEGIN
+        UPDATE media_usage SET bytes = bytes - length(old.data) + length(new.data);
+    END;
+    ",
 ];
 
 /// Before every message: a page that starts here has no lower end.
@@ -1905,12 +1923,10 @@ impl Store {
 
     /// How many bytes of downloaded media are kept.
     pub fn media_bytes(&self) -> Result<u64> {
-        let bytes: i64 = self.conn.one(
-            "SELECT COALESCE(SUM(length(data)), 0) FROM media_cache",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(bytes.max(0) as u64)
+        let bytes: i64 = self
+            .conn
+            .one("SELECT bytes FROM media_usage", [], |r| r.get(0))?;
+        Ok(bytes.try_into()?)
     }
 
     /// The names we know people by, under every jid they go by: WhatsApp
@@ -2078,15 +2094,28 @@ impl Writer<'_> {
 
     /// Keep the newest prefix that fits, also when the cap drops at startup.
     pub fn trim_media(&self, cap: i64) -> Result<()> {
-        self.tx.run(
-            "DELETE FROM media_cache WHERE row IN (
-                SELECT row FROM (
-                    SELECT row, SUM(length(data)) OVER (ORDER BY used DESC) AS bytes
-                    FROM media_cache
-                ) WHERE bytes > ?1
-             )",
-            [cap],
+        if cap <= 0 {
+            self.tx.run("DELETE FROM media_cache", [])?;
+            return Ok(());
+        }
+        let bytes: i64 = self
+            .tx
+            .one("SELECT bytes FROM media_usage", [], |r| r.get(0))?;
+        if bytes <= cap {
+            return Ok(());
+        }
+        // Walk the oldest end of media_by_use only until enough space is
+        // free. 'used' is a sequence, so this removes exactly that prefix.
+        let cutoff: i64 = self.tx.one(
+            "SELECT used FROM (
+                 SELECT used, SUM(length(data)) OVER (ORDER BY used) AS freed
+                 FROM media_cache
+             ) WHERE freed >= ?1 LIMIT 1",
+            [bytes - cap],
+            |r| r.get(0),
         )?;
+        self.tx
+            .run("DELETE FROM media_cache WHERE used <= ?1", [cutoff])?;
         Ok(())
     }
 
@@ -3030,9 +3059,10 @@ impl Writer<'_> {
             "UPDATE messages SET raw=?2 WHERE row=?1 AND EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
             params![key.row,raw])?==1,"attachment was removed");
         self.tx.run(
-            "INSERT OR REPLACE INTO media_cache(row,used,data)
+            "INSERT INTO media_cache(row,used,data)
             SELECT row,(SELECT COALESCE(MAX(used),0)+1 FROM media_cache),data FROM uploads
-            WHERE row=?1 AND length(data)<=?2",
+            WHERE row=?1 AND length(data)<=?2
+            ON CONFLICT(row) DO UPDATE SET used=excluded.used, data=excluded.data, hd=0",
             params![key.row, cap],
         )?;
         self.tx.run("DELETE FROM uploads WHERE row=?1", [key.row])?;
@@ -4008,11 +4038,7 @@ mod tests {
     use super::*;
 
     fn store() -> Store {
-        let mut s = Store {
-            conn: Connection::open_in_memory().unwrap(),
-        };
-        s.migrate().unwrap();
-        s
+        Store::open(Path::new(":memory:")).unwrap()
     }
 
     fn msg(chat: &str, sender: &str, id: &str, ts: i64, body: &str) -> NewMessage {
@@ -4284,6 +4310,46 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        assert_eq!(db.media_bytes().unwrap(), 5);
+    }
+
+    #[test]
+    fn media_usage_survives_migration_replacement_rollback_and_deletion() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        let a = photo(&mut s, "a");
+        let b = photo(&mut s, "b");
+        s.write(|w| w.cache_media(&a, b"abc", 20)).unwrap();
+        // Upgrade an existing populated cache.
+        s.conn
+            .execute_batch(
+                "DROP TRIGGER media_added;
+                 DROP TRIGGER media_removed;
+                 DROP TRIGGER media_replaced;
+                 DROP TABLE media_usage;
+                 PRAGMA user_version = 30;",
+            )
+            .unwrap();
+        s.migrate().unwrap();
+        assert_eq!(s.media_bytes().unwrap(), 3);
+        s.write(|w| {
+            w.cache_hd(&a, b"bigger", 20)?;
+            w.cache_media(&a, b"late", 20)?;
+            w.cache_media(&b, b"two", 20)?;
+            w.media_source(&a)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.media_bytes().unwrap(), 9);
+        let rollback: Result<()> = s.write(|w| {
+            w.trim_media(0)?;
+            anyhow::bail!("roll back");
+        });
+        assert!(rollback.is_err());
+        assert_eq!(s.media_bytes().unwrap(), 9);
+        s.write(|w| w.hide(A, A, false, "b")).unwrap();
+        assert_eq!(s.media_bytes().unwrap(), 6);
+        s.write(|w| w.revoke(A, A, false, "a")).unwrap();
+        assert_eq!(s.media_bytes().unwrap(), 0);
     }
 
     #[test]
