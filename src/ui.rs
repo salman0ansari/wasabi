@@ -581,8 +581,8 @@ impl Wasabi {
 
     /// The colour behind an open chat.
     fn chat_background(&self) -> u32 {
-        self.settings
-            .chat_colour
+        let own = self.selected_chat().and_then(|c| c.background);
+        own.unwrap_or(self.settings.chat_colour)
             .shade(theme::is_dark())
             .unwrap_or_else(theme::bg)
     }

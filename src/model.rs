@@ -1,5 +1,7 @@
 //! Plain data types shared by every module. No Rune, SQL or SDK types here.
 
+use crate::settings::ChatColour;
+
 /// Someone with Status posts from the last day.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusPoster {
@@ -28,6 +30,8 @@ pub struct ChatSummary {
     pub muted: bool,
     /// Unsent text left in the message box.
     pub draft: Option<String>,
+    /// Its own background, where it isn't that of the other chats.
+    pub background: Option<ChatColour>,
     pub is_group: bool,
     /// In the account's Favourites list.
     pub favorite: bool,

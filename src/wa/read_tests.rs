@@ -317,6 +317,7 @@ fn an_older_database_gains_the_read_marks() {
          DROP INDEX messages_stickers;
          DROP INDEX messages_polls;
          DROP INDEX aliases_by_canonical;
+         ALTER TABLE chats DROP COLUMN background;
          ALTER TABLE chats DROP COLUMN read_upto;
          ALTER TABLE chats DROP COLUMN read_at;
          ALTER TABLE chats DROP COLUMN marked_at;

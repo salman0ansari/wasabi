@@ -2,6 +2,7 @@
 //! about itself and who is in it, and, for admins, ways to change that.
 use super::rt::round_button;
 use super::*;
+use crate::settings::ChatColour;
 use crate::store::{GroupInfo, MemberReceipt};
 use crate::wa::GroupAct;
 use rune::Transition;
@@ -114,6 +115,12 @@ impl Wasabi {
             if !self.info.open {
                 self.toggle_info(tx);
             }
+        }
+    }
+
+    fn set_background(&mut self, colour: Option<ChatColour>) {
+        if let Some(chat) = self.selected.clone() {
+            let _ = self.commands.send(Command::SetBackground { chat, colour });
         }
     }
 
@@ -762,6 +769,25 @@ impl Wasabi {
             .child(band())
             .child(self.gallery(width))
             .child(band())
+            .when_some(selected.map(|c| c.background), |d, own| {
+                d.child(
+                    row()
+                        .pr(12.)
+                        .center_y()
+                        .justify_between()
+                        .child(heading("Chat background"))
+                        .when(own.is_some(), |d| {
+                            d.child(
+                                small("background-reset", "Same as other chats", false)
+                                    .on_press(|this: &mut Wasabi| this.set_background(None)),
+                            )
+                        }),
+                )
+                .child(self.colour_choices("own-colour", own, |this, colour| {
+                    this.set_background(Some(colour));
+                }))
+                .child(band())
+            })
             .child(
                 line(Icon::Star, "Starred messages")
                     .opacity(0.58)

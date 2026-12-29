@@ -43,6 +43,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use crate::media::{LoadError, Preview};
 use crate::model::{Kind, Link, MediaKey, Status};
 use crate::paths::Paths;
+use crate::settings::ChatColour;
 use crate::store::{
     ForwardBody, ME, MessageTarget, NewMessage, NewQuote, Notice, OutQuote, Outgoing, PendingVote,
     PollSource, Store, Writer,
@@ -258,6 +259,11 @@ pub enum Command {
     SaveDraft {
         chat: String,
         text: String,
+    },
+    /// Give a chat its own background; None is that of the other chats.
+    SetBackground {
+        chat: String,
+        colour: Option<ChatColour>,
     },
     /// Send a failed or unknown message again.
     Retry {
@@ -1095,6 +1101,10 @@ async fn session(
                 }
                 Some(Command::SaveDraft { chat, text }) => {
                     store.write(|w| w.set_draft(&chat, &text))?;
+                    let _ = ui.unbounded_send(Update::DataChanged);
+                }
+                Some(Command::SetBackground { chat, colour }) => {
+                    store.write(|w| w.set_background(&chat, colour))?;
                     let _ = ui.unbounded_send(Update::DataChanged);
                 }
                 Some(Command::Retry { row }) => {

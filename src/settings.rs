@@ -128,6 +128,11 @@ impl ChatColour {
         }
     }
 
+    /// The colour with this label, as a chat's own is kept.
+    pub fn named(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.label() == label)
+    }
+
     /// The colour in a light or dark theme; None for the theme's own.
     pub fn shade(self, dark: bool) -> Option<u32> {
         let (light, night) = match self {

@@ -17,6 +17,7 @@ mod sql;
 use sql::Sql;
 
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
+use crate::settings::ChatColour;
 
 /// Sender key used for our own messages, so the unique key stays stable no
 /// matter which of our devices or identities sent it.
@@ -456,6 +457,8 @@ const MIGRATIONS: &[&str] = &[
         INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
     END;
     ",
+    // 30: a chat's own background, by the label of its colour.
+    "ALTER TABLE chats ADD COLUMN background TEXT;",
 ];
 
 /// Before every message: a page that starts here has no lower end.
@@ -887,7 +890,8 @@ impl Store {
             "SELECT c.jid,
                     COALESCE(c.name, ct.full_name, ct.push_name),
                     c.last_ts, c.unread, c.pinned, c.archived,
-                    m.kind, m.body, m.from_me, m.status, c.muted_until, c.draft
+                    m.kind, m.body, m.from_me, m.status, c.muted_until, c.draft,
+                    c.background
              FROM chats c
              LEFT JOIN contacts ct ON ct.jid = c.jid
              LEFT JOIN messages m ON m.row = (
@@ -924,6 +928,9 @@ impl Store {
                     .filter(|_| r.get_ref(6).is_ok_and(|k| k.as_str() != Ok("call")))
                     .map(Status::from_i64),
                 draft: r.get(11)?,
+                background: r
+                    .get::<_, Option<String>>(12)?
+                    .and_then(|label| ChatColour::named(&label)),
                 favorite: false,
             })
         })?;
@@ -2151,9 +2158,9 @@ impl Writer<'_> {
         }
         self.tx.run(
             "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived, cleared_ts,
-                 read_upto, read_at, marked_at)
+                 read_upto, read_at, marked_at, background)
              SELECT ?2, name, last_ts, unread, pinned, archived, cleared_ts,
-                 read_upto, read_at, marked_at FROM chats WHERE jid = ?1
+                 read_upto, read_at, marked_at, background FROM chats WHERE jid = ?1
              ON CONFLICT (jid) DO UPDATE SET
                  name = COALESCE(chats.name, excluded.name),
                  last_ts = MAX(chats.last_ts, excluded.last_ts),
@@ -2163,7 +2170,8 @@ impl Writer<'_> {
                  cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts),
                  read_upto = MAX(chats.read_upto, excluded.read_upto),
                  read_at = MAX(chats.read_at, excluded.read_at),
-                 marked_at = MAX(chats.marked_at, excluded.marked_at)",
+                 marked_at = MAX(chats.marked_at, excluded.marked_at),
+                 background = COALESCE(chats.background, excluded.background)",
             params![from, to],
         )?;
         self.tx.run(
@@ -2747,6 +2755,16 @@ impl Writer<'_> {
         self.tx.run(
             "UPDATE chats SET draft = ?2 WHERE jid = ?1",
             params![chat, text],
+        )?;
+        Ok(())
+    }
+
+    /// Give a chat its own background, or that of the other chats again.
+    pub fn set_background(&self, chat: &str, colour: Option<ChatColour>) -> Result<()> {
+        let chat = self.resolve(chat)?;
+        self.tx.run(
+            "UPDATE chats SET background = ?2 WHERE jid = ?1",
+            params![chat, colour.map(ChatColour::label)],
         )?;
         Ok(())
     }
@@ -5177,6 +5195,28 @@ mod tests {
         .unwrap();
         assert!(ids(&s, "cafe", None).is_empty());
         assert_eq!(ids(&s, "tea", None), vec![1]);
+    }
+
+    #[test]
+    fn a_chats_own_background_is_kept_and_follows_its_person() {
+        let mut s = store();
+        let get = |s: &Store| s.chats().unwrap()[0].background;
+        s.write(|w| {
+            w.insert_message(&msg(A_LID, A_LID, "1", 1, "hi"))?;
+            w.set_background(A_LID, Some(ChatColour::Rose))
+        })
+        .unwrap();
+        assert_eq!(get(&s), Some(ChatColour::Rose));
+        // Their number turns up: the same chat under another address.
+        s.write(|w| w.add_alias(A_LID, A)).unwrap();
+        assert_eq!(s.chats().unwrap()[0].jid, A);
+        assert_eq!(get(&s), Some(ChatColour::Rose));
+        s.write(|w| w.set_background(A, None)).unwrap();
+        assert_eq!(get(&s), None);
+        // Every colour is found again by what is kept of it.
+        for colour in ChatColour::ALL {
+            assert_eq!(ChatColour::named(colour.label()), Some(colour));
+        }
     }
 
     #[test]

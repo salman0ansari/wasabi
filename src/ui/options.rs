@@ -149,21 +149,27 @@ impl Wasabi {
             )
     }
 
-    fn colour_choices(&self) -> El {
+    /// The backgrounds a chat can have. `place` tells two rows of them apart.
+    pub(super) fn colour_choices(
+        &self,
+        place: &'static str,
+        now: Option<ChatColour>,
+        pick: fn(&mut Wasabi, ChatColour),
+    ) -> El {
         row()
             .px(20.)
             .pb(12.)
-            .gap(10.)
+            .gap(8.)
             .flex_wrap()
             .children(ChatColour::ALL.map(|choice| {
-                let chosen = self.settings.chat_colour == choice;
+                let chosen = now == Some(choice);
                 let shade = choice.shade(theme::is_dark()).unwrap_or_else(theme::bg);
-                el().key(format!("chat-colour-{}", choice.label()))
+                el().key(format!("{place}-{}", choice.label()))
                     .role("button")
                     .label(format!("{} chat background", choice.label()))
                     .focusable(true)
-                    .size(36., 36.)
-                    .radius(18.)
+                    .size(32., 32.)
+                    .radius(16.)
                     .center()
                     .fill(color(shade))
                     .border(
@@ -179,10 +185,7 @@ impl Wasabi {
                     .when(chosen, |d| {
                         d.child(icon(Icon::Check, 18.).color(color(theme::accent())))
                     })
-                    .on_press(move |s: &mut Wasabi| {
-                        s.settings.chat_colour = choice;
-                        s.save_settings();
-                    })
+                    .on_press(move |s: &mut Wasabi| pick(s, choice))
             }))
     }
 
@@ -213,7 +216,12 @@ impl Wasabi {
                 ),
             )
             .child(setting("Chat background", Some(s.chat_colour.label())))
-            .child(self.colour_choices())
+            .child(
+                self.colour_choices("chat-colour", Some(s.chat_colour), |s, colour| {
+                    s.settings.chat_colour = colour;
+                    s.save_settings();
+                }),
+            )
             .child(setting("Message text size", None))
             .child(row().px(20.).pb(8.).child(segmented(
                 "text-size",
