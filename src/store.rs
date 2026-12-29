@@ -2777,7 +2777,7 @@ impl Writer<'_> {
         if !sendable {
             return Ok(false);
         }
-        self.insert_message(&NewMessage {
+        self.enqueue(&NewMessage {
             chat_jid: chat.to_owned(),
             sender_jid: ME.to_owned(),
             msg_id: msg_id.to_owned(),
@@ -2790,13 +2790,8 @@ impl Writer<'_> {
             raw,
             quote: None,
             forwarded: true,
-        })?;
-        self.tx.run(
-            "INSERT INTO outbox (row) SELECT row FROM messages
-             WHERE sender_jid = 'me' AND msg_id = ?1",
-            [msg_id],
-        )?;
-        Ok(true)
+        })
+        .map(|row| row.is_some())
     }
 
     /// Queue a stored sticker to `chat` as a new message (not a forward),
@@ -2815,7 +2810,7 @@ impl Writer<'_> {
         let Some(raw) = raw.as_deref().and_then(crate::wa::fresh_sticker) else {
             return Ok(false);
         };
-        self.insert_message(&NewMessage {
+        self.enqueue(&NewMessage {
             chat_jid: chat.to_owned(),
             sender_jid: ME.to_owned(),
             msg_id: msg_id.to_owned(),
@@ -2828,13 +2823,8 @@ impl Writer<'_> {
             raw: Some(raw),
             quote: None,
             forwarded: false,
-        })?;
-        self.tx.run(
-            "INSERT INTO outbox (row) SELECT row FROM messages
-             WHERE sender_jid = 'me' AND msg_id = ?1",
-            [msg_id],
-        )?;
-        Ok(true)
+        })
+        .map(|row| row.is_some())
     }
 
     /// Keep (or with empty text, drop) a chat's unsent text.
@@ -2974,6 +2964,18 @@ impl Writer<'_> {
         ts: i64,
         reply_to: Option<i64>,
     ) -> Result<()> {
+        self.queue_text_row(chat, msg_id, body, ts, reply_to)
+            .map(|_| ())
+    }
+
+    fn queue_text_row(
+        &self,
+        chat: &str,
+        msg_id: &str,
+        body: &str,
+        ts: i64,
+        reply_to: Option<i64>,
+    ) -> Result<Option<i64>> {
         let quote = match reply_to {
             Some(row) => self
                 .tx
@@ -3004,7 +3006,7 @@ impl Writer<'_> {
                 .optional()?,
             None => None,
         };
-        self.insert_message(&NewMessage {
+        self.enqueue(&NewMessage {
             chat_jid: chat.to_owned(),
             sender_jid: ME.to_owned(),
             msg_id: msg_id.to_owned(),
@@ -3017,13 +3019,7 @@ impl Writer<'_> {
             raw: None,
             quote,
             forwarded: false,
-        })?;
-        self.tx.run(
-            "INSERT INTO outbox (row) SELECT row FROM messages
-             WHERE sender_jid = 'me' AND msg_id = ?1",
-            [msg_id],
-        )?;
-        Ok(())
+        })
     }
 
     /// Save an answer to the business message at `reply_to`: it shows as the
@@ -3037,11 +3033,12 @@ impl Writer<'_> {
         reply_to: i64,
         response: &[u8],
     ) -> Result<()> {
-        self.queue_text(chat, msg_id, label, ts, Some(reply_to))?;
-        self.tx.run(
-            "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
-            params![msg_id, response],
-        )?;
+        if let Some(row) = self.queue_text_row(chat, msg_id, label, ts, Some(reply_to))? {
+            self.tx.run(
+                "UPDATE messages SET raw = ?2 WHERE row = ?1",
+                params![row, response],
+            )?;
+        }
         Ok(())
     }
 
@@ -3056,11 +3053,12 @@ impl Writer<'_> {
         ts: i64,
         raw: &[u8],
     ) -> Result<()> {
-        self.queue_text(chat, msg_id, body, ts, None)?;
-        self.tx.run(
-            "UPDATE messages SET raw = ?2, kind = ?3 WHERE sender_jid = 'me' AND msg_id = ?1",
-            params![msg_id, raw, kind.as_str()],
-        )?;
+        if let Some(row) = self.queue_text_row(chat, msg_id, body, ts, None)? {
+            self.tx.run(
+                "UPDATE messages SET raw = ?2, kind = ?3 WHERE row = ?1",
+                params![row, raw, kind.as_str()],
+            )?;
+        }
         Ok(())
     }
 
@@ -3082,15 +3080,9 @@ impl Writer<'_> {
                 && bytes.is_empty() == (message.kind == Kind::Album),
             "invalid attachment"
         );
-        if !self.insert_message(message)? {
+        let Some(row) = self.enqueue(message)? else {
             return Ok(());
-        }
-        let row = self.tx.one(
-            "SELECT row FROM messages WHERE chat_jid=?1 AND msg_id=?2 AND sender_jid='me'",
-            params![self.resolve(&message.chat_jid)?, message.msg_id],
-            |r| r.get::<_, i64>(0),
-        )?;
-        self.tx.run("INSERT INTO outbox(row) VALUES (?1)", [row])?;
+        };
         if !bytes.is_empty() {
             self.tx.run(
                 "INSERT INTO uploads(row,data) VALUES (?1,?2)",
@@ -3098,6 +3090,26 @@ impl Writer<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Only a new local message gets an outbox entry. Acknowledgements
+    /// carry no chat, so our outgoing ids must be unique across chats.
+    fn enqueue(&self, message: &NewMessage) -> Result<Option<i64>> {
+        let known: bool = self.tx.one(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE sender_jid = 'me' AND msg_id = ?1)",
+            [&message.msg_id],
+            |r| r.get(0),
+        )?;
+        if known || !self.insert_message(message)? {
+            return Ok(None);
+        }
+        let row = self.tx.one(
+            "INSERT INTO outbox (row) SELECT row FROM messages
+             WHERE sender_jid = 'me' AND msg_id = ?1 RETURNING row",
+            [&message.msg_id],
+            |r| r.get(0),
+        )?;
+        Ok(Some(row))
     }
 
     pub fn upload_bytes(&self, key: &MediaKey) -> Result<Option<Vec<u8>>> {
@@ -4757,6 +4769,30 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.messages(A, None, 50).unwrap()[0].kind, Kind::Deleted);
+    }
+
+    #[test]
+    fn replaying_a_send_never_requeues_or_rewrites_an_old_message() {
+        let mut db = store();
+        db.write(|w| {
+            w.queue_text(A, "one", "original", 10, None)?;
+            w.queue_text(A, "one", "again", 10, None)?;
+            let pending = w.outbox_pending()?;
+            assert_eq!(pending.len(), 1);
+            assert!(w.server_ack("one", true)?);
+            w.queue_response(B, "one", "reply", 12, pending[0].row, b"new")?;
+            w.queue_composed(A, "one", Kind::Contact, "name", 13, b"new")?;
+            assert!(!w.queue_forward(B, "one", pending[0].row, 14)?);
+            w.revoke(B, ME, true, "gone")?;
+            w.queue_text(B, "gone", "already deleted", 15, None)?;
+            assert!(w.outbox_pending()?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        let m = &db.messages(A, None, 10).unwrap()[0];
+        assert_eq!(m.kind, Kind::Text);
+        assert_eq!(m.body.as_deref(), Some("original"));
+        assert!(!m.has_original);
     }
 
     #[test]
