@@ -48,23 +48,25 @@ impl Wasabi {
         };
         let paths = self.paths.clone();
         let wanted = chat.clone();
-        self.work(
+        self.reread(
             move || {
                 read(&paths, |s| {
                     Ok((s.members(&wanted)?, s.own_group_role(&wanted)?))
                 })
             },
             move |this, members, _tx| match members {
-                Ok((members, admin)) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
-                    this.mentions.members = Rc::new(members);
-                    this.mentions.includes_me = admin.is_some();
-                    this.mentions.admin = admin.unwrap_or(false);
+                Some((members, admin)) if this.mentions.chat.as_deref() == Some(chat.as_str()) => {
+                    let now = &mut this.mentions;
+                    let (includes_me, admin) = (admin.is_some(), admin.unwrap_or(false));
+                    let same = *now.members == members
+                        && (now.includes_me, now.admin) == (includes_me, admin);
+                    now.members = Rc::new(members);
+                    (now.includes_me, now.admin) = (includes_me, admin);
+                    !same
                 }
-                Ok(_) => {}
-                Err(e) => log::warn!("could not read group members: {e:#}"),
+                _ => false,
             },
-        )
-        .detach();
+        );
     }
 
     pub(super) fn member_line(&self) -> String {

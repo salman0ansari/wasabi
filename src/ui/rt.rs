@@ -88,6 +88,29 @@ pub(crate) fn work<T: Send + 'static>(
     Task(Some(cancelled))
 }
 
+/// Reading again what's on screen, one read at a time. Changes that come
+/// while one runs are read together by the next, so a burst of them costs two
+/// reads, and an older result can't land on top of a newer one.
+#[derive(Default)]
+pub(crate) struct Refresh {
+    running: bool,
+    again: bool,
+}
+
+impl Refresh {
+    /// Whether to start now. If not, it's remembered for [`Self::end`].
+    pub fn begin(&mut self) -> bool {
+        self.again = self.running;
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    /// The read is over: whether more has changed since it began.
+    pub fn end(&mut self) -> bool {
+        self.running = false;
+        std::mem::take(&mut self.again)
+    }
+}
+
 /// Wait for a future (a channel reply, say), then run `done` on the UI thread.
 pub(crate) fn wait<T: Send + 'static>(
     app: &rune::AppHandle<Wasabi>,
@@ -110,6 +133,22 @@ pub(crate) fn wait<T: Send + 'static>(
 }
 
 impl Wasabi {
+    /// Read again what is already showing. `done` always runs, with None if
+    /// the read failed, and says whether there is anything new to draw.
+    pub(crate) fn reread<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Wasabi, Option<T>, &mut Tx) -> bool + Send + 'static,
+    ) {
+        let app = self.app.clone();
+        super::background().spawn_blocking(move || {
+            // A panic must not leave a `Refresh` waiting for this forever.
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let fresh = read.ok().and_then(anyhow::Result::ok);
+            app.update_if(move |this, tx| done(this, fresh, tx));
+        });
+    }
+
     /// [`work`] with this window's handle.
     pub(crate) fn work<T: Send + 'static>(
         &self,
@@ -328,3 +367,20 @@ pub(crate) trait When: Sized {
 }
 
 impl When for El {}
+
+#[cfg(test)]
+mod tests {
+    use super::Refresh;
+
+    #[test]
+    fn a_burst_of_changes_is_read_twice() {
+        let mut refresh = Refresh::default();
+        assert!(refresh.begin());
+        assert!(!refresh.begin());
+        assert!(!refresh.begin());
+        assert!(refresh.end());
+        assert!(refresh.begin());
+        assert!(!refresh.end());
+        assert!(refresh.begin());
+    }
+}

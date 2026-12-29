@@ -163,6 +163,7 @@ impl Wasabi {
                 self.popup = None;
                 self.plugins.open = false;
                 self.page = nav::Page::Chats;
+                self.rebuild_inbox();
                 tx.focus_when_shown(self.search.input.key, false);
             }
             "next_chat" => self.step_chat(1, tx),

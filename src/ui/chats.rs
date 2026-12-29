@@ -14,7 +14,7 @@ pub(super) struct Loaded {
     blocked: std::collections::HashSet<String>,
 }
 
-pub(super) fn load(paths: &Paths) -> Loaded {
+pub(super) fn load(paths: &Paths) -> anyhow::Result<Loaded> {
     read(paths, |s| {
         Ok(Loaded {
             chats: s.chats()?,
@@ -25,11 +25,15 @@ pub(super) fn load(paths: &Paths) -> Loaded {
             blocked: s.blocked()?,
         })
     })
-    .unwrap_or_default()
 }
 
 impl Wasabi {
-    pub(super) fn apply(&mut self, batch: Vec<Update>, tx: &mut Tx) {
+    /// Returns whether there is anything new to draw already. Stored data is
+    /// read first, and draws what it changes once it's here.
+    pub(super) fn apply(&mut self, batch: Vec<Update>, tx: &mut Tx) -> bool {
+        let mut draw = batch
+            .iter()
+            .any(|u| !matches!(u, Update::DataChanged | Update::Sent));
         let mut data_changed = false;
         for update in batch {
             match update {
@@ -112,26 +116,52 @@ impl Wasabi {
             self.refresh_thread();
             self.mentions_refresh();
             self.load_info();
+            draw |= self.info.open;
         }
+        draw
     }
 
     pub(super) fn reload_chats(&mut self) {
+        if !self.chats_refresh.begin() {
+            return;
+        }
         let paths = self.paths.clone();
-        self.work(
+        self.reread(
             move || load(&paths),
-            |this, chats, _tx| this.show_chats(chats),
-        )
-        .detach();
+            |this, loaded, _tx| {
+                if this.chats_refresh.end() {
+                    this.reload_chats();
+                }
+                // What's showing is better than nothing.
+                loaded.is_some_and(|loaded| this.show_chats(loaded))
+            },
+        );
     }
 
-    pub(super) fn show_chats(&mut self, loaded: Loaded) {
+    /// Returns whether anything is different.
+    pub(super) fn show_chats(&mut self, loaded: Loaded) -> bool {
+        let same = self.chats == loaded.chats
+            && self.own_jid == loaded.own_jid
+            && self.own_name == loaded.own_name
+            && self.channels == loaded.channels
+            && self.updates.posters == loaded.posters
+            && *self.info.contact.blocked == loaded.blocked;
+        if same {
+            return false;
+        }
         self.chats = loaded.chats;
         self.own_jid = loaded.own_jid;
         self.own_name = loaded.own_name;
         self.channels = loaded.channels;
         self.updates.posters = loaded.posters;
         self.info.contact.blocked = Rc::new(loaded.blocked);
-        // The open chat may have been renamed, or named at last.
+        self.name_thread();
+        self.rebuild_inbox();
+        true
+    }
+
+    /// The open chat may have been renamed, or named at last.
+    fn name_thread(&mut self) {
         if let Some(thread) = self.thread.as_mut()
             && let Some(chat) = self
                 .chats
@@ -142,7 +172,6 @@ impl Wasabi {
         {
             thread.name = chat.name.clone().into();
         }
-        self.rebuild_inbox();
     }
 
     pub(super) fn rebuild_inbox(&mut self) {
@@ -271,9 +300,12 @@ impl Wasabi {
                     pinned,
                     security,
                 });
+                this.name_thread();
                 if let Some((row, _)) = at {
                     this.scroll_to_message(row, tx);
                 }
+                // Changes stored while this was read found no chat to reload.
+                this.refresh_thread();
             },
         )
         .detach();
@@ -473,12 +505,15 @@ impl Wasabi {
         let Some(thread) = self.thread.as_ref() else {
             return;
         };
+        if !self.thread_refresh.begin() {
+            return;
+        }
         let jid = thread.jid.clone();
         let chat = jid.clone();
         let from = thread.messages.first().map(|m| (m.ts, m.row));
         let known = thread.version;
         let paths = self.paths.clone();
-        self.work(
+        self.reread(
             move || {
                 read(&paths, |s| {
                     // Most changes are to other chats: skip the reload.
@@ -496,21 +531,25 @@ impl Wasabi {
                 })
             },
             move |this, fresh, tx| {
-                let Ok(Some((fresh, version, pinned, security))) = fresh else {
-                    return;
+                if this.thread_refresh.end() {
+                    this.refresh_thread();
+                }
+                let Some(Some((fresh, version, pinned, security))) = fresh else {
+                    return false;
                 };
                 let Some(thread) = this.thread.as_mut().filter(|t| t.jid == jid) else {
-                    return;
+                    return false;
                 };
                 if thread.messages.first().map(|m| (m.ts, m.row)) != from {
                     this.refresh_thread();
-                    return;
+                    return false;
                 }
+                let around = thread.pinned != pinned || thread.security != security;
                 thread.version = version;
                 thread.pinned = pinned;
                 thread.security = security;
                 if *thread.messages == fresh {
-                    return;
+                    return around;
                 }
                 if this.viewer.as_ref().is_some_and(|viewer| {
                     viewer.still_present(&thread.messages) && !viewer.still_present(&fresh)
@@ -533,9 +572,9 @@ impl Wasabi {
                     this.video = None;
                 }
                 thread.messages = Rc::new(fresh);
+                true
             },
-        )
-        .detach();
+        );
     }
 
     pub(super) fn send(&mut self, text: String, tx: &mut Tx) {
@@ -599,8 +638,7 @@ impl Wasabi {
     }
 
     pub(super) fn run_search(&mut self, query: SharedString) {
-        self.search.seq += 1;
-        let seq = self.search.seq;
+        self.search.task = None;
         self.search.query = query.clone();
         self.search.contacts.clear();
         if query.trim().is_empty() {
@@ -609,9 +647,9 @@ impl Wasabi {
         }
         let paths = self.paths.clone();
         let scope = self.search.scope.as_ref().map(|(jid, _)| jid.clone());
-        self.work(
+        self.search.task = Some(self.work(
             move || {
-                read(&paths, |s| {
+                read_aside(&paths, |s| {
                     let contacts = if scope.is_none() {
                         s.new_contacts(&query, 20)?
                     } else {
@@ -620,20 +658,14 @@ impl Wasabi {
                     Ok((s.search(&query, scope.as_deref(), 100)?, contacts))
                 })
             },
-            move |this, hits, _tx| {
-                if this.search.seq != seq {
-                    return;
+            move |this, hits, _tx| match hits {
+                Ok((hits, contacts)) => {
+                    this.search.hits = Rc::new(hits);
+                    this.search.contacts = contacts;
                 }
-                match hits {
-                    Ok((hits, contacts)) => {
-                        this.search.hits = Rc::new(hits);
-                        this.search.contacts = contacts;
-                    }
-                    Err(e) => log::warn!("search failed: {e:#}"),
-                }
+                Err(e) => log::warn!("search failed: {e:#}"),
             },
-        )
-        .detach();
+        ));
     }
 
     pub(super) fn clear_search(&mut self, _tx: &mut Tx) {
@@ -645,6 +677,7 @@ impl Wasabi {
     pub(super) fn scope_search(&mut self, chat: Option<(String, SharedString)>, tx: &mut Tx) {
         self.plugins.open = false;
         self.page = nav::Page::Chats;
+        self.rebuild_inbox();
         self.search.scope = chat;
         tx.focus_when_shown(self.search.input.key, false);
         let query = self.search.query.clone();

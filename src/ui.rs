@@ -93,6 +93,8 @@ pub struct Wasabi {
     commands: UnboundedSender<Command>,
     link: Link,
     chats: Vec<ChatSummary>,
+    chats_refresh: rt::Refresh,
+    thread_refresh: rt::Refresh,
     /// The chats the sidebar lists: the inbox or the archive.
     inbox: Rc<Vec<ChatSummary>>,
     show_archived: bool,
@@ -227,8 +229,9 @@ struct Search {
     contacts: Vec<crate::store::Member>,
     /// Search only this chat: its jid and name.
     scope: Option<(String, SharedString)>,
-    /// Bumped per query, so a slow, stale search can't replace newer results.
-    seq: u64,
+    /// The search under way. The next one replaces it, which drops it if it
+    /// hasn't started and its results if it has.
+    task: Option<Task>,
 }
 
 /// Linking by phone number instead of the QR code.
@@ -305,7 +308,7 @@ impl Wasabi {
                 while let Ok(more) = updates.try_recv() {
                     batch.push(more);
                 }
-                handle.update(move |this, tx| this.apply(batch, tx));
+                handle.update_if(move |this, tx| this.apply(batch, tx));
             }
         });
 
@@ -329,6 +332,8 @@ impl Wasabi {
             commands,
             link: Link::Starting,
             chats: Vec::new(),
+            chats_refresh: Default::default(),
+            thread_refresh: Default::default(),
             inbox: Rc::default(),
             show_archived: false,
             page: Default::default(),
@@ -369,7 +374,7 @@ impl Wasabi {
                 hits: Rc::default(),
                 contacts: Vec::new(),
                 scope: None,
-                seq: 0,
+                task: None,
             },
             new_chat: Default::default(),
             highlight: None,
@@ -398,7 +403,7 @@ impl Wasabi {
         };
         this.watch_config();
         // Read before the first frame, so it opens on the chats.
-        let chats = chats::load(&this.paths);
+        let chats = chats::load(&this.paths).unwrap_or_default();
         this.show_chats(chats);
         this
     }
@@ -600,9 +605,7 @@ impl Wasabi {
     }
 }
 
-/// Run a read against a fresh read-only connection. A missing database
-/// (nothing linked yet) reads as empty.
-/// The UI's one read-only connection, reused: opening one parses the whole
+/// A read-only connection of the UI's, reused: opening one parses the whole
 /// schema, and reads come with every change from WhatsApp. Kept with the
 /// file it was opened on, so a database replaced after unlinking is reopened.
 struct Reader {
@@ -611,9 +614,31 @@ struct Reader {
     file: (u64, u64),
     store: Store,
 }
-static READER: std::sync::Mutex<Option<Reader>> = std::sync::Mutex::new(None);
+type Slot = std::sync::Mutex<Option<Reader>>;
+static READER: Slot = Slot::new(None);
+/// Searching reads far more than anything else, so it has a connection of its
+/// own: a chat opens at once while a search is still running.
+static SEARCHER: Slot = Slot::new(None);
 
+/// Run a read on the UI's connection. A missing database (nothing linked yet)
+/// reads as empty.
 fn read<T: Default>(
+    paths: &Paths,
+    f: impl FnOnce(&Store) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    read_on(&READER, paths, f)
+}
+
+/// [`read`], out of the way of the other reads.
+fn read_aside<T: Default>(
+    paths: &Paths,
+    f: impl FnOnce(&Store) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    read_on(&SEARCHER, paths, f)
+}
+
+fn read_on<T: Default>(
+    slot: &Slot,
     paths: &Paths,
     f: impl FnOnce(&Store) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -621,7 +646,7 @@ fn read<T: Default>(
         return Ok(T::default());
     };
     let id = file_id(&file);
-    let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reader = slot.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(&*reader, Some(r) if r.path == paths.app_db && r.file == id) {
         *reader = Some(Reader {
             path: paths.app_db.clone(),
@@ -646,8 +671,8 @@ fn file_id(file: &std::fs::Metadata) -> (u64, u64) {
     (file.dev(), file.ino())
 }
 
-/// Windows won't delete an open file, so the reader is closed before the
-/// database is (see [`close_reader`]) and this need not tell much apart.
+/// Windows won't delete an open file, so the readers are closed before the
+/// database is (see [`close_readers`]) and this need not tell much apart.
 #[cfg(windows)]
 fn file_id(file: &std::fs::Metadata) -> (u64, u64) {
     use std::os::windows::fs::MetadataExt;
@@ -656,8 +681,10 @@ fn file_id(file: &std::fs::Metadata) -> (u64, u64) {
 
 /// Let go of the database, for it to be deleted.
 #[cfg(windows)]
-pub(crate) fn close_reader() {
-    *READER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub(crate) fn close_readers() {
+    for slot in [&READER, &SEARCHER] {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 fn centered(child: El) -> El {
@@ -729,6 +756,7 @@ mod tests {
         };
         drop(Store::open(&paths.app_db).unwrap());
         read(&paths, |_| Ok(())).unwrap();
+        read_aside(&paths, |_| Ok(())).unwrap();
         crate::wa::wipe(&paths).unwrap();
         assert!(!paths.account.exists());
     }
