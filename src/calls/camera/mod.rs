@@ -1,4 +1,4 @@
-//! Our camera: frames for the preview, and H.264 access units for the call.
+//! Our camera, or our screen in its place: frames for the preview, and H.264 access units for the call.
 //! Two `ffmpeg` children: one holds the camera and gives raw frames, the other
 //! encodes them. A keyframe on demand is a new encoder (its first frame is
 //! one), which leaves the camera alone.
@@ -51,7 +51,53 @@ use linux as system;
 pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 360;
 pub const FPS: u32 = 20;
-const BITRATE: &str = "600k";
+
+/// The size and rate of what is sent, and how a source is made to fit it.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    width: u32,
+    height: u32,
+    bitrate: &'static str,
+    /// Half a second of it, so that no picture is late.
+    buffer: &'static str,
+    /// Bars where the sides don't match, instead of cutting them off.
+    whole: bool,
+}
+
+const CAMERA: Shape = Shape {
+    width: WIDTH,
+    height: HEIGHT,
+    bitrate: "600k",
+    buffer: "300k",
+    whole: false,
+};
+
+/// As large as is taken, so that text can be read, and none of it cut off.
+const SCREEN: Shape = Shape {
+    width: 1280,
+    height: 720,
+    bitrate: "1500k",
+    buffer: "750k",
+    whole: true,
+};
+
+impl Shape {
+    fn bytes(self) -> usize {
+        (self.width * self.height * 4) as usize
+    }
+
+    fn filter(self) -> String {
+        let (w, h) = (self.width, self.height);
+        if self.whole {
+            format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+            )
+        } else {
+            format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+        }
+    }
+}
+
 /// A keyframe this often even if nobody asks, in frames.
 const KEYFRAME_EVERY: &str = "40";
 /// Access units waiting for the call to take them.
@@ -70,6 +116,9 @@ const NO_CAMERA: &str = "No camera found";
 const NO_FFMPEG: &str = "Sending video needs ffmpeg with camera support and an H.264 encoder";
 const NOT_OPENED: &str = "The camera couldn’t be opened";
 const STOPPED: &str = "The camera stopped";
+const NO_SCREEN_FFMPEG: &str =
+    "Sharing the screen needs ffmpeg with screen capture and an H.264 encoder";
+const SCREEN_STOPPED: &str = "Screen sharing stopped";
 const NOT_ENCODED: &str = "Video couldn’t be encoded";
 
 #[derive(Clone, Debug)]
@@ -95,6 +144,8 @@ pub enum Choice {
     /// The first that works.
     Default,
     Device(PathBuf),
+    /// The whole screen.
+    Screen,
     /// A test picture in place of a camera.
     #[allow(dead_code)]
     Test,
@@ -134,6 +185,7 @@ impl VideoSource for Source {
 }
 
 struct Shared {
+    shape: Shape,
     camera: Proc,
     encoder: Proc,
     raw: Latest<Vec<u8>>,
@@ -230,7 +282,12 @@ impl Capture {
         on_event: impl Fn(Event) + Send + Sync + 'static,
     ) -> (Capture, Source) {
         let (units, taken) = async_channel::bounded(UNITS);
+        let shape = match choice {
+            Choice::Screen => SCREEN,
+            _ => CAMERA,
+        };
         let shared = Arc::new(Shared {
+            shape,
             camera: Proc::default(),
             encoder: Proc::default(),
             raw: Latest::default(),
@@ -273,8 +330,19 @@ fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'
     let wanted = match choice {
         Choice::Default => None,
         Choice::Device(path) => Some(path),
+        Choice::Screen => {
+            let input = system::screen()?;
+            let (program, encoder) = tools(Some(system::SCREEN_DEVICE)).ok_or(NO_SCREEN_FFMPEG)?;
+            return match open(shared, &program, &input) {
+                Ok(()) => Ok((program, encoder)),
+                Err(failure) => {
+                    log::warn!("call screen: {}", failure.said.trim());
+                    Err(system::SCREEN_NOT_OPENED)
+                }
+            };
+        }
         Choice::Test => {
-            let (program, encoder) = tools(false).ok_or(NO_FFMPEG)?;
+            let (program, encoder) = tools(None).ok_or(NO_FFMPEG)?;
             return match open(shared, &program, &test_input()) {
                 Ok(()) => Ok((program, encoder)),
                 Err(_) => Err(NOT_OPENED),
@@ -285,7 +353,7 @@ fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'
     if cameras.is_empty() {
         return Err(NO_CAMERA);
     }
-    let (program, encoder) = tools(true).ok_or(NO_FFMPEG)?;
+    let (program, encoder) = tools(Some(system::DEVICE)).ok_or(NO_FFMPEG)?;
     let mut why = NOT_OPENED;
     for camera in cameras {
         let mut inputs = VecDeque::from(system::inputs(&camera));
@@ -328,7 +396,7 @@ fn test_input() -> Vec<OsString> {
         .into()
 }
 
-fn camera_args(input: &[OsString]) -> Vec<OsString> {
+fn camera_args(shape: Shape, input: &[OsString]) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-hide_banner",
         "-loglevel",
@@ -344,9 +412,7 @@ fn camera_args(input: &[OsString]) -> Vec<OsString> {
     .map(OsString::from)
     .into();
     args.extend_from_slice(input);
-    let filter = format!(
-        "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}"
-    );
+    let filter = shape.filter();
     args.extend(
         [
             "-an",
@@ -379,7 +445,7 @@ struct Failure {
 /// Start the camera and wait for its first frame.
 fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(), Failure> {
     let mut command = Command::new(program);
-    command.args(camera_args(input));
+    command.args(camera_args(shared.shape, input));
     quiet(&mut command);
     let (_, mut output, errors) = shared.camera.spawn(command, false).map_err(|e| Failure {
         said: format!("{e:#}"),
@@ -401,6 +467,7 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
     });
     let (first, opened) = mpsc::sync_channel(1);
     let camera = shared.clone();
+    let shape = shared.shape;
     let abandoned = Arc::new(AtomicBool::new(false));
     let given_up = abandoned.clone();
     thread::spawn(move || {
@@ -408,7 +475,7 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
         let mut due = Instant::now();
         let mut open = false;
         loop {
-            let mut rgba = vec![0; (WIDTH * HEIGHT * 4) as usize];
+            let mut rgba = vec![0; shape.bytes()];
             // Killing what was started isn't always enough: a launcher (as
             // Chocolatey's on Windows) leaves the real `ffmpeg` running until
             // its pipe closes, and so the camera on.
@@ -427,16 +494,19 @@ fn open(shared: &Arc<Shared>, program: &OsStr, input: &[OsString]) -> Result<(),
                 continue;
             }
             due = (due + step).max(now);
-            (camera.on_event)(Event::Preview(Frame {
-                width: WIDTH,
-                height: HEIGHT,
-                rgba: rgba.clone(),
-            }));
+            // A picture of the screen on the screen helps nobody.
+            if !shape.whole {
+                (camera.on_event)(Event::Preview(Frame {
+                    width: shape.width,
+                    height: shape.height,
+                    rgba: rgba.clone(),
+                }));
+            }
             camera.raw.put(rgba);
             camera.unstick();
         }
         if open {
-            camera.give_up(Some(STOPPED));
+            camera.give_up(Some(if shape.whole { SCREEN_STOPPED } else { STOPPED }));
         }
     });
     let Err(e) = opened.recv_timeout(system::OPENING) else {
@@ -491,7 +561,7 @@ impl Encoder {
         }
     }
 
-    fn args(self) -> Vec<&'static str> {
+    fn args(self, shape: Shape) -> Vec<&'static str> {
         let own: &[&str] = match self {
             Encoder::X264 => &[
                 "-vf",
@@ -584,10 +654,10 @@ impl Encoder {
         };
         let mut args = vec!["-c:v", self.name()];
         args.extend(own);
-        args.extend(["-b:v", BITRATE]);
+        args.extend(["-b:v", shape.bitrate]);
         // VideoToolbox takes a limit as a promise it can't always make.
         if self != Encoder::VideoToolbox {
-            args.extend(["-maxrate", BITRATE, "-bufsize", "300k"]);
+            args.extend(["-maxrate", shape.bitrate, "-bufsize", shape.buffer]);
         }
         args.extend(["-g", KEYFRAME_EVERY, "-bf", "0"]);
         args
@@ -606,7 +676,7 @@ impl Encoder {
     /// The FLV it makes of `frames` black pictures; empty if it can't.
     fn try_out(self, program: &OsStr, frames: usize) -> Vec<u8> {
         let mut command = Command::new(program);
-        command.args(encoder_args(self));
+        command.args(encoder_args(CAMERA, self));
         run(command, frames, ANSWER)
             .filter(|ran| ran.succeeded)
             .map_or_else(Vec::new, |ran| ran.out)
@@ -638,7 +708,7 @@ fn run(mut command: Command, pictures: usize, limit: Duration) -> Option<Ran> {
     let mut child = start_child(&mut command).ok()?;
     if let Some(mut input) = child.stdin.take() {
         thread::spawn(move || {
-            let picture = vec![0; (WIDTH * HEIGHT * 4) as usize];
+            let picture = vec![0; CAMERA.bytes()];
             for _ in 0..pictures {
                 if input.write_all(&picture).is_err() {
                     break;
@@ -697,9 +767,9 @@ fn programs() -> [OsString; 2] {
 
 /// An `ffmpeg` that can do this: on Linux ours only decodes, so the system's
 /// is tried after it.
-fn tools(camera: bool) -> Option<(OsString, Encoder)> {
+fn tools(device: Option<&str>) -> Option<(OsString, Encoder)> {
     programs().into_iter().find_map(|program| {
-        if camera && !lists(&program, "-devices", system::DEVICE) {
+        if device.is_some_and(|device| !lists(&program, "-devices", device)) {
             return None;
         }
         let encoder = system::ENCODERS
@@ -710,10 +780,10 @@ fn tools(camera: bool) -> Option<(OsString, Encoder)> {
     })
 }
 
-fn encoder_args(encoder: Encoder) -> Vec<String> {
+fn encoder_args(shape: Shape, encoder: Encoder) -> Vec<String> {
     let mut args = vec!["-hide_banner", "-loglevel", "error", "-nostdin"];
     args.extend(encoder.device());
-    let size = format!("{WIDTH}x{HEIGHT}");
+    let size = format!("{}x{}", shape.width, shape.height);
     let rate = FPS.to_string();
     args.extend([
         "-probesize",
@@ -733,7 +803,7 @@ fn encoder_args(encoder: Encoder) -> Vec<String> {
         "-i",
         "pipe:0",
     ]);
-    args.extend(encoder.args());
+    args.extend(encoder.args(shape));
     // FLV says how long each picture is, so none waits for the next to be
     // known whole, as a bare H.264 stream would make it.
     args.extend([
@@ -780,7 +850,7 @@ fn encode(shared: &Arc<Shared>, program: &OsStr, encoder: Encoder) {
 fn spawn_encoder(shared: &Arc<Shared>, program: &OsStr, encoder: Encoder) -> Result<ChildStdin> {
     let epoch = shared.epoch.fetch_add(1, Relaxed) + 1;
     let mut command = Command::new(program);
-    command.args(encoder_args(encoder));
+    command.args(encoder_args(shared.shape, encoder));
     quiet(&mut command);
     let (input, output, mut errors) = shared.encoder.spawn(command, true)?;
     *lock(&shared.heard) = Instant::now();

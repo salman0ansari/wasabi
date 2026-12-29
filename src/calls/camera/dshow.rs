@@ -1,4 +1,4 @@
-//! DirectShow (Windows).
+//! DirectShow (Windows), and GDI for the screen.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,8 @@ use super::listing::{self, Listed};
 use super::{Camera, Choice, Encoder};
 
 pub(super) const DEVICE: &str = "dshow";
+pub(super) const SCREEN_DEVICE: &str = "gdigrab";
+pub(super) const SCREEN_NOT_OPENED: &str = "The screen couldn’t be captured";
 /// Windows' own first: it is what our `ffmpeg` has.
 pub(super) const ENCODERS: &[Encoder] = &[
     Encoder::MediaFoundation,
@@ -134,4 +136,20 @@ pub(super) fn other_input(_camera: &Path, _said: &str) -> Option<Vec<OsString>> 
 
 pub(super) fn failed(_said: &str, _timed_out: bool) -> &'static str {
     NOT_OPENED
+}
+
+/// What to give `ffmpeg` for the whole screen.
+pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
+    Ok([
+        "-f",
+        "gdigrab",
+        "-framerate",
+        "20",
+        "-draw_mouse",
+        "1",
+        "-i",
+        "desktop",
+    ]
+    .map(OsString::from)
+    .into())
 }

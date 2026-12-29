@@ -20,6 +20,14 @@ trap 'rm -rf "${work:?}"' EXIT
     -an -vf scale=640:360:force_original_aspect_ratio=increase,crop=640:360 -pix_fmt rgba -f rawvideo \
     "$work/frames"
 [ "$(($(wc -c <"$work/frames")))" = $((30 * 640 * 360 * 4)) ] || { echo "wrong frames" >&2; exit 1; }
+# A screen is sent whole, with bars at its sides.
+"$ffmpeg" -hide_banner -loglevel error -nostdin -f lavfi -i testsrc2=size=1920x1200:rate=20 -frames:v 5 \
+    -an -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2" \
+    -pix_fmt rgba -f rawvideo "$work/screen"
+[ "$(($(wc -c <"$work/screen")))" = $((5 * 1280 * 720 * 4)) ] || { echo "wrong screen frames" >&2; exit 1; }
+case $(uname -s) in
+MINGW*) "$ffmpeg" -hide_banner -devices | grep gdigrab >/dev/null || { echo "gdigrab wasn't built" >&2; exit 1; } ;;
+esac
 
 case $(uname -s) in
 Darwin) encoder=h264_videotoolbox ;;

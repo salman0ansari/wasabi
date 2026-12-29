@@ -1,4 +1,4 @@
-//! V4L2. The cameras are read from `/sys`: quick, and nothing is run or opened.
+//! V4L2, and X11 for the screen. The cameras are read from `/sys`: quick, and nothing is run or opened.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,9 @@ use super::{Camera, Choice, Encoder, NOT_OPENED};
 
 /// What `ffmpeg -devices` calls it.
 pub(super) const DEVICE: &str = "v4l2";
+pub(super) const SCREEN_DEVICE: &str = "x11grab";
+pub(super) const SCREEN_NOT_OPENED: &str = "The screen couldn’t be captured";
+const WAYLAND: &str = "Sharing the screen needs an X11 session: Wayland isn’t supported yet";
 /// Least delay first.
 pub(super) const ENCODERS: &[Encoder] = &[
     Encoder::X264,
@@ -89,4 +92,34 @@ pub(super) fn other_input(_camera: &Path, _said: &str) -> Option<Vec<OsString>> 
 /// What to tell the person when no camera would open.
 pub(super) fn failed(_said: &str, _timed_out: bool) -> &'static str {
     NOT_OPENED
+}
+
+/// What to give `ffmpeg` for the whole screen.
+pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    screen_on(set("WAYLAND_DISPLAY").is_some(), set("DISPLAY"))
+}
+
+/// Under Wayland X11 may be there too, but sees only its own windows: what it
+/// gives is black where the others are.
+pub(super) fn screen_on(
+    wayland: bool,
+    display: Option<OsString>,
+) -> Result<Vec<OsString>, &'static str> {
+    if wayland {
+        return Err(WAYLAND);
+    }
+    let mut args: Vec<OsString> = [
+        "-f",
+        "x11grab",
+        "-framerate",
+        "20",
+        "-draw_mouse",
+        "1",
+        "-i",
+    ]
+    .map(OsString::from)
+    .into();
+    args.push(display.ok_or(SCREEN_NOT_OPENED)?);
+    Ok(args)
 }

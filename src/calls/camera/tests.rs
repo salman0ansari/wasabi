@@ -9,7 +9,7 @@ use crate::calls::picture;
 use crate::calls::picture::tests::{Random, units};
 
 fn can_encode() -> bool {
-    tools(false).is_some()
+    tools(None).is_some()
 }
 
 enum Seen {
@@ -490,7 +490,7 @@ fn spread(mut ms: Vec<f64>) -> String {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn delays_and_processor_use() {
-    let (program, encoder) = tools(false).unwrap();
+    let (program, encoder) = tools(None).unwrap();
     println!("sending with {} of {program:?}", encoder.name());
     let asked = Instant::now();
     let (capture, source, seen) = test_camera();
@@ -683,7 +683,7 @@ fn every_encoder_that_works_here_gives_units_we_can_send() {
             break;
         }
     }
-    let chosen = tools(false).map(|(_, e)| e.name());
+    let chosen = tools(None).map(|(_, e)| e.name());
     report(&format!("sends with {chosen:?}"));
     assert_eq!(worked > 0, chosen.is_some());
 }
@@ -740,12 +740,12 @@ fn keeps_every_part_of_a_picture_together() {
 /// leave the camera on.
 #[test]
 fn the_camera_ends_when_its_pipe_closes() {
-    let Some((program, encoder)) = tools(false) else {
+    let Some((program, encoder)) = tools(None) else {
         return;
     };
     let mut capture = Command::new(&program);
     capture
-        .args(camera_args(&test_input()))
+        .args(camera_args(CAMERA, &test_input()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -767,7 +767,7 @@ fn the_camera_ends_when_its_pipe_closes() {
     // The encoder's input and output both go.
     let mut encode = Command::new(&program);
     encode
-        .args(encoder_args(encoder))
+        .args(encoder_args(CAMERA, encoder))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1041,4 +1041,44 @@ fn an_encoder_that_gives_nothing_is_replaced() {
     }
     // What the old one left, then the new one's first.
     while !au_has_idr(&unit(&units).data) {}
+}
+
+#[test]
+fn a_screen_is_sent_whole_and_a_camera_fills_the_picture() {
+    let filter = |shape| {
+        let args = camera_args(shape, &[]);
+        let at = args.iter().position(|a| a == "-vf").unwrap();
+        args[at + 1].to_str().unwrap().to_owned()
+    };
+    assert!(filter(SCREEN).contains("pad=1280:720"));
+    assert!(!filter(SCREEN).contains("crop"));
+    assert!(filter(CAMERA).contains("crop=640:360"));
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn wayland_is_told_apart_instead_of_sending_black() {
+    assert!(linux::screen_on(true, Some(":0".into())).is_err());
+    assert!(linux::screen_on(false, None).is_err());
+    let args = linux::screen_on(false, Some(":7".into())).unwrap();
+    assert_eq!(args.last().unwrap(), ":7");
+}
+
+/// Captures the display it is run on, so it is asked for by name:
+/// `xvfb-run cargo test -- --ignored the_screen_is_captured`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "captures the screen it is run on"]
+fn the_screen_is_captured_and_encoded() {
+    let (tx, rx) = mpsc::channel();
+    let (capture, source) = Capture::start(Choice::Screen, move |event| {
+        let _ = tx.send(matches!(event, Event::Preview(_)));
+    });
+    let first = unit(&source.timed_frames().unwrap());
+    assert!(au_has_idr(&first.data));
+    let size = &capture.shared.shape;
+    assert_eq!((size.width, size.height), (1280, 720));
+    drop(capture);
+    // No picture of the screen is drawn on the screen.
+    assert!(!rx.try_iter().any(|preview| preview));
 }

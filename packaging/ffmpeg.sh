@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the small ffmpeg that ships with wasabi: it decodes what people send
-# each other on WhatsApp, files and video calls, reads the camera, and encodes
+# each other on WhatsApp, files and video calls, reads the camera and screen, and encodes
 # with the system's own H.264 encoder where there is one (macOS and Windows).
 # LGPL parts only. Runs on Linux, macOS and Windows (an MSYS2 MinGW shell).
 # Leaves ffmpeg, ffprobe, their licence and the source in target/ffmpeg.
@@ -52,7 +52,7 @@ set -- \
     --enable-decoder=aac,mp3float,opus,vorbis,flac,alac,amrnb,amrwb \
     --enable-decoder=pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le \
     --enable-muxer=rawvideo,pcm_f32le,flv --enable-encoder=rawvideo,pcm_f32le \
-    --enable-filter=fps,scale,crop,format,transpose,hflip,vflip,rotate,trim,null \
+    --enable-filter=fps,scale,crop,pad,format,transpose,hflip,vflip,rotate,trim,null \
     --enable-filter=aresample,aformat,atempo,atrim,anull \
     --enable-filter=color,testsrc2
 # The camera, and the system's H.264 encoder. `lavfi` gives the made-up
@@ -68,7 +68,7 @@ Darwin)
 MINGW*)
     # Linked whole, so no DLLs have to come with it.
     set -- "$@" --enable-w32threads --enable-mediafoundation --enable-d3d11va \
-        --enable-indev=dshow,lavfi --enable-encoder=h264_mf --extra-ldflags=-static
+        --enable-indev=dshow,gdigrab,lavfi --enable-encoder=h264_mf --extra-ldflags=-static
     ;;
 esac
 (

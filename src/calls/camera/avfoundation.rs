@@ -1,5 +1,5 @@
-//! AVFoundation (macOS). `ffmpeg` lists screens among the cameras, so nothing
-//! here may ever open one.
+//! AVFoundation (macOS). `ffmpeg` lists screens among the cameras, so no
+//! camera asked for may ever open one: only [`screen`] does.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,8 @@ use super::listing::{self, Listed};
 use super::{Camera, Choice, Encoder};
 
 pub(super) const DEVICE: &str = "avfoundation";
+pub(super) const SCREEN_DEVICE: &str = DEVICE;
+pub(super) const SCREEN_NOT_OPENED: &str = "Allow wasabi to record the screen in System Settings, Privacy & Security, Screen & System Audio Recording";
 pub(super) const ENCODERS: &[Encoder] = &[Encoder::VideoToolbox, Encoder::X264, Encoder::OpenH264];
 /// Silence here is the question to the person, left unanswered: every other
 /// camera would wait on it as long.
@@ -181,4 +183,22 @@ pub(super) fn failed(said: &str, timed_out: bool) -> &'static str {
     } else {
         NOT_OPENED
     }
+}
+
+/// What to give `ffmpeg` for the main screen.
+pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
+    Ok([
+        "-f",
+        "avfoundation",
+        "-pixel_format",
+        "nv12",
+        "-framerate",
+        "20",
+        "-capture_cursor",
+        "1",
+        "-i",
+        "Capture screen 0:none",
+    ]
+    .map(OsString::from)
+    .into())
 }
