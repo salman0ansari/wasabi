@@ -2190,7 +2190,11 @@ impl Writer<'_> {
             "INSERT INTO contacts (jid, full_name, push_name) VALUES (?1, ?2, ?3)
              ON CONFLICT (jid) DO UPDATE SET
                  full_name = COALESCE(excluded.full_name, contacts.full_name),
-                 push_name = COALESCE(excluded.push_name, contacts.push_name)",
+                 push_name = COALESCE(excluded.push_name, contacts.push_name)
+             -- Every message brings its sender's name. The same one again must
+             -- not count as a change, or each reloads whatever chat is open.
+             WHERE COALESCE(excluded.full_name, contacts.full_name) IS NOT contacts.full_name
+                OR COALESCE(excluded.push_name, contacts.push_name) IS NOT contacts.push_name",
             params![jid, full, push],
         )?;
         Ok(())
@@ -2291,7 +2295,8 @@ impl Writer<'_> {
                      raw = COALESCE(raw, ?4),
                      kind = CASE WHEN kind = 'unsupported' THEN ?5 ELSE kind END,
                      body = CASE WHEN kind = 'unsupported' THEN ?6 ELSE body END
-                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')",
+                 WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')
+                     AND (raw IS NULL AND ?4 IS NOT NULL OR kind = 'unsupported')",
                 params![chat, sender, m.msg_id, raw, kind.as_str(), body],
             )?;
         }
@@ -5265,6 +5270,26 @@ mod tests {
             let from = (all[at].ts, all[at].row);
             assert_eq!(s.messages_from(A, from).unwrap(), all[at..], "{at}");
         }
+    }
+
+    #[test]
+    fn hearing_the_same_again_is_no_change() {
+        let mut s = store();
+        s.write(|w| {
+            w.set_contact(A, Some("Asha Rao"), Some("Asha"))?;
+            w.insert_message(&msg(A, A, "m1", 1, "hello"))
+        })
+        .unwrap();
+        let before = s.thread_version(A).unwrap();
+        s.write(|w| {
+            w.set_contact(A, None, Some("Asha"))?;
+            w.insert_message(&msg(A, A, "m1", 1, "hello"))
+        })
+        .unwrap();
+        assert_eq!(s.thread_version(A).unwrap(), before);
+        s.write(|w| w.set_contact(A, None, Some("Asha R"))).unwrap();
+        assert_ne!(s.thread_version(A).unwrap(), before);
+        assert_eq!(s.chat_name(A).unwrap(), "Asha Rao");
     }
 
     #[test]
