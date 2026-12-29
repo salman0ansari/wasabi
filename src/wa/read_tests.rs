@@ -285,7 +285,7 @@ fn history_does_not_undo_what_happened_since() {
     assert_eq!(unread(&db, PN), 1);
 }
 
-/// The new columns arrive on a database made before them, keeping its rows.
+/// The new columns and indexes arrive on a database made before them, keeping its rows.
 #[test]
 fn an_older_database_gains_the_read_marks() {
     let dir = tempfile::tempdir().unwrap();
@@ -296,7 +296,12 @@ fn an_older_database_gains_the_read_marks() {
     // Put it back the way version 23 left it.
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "ALTER TABLE chats DROP COLUMN read_upto;
+        "DROP INDEX messages_by_id;
+         DROP INDEX messages_by_sender;
+         DROP INDEX messages_stickers;
+         DROP INDEX messages_polls;
+         DROP INDEX aliases_by_canonical;
+         ALTER TABLE chats DROP COLUMN read_upto;
          ALTER TABLE chats DROP COLUMN read_at;
          ALTER TABLE chats DROP COLUMN marked_at;
          DROP TRIGGER forget_hd;

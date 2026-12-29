@@ -424,6 +424,17 @@ const MIGRATIONS: &[&str] = &[
     // 27: the group a private reply quotes from; null for a reply to its own
     // chat.
     "ALTER TABLE messages ADD COLUMN reply_chat TEXT;",
+    // 28: ways to find messages without reading all of them: by id in a chat
+    // (receipts, polls, stars), by sender (our own by id, and everything of
+    // someone's when a linked id turns out to be theirs), and the few that
+    // are stickers or polls.
+    "
+    CREATE INDEX messages_by_id ON messages (chat_jid, msg_id);
+    CREATE INDEX messages_by_sender ON messages (sender_jid, msg_id);
+    CREATE INDEX messages_stickers ON messages (ts, row) WHERE kind = 'sticker';
+    CREATE INDEX messages_polls ON messages (chat_jid, msg_id) WHERE kind = 'poll';
+    CREATE INDEX aliases_by_canonical ON aliases (canonical);
+    ",
 ];
 
 /// The migration after which saved HD pairs are joined.
@@ -1437,7 +1448,7 @@ impl Store {
                     m.from_me, m.sender_jid, COALESCE(ct.full_name, ct.push_name),
                     m.kind, m.body
              FROM stars s
-             JOIN messages m ON m.chat_jid = s.chat_jid AND m.msg_id = s.msg_id
+             CROSS JOIN messages m ON m.chat_jid = s.chat_jid AND m.msg_id = s.msg_id
              LEFT JOIN chats c ON c.jid = m.chat_jid
              LEFT JOIN contacts cc ON cc.jid = m.chat_jid
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
@@ -2978,7 +2989,7 @@ impl Writer<'_> {
                     m.reply_id, m.reply_sender, m.reply_preview, q.raw, m.forwarded, m.raw, m.kind,
                     (SELECT value FROM meta WHERE key = 'timer:' || m.chat_jid), m.reply_chat
              FROM outbox o
-             JOIN messages m ON m.row = o.row
+             CROSS JOIN messages m ON m.row = o.row
              LEFT JOIN messages q ON q.chat_jid = COALESCE(m.reply_chat, m.chat_jid)
                  AND q.sender_jid = m.reply_sender AND q.msg_id = m.reply_id
              WHERE o.attempted = 0 ORDER BY m.row",
@@ -3163,7 +3174,8 @@ impl Writer<'_> {
             "SELECT p.chat_jid, p.poll_id, p.voter, p.ts, p.payload, p.iv,
                     m.raw, m.sender_jid, m.from_me
              FROM poll_pending p
-             JOIN messages m ON m.chat_jid = p.chat_jid AND m.msg_id = p.poll_id
+             -- In this order: there are few votes waiting, and usually none.
+             CROSS JOIN messages m ON m.chat_jid = p.chat_jid AND m.msg_id = p.poll_id
                  AND m.kind = 'poll' AND m.raw IS NOT NULL",
         )?;
         let taken = st
