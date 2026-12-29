@@ -309,14 +309,9 @@ fn an_older_database_gains_the_read_marks() {
     drop(db);
     // Put it back the way version 23 left it.
     let old = rusqlite::Connection::open(&path).unwrap();
+    crate::store::migration_tests::rewind(&old, 29);
     old.execute_batch(
-        "DROP INDEX hidden_by_sender;
-         DROP INDEX tombstones_by_sender;
-         DROP INDEX status_by_sender;
-         DROP TRIGGER media_added;
-         DROP TRIGGER media_removed;
-         DROP TRIGGER media_replaced;
-         DROP TABLE media_usage;
+        " 
          DROP TRIGGER messages_fts_insert;
          DROP TRIGGER messages_fts_delete;
          DROP TRIGGER messages_fts_update;
@@ -338,7 +333,6 @@ fn an_older_database_gains_the_read_marks() {
          DROP INDEX messages_stickers;
          DROP INDEX messages_polls;
          DROP INDEX aliases_by_canonical;
-         ALTER TABLE chats DROP COLUMN background;
          ALTER TABLE chats DROP COLUMN read_upto;
          ALTER TABLE chats DROP COLUMN read_at;
          ALTER TABLE chats DROP COLUMN marked_at;
