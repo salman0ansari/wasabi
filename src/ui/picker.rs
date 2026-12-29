@@ -190,10 +190,12 @@ impl Wasabi {
             self.picker.mode,
             Some(PickerMode::AddMember(_) | PickerMode::AddToCall(_))
         );
+        let adding = matches!(self.picker.mode, Some(PickerMode::AddToCall(_)));
         let mut chats: Vec<_> = self
             .chats
             .iter()
             .filter(|c| !people_only || c.jid.ends_with("@s.whatsapp.net"))
+            .filter(|c| !adding || !self.in_call(&c.jid))
             .filter_map(|c| Some((fuzzy.score(&c.name)?, c)))
             .collect();
         // The sort is stable: among equal matches the inbox order holds.

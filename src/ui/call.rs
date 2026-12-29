@@ -277,6 +277,14 @@ impl Wasabi {
         }
     }
 
+    /// Whether this person is in the call already.
+    pub(super) fn in_call(&self, chat: &str) -> bool {
+        self.calls.call.as_ref().is_some_and(|c| match &c.group {
+            Some(g) => g.people.iter().any(|p| p.here && p.chat == chat),
+            None => c.chat == chat,
+        })
+    }
+
     pub(super) fn add_to_call(&mut self, seq: u64, chat: String) {
         self.call_command(CallCommand::Invite { seq, chat });
     }
@@ -1184,13 +1192,13 @@ impl Wasabi {
         // Whoever speaks into a muted microphone wants to know.
         let heard = self.calls.speaking.as_ref();
         let unheard = heard.is_some_and(|(seq, s)| *seq == call.seq && s.ours);
-        let microphone = (call.phase == Phase::Connected && call.muted).then(|| {
-            if self.settings.push_to_talk {
-                Some("Hold Space to talk")
-            } else {
-                unheard.then_some("You’re muted")
-            }
-        });
+        let microphone = match (self.settings.push_to_talk, call.muted) {
+            _ if call.phase != Phase::Connected => None,
+            // Always a line, or the pictures would jump at every press.
+            (true, true) => Some("Hold Space to talk"),
+            (true, false) => Some("They can hear you"),
+            (false, muted) => (muted && unheard).then_some("You’re muted"),
+        };
         let inviting = call.inviting.as_ref();
         let inviting = inviting.map(|i| quiet(format!("Calling {}…", i.name)));
         let note = (!self.settings.headphones_noted && call.active()).then(|| {
@@ -1266,7 +1274,7 @@ impl Wasabi {
                                 .map(|w| self.window_list(call.seq, w, height)),
                         )
                         .children(inviting)
-                        .children(microphone.flatten().map(|m| quiet(m.to_owned())))
+                        .children(microphone.map(|m| quiet(m.to_owned())))
                         .children(problem.map(danger))
                         .children(call.problem.map(danger))
                         .children(note),

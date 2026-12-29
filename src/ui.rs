@@ -508,7 +508,9 @@ impl Wasabi {
 
     /// Put the cursor where typing goes: the message box, or nowhere.
     fn focus_main(&self, tx: &mut Tx) {
-        if self.selected.is_some() && self.selecting.is_none() {
+        // A message box under a call would take keys unseen.
+        let hidden = self.call_screen_open();
+        if self.selected.is_some() && self.selecting.is_none() && !hidden {
             tx.focus_when_shown(self.composer.key, false);
         } else {
             tx.blur();

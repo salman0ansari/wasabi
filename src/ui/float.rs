@@ -8,7 +8,7 @@ use super::portrait::placeholder;
 use super::rt::{SMALL, When, color, style};
 use super::{Icon, Wasabi, theme};
 
-const WIDTH: f32 = 248.;
+const WIDTH: f32 = 288.;
 /// As a phone held sideways, and wasabi's own camera.
 const PICTURE: f32 = WIDTH * 9. / 16.;
 

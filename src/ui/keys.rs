@@ -105,11 +105,19 @@ impl Wasabi {
     /// Sees every key before the focused element. Returns whether it was used.
     pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         // Over a call only Close works: the rest would act on what's hidden.
-        if self.call_screen_open() && self.picker.mode.is_none() {
+        if self.call_screen_open() {
+            let shortcut = self.keys.find(event, tx);
+            let close = matches!(shortcut, Some(Shortcut::App("cancel")));
+            // Someone to add is being picked: the letters are for its search.
+            if self.picker.mode.is_some() {
+                if close {
+                    self.cancel(tx);
+                }
+                return shortcut.is_some();
+            }
             if is_space(event) && self.talk(true) {
                 return true;
             }
-            let close = matches!(self.keys.find(event, tx), Some(Shortcut::App("cancel")));
             return close && self.minimize_call(tx);
         }
         if self.popup.as_ref().is_some_and(popup::Popup::active) {
@@ -117,7 +125,7 @@ impl Wasabi {
                 return true;
             }
         } else if self.picker.mode.is_none() {
-            if matches!(&event.key, rune::Key::Text(t) if &**t == " ")
+            if is_space(event)
                 && let Some(video) = self.viewed_video()
             {
                 video.toggle();
