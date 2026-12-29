@@ -3573,20 +3573,56 @@ impl Writer<'_> {
     /// far, as then we can't tell how many of the unread are newer. A mark
     /// made by hand keeps one.
     pub fn clamp_unread(&self, chat: &str) -> Result<()> {
+        let state = self
+            .tx
+            .one(
+                "SELECT unread, read_upto, marked_at > 0 FROM chats
+                 WHERE jid = ?1 AND read_upto > 0 AND unread > 0",
+                [chat],
+                |r| {
+                    Ok((
+                        r.get::<_, u32>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((unread, upto, marked)) = state else {
+            return Ok(());
+        };
+        let newer = self.incoming_after(chat, upto, unread)?;
+        if newer == unread {
+            return Ok(());
+        }
+        // A reply from the phone reads through the preceding second.
+        if newer > 0
+            && !self.tx.one(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1
+                 AND ts <= ?2 + 1 AND ts <= ?2 + from_me)",
+                params![chat, upto],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
         self.tx.run(
-            "UPDATE chats SET unread = MAX(
-                 MIN(unread, (
-                     SELECT CASE WHEN n = 0 OR EXISTS (
-                                SELECT 1 FROM messages
-                                WHERE chat_jid = ?1 AND ts <= chats.read_upto + from_me)
-                            THEN n ELSE chats.unread END
-                     FROM (SELECT COUNT(*) AS n FROM messages
-                           WHERE chat_jid = ?1 AND NOT from_me AND ts > chats.read_upto))),
-                 CASE WHEN marked_at > 0 THEN MIN(unread, 1) ELSE 0 END)
-             WHERE jid = ?1 AND read_upto > 0",
-            [chat],
+            "UPDATE chats SET unread = ?2 WHERE jid = ?1",
+            params![chat, newer.max(u32::from(marked))],
         )?;
         Ok(())
+    }
+
+    /// Both callers only need the count up to the current badge. Stop there,
+    /// even if a delayed read or snapshot predates thousands of messages.
+    fn incoming_after(&self, chat: &str, ts: i64, limit: u32) -> Result<u32> {
+        Ok(self.tx.one(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM messages WHERE chat_jid = ?1 AND ts > ?2 AND NOT from_me
+                 LIMIT ?3)",
+            params![chat, ts, limit],
+            |r| r.get(0),
+        )?)
     }
 
     /// Whether a message of this time was already read somewhere.
@@ -3603,15 +3639,20 @@ impl Writer<'_> {
     /// there is from `newest`: live messages newer than that stay unread.
     pub fn history_unread(&self, chat: &str, count: u32, newest: i64) -> Result<u32> {
         let chat = self.resolve(chat)?;
-        let newer: u32 = self.tx.one(
-            "SELECT MIN(
-                 (SELECT COUNT(*) FROM messages
-                  WHERE chat_jid = ?1 AND NOT from_me AND ts > ?2),
-                 COALESCE((SELECT unread FROM chats WHERE jid = ?1), 0))",
-            params![chat, newest],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(newer))
+        let (unread, marked) = self
+            .tx
+            .one(
+                "SELECT unread, marked_at > 0 FROM chats WHERE jid = ?1",
+                [&chat],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let count = count.max(u32::from(marked));
+        if unread <= count {
+            return Ok(count);
+        }
+        Ok(count.max(self.incoming_after(&chat, newest, unread)?))
     }
 
     /// Another device marked the chat unread at `at`. Nothing happens if the
@@ -3619,8 +3660,9 @@ impl Writer<'_> {
     pub fn marked_unread(&self, chat: &str, at: i64) -> Result<()> {
         let chat = self.resolve(chat)?;
         self.tx.run(
-            "UPDATE chats SET unread = MAX(unread, 1), marked_at = ?2
-             WHERE jid = ?1 AND read_at <= ?2",
+            "INSERT INTO chats (jid, unread, marked_at) VALUES (?1, 1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET unread = MAX(unread, 1), marked_at = ?2
+             WHERE read_at <= ?2 AND marked_at < ?2",
             params![chat, at],
         )?;
         Ok(())

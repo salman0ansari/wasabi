@@ -236,6 +236,20 @@ fn a_hand_made_unread_mark_outlives_older_reads() {
 }
 
 #[test]
+fn an_early_unread_mark_survives_older_marks_reads_and_history() {
+    let mut db = store();
+    mark(&mut db, false, None, 50);
+    mark(&mut db, false, None, 20);
+    mark(&mut db, true, Some(10), 30);
+    assert!(db.chats().unwrap().is_empty());
+    from_them(&mut db, &[("old", 10)]);
+    assert_eq!(unread(&db, PN), 1);
+    assert_eq!(db.write(|w| w.history_unread(PN, 0, 10)).unwrap(), 1);
+    mark(&mut db, true, Some(10), 60);
+    assert_eq!(unread(&db, PN), 0);
+}
+
+#[test]
 fn a_stale_read_mark_leaves_newer_messages_unread() {
     let mut db = store();
     from_them(&mut db, &[("a", 10), ("b", 20), ("c", 30)]);
