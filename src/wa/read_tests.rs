@@ -310,7 +310,9 @@ fn an_older_database_gains_the_read_marks() {
     // Put it back the way version 23 left it.
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP INDEX status_by_sender;
+        "DROP INDEX hidden_by_sender;
+         DROP INDEX tombstones_by_sender;
+         DROP INDEX status_by_sender;
          DROP TRIGGER media_added;
          DROP TRIGGER media_removed;
          DROP TRIGGER media_replaced;

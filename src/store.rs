@@ -480,6 +480,15 @@ const MIGRATIONS: &[&str] = &[
     // 32: the Status viewer opens one person's posts at a time.
     "CREATE INDEX status_by_sender ON messages(sender_jid, ts, row)
      WHERE chat_jid = 'status@broadcast';",
+    // 33: deletion markers can name a group member as well as a chat.
+    // Reconcile earlier merges below, and remove old revoked quotes.
+    "
+    CREATE INDEX hidden_by_sender ON hidden(sender_jid);
+    CREATE INDEX tombstones_by_sender ON tombstones(sender_jid);
+    UPDATE messages SET reply_id = NULL, reply_sender = NULL,
+                        reply_preview = NULL, reply_chat = NULL
+    WHERE kind = 'deleted' AND reply_id IS NOT NULL;
+    ",
 ];
 
 /// The page and its reactions must use the same bounds and sender filter.
@@ -514,6 +523,7 @@ const OLDEST: (i64, i64) = (i64::MIN, i64::MIN);
 
 /// The migration after which saved HD pairs are joined.
 const JOIN_TWINS: usize = 25;
+const RECONCILE_DELETIONS: usize = 33;
 
 /// One member's receipt for our message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -828,6 +838,23 @@ impl Store {
                 .with_context(|| format!("migration {}", i + 1))?;
             if i + 1 == JOIN_TWINS {
                 Writer { tx: &tx }.join_twins()?;
+            }
+            if i + 1 == RECONCILE_DELETIONS {
+                let writer = Writer { tx: &tx };
+                let mut aliases = tx.prepare(
+                    "WITH affected(jid) AS (
+                         SELECT chat_jid FROM hidden UNION ALL SELECT sender_jid FROM hidden
+                         UNION ALL SELECT chat_jid FROM tombstones UNION ALL SELECT sender_jid FROM tombstones
+                     )
+                     SELECT alias, canonical FROM aliases
+                     WHERE alias IN affected OR canonical IN affected",
+                )?;
+                let pairs = aliases
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (alias, canonical) in pairs {
+                    writer.merge_deletions(&alias, &canonical)?;
+                }
             }
             tx.pragma_update(None, "user_version", i as i64 + 1)?;
             tx.commit()?;
@@ -2231,6 +2258,7 @@ impl Writer<'_> {
             "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
             params![alias, canonical],
         )?;
+        self.merge_deletions(alias, &canonical)?;
         self.tx.run(
             "INSERT INTO contacts (jid, full_name, push_name)
              SELECT ?2, full_name, push_name FROM contacts WHERE jid = ?1
@@ -2239,6 +2267,41 @@ impl Writer<'_> {
                  push_name = COALESCE(contacts.push_name, excluded.push_name)",
             params![alias, canonical],
         )?;
+        Ok(())
+    }
+
+    /// A deletion can precede the chat itself. Replay it after normalizing
+    /// both chat and sender, regardless of which identity held the message.
+    fn merge_deletions(&self, from: &str, to: &str) -> Result<()> {
+        for table in ["hidden", "tombstones"] {
+            let mut stmt = self.tx.prepare_cached(&format!(
+                "SELECT chat_jid, sender_jid, msg_id FROM {table}
+                 WHERE chat_jid = ?1 OR sender_jid = ?1 OR chat_jid = ?2 OR sender_jid = ?2"
+            ))?;
+            let markers = stmt
+                .query_map(params![from, to], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if markers.is_empty() {
+                continue;
+            }
+            self.tx.run(
+                &format!("DELETE FROM {table} WHERE chat_jid = ?1 OR sender_jid = ?1"),
+                [from],
+            )?;
+            for (chat, sender, id) in markers {
+                if table == "hidden" {
+                    self.hide(&chat, &sender, sender == ME, &id)?;
+                } else {
+                    self.revoke(&chat, &sender, sender == ME, &id)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2279,12 +2342,6 @@ impl Writer<'_> {
             "UPDATE messages SET chat_jid = ?2 WHERE chat_jid = ?1",
             params![from, to],
         )?;
-        self.tx.run(
-            "INSERT OR IGNORE INTO tombstones SELECT ?2, sender_jid, msg_id FROM tombstones WHERE chat_jid = ?1",
-            params![from, to],
-        )?;
-        self.tx
-            .run("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
         self.tx.run(
             "UPDATE security_changes SET chat_jid = ?2 WHERE chat_jid = ?1",
             params![from, to],
@@ -2661,11 +2718,23 @@ impl Writer<'_> {
             "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, msg_id],
         )?;
+        self.tx.run(
+            "DELETE FROM plugin_shown WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
+            params![chat, sender, msg_id],
+        )?;
+        // A different group member may have used the same id. Keep
+        // annotations keyed only by (chat, id) while that message exists.
+        if self.tx.one(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1 AND msg_id = ?2)",
+            params![chat, msg_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         for sql in [
             "DELETE FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2",
             "DELETE FROM stars WHERE chat_jid = ?1 AND msg_id = ?2",
             "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
-            "DELETE FROM plugin_shown WHERE chat_jid = ?1 AND msg_id = ?2",
         ] {
             self.tx.run(sql, params![chat, msg_id])?;
         }
@@ -4500,7 +4569,9 @@ mod tests {
         // Upgrade an existing populated cache.
         s.conn
             .execute_batch(
-                "DROP INDEX status_by_sender;
+                "DROP INDEX hidden_by_sender;
+                 DROP INDEX tombstones_by_sender;
+                 DROP INDEX status_by_sender;
                  DROP TRIGGER media_added;
                  DROP TRIGGER media_removed;
                  DROP TRIGGER media_replaced;
@@ -5749,6 +5820,55 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.messages(A, None, 50).unwrap()[0].status, Status::Read);
+    }
+
+    #[test]
+    fn learning_an_alias_cannot_restore_deleted_content() {
+        for (deleted, original) in [(A_LID, A), (A, A_LID)] {
+            let mut s = store();
+            s.write(|w| {
+                w.hide(deleted, deleted, false, "hidden")?;
+                w.revoke(G, deleted, false, "revoked")?;
+                w.insert_message(&msg(original, original, "hidden", 10, "secret"))?;
+                w.insert_message(&msg(G, original, "revoked", 11, "secret"))?;
+                w.insert_message(&msg(G, B, "revoked", 12, "other sender"))?;
+                w.add_alias(A_LID, A)?;
+                assert!(!w.insert_message(&msg(original, original, "hidden", 10, "secret"))?);
+                Ok(())
+            })
+            .unwrap();
+            assert!(s.messages(A, None, 10).unwrap().is_empty());
+            let group = s.messages(G, None, 10).unwrap();
+            assert_eq!(group.len(), 2);
+            assert_eq!(group[0].kind, Kind::Deleted);
+            assert_eq!(group[1].body.as_deref(), Some("other sender"));
+            assert!(s.search("secret", None, 10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn migration_reconciles_earlier_aliases() {
+        let mut s = store();
+        s.write(|w| {
+            w.hide(A_LID, A_LID, false, "old")?;
+            w.insert_message(&msg(A, A, "old", 10, "secret"))?;
+            w.tx.run("INSERT INTO aliases VALUES (?1, ?2)", params![A_LID, A])?;
+            Ok(())
+        })
+        .unwrap();
+        s.conn
+            .execute_batch(
+                "DROP INDEX hidden_by_sender;
+             DROP INDEX tombstones_by_sender;
+             PRAGMA user_version = 32;",
+            )
+            .unwrap();
+        s.migrate().unwrap();
+        assert!(s.messages(A, None, 10).unwrap().is_empty());
+        assert!(
+            !s.write(|w| w.insert_message(&msg(A, A, "old", 10, "secret")))
+                .unwrap()
+        );
     }
 
     #[test]
