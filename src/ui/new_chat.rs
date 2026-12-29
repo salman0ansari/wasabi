@@ -128,9 +128,14 @@ impl Wasabi {
                             |s: &mut Wasabi, tx: &mut Tx| s.ask(prompt::Ask::NewGroup, "", tx),
                         ))
                         .child(
-                            action("new-chat-join", "Join a group by link", Icon::Link).on_press(
-                                |s: &mut Wasabi, tx: &mut Tx| s.ask(prompt::Ask::Join, "", tx),
-                            ),
+                            action("new-chat-join", "Join a group or call by link", Icon::Link)
+                                .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                                    s.ask(prompt::Ask::Join, "", tx);
+                                }),
+                        )
+                        .child(
+                            action("new-chat-call-link", "New call link", Icon::Video)
+                                .on_press(|s: &mut Wasabi, _: &mut Tx| s.new_call_link(true)),
                         ),
                 )
             })

@@ -52,7 +52,18 @@ impl Wasabi {
                 ("Starred messages".to_owned(), PaletteCommand::Starred),
                 ("New group".to_owned(), PaletteCommand::NewGroup),
                 ("Plugins".to_owned(), PaletteCommand::Plugins),
-                ("Join a group by link".to_owned(), PaletteCommand::JoinGroup),
+                (
+                    "Join a group or call by link".to_owned(),
+                    PaletteCommand::JoinGroup,
+                ),
+                (
+                    "New video call link".to_owned(),
+                    PaletteCommand::CallLink(true),
+                ),
+                (
+                    "New voice call link".to_owned(),
+                    PaletteCommand::CallLink(false),
+                ),
                 (
                     if self.show_archived {
                         "Back to chats"
@@ -262,6 +273,7 @@ impl Wasabi {
                 PaletteCommand::Plugins => self.open_plugins(tx),
                 PaletteCommand::Plugin(ix) => self.run_plugin_command(ix),
                 PaletteCommand::PluginPanel(ix) => self.open_plugin_panel(ix, tx),
+                PaletteCommand::CallLink(video) => self.new_call_link(video),
                 PaletteCommand::JoinGroup => self.ask(prompt::Ask::Join, "", tx),
                 PaletteCommand::GroupInfo => self.open_info(tx),
                 PaletteCommand::Rename => {

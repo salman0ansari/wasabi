@@ -504,3 +504,196 @@ fn our_line_and_whatsapps_are_matched_by_time_and_kind() {
         "Missed voice call"
     ));
 }
+
+const GROUP: &str = "1-2@g.us";
+
+fn person(id: &str, here: bool) -> Person {
+    Person {
+        id: id.into(),
+        here,
+        ..Person::default()
+    }
+}
+
+/// A group call of ours that someone has joined.
+fn group_call(video: bool) -> (Calls, u64) {
+    let mut calls = Calls::default();
+    calls.start(GROUP.into(), video, 100);
+    let seq = calls.current().unwrap().seq;
+    calls.placed(seq, "G".into(), 100);
+    calls.roster(
+        seq,
+        vec![person("a", true), person("b", false)],
+        vec![],
+        105,
+    );
+    (calls, seq)
+}
+
+#[test]
+fn a_group_call_is_on_once_someone_joins_and_one_no_does_not_end_it() {
+    let mut calls = Calls::default();
+    calls.start(GROUP.into(), false, 100);
+    let seq = calls.current().unwrap().seq;
+    calls.placed(seq, "G".into(), 100);
+    assert!(calls.reachable(seq, 101).is_empty());
+    assert!(calls.signal("G", Signal::Declined, 102).is_empty());
+    calls.signal("G", Signal::Accepted, 102);
+    calls.roster(seq, vec![person("a", false)], vec![], 103);
+    assert_eq!(phase(&calls), Phase::Calling);
+    calls.roster(seq, vec![person("a", true)], vec![], 105);
+    assert_eq!(phase(&calls), Phase::Connected);
+    assert_eq!(calls.current().unwrap().connected, Some(105));
+    // Everyone else leaving doesn't end it either.
+    calls.roster(seq, vec![person("a", false)], vec![], 110);
+    assert_eq!(phase(&calls), Phase::Connected);
+    let out = calls.signal("G", Signal::Ended, 115);
+    assert_eq!(records(&out)[0].outcome, Outcome::Answered(10));
+}
+
+#[test]
+fn a_group_nobody_joins_is_not_answered() {
+    let mut calls = Calls::default();
+    calls.start(GROUP.into(), false, 100);
+    let seq = calls.current().unwrap().seq;
+    calls.placed(seq, "G".into(), 100);
+    let out = calls.timeout(seq, Wait::Ring);
+    assert_eq!(records(&out)[0].outcome, Outcome::NoAnswer);
+}
+
+#[test]
+fn a_group_ringing_us_keeps_who_called() {
+    let mut calls = Calls::default();
+    calls.offer_group("G".into(), GROUP.into(), CHAT.into(), true, 100);
+    let seq = calls.current().unwrap().seq;
+    calls.accept(seq, false);
+    assert_eq!(phase(&calls), Phase::Connecting);
+    calls.reachable(seq, 102);
+    assert_eq!(phase(&calls), Phase::Connected);
+    let out = calls.hang_up(seq, 104);
+    assert_eq!(records(&out)[0].chat, GROUP);
+    assert_eq!(records(&out)[0].caller.as_deref(), Some(CHAT));
+}
+
+#[test]
+fn a_call_by_link_starts_with_the_camera_off_and_leaves_no_line() {
+    let mut calls = Calls::default();
+    let out = calls.join("T".into(), true, 100);
+    let seq = calls.current().unwrap().seq;
+    // Nothing gives up on it: someone may have to let us in.
+    assert_eq!(
+        out,
+        [Effect::Join {
+            seq,
+            link: "T".into(),
+            video: true
+        }]
+    );
+    assert!(!calls.current().unwrap().camera);
+    calls.placed(seq, "L".into(), 101);
+    calls.reachable(seq, 102);
+    assert_eq!(phase(&calls), Phase::Connected);
+    assert_eq!(calls.hang_up(seq, 110), [Effect::Terminate { seq }]);
+}
+
+#[test]
+fn hands_and_reactions_are_for_groups_and_reactions_go_by_themselves() {
+    let (mut calls, seq) = group_call(false);
+    assert_eq!(calls.hand(seq, true), [Effect::Hand { seq, on: true }]);
+    assert!(calls.hand(seq, true).is_empty());
+    calls.hand_failed(seq, true);
+    assert!(!calls.current().unwrap().hand);
+
+    let shown = |calls: &Calls| {
+        let group = calls.current().unwrap().group.as_ref().unwrap();
+        group.people[0].reaction.as_ref().map(|r| r.emoji.clone())
+    };
+    calls.reacted(seq, "a", Some("👍".into()));
+    let second = calls.reacted(seq, "a", Some("🎉".into()));
+    // The first one's time is up, not the second's; news of who is there
+    // keeps it.
+    calls.timeout(seq, Wait::Reaction(1));
+    calls.roster(seq, vec![person("a", true)], vec![], 106);
+    assert_eq!(shown(&calls).as_deref(), Some("🎉"));
+    let [Effect::Timer { wait, .. }] = second[..] else {
+        panic!("a timer")
+    };
+    calls.timeout(seq, wait);
+    assert_eq!(shown(&calls), None);
+
+    let mut alone = Calls::default();
+    alone.start(CHAT.into(), false, 100);
+    let seq = alone.current().unwrap().seq;
+    alone.connected(seq, 101);
+    assert!(alone.hand(seq, true).is_empty());
+    assert!(alone.react(seq, "👍".into()).is_empty());
+}
+
+#[test]
+fn a_screen_takes_the_cameras_place_and_stopping_leaves_both_off() {
+    let (mut calls, seq) = group_call(true);
+    assert!(calls.current().unwrap().camera);
+    assert_eq!(calls.share(seq, true), [Effect::Screen { seq, ask: false }]);
+    assert!(calls.share(seq, true).is_empty());
+    // Straight back to the camera.
+    assert_eq!(
+        calls.camera(seq, true),
+        [Effect::Camera {
+            seq,
+            on: true,
+            ask: false
+        }]
+    );
+    assert!(!calls.current().unwrap().sharing);
+    calls.share(seq, true);
+    assert_eq!(
+        calls.share(seq, false),
+        [Effect::Camera {
+            seq,
+            on: false,
+            ask: false
+        }]
+    );
+    let call = calls.current().unwrap();
+    assert!(!call.camera && !call.sharing);
+}
+
+#[test]
+fn a_screen_in_a_voice_call_asks_first_and_a_groups_voice_call_has_none() {
+    let mut calls = Calls::default();
+    calls.start(CHAT.into(), false, 100);
+    let seq = calls.current().unwrap().seq;
+    assert!(calls.share(seq, true).is_empty());
+    calls.connected(seq, 101);
+    assert_eq!(calls.share(seq, true)[0], Effect::Screen { seq, ask: true });
+    calls.peer_video(seq, PeerVideo::Refuses);
+    let call = calls.current().unwrap();
+    assert!(!call.sharing && !call.camera);
+
+    let (mut calls, seq) = group_call(false);
+    assert!(calls.share(seq, true).is_empty());
+    assert!(calls.camera(seq, true).is_empty());
+}
+
+#[test]
+fn call_links_are_read_however_they_are_written() {
+    assert_eq!(
+        read_link(" https://call.whatsapp.com/video/Ab-1_x?s=1 "),
+        Some((true, "Ab-1_x"))
+    );
+    assert_eq!(read_link("call.whatsapp.com/voice/T/"), Some((false, "T")));
+    assert_eq!(
+        read_link("https://call.whatsapp.com/audio/T"),
+        Some((false, "T"))
+    );
+    for bad in [
+        "https://call.whatsapp.com/video/",
+        "https://call.whatsapp.com/other/T",
+        "https://call.whatsapp.com/video/T/more",
+        "https://chat.whatsapp.com/video/T",
+        "https://example.com/call.whatsapp.com/video/T",
+    ] {
+        assert_eq!(read_link(bad), None, "{bad}");
+    }
+    assert_eq!(read_link(&write_link(false, "T")), Some((false, "T")));
+}

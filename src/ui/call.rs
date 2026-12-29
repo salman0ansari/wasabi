@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 
 use rune::{Cursor, El, SurfaceFit, Transition, Tx, col, el, row, text};
 
+use super::prompt::Ask as Prompted;
 use super::rt::{BODY, SMALL, Task, When, color, pill_button, style};
+use super::thread::QUICK_REACTIONS;
 use super::{Icon, Wasabi, frame, icon, theme};
 use crate::calls::audio::{self, Tone};
-use crate::calls::{Ask, Call, Direction, End, Phase, clock};
+use crate::calls::{Ask, Call, Direction, End, Group, Knock, Phase, Reaction, clock, is_group};
 use crate::model::{Kind, Link};
 use crate::notify;
 use crate::wa::{CallCommand, Command, Screens};
@@ -38,6 +40,37 @@ pub(super) struct State {
     screens: Option<(u64, Screens)>,
     /// When the pointer last moved over the call.
     moved: Option<Instant>,
+    /// The reactions to pick from are showing.
+    reacting: bool,
+}
+
+/// People drawn at once; the rest are counted on a last tile.
+const TILES: usize = 12;
+/// The height of the others' tiles below a shared screen.
+const STRIP: f32 = 112.;
+
+/// One person of a call with several.
+struct Tile<'a> {
+    key: String,
+    name: &'a str,
+    chat: &'a str,
+    picture: Option<rune::Pixels>,
+    hand: bool,
+    reaction: Option<&'a Reaction>,
+    /// What they show is a screen: all of it is to be seen.
+    screen: bool,
+    ours: bool,
+}
+
+/// How many tiles go in each row, as near to a square as they come.
+fn rows_of(tiles: usize) -> Vec<usize> {
+    if tiles == 0 {
+        return Vec::new();
+    }
+    let rows = (tiles as f32).sqrt().round() as usize;
+    (0..rows)
+        .map(|i| tiles / rows + usize::from(i < tiles % rows))
+        .collect()
 }
 
 fn kind_name(video: bool) -> &'static str {
@@ -49,9 +82,22 @@ fn status(call: &Call, now: i64) -> String {
     match call.phase {
         Phase::Calling => "Calling…".into(),
         Phase::Ringing => "Ringing…".into(),
-        Phase::Incoming => format!("Incoming {}", kind_name(call.video).to_lowercase()),
+        Phase::Incoming => {
+            let group = if call.group.is_some() { "group " } else { "" };
+            format!("Incoming {group}{}", kind_name(call.video).to_lowercase())
+        }
+        // How long that takes may be up to whoever lets people in.
+        Phase::Connecting if call.group.as_ref().is_some_and(|g| g.link) => {
+            "Joining… Someone may have to let you in".into()
+        }
         Phase::Connecting => "Connecting…".into(),
-        Phase::Connected => clock(call.seconds(now)),
+        Phase::Connected => match &call.group {
+            Some(group) => match group.people.iter().filter(|p| p.here).count() {
+                0 => "Waiting for others to join".into(),
+                here => format!("{} · {} people", clock(call.seconds(now)), here + 1),
+            },
+            None => clock(call.seconds(now)),
+        },
         Phase::Ended(end) => end.label().into(),
     }
 }
@@ -83,10 +129,59 @@ impl Wasabi {
             .map_or_else(|| crate::store::display_jid(chat), |c| c.name.clone())
     }
 
+    /// Who a call is with, to show.
+    fn call_title(&self, call: &Call) -> String {
+        match &call.group {
+            Some(group) if group.link => "Call link".into(),
+            Some(_) if !is_group(&call.chat) => {
+                format!("{} and others", self.call_name(&call.chat))
+            }
+            _ => self.call_name(&call.chat),
+        }
+    }
+
+    /// Open a link from a message: a call's here, any other in the browser.
+    pub(super) fn open_link(&mut self, url: &str, tx: &mut Tx) {
+        if crate::calls::read_link(url).is_some() {
+            self.ask(Prompted::JoinCall(url.to_owned()), "", tx);
+        } else if let Err(e) = tx.open_url(url) {
+            log::warn!("could not open a link: {e}");
+        }
+    }
+
+    pub(super) fn new_call_link(&self, video: bool) {
+        self.call_command(CallCommand::NewLink { video });
+    }
+
+    /// A link was made: it is on the clipboard, and can be joined.
+    pub(super) fn show_call_link(&mut self, link: String, tx: &mut Tx) {
+        tx.copy(link.clone());
+        self.ask(Prompted::CallLink(link), "", tx);
+    }
+
+    pub(super) fn join_call(&mut self, link: String) {
+        if self.calls.call.as_ref().is_some_and(Call::active) {
+            self.problem = Some("You're already in a call.".into());
+        } else {
+            self.call_command(CallCommand::Join { link });
+        }
+    }
+
+    /// The call buttons of a chat. A group is asked about first: a slip would
+    /// ring everyone.
+    pub(super) fn ring(&mut self, chat: String, video: bool, tx: &mut Tx) {
+        if is_group(&chat) {
+            let name = self.call_name(&chat).into();
+            self.ask(Prompted::CallGroup(chat, name, video), "", tx);
+        } else {
+            self.start_call(chat, video);
+        }
+    }
+
     /// Whether a call can be started from this chat right now.
     pub(super) fn can_call(&self, chat: &str) -> bool {
         matches!(self.link, Link::Online)
-            && (chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid"))
+            && (chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid") || is_group(chat))
             && self.own_jid.as_deref() != Some(chat)
             && !self.is_blocked(chat)
             && !self.calls.call.as_ref().is_some_and(Call::active)
@@ -177,9 +272,9 @@ impl Wasabi {
         if call.phase != Phase::Incoming {
             self.calls.notification = None;
         } else if self.calls.notification.is_none() && self.settings.notifications {
-            let what = format!("Incoming {}", kind_name(call.video).to_lowercase());
+            let what = status(&call, now());
             let shown = notify::call(
-                &self.call_name(&call.chat),
+                &self.call_title(&call),
                 &what,
                 self.settings.notification_preview,
             );
@@ -322,7 +417,7 @@ impl Wasabi {
         }
         let call = self.calls.call.as_ref()?;
         let on = color(theme::panel());
-        let name = self.call_name(&call.chat);
+        let name = self.call_title(call);
         let label = if call.ask == Some(Ask::Theirs) {
             format!("{name} wants to switch to video")
         } else {
@@ -367,12 +462,11 @@ impl Wasabi {
 
     /// The camera button, for calls that show video or could.
     fn camera_button(&self, call: &Call) -> Option<El> {
-        let usable =
-            call.phase != Phase::Incoming && (call.video_on || call.phase == Phase::Connected);
-        if !usable {
+        if !call.can_send_video() {
             return None;
         }
-        let (seq, on) = (call.seq, call.camera);
+        // While our screen is shown, it goes back to the camera.
+        let (seq, on) = (call.seq, call.camera && !call.sharing);
         // Off stands out in a video call; in a voice call it is how it is.
         let off = call.video_on && !on;
         let button = round_action(
@@ -390,8 +484,286 @@ impl Wasabi {
         Some(button.on_press(move |s: &mut Wasabi| s.turn_camera(seq, !on)))
     }
 
+    fn share_button(&self, call: &Call) -> Option<El> {
+        if !call.can_send_video() || call.phase != Phase::Connected {
+            return None;
+        }
+        let (seq, on) = (call.seq, call.sharing);
+        let button = round_action(
+            "call-share",
+            if on {
+                "Stop sharing your screen"
+            } else {
+                "Share your screen"
+            },
+            Icon::MonitorUp,
+            56.,
+            if on { theme::accent() } else { theme::raised() },
+            if on { theme::panel() } else { theme::text() },
+        );
+        Some(button.on_press(move |s: &mut Wasabi| {
+            s.call_command(CallCommand::Share { seq, on: !on });
+        }))
+    }
+
+    /// The hand and the reactions, in a call with several people.
+    fn group_buttons(&self, call: &Call) -> Vec<El> {
+        if call.group.is_none() || call.phase != Phase::Connected {
+            return Vec::new();
+        }
+        let (seq, up, open) = (call.seq, call.hand, self.calls.reacting);
+        let button = |key, label, name, on: bool| {
+            let (fill, tint) = if on {
+                (theme::accent(), theme::panel())
+            } else {
+                (theme::raised(), theme::text())
+            };
+            round_action(key, label, name, 56., fill, tint)
+        };
+        let label = if up {
+            "Lower your hand"
+        } else {
+            "Raise your hand"
+        };
+        vec![
+            button("call-hand", label, Icon::Hand, up).on_press(move |s: &mut Wasabi| {
+                s.call_command(CallCommand::Hand { seq, on: !up });
+            }),
+            button("call-react", "React", Icon::FaceSlightlySmiling, open)
+                .on_press(|s: &mut Wasabi| s.calls.reacting = !s.calls.reacting),
+        ]
+    }
+
+    /// The reactions to pick from.
+    fn reaction_row(&self, seq: u64) -> El {
+        row()
+            .key("call-reactions")
+            .h(54.)
+            .px(8.)
+            .gap(4.)
+            .radius(27.)
+            .center_y()
+            .fill(color(theme::raised()))
+            .children(QUICK_REACTIONS.into_iter().enumerate().map(|(ix, emoji)| {
+                el().key(format!("call-reaction-{ix}"))
+                    .role("button")
+                    .label(emoji)
+                    .focusable(true)
+                    .size(40., 40.)
+                    .radius(20.)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .hover_scale(1.15)
+                    .press_scale(0.96)
+                    .child(emoji_text(emoji, 24.))
+                    .on_press(move |s: &mut Wasabi| {
+                        s.calls.reacting = false;
+                        s.call_command(CallCommand::React {
+                            seq,
+                            emoji: emoji.to_owned(),
+                        });
+                    })
+            }))
+    }
+
+    /// Someone waits to be let in.
+    fn knock(&self, seq: u64, knocking: &[Knock]) -> Option<El> {
+        let first = knocking.first()?;
+        let line = match knocking.len() - 1 {
+            0 => format!("{} wants to join", first.name),
+            more => format!("{} wants to join, and {more} more", first.name),
+        };
+        let answer = |key, label, fill, yes: bool| {
+            let id = first.id.clone();
+            pill_button(key, label, fill).on_press(move |s: &mut Wasabi, _: &mut Tx| {
+                let id = id.clone();
+                s.call_command(CallCommand::Admit { seq, id, yes });
+            })
+        };
+        Some(
+            row()
+                .key("call-knock")
+                .gap(12.)
+                .center_y()
+                .justify_center()
+                .flex_wrap()
+                .px(16.)
+                .py(8.)
+                .radius(20.)
+                .fill(color(theme::raised()))
+                .child(text(line).font(BODY).color(color(theme::text())))
+                .child(answer("call-deny", "Deny", None, false))
+                .child(answer("call-admit", "Let in", Some(theme::accent()), true)),
+        )
+    }
+
+    fn call_tile(&self, tile: Tile, portrait: f32) -> El {
+        let line = if tile.ours && tile.screen {
+            "You’re sharing your screen".to_owned()
+        } else if tile.screen {
+            format!("{} is sharing their screen", tile.name)
+        } else {
+            tile.name.to_owned()
+        };
+        el().key(tile.key)
+            .grow(1.)
+            .flex_basis(0.)
+            .min_w(0.)
+            .min_h(0.)
+            .radius(12.)
+            .clip_rounded(12.)
+            .fill(color(0x1f2326))
+            .label(line.clone())
+            .child(match &tile.picture {
+                Some(pixels) => el().pin(Some(0.), Some(0.), Some(0.), Some(0.)).pixels_fit(
+                    pixels,
+                    if tile.screen {
+                        SurfaceFit::Fit
+                    } else {
+                        SurfaceFit::Fill
+                    },
+                ),
+                None => el()
+                    .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .center()
+                    .child(if tile.ours && tile.screen {
+                        icon(Icon::MonitorUp, portrait * 0.6).color(color(0xffffff))
+                    } else {
+                        self.portrait(tile.chat, tile.name, portrait)
+                    }),
+            })
+            .child(
+                el().pin(Some(8.), None, None, Some(8.))
+                    .px(8.)
+                    .py(3.)
+                    .radius(8.)
+                    .fill(color(0x000000).alpha(0.55))
+                    .child(text(line).font(SMALL).color(color(0xffffff)).truncate()),
+            )
+            .when(tile.hand, |d| {
+                d.child(
+                    el().pin(None, Some(8.), Some(8.), None)
+                        .size(32., 32.)
+                        .radius(16.)
+                        .center()
+                        .fill(color(theme::accent()))
+                        .label(format!("{} raised a hand", tile.name))
+                        .child(icon(Icon::Hand, 18.).color(color(theme::panel()))),
+                )
+            })
+            .when_some(tile.reaction, |d, r| {
+                d.child(
+                    el().pin(Some(8.), Some(8.), None, None)
+                        .child(emoji_text(&r.emoji, 32.)),
+                )
+            })
+    }
+
+    /// Everyone in a call with several people, a shared screen large above
+    /// the others.
+    fn group_stage(&self, call: &Call, group: &Group) -> El {
+        let screens = self.calls.screens.as_ref().filter(|s| s.0 == call.seq);
+        let mut tiles: Vec<Tile> = group
+            .people
+            .iter()
+            .filter(|p| p.here)
+            .map(|p| Tile {
+                key: format!("tile-{}", p.id),
+                name: &p.name,
+                chat: &p.chat,
+                picture: screens.and_then(|(_, s)| s.person(&p.id)),
+                hand: p.hand,
+                reaction: p.reaction.as_ref(),
+                screen: p.sharing,
+                ours: false,
+            })
+            .collect();
+        tiles.push(Tile {
+            key: "tile-ours".into(),
+            name: "You",
+            chat: self.own_jid.as_deref().unwrap_or_default(),
+            picture: screens
+                .map(|(_, s)| s.ours.clone())
+                .filter(|p| p.size().0 > 0 && call.camera && !call.sharing),
+            hand: call.hand,
+            reaction: call.reaction.as_ref(),
+            screen: call.sharing,
+            ours: true,
+        });
+        // Theirs, not ours: we see our own screen already.
+        let shared = tiles.iter().position(|t| t.screen && !t.ours);
+        let shared = shared.map(|at| tiles.remove(at));
+        let room = if shared.is_some() { 6 } else { TILES };
+        let hidden = if tiles.len() > room {
+            // Ours stays, being last.
+            let extra = tiles.len() - room + 1;
+            tiles.drain(room - 2..room - 2 + extra);
+            extra
+        } else {
+            0
+        };
+        let more = (hidden > 0).then(|| {
+            el().key("tile-more")
+                .grow(1.)
+                .flex_basis(0.)
+                .radius(12.)
+                .center()
+                .fill(color(0x1f2326))
+                .child(
+                    text(format!("+{hidden}"))
+                        .font(style(20., 600.))
+                        .color(color(0xffffff)),
+                )
+        });
+        let stage = col()
+            .key("call-stage")
+            .grow(1.)
+            .min_h(0.)
+            .padding(12.)
+            .gap(8.)
+            .fill(color(0x000000));
+        let line = || row().grow(1.).flex_basis(0.).min_h(0.).gap(8.);
+        match shared {
+            Some(screen) => stage
+                .child(line().child(self.call_tile(screen, 96.)))
+                .child(
+                    row()
+                        .key("call-strip")
+                        .h(STRIP)
+                        .gap(8.)
+                        .children(tiles.into_iter().map(|t| self.call_tile(t, 48.)))
+                        .children(more),
+                ),
+            None => {
+                let count = tiles.len() + usize::from(more.is_some());
+                let portrait = if count > 6 { 64. } else { 96. };
+                let mut all = tiles
+                    .into_iter()
+                    .map(|t| self.call_tile(t, portrait))
+                    .chain(more);
+                stage.children(
+                    rows_of(count)
+                        .into_iter()
+                        .map(|n| line().children(all.by_ref().take(n)))
+                        .collect::<Vec<El>>(),
+                )
+            }
+        }
+    }
+
     /// Their picture, or who they are, with ours in a corner.
     fn call_stage(&self, call: &Call, name: &str, width: f32) -> (El, bool, bool) {
+        if let Some(group) = &call.group
+            && call.phase == Phase::Connected
+            && group.people.iter().any(|p| p.here)
+        {
+            let screens = self.calls.screens.as_ref().filter(|s| s.0 == call.seq);
+            let picture = group
+                .people
+                .iter()
+                .any(|p| p.here && screens.is_some_and(|(_, s)| s.person(&p.id).is_some()));
+            return (self.group_stage(call, group), true, picture);
+        }
         let screens = self
             .calls
             .screens
@@ -406,7 +778,7 @@ impl Wasabi {
         let ours = screens
             .map(|s| &s.ours)
             .filter(drawn)
-            .filter(|_| call.camera);
+            .filter(|_| call.camera && !call.sharing);
         // A video call is black behind, so that pictures stand by themselves.
         let dark = call.active() && (call.video_on || call.camera);
         let (strong, quiet) = if dark {
@@ -503,7 +875,7 @@ impl Wasabi {
             return None;
         }
         let call = self.calls.call.as_ref()?;
-        let name = self.call_name(&call.chat);
+        let name = self.call_title(call);
         let problem = match (call.no_microphone, call.no_speaker) {
             _ if !call.active() => None,
             (true, true) => Some("No microphone or speaker found. Plug one in."),
@@ -514,6 +886,7 @@ impl Wasabi {
         let (stage, watching, picture) = self.call_stage(call, &name, width);
         // Over a picture the controls leave while the pointer rests.
         let resting = picture
+            && !self.calls.reacting
             && call.phase == Phase::Connected
             && self.calls.moved.is_none_or(|at| at.elapsed() >= REST);
         let shown = if resting { 0. } else { 1. };
@@ -569,12 +942,14 @@ impl Wasabi {
             .h(96.)
             .justify_center()
             .center_y()
-            .gap(32.)
+            .gap(if width < 560. { 12. } else { 24. })
             .opacity(shown)
             .transition(Transition::opacity())
             .when(call.active(), |d| {
                 d.child(self.mute_button(call, 56.))
                     .children(self.camera_button(call))
+                    .children(self.share_button(call))
+                    .children(self.group_buttons(call))
                     .child(self.hang_up_button(call.seq, 56.))
             });
         Some(
@@ -593,6 +968,18 @@ impl Wasabi {
                         .pt(8.)
                         .items_center()
                         .children(self.video_question(call, &name))
+                        .children(
+                            call.group
+                                .as_ref()
+                                .filter(|_| call.phase == Phase::Connected)
+                                .and_then(|g| self.knock(call.seq, &g.knocking)),
+                        )
+                        .children(
+                            (self.calls.reacting
+                                && call.group.is_some()
+                                && call.phase == Phase::Connected)
+                                .then(|| self.reaction_row(call.seq)),
+                        )
                         .children(problem.map(danger))
                         .children(call.problem.map(danger))
                         .children(note),
@@ -609,7 +996,7 @@ impl Wasabi {
         if self.calls.open || !showing {
             return None;
         }
-        let name = self.call_name(&call.chat);
+        let name = self.call_title(call);
         let seq = call.seq;
         let action = |button: El, label: &'static str| {
             col()
@@ -700,6 +1087,18 @@ impl Wasabi {
     }
 }
 
+/// An emoji by itself. The heart has no colour of its own.
+fn emoji_text(emoji: &str, size: f32) -> El {
+    let tint = if emoji == "❤️" {
+        0xe3404b
+    } else {
+        0xffffff
+    };
+    text(emoji.to_owned())
+        .font(style(size, 400.))
+        .color(color(tint))
+}
+
 /// A round button of a call's controls.
 fn round_action(
     key: &'static str,
@@ -747,6 +1146,34 @@ mod tests {
             call.phase = phase;
             assert_eq!(tone_for(&call, true), None);
         }
+    }
+
+    #[test]
+    fn tiles_fill_rows_evenly() {
+        assert_eq!(rows_of(1), [1]);
+        assert_eq!(rows_of(2), [2]);
+        assert_eq!(rows_of(3), [2, 1]);
+        assert_eq!(rows_of(5), [3, 2]);
+        assert_eq!(rows_of(12), [4, 4, 4]);
+        for n in 0..40 {
+            assert_eq!(rows_of(n).iter().sum::<usize>(), n);
+        }
+    }
+
+    #[test]
+    fn a_group_call_says_who_is_there() {
+        let mut call = ringing();
+        call.group = Some(Group::default());
+        assert_eq!(status(&call, 100), "Incoming group voice call");
+        call.phase = Phase::Connected;
+        call.connected = Some(100);
+        assert_eq!(status(&call, 160), "Waiting for others to join");
+        let person = |here| crate::calls::Person {
+            here,
+            ..Default::default()
+        };
+        call.group.as_mut().unwrap().people = vec![person(true), person(false)];
+        assert_eq!(status(&call, 160), "1:00 · 2 people");
     }
 
     #[test]

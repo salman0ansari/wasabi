@@ -176,11 +176,7 @@ impl Wasabi {
         line(format!("button-{at}-{ix}"), label, name, enabled).when(enabled, |d| {
             d.on_press(move |s: &mut Wasabi, tx: &mut Tx| match &action {
                 ButtonAction::Reply { .. } => s.respond(at, ReplyPick::Button(ix)),
-                ButtonAction::Url(url) => {
-                    if let Err(e) = tx.open_url(url) {
-                        log::warn!("could not open a link: {e}");
-                    }
-                }
+                ButtonAction::Url(url) => s.open_link(url, tx),
                 // Calls aren't supported: hand over the number instead.
                 ButtonAction::Call(value) | ButtonAction::Copy(value) => {
                     tx.copy(value.clone());

@@ -32,6 +32,8 @@ icons! {
     PhoneOff = "phone-off",
     MicOff = "mic-off",
     Users = "users",
+    Hand = "hand",
+    MonitorUp = "monitor-up",
     Star = "star",
     ZoomIn = "zoom-in",
     ZoomOut = "zoom-out",

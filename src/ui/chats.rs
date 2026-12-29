@@ -70,6 +70,7 @@ impl Wasabi {
                     tx.copy(link.clone());
                     self.show_invite(chat, link, tx);
                 }
+                Update::CallLink(link) => self.show_call_link(link, tx),
                 Update::Open(chat) => self.open_chat(chat, tx),
                 Update::PluginCommands(commands, panels) => {
                     self.keys = keys::Keys::load(&commands);

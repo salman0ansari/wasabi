@@ -316,6 +316,8 @@ pub enum Update {
     Call(Option<crate::calls::Call>),
     /// Where the pictures of the call with this number are drawn.
     CallScreens(u64, Screens),
+    /// The link to a call was made.
+    CallLink(String),
     /// A call rang and nobody here took it.
     MissedCall {
         chat: String,

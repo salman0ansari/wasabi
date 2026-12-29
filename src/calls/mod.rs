@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod camera;
 pub mod picture;
+pub mod wall;
 
 /// How long a call may ring, or take to connect, before we give up.
 pub const RING_SECS: u64 = 45;
@@ -15,6 +16,9 @@ pub const ASKING_SECS: u64 = 6;
 
 /// How long their asking stays up if we don't hear that they gave up.
 pub const ASKED_SECS: u64 = 30;
+
+/// How long a reaction stays up.
+pub const REACTION_SECS: u64 = 5;
 
 const NOT_SWITCHED: &str = "They didn't switch to video";
 
@@ -89,6 +93,46 @@ pub enum Ask {
     Theirs,
 }
 
+/// Someone in a call with several people, besides us.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Person {
+    /// Their address in the call.
+    pub id: String,
+    /// The chat they are known by here.
+    pub chat: String,
+    pub name: String,
+    /// In the call now, rather than rung or gone.
+    pub here: bool,
+    pub hand: bool,
+    pub sharing: bool,
+    pub reaction: Option<Reaction>,
+}
+
+/// Numbered, so a late timer takes away only its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    number: u32,
+}
+
+/// Someone waiting for us to let them into a call made by link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Knock {
+    pub id: String,
+    pub name: String,
+}
+
+/// What a call with several people has besides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Group {
+    pub people: Vec<Person>,
+    pub knocking: Vec<Knock>,
+    /// Who rang us.
+    pub caller: Option<String>,
+    /// Joined by a link: it belongs to no chat.
+    pub link: bool,
+}
+
 /// The current call, or the one just over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -96,8 +140,10 @@ pub struct Call {
     pub seq: u64,
     /// WhatsApp's id, unknown while our offer is being made.
     pub id: Option<String>,
-    /// The chat it is with.
+    /// The chat it is with; empty for a call joined by link.
     pub chat: String,
+    /// Set for a call with several people.
+    pub group: Option<Group>,
     pub direction: Direction,
     /// A video call: offered as one, or switched to one since.
     pub video: bool,
@@ -111,8 +157,15 @@ pub struct Call {
     pub no_speaker: bool,
     /// The call shows video: it was offered so, or both agreed to switch.
     pub video_on: bool,
-    /// Our camera is meant to be on. Only ever set by a press.
+    /// Our camera, or our screen in its place, is meant to be on. Only ever
+    /// set by a press.
     pub camera: bool,
+    /// What we send is our screen.
+    pub sharing: bool,
+    /// Our hand is up.
+    pub hand: bool,
+    pub reaction: Option<Reaction>,
+    reactions: u32,
     pub their_camera: bool,
     pub ask: Option<Ask>,
     /// Numbers the questions, so a late timer ends only its own.
@@ -127,6 +180,19 @@ impl Call {
         self.video = true;
         self.video_on = true;
         self.their_camera = true;
+    }
+
+    /// Neither camera nor screen is sent any more.
+    fn video_off(&mut self) {
+        self.camera = false;
+        self.sharing = false;
+    }
+
+    /// Whether the camera or screen can be turned on. A group's voice call
+    /// can't be switched to video.
+    pub fn can_send_video(&self) -> bool {
+        self.phase != Phase::Incoming
+            && (self.video_on || (self.phase == Phase::Connected && self.group.is_none()))
     }
 
     pub fn active(&self) -> bool {
@@ -160,6 +226,8 @@ pub struct Record {
     /// When the call began.
     pub ts: i64,
     pub from_me: bool,
+    /// Who rang, where that isn't the chat itself.
+    pub caller: Option<String>,
     pub video: bool,
     pub outcome: Outcome,
 }
@@ -216,6 +284,8 @@ pub enum Wait {
     Connect,
     /// The question to switch to video with this number.
     Ask(u32),
+    /// The reaction with this number.
+    Reaction(u32),
 }
 
 impl Wait {
@@ -224,6 +294,7 @@ impl Wait {
             Wait::Ring | Wait::Connect => RING_SECS,
             Wait::Ask(_) if ask == Some(Ask::Theirs) => ASKED_SECS,
             Wait::Ask(_) => ASKING_SECS,
+            Wait::Reaction(_) => REACTION_SECS,
         }
     }
 }
@@ -266,6 +337,12 @@ pub enum Effect {
         chat: String,
         video: bool,
     },
+    /// Open the sound devices and join the call this link leads to.
+    Join {
+        seq: u64,
+        link: String,
+        video: bool,
+    },
     /// Open the sound devices and accept the offer.
     Answer {
         seq: u64,
@@ -292,6 +369,20 @@ pub enum Effect {
         seq: u64,
         on: bool,
         ask: bool,
+    },
+    /// Send our screen where the camera's picture would go. Only a press
+    /// leads here.
+    Screen {
+        seq: u64,
+        ask: bool,
+    },
+    Hand {
+        seq: u64,
+        on: bool,
+    },
+    React {
+        seq: u64,
+        emoji: String,
     },
     /// Call [`Calls::timeout`] after [`Wait::secs`].
     Timer {
@@ -337,6 +428,7 @@ impl Calls {
         self.current = Some(Call {
             seq: self.last_seq,
             id,
+            group: is_group(&chat).then(Group::default),
             chat,
             direction,
             video,
@@ -352,6 +444,10 @@ impl Calls {
             video_on: video,
             // Ringing here, nothing is opened until the user answers.
             camera: video && direction == Direction::Outgoing,
+            sharing: false,
+            hand: false,
+            reaction: None,
+            reactions: 0,
             their_camera: video,
             ask: None,
             asks: 0,
@@ -370,12 +466,20 @@ impl Calls {
             return;
         };
         call.phase = Phase::Ended(end);
-        call.camera = false;
+        call.video_off();
+        call.hand = false;
+        call.reaction = None;
         call.their_camera = false;
         call.ask = None;
         call.problem = None;
+        self.early.clear();
+        // A call by link has no chat to leave a line in.
+        if call.chat.is_empty() {
+            return;
+        }
         out.push(Effect::Record(Record {
             chat: call.chat.clone(),
+            caller: call.group.as_ref().and_then(|g| g.caller.clone()),
             id: match &call.id {
                 Some(id) => format!("{RECORD_ID}{id}"),
                 None => format!("{RECORD_ID}{}-{}", call.started, call.seq),
@@ -385,7 +489,6 @@ impl Calls {
             video: call.video,
             outcome,
         }));
-        self.early.clear();
     }
 
     /// The user rings someone. Nothing happens while a call is under way.
@@ -411,8 +514,50 @@ impl Calls {
         out
     }
 
-    /// Someone rings us. A second caller is declined and noted as missed.
+    /// Join the call a link leads to, our camera off. It has no ringing, and
+    /// no end to the wait: someone may have to let us in.
+    pub fn join(&mut self, link: String, video: bool, now: i64) -> Vec<Effect> {
+        if self.active().is_some() {
+            return Vec::new();
+        }
+        let seq = self.begin(None, String::new(), Direction::Outgoing, video, now);
+        if let Some(call) = self.call(seq) {
+            call.phase = Phase::Connecting;
+            call.camera = false;
+            call.group = Some(Group {
+                link: true,
+                ..Group::default()
+            });
+        }
+        vec![Effect::Join { seq, link, video }]
+    }
+
+    /// Someone rings us, alone.
     pub fn offer(&mut self, id: String, chat: String, video: bool, now: i64) -> Vec<Effect> {
+        self.offered(id, chat, None, video, now)
+    }
+
+    /// `caller` rings us into a call with several people.
+    pub fn offer_group(
+        &mut self,
+        id: String,
+        chat: String,
+        caller: String,
+        video: bool,
+        now: i64,
+    ) -> Vec<Effect> {
+        self.offered(id, chat, Some(caller), video, now)
+    }
+
+    /// A second caller is declined and noted as missed.
+    fn offered(
+        &mut self,
+        id: String,
+        chat: String,
+        caller: Option<String>,
+        video: bool,
+        now: i64,
+    ) -> Vec<Effect> {
         // The same offer again.
         if self
             .current
@@ -426,6 +571,7 @@ impl Calls {
                 Effect::Reject { id: id.clone() },
                 Effect::Record(Record {
                     chat,
+                    caller,
                     id: format!("{RECORD_ID}{id}"),
                     ts: now,
                     from_me: false,
@@ -435,6 +581,12 @@ impl Calls {
             ];
         }
         let seq = self.begin(Some(id), chat, Direction::Incoming, video, now);
+        if let (Some(call), Some(caller)) = (self.current.as_mut(), caller) {
+            call.group = Some(Group {
+                caller: Some(caller),
+                ..Group::default()
+            });
+        }
         vec![Effect::Timer {
             seq,
             wait: Wait::Ring,
@@ -558,6 +710,9 @@ impl Calls {
         }
         let (seq, phase, direction) = (call.seq, call.phase, call.direction);
         let outgoing = direction == Direction::Outgoing;
+        // One person of several speaks for themselves: who is there says
+        // whether the call is on.
+        let group = call.group.is_some();
         let unanswered = matches!(phase, Phase::Calling | Phase::Ringing);
         let mut out = Vec::new();
         match signal {
@@ -567,7 +722,7 @@ impl Calls {
                 }
             }
             Signal::Accepted => {
-                if outgoing && unanswered {
+                if outgoing && unanswered && !group {
                     call.phase = Phase::Connecting;
                     out.push(Effect::Timer {
                         seq,
@@ -576,7 +731,7 @@ impl Calls {
                 }
             }
             Signal::Declined => {
-                if outgoing && phase != Phase::Connected {
+                if outgoing && phase != Phase::Connected && !group {
                     out.push(Effect::Release { seq });
                     self.end(End::Declined, Outcome::Declined, &mut out);
                 }
@@ -586,6 +741,7 @@ impl Calls {
                     Phase::Incoming => (End::Missed, Outcome::Missed),
                     Phase::Connected => (End::Ended, Outcome::Answered(call.seconds(now))),
                     Phase::Connecting => (End::Failed, Outcome::Failed),
+                    _ if group => (End::NoAnswer, Outcome::NoAnswer),
                     _ => (End::Declined, Outcome::Declined),
                 };
                 out.push(Effect::Release { seq });
@@ -604,6 +760,117 @@ impl Calls {
             }
         }
         out
+    }
+
+    /// The way for sound is open. In a call with several people we placed,
+    /// that is so while it still rings.
+    pub fn reachable(&mut self, seq: u64, now: i64) -> Vec<Effect> {
+        match self.call(seq) {
+            Some(call) if call.group.is_some() && call.phase == Phase::Connecting => {
+                self.connected(seq, now)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Who is in the call, and who waits to be let in.
+    pub fn roster(
+        &mut self,
+        seq: u64,
+        mut people: Vec<Person>,
+        knocking: Vec<Knock>,
+        now: i64,
+    ) -> Vec<Effect> {
+        let Some(call) = self.call(seq) else {
+            return Vec::new();
+        };
+        let phase = call.phase;
+        let Some(group) = &mut call.group else {
+            return Vec::new();
+        };
+        for person in &mut people {
+            person.reaction = group
+                .people
+                .iter()
+                .find(|p| p.id == person.id)
+                .and_then(|p| p.reaction.clone());
+        }
+        let answered = people.iter().any(|p| p.here);
+        group.people = people;
+        group.knocking = knocking;
+        if answered && matches!(phase, Phase::Calling | Phase::Ringing) {
+            return self.connected(seq, now);
+        }
+        Vec::new()
+    }
+
+    /// Put our hand up or down, in a call with several people.
+    pub fn hand(&mut self, seq: u64, on: bool) -> Vec<Effect> {
+        match self.call(seq) {
+            Some(call)
+                if call.group.is_some() && call.phase == Phase::Connected && call.hand != on =>
+            {
+                call.hand = on;
+                vec![Effect::Hand { seq, on }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The others weren't told of it.
+    pub fn hand_failed(&mut self, seq: u64, on: bool) {
+        if let Some(call) = self.call(seq)
+            && call.hand == on
+        {
+            call.hand = !on;
+            call.problem = Some("Your hand couldn’t be raised or lowered");
+        }
+    }
+
+    pub fn react(&mut self, seq: u64, emoji: String) -> Vec<Effect> {
+        match self.call(seq) {
+            Some(call) if call.group.is_some() && call.phase == Phase::Connected => {
+                call.reactions += 1;
+                let number = call.reactions;
+                call.reaction = Some(Reaction {
+                    emoji: emoji.clone(),
+                    number,
+                });
+                vec![
+                    Effect::React { seq, emoji },
+                    Effect::Timer {
+                        seq,
+                        wait: Wait::Reaction(number),
+                    },
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Someone reacted, or (None) took it back.
+    pub fn reacted(&mut self, seq: u64, id: &str, emoji: Option<String>) -> Vec<Effect> {
+        let Some(call) = self.call(seq) else {
+            return Vec::new();
+        };
+        let person = call
+            .group
+            .as_mut()
+            .and_then(|g| g.people.iter_mut().find(|p| p.id == id));
+        let Some(person) = person else {
+            return Vec::new();
+        };
+        let Some(emoji) = emoji else {
+            person.reaction = None;
+            return Vec::new();
+        };
+        call.reactions += 1;
+        let number = call.reactions;
+        person.reaction = Some(Reaction { emoji, number });
+        vec![Effect::Timer {
+            seq,
+            wait: Wait::Reaction(number),
+        }]
     }
 
     /// Sound can pass: the call is on.
@@ -649,14 +916,37 @@ impl Calls {
             }
             call.problem = None;
             call.ask = None;
-            call.camera = false;
+            call.video_off();
             return vec![Effect::Camera {
                 seq,
                 on: false,
                 ask: false,
             }];
         }
-        if call.camera {
+        self.send_video(seq, false)
+    }
+
+    /// Show the others our screen, in place of our camera, or stop. Stopping
+    /// leaves the camera off, whatever it was.
+    pub fn share(&mut self, seq: u64, on: bool) -> Vec<Effect> {
+        match self.call(seq) {
+            Some(call) if call.sharing != on => {}
+            _ => return Vec::new(),
+        }
+        if on {
+            self.send_video(seq, true)
+        } else {
+            self.camera(seq, false)
+        }
+    }
+
+    /// Send our camera, or our screen, instead of whatever is sent now.
+    fn send_video(&mut self, seq: u64, screen: bool) -> Vec<Effect> {
+        let Some(call) = self.call(seq) else {
+            return Vec::new();
+        };
+        // While they are being asked about one, it isn't swapped for the other.
+        if call.ask == Some(Ask::Ours) || (call.camera && call.sharing == screen) {
             return Vec::new();
         }
         if call.ask == Some(Ask::Theirs) {
@@ -664,13 +954,18 @@ impl Calls {
             call.show_video();
         }
         // There is nothing to ask until the call is on.
-        if !call.video_on && call.phase != Phase::Connected {
+        if !call.can_send_video() {
             return Vec::new();
         }
         call.problem = None;
         call.camera = true;
+        call.sharing = screen;
         let ask = !call.video_on;
-        let mut out = vec![Effect::Camera { seq, on: true, ask }];
+        let mut out = vec![if screen {
+            Effect::Screen { seq, ask }
+        } else {
+            Effect::Camera { seq, on: true, ask }
+        }];
         if ask {
             call.ask = Some(Ask::Ours);
             call.asks += 1;
@@ -736,7 +1031,7 @@ impl Calls {
                 if ours {
                     out.extend(not_switched(call));
                 } else if call.camera {
-                    call.camera = false;
+                    call.video_off();
                     out.push(Effect::Camera {
                         seq,
                         on: false,
@@ -761,7 +1056,7 @@ impl Calls {
         if call.ask == Some(Ask::Ours) {
             call.ask = None;
         }
-        call.camera = false;
+        call.video_off();
         call.problem = why;
         vec![Effect::Camera {
             seq,
@@ -795,6 +1090,13 @@ impl Calls {
                 out.push(Effect::Terminate { seq });
                 self.end(End::Failed, Outcome::Failed, &mut out);
             }
+            (Wait::Reaction(n), _) => {
+                let old = |r: &mut Reaction| r.number == n;
+                call.reaction.take_if(old);
+                for person in call.group.iter_mut().flat_map(|g| &mut g.people) {
+                    person.reaction.take_if(old);
+                }
+            }
             (Wait::Ask(n), _) if n == call.asks => match call.ask {
                 Some(Ask::Ours) => out.extend(not_switched(call)),
                 _ => call.ask = None,
@@ -827,6 +1129,34 @@ impl Calls {
     }
 }
 
+/// Whether this chat is a group.
+pub fn is_group(chat: &str) -> bool {
+    chat.ends_with("@g.us")
+}
+
+/// The media and address of a call link, which WhatsApp has written both ways
+/// for voice.
+pub fn read_link(link: &str) -> Option<(bool, &str)> {
+    let link = link.trim();
+    let link = link.strip_prefix("https://").unwrap_or(link);
+    let path = link.strip_prefix("call.whatsapp.com/")?;
+    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
+    let (kind, token) = path.split_once('/')?;
+    let video = match kind {
+        "video" => true,
+        "voice" | "audio" => false,
+        _ => return None,
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    (!token.is_empty() && token.chars().all(plain)).then_some((video, token))
+}
+
+/// The link to give people for a call.
+pub fn write_link(video: bool, token: &str) -> String {
+    let kind = if video { "video" } else { "voice" };
+    format!("https://call.whatsapp.com/{kind}/{token}")
+}
+
 /// Our camera is off in a call that shows video: say so to the other side.
 fn camera_off(call: &Call) -> Option<Effect> {
     (call.video_on && !call.camera).then_some(Effect::Camera {
@@ -840,6 +1170,7 @@ fn camera_off(call: &Call) -> Option<Effect> {
 fn not_switched(call: &mut Call) -> Option<Effect> {
     call.ask = None;
     call.problem = Some(NOT_SWITCHED);
+    call.sharing = false;
     std::mem::take(&mut call.camera).then_some(Effect::Camera {
         seq: call.seq,
         on: false,

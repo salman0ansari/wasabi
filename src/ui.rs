@@ -210,6 +210,8 @@ enum PaletteCommand {
     PluginPanel(usize),
     NewGroup,
     JoinGroup,
+    /// A link to a call, with video or not.
+    CallLink(bool),
     GroupInfo,
     Rename,
     Describe,

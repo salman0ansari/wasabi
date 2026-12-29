@@ -1198,9 +1198,7 @@ fn formatted(source: &str, room: usize) -> El {
     for (range, url) in f.links {
         shown = shown.link(Link::new(range, url));
     }
-    shown.on_link(|_: &mut Wasabi, url, tx| {
-        let _ = tx.open_url(url);
-    })
+    shown.on_link(|s: &mut Wasabi, url, tx| s.open_link(url, tx))
 }
 
 /// A message's text with its time at the bottom right, on the last line.

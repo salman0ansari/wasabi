@@ -218,14 +218,14 @@ impl Wasabi {
                 let video = thread.jid.clone();
                 d.child(if can {
                     action("video-call", Icon::Video, "Video call").on_press(
-                        move |s: &mut Wasabi, _: &mut Tx| s.start_call(video.clone(), true),
+                        move |s: &mut Wasabi, tx: &mut Tx| s.ring(video.clone(), true, tx),
                     )
                 } else {
                     unavailable("Video call (not available)", Icon::Video)
                 })
                 .child(if can {
                     action("voice-call", Icon::Phone, "Voice call").on_press(
-                        move |s: &mut Wasabi, _: &mut Tx| s.start_call(chat.clone(), false),
+                        move |s: &mut Wasabi, tx: &mut Tx| s.ring(chat.clone(), false, tx),
                     )
                 } else {
                     unavailable("Voice call (not available)", Icon::Phone)

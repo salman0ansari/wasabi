@@ -525,7 +525,7 @@ impl Wasabi {
                     )
                     .on_press(move |this: &mut Wasabi, tx: &mut Tx| {
                         if let Some(link) = &item.details.link {
-                            let _ = tx.open_url(&link.url);
+                            this.open_link(&link.url, tx);
                         } else {
                             this.get_file(&item, item.kind == Kind::Document, tx);
                         }

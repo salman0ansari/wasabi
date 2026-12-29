@@ -49,10 +49,13 @@ impl Drop for FakeLens {
     }
 }
 
-fn fake_eye(name: &str, report: OnCamera) -> (Box<dyn Lens>, camera::Source) {
+fn fake_eye(look: Look, report: OnCamera) -> (Box<dyn Lens>, camera::Source) {
     CAMERAS.with_borrow_mut(|c| {
         c.on.fetch_add(1, Ordering::SeqCst);
-        c.asked.push(name.to_owned());
+        c.asked.push(match look {
+            Look::Camera(name) => name.to_owned(),
+            Look::Screen => "the screen".to_owned(),
+        });
         c.report = Some(report);
         let lens: Box<dyn Lens> = Box::new(FakeLens(c.on.clone()));
         (lens, camera::Source::silent())
@@ -574,5 +577,159 @@ async fn a_voice_call_turns_to_video_only_when_both_agree() {
     let decoder = held(&rig);
     rig.command(CallCommand::HangUp(seq));
     released(&rig, &decoder);
+    rig.fixture.shutdown().await.unwrap();
+}
+
+const GROUP: &str = "120363000000000001@g.us";
+
+/// The peer rings us into a group's call with one more person.
+fn group_offer(rig: &Rig, id: &str, media: &'static str) -> NodeBuilder {
+    let user = |jid: Jid, state: &'static str| {
+        NodeBuilder::new("user")
+            .attr("jid", jid.clone())
+            .attr("state", state)
+            .children([NodeBuilder::new("device").attr("jid", jid).build()])
+            .build()
+    };
+    let other: Jid = "444444444444444@lid".parse().unwrap();
+    let info = NodeBuilder::new("group_info")
+        .attr("transaction-id", "1")
+        .attr("connected-limit", "32")
+        .attr("media", media)
+        .attr("joinable", "1")
+        .attr("group-jid", GROUP.parse::<Jid>().unwrap())
+        .children([
+            user(rig.fixture.peer().clone(), "connected"),
+            user(rig.fixture.client().lid().unwrap().to_non_ad(), "invited"),
+            user(other, "invited"),
+        ])
+        .build();
+    let codec = |tag: &'static str, encoding: &'static str| {
+        NodeBuilder::new(tag)
+            .attr("enc", encoding)
+            .attr("dec", encoding)
+            .attr("rate", "16000")
+            .build()
+    };
+    let mut children = vec![codec("audio", "opus")];
+    if media == "video" {
+        children.push(codec("video", "H264"));
+    }
+    children.push(info);
+    NodeBuilder::new("offer")
+        .attr("call-id", id.to_owned())
+        .attr("call-creator", rig.fixture.peer().clone())
+        .attr("group-jid", GROUP.parse::<Jid>().unwrap())
+        .children(children)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_groups_call_rings_in_the_group_and_is_missed_by_who_rang() {
+    let mut rig = Rig::new().await;
+    let node = group_offer(&rig, "G1", "audio");
+    rig.peer_says(false, node).await;
+    let call = rig.call();
+    assert_eq!(call.phase, Phase::Incoming);
+    assert_eq!(call.chat, GROUP);
+    let caller = call.group.as_ref().unwrap().caller.clone();
+    assert_eq!(caller, Some(rig.peer()));
+
+    let gone = rig.action("terminate", "G1");
+    let gone = gone.attr("call-creator", rig.fixture.peer().clone());
+    rig.peer_says(false, gone).await;
+    assert_eq!(rig.call().phase, Phase::Ended(End::Missed));
+    let lines = rig.store.messages(GROUP, None, 5).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].body.as_deref(), Some("Missed voice call"));
+    assert_eq!(lines[0].sender_jid, rig.peer());
+    assert!(rig.missed_call_told().await);
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_video_call_is_known_as_one() {
+    let mut rig = Rig::new().await;
+    let node = group_offer(&rig, "G2", "video");
+    rig.peer_says(false, node).await;
+    assert!(rig.call().video);
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_while_waiting_to_be_let_in_lets_go_of_everything() {
+    let mut rig = Rig::new().await;
+    let link = "https://call.whatsapp.com/video/TESTTOKEN".to_owned();
+    rig.command(CallCommand::Join { link });
+    let call = rig.call();
+    assert_eq!(call.phase, Phase::Connecting);
+    assert!(call.group.as_ref().unwrap().link);
+    // Joining a video call doesn't show us.
+    assert_eq!(cameras_opened(), 0);
+    let seq = call.seq;
+    let joining = rig.calls.joining.as_ref().expect("a join").1.clone();
+    rig.command(CallCommand::HangUp(seq));
+    assert!(rig.calls.audio.is_none() && rig.calls.wall.is_none());
+    assert!(rig.calls.joining.is_none());
+    for _ in 0..200 {
+        if joining.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(joining.is_finished());
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_no_call_link_is_refused_in_words() {
+    let mut rig = Rig::new().await;
+    let link = "https://chat.whatsapp.com/ABC".to_owned();
+    rig.command(CallCommand::Join { link });
+    assert!(rig.calls.rules.current().is_none());
+    assert!(matches!(rig.ui.next().await, Some(Update::Problem(_))));
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharing_the_screen_in_a_video_call_lets_go_of_the_camera() {
+    let mut rig = Rig::new().await;
+    let node = video_offer(&rig, "V1");
+    rig.peer_says(false, node).await;
+    let seq = rig.call().seq;
+    rig.command(CallCommand::Accept { seq, camera: true });
+    assert_eq!(cameras_on(), 1);
+    rig.calls.rules.connected(seq, now());
+    rig.command(CallCommand::Share { seq, on: true });
+    assert_eq!(cameras_on(), 1);
+    CAMERAS.with_borrow(|c| assert_eq!(c.asked.last().unwrap(), "the screen"));
+    assert!(rig.call().sharing);
+    rig.command(CallCommand::Share { seq, on: false });
+    assert_eq!(cameras_on(), 0);
+    assert!(!rig.call().camera);
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_persons_camera_does_not_ask_a_group_to_switch() {
+    let mut rig = Rig::new().await;
+    let node = group_offer(&rig, "G3", "audio");
+    rig.peer_says(false, node).await;
+    let seq = rig.call().seq;
+    rig.calls.rules.accept(seq, false);
+    rig.calls.rules.reachable(seq, now());
+    for state in [VideoState::Enabled, VideoState::Stopped] {
+        let peer = rig.fixture.peer().clone();
+        let event = Some(CallEvent::PeerVideoStateChanged {
+            source: peer.clone(),
+            call_creator: peer,
+            state,
+            orientation: None,
+            upgrade_token: None,
+        });
+        rig.calls
+            .note(Note::Media { seq, event }, &mut rig.store)
+            .unwrap();
+        assert!(!rig.call().video_on && rig.call().ask.is_none());
+    }
     rig.fixture.shutdown().await.unwrap();
 }

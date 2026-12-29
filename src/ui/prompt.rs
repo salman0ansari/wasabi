@@ -18,6 +18,12 @@ pub(super) enum Ask {
     Block(String, SharedString),
     ClearChat(String, SharedString),
     DeleteChat(String, SharedString),
+    /// Ring everyone in this group, with video or not.
+    CallGroup(String, SharedString, bool),
+    /// Join the call this link leads to.
+    JoinCall(String),
+    /// A call link just made, already copied.
+    CallLink(String),
     MarkAllRead(Vec<String>),
 }
 
@@ -51,7 +57,7 @@ impl Ask {
     fn title(&self) -> &'static str {
         match self {
             Ask::NewGroup => "New group",
-            Ask::Join => "Join a group",
+            Ask::Join => "Join a group or call",
             Ask::Rename(_) => "Rename group",
             Ask::Describe(_) => "Group description",
             Ask::Status => "New status",
@@ -60,6 +66,10 @@ impl Ask {
             Ask::DeleteChat(..) => "Delete this chat?",
             Ask::MarkAllRead(_) => "Mark all as read?",
             Ask::Block(..) => "Block this contact?",
+            Ask::CallGroup(_, _, true) => "Start a group video call?",
+            Ask::CallGroup(_, _, false) => "Start a group voice call?",
+            Ask::JoinCall(_) => "Join this call?",
+            Ask::CallLink(_) => "Call link copied",
         }
     }
 
@@ -79,8 +89,27 @@ impl Ask {
                 "Mark {} chats as read? Their senders will see read receipts if yours are on.",
                 chats.len()
             ),
+            Ask::CallGroup(_, name, _) => format!("Everyone in {name} will be rung."),
+            Ask::JoinCall(link) => match crate::calls::read_link(link) {
+                Some((true, _)) => {
+                    "Your microphone turns on when you join. Your camera stays off until you turn it on."
+                }
+                _ => "Your microphone turns on when you join.",
+            }
+            .into(),
+            Ask::CallLink(link) => {
+                format!("{link}\n\nAnyone on WhatsApp who has this link can join the call.")
+            }
             _ => return None,
         })
+    }
+
+    /// The button that does nothing.
+    fn dismissal(&self) -> &'static str {
+        match self {
+            Ask::CallLink(_) => "Done",
+            _ => "Cancel",
+        }
     }
 
     fn destructive(&self) -> bool {
@@ -93,11 +122,17 @@ impl Ask {
     fn placeholder(&self) -> &'static str {
         match self {
             Ask::NewGroup | Ask::Rename(_) => "Group name",
-            Ask::Join => "Invite link, like https://chat.whatsapp.com/…",
+            Ask::Join => "Invite or call link",
             Ask::Describe(_) => "Description (empty removes it)",
             Ask::Status => "Type a status",
             Ask::FollowChannel => "Channel link, like https://whatsapp.com/channel/…",
-            Ask::Block(..) | Ask::ClearChat(..) | Ask::DeleteChat(..) | Ask::MarkAllRead(_) => "",
+            Ask::Block(..)
+            | Ask::ClearChat(..)
+            | Ask::DeleteChat(..)
+            | Ask::CallGroup(..)
+            | Ask::JoinCall(_)
+            | Ask::CallLink(_)
+            | Ask::MarkAllRead(_) => "",
         }
     }
 
@@ -112,6 +147,8 @@ impl Ask {
             Ask::DeleteChat(..) => "Delete chat",
             Ask::MarkAllRead(_) => "Mark as read",
             Ask::Block(..) => "Block",
+            Ask::CallGroup(..) => "Call",
+            Ask::JoinCall(_) | Ask::CallLink(_) => "Join",
         }
     }
 }
@@ -319,6 +356,21 @@ impl Wasabi {
                 self.close_prompt(tx);
                 return;
             }
+            Ask::CallGroup(chat, _, video) => {
+                self.close_prompt(tx);
+                self.start_call(chat, video);
+                return;
+            }
+            Ask::JoinCall(link) | Ask::CallLink(link) => {
+                self.close_prompt(tx);
+                self.join_call(link);
+                return;
+            }
+            Ask::Join if crate::calls::read_link(&text).is_some() => {
+                self.close_prompt(tx);
+                self.join_call(text);
+                return;
+            }
             // Only once it's clear who it reaches, and with the file it was
             // meant to carry.
             Ask::Status => {
@@ -405,7 +457,7 @@ impl Wasabi {
                     .justify_end()
                     .gap(8.)
                     .child(
-                        pill_button("prompt-cancel", "Cancel", None)
+                        pill_button("prompt-cancel", prompt.ask.dismissal(), None)
                             .on_press(|s: &mut Wasabi, tx: &mut Tx| s.close_prompt(tx)),
                     )
                     .child(
