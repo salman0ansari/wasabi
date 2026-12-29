@@ -12,6 +12,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 #[cfg(test)]
 mod bench;
 mod contact;
+mod sql;
+
+use sql::Sql;
 
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
 
@@ -677,6 +680,10 @@ pub struct NewMessage {
     pub forwarded: bool,
 }
 
+/// Prepared statements kept per connection: more than there are, so none is
+/// ever parsed twice. The default of 16 has them push each other out.
+const STATEMENTS: usize = 256;
+
 pub struct Store {
     pub(crate) conn: Connection,
 }
@@ -691,6 +698,7 @@ impl Store {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        conn.set_prepared_statement_cache_capacity(STATEMENTS);
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)
@@ -698,9 +706,7 @@ impl Store {
 
     /// Whether the schema has been created and brought up to date.
     pub fn is_ready(&self) -> Result<bool> {
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version: i64 = self.conn.one("PRAGMA user_version", [], |r| r.get(0))?;
         Ok(version >= MIGRATIONS.len() as i64)
     }
 
@@ -712,13 +718,12 @@ impl Store {
         )
         .with_context(|| format!("open {} read-only", path.display()))?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
+        conn.set_prepared_statement_cache_capacity(STATEMENTS);
         Ok(Store { conn })
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let version: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version: i64 = self.conn.one("PRAGMA user_version", [], |r| r.get(0))?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)
@@ -768,7 +773,7 @@ impl Store {
     pub fn canonical(&self, jid: &str) -> Result<String> {
         let canonical: Option<String> = self
             .conn
-            .query_row(
+            .one(
                 "SELECT canonical FROM aliases WHERE alias = ?1",
                 [jid],
                 |r| r.get(0),
@@ -1272,7 +1277,7 @@ impl Store {
         for m in out.iter_mut().filter(|m| m.kind == Kind::Poll) {
             m.poll = self.poll(chat, &m.msg_id)?;
         }
-        let any_plugin: bool = self.conn.query_row(
+        let any_plugin: bool = self.conn.one(
             "SELECT EXISTS (SELECT 1 FROM plugin_shown WHERE chat_jid = ?1)",
             [chat],
             |r| r.get(0),
@@ -1479,7 +1484,7 @@ impl Store {
     pub fn pinned(&self, chat: &str, now: i64) -> Result<Option<PinnedMessage>> {
         let found = self
             .conn
-            .query_row(
+            .one(
                 "SELECT m.row, m.ts, m.from_me, m.sender_jid,
                         COALESCE(ct.full_name, ct.push_name), m.kind, m.body
                  FROM pins p
@@ -1523,7 +1528,7 @@ impl Store {
     pub fn quoted_location(&self, chat: &str, reply: i64) -> Result<Option<(String, i64, i64)>> {
         Ok(self
             .conn
-            .query_row(
+            .one(
                 "SELECT m.chat_jid, min(m.row), min(m.ts)
              FROM messages r JOIN messages m
              ON m.chat_jid=COALESCE(r.reply_chat, r.chat_jid) AND m.msg_id=r.reply_id
@@ -1611,7 +1616,7 @@ impl Store {
     /// them does, including contact names. Equal versions mean an open chat
     /// has nothing new to load.
     pub fn thread_version(&self, chat: &str) -> Result<(i64, i64)> {
-        Ok(self.conn.query_row(
+        Ok(self.conn.one(
             "SELECT COALESCE((SELECT v FROM thread_versions WHERE chat_jid = ?1), 0),
                     COALESCE((SELECT v FROM thread_versions WHERE chat_jid = '*'), 0)",
             [chat],
@@ -1622,7 +1627,7 @@ impl Store {
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .one("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?)
     }
 
@@ -1653,7 +1658,7 @@ impl Store {
     fn is_muted(&self, chat: &str) -> Result<bool> {
         let muted_until: i64 = self
             .conn
-            .query_row(
+            .one(
                 "SELECT muted_until FROM chats WHERE jid = ?1",
                 [chat],
                 |r| r.get(0),
@@ -1674,7 +1679,7 @@ impl Store {
     ) -> Result<Option<Notice>> {
         let ours: Option<(String, Option<String>)> = self
             .conn
-            .query_row(
+            .one(
                 "SELECT m.kind, m.body FROM messages m
                  JOIN reactions r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
                  WHERE m.chat_jid = ?1 AND m.msg_id = ?2 AND m.from_me AND m.kind != 'deleted'
@@ -1703,7 +1708,7 @@ impl Store {
     pub fn status_notice(&self, sender: &str, msg_id: &str) -> Result<Option<Notice>> {
         let post: Option<(String, Option<String>)> = self
             .conn
-            .query_row(
+            .one(
                 "SELECT kind, body FROM messages
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3
                      AND NOT from_me AND kind NOT IN ('deleted', 'unsupported')",
@@ -1792,7 +1797,7 @@ impl Store {
     pub fn media_key_of(&self, chat: &str, msg_id: &str) -> Result<Option<(MediaKey, Kind)>> {
         Ok(self
             .conn
-            .query_row(
+            .one(
                 "SELECT row, sender_jid, kind FROM messages
                  WHERE chat_jid = ?1 AND msg_id = ?2
                  ORDER BY row DESC LIMIT 1",
@@ -1817,7 +1822,7 @@ impl Store {
     pub fn raw_message(&self, row: i64) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self
             .conn
-            .query_row(
+            .one(
                 "SELECT chat_jid, raw FROM messages WHERE row = ?1 AND raw IS NOT NULL",
                 [row],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1829,7 +1834,7 @@ impl Store {
     pub fn sent_message(&self, row: i64) -> Result<Option<SentMessage>> {
         Ok(self
             .conn
-            .query_row(
+            .one(
                 "SELECT chat_jid, msg_id, ts, kind, body FROM messages
                  WHERE row = ?1 AND from_me = 1",
                 [row],
@@ -1849,7 +1854,7 @@ impl Store {
 
     /// How many bytes of downloaded media are kept.
     pub fn media_bytes(&self) -> Result<u64> {
-        let bytes: i64 = self.conn.query_row(
+        let bytes: i64 = self.conn.one(
             "SELECT COALESCE(SUM(length(data)), 0) FROM media_cache",
             [],
             |r| r.get(0),
@@ -1884,7 +1889,7 @@ impl Store {
     pub fn chat_name(&self, jid: &str) -> Result<String> {
         let name: Option<String> = self
             .conn
-            .query_row(
+            .one(
                 "SELECT COALESCE(c.name, ct.full_name, ct.push_name)
                  FROM (SELECT ?1 AS jid) q
                  LEFT JOIN chats c ON c.jid = q.jid
@@ -1910,7 +1915,7 @@ impl Writer<'_> {
         let sender = self.resolve(sender)?;
         Ok(self
             .tx
-            .query_row(
+            .one(
                 "SELECT row FROM messages WHERE chat_jid=?1 AND sender_jid=?2 AND msg_id=?3
              AND from_me=0 AND kind='view_once' AND raw IS NULL",
                 params![chat, sender, id],
@@ -1932,7 +1937,7 @@ impl Writer<'_> {
 
     /// An exact match matters both before and after the network wait.
     fn has_media(&self, key: &MediaKey) -> Result<bool> {
-        Ok(self.tx.query_row(
+        Ok(self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM messages
              WHERE row = ?1 AND chat_jid = ?2 AND sender_jid = ?3 AND msg_id = ?4
                AND kind IN ('image','sticker','video','document','voice','audio') AND raw IS NOT NULL)",
@@ -1950,20 +1955,20 @@ impl Writer<'_> {
         }
         // Use a sequence rather than wall time so hits in the same tick
         // are ordered and clock changes have no effect.
-        let hit = self.tx.execute(
+        let hit = self.tx.run(
             "UPDATE media_cache SET used = (SELECT MAX(used) + 1 FROM media_cache)
              WHERE row = ?1",
             [key.row],
         )?;
         let source = if hit == 1 {
-            self.tx.query_row(
+            self.tx.one(
                 "SELECT data FROM media_cache WHERE row = ?1",
                 [key.row],
                 |r| Ok(MediaSource::Cached(r.get(0)?)),
             )?
         } else {
             self.tx
-                .query_row("SELECT raw FROM messages WHERE row = ?1", [key.row], |r| {
+                .one("SELECT raw FROM messages WHERE row = ?1", [key.row], |r| {
                     Ok(MediaSource::Original(r.get(0)?))
                 })?
         };
@@ -1977,11 +1982,11 @@ impl Writer<'_> {
         }
         let hd: Option<Vec<u8>> =
             self.tx
-                .query_row("SELECT hd FROM messages WHERE row = ?1", [key.row], |r| {
+                .one("SELECT hd FROM messages WHERE row = ?1", [key.row], |r| {
                     r.get(0)
                 })?;
         let Some(hd) = hd else { return Ok(None) };
-        let here: bool = self.tx.query_row(
+        let here: bool = self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM media_cache WHERE row = ?1 AND hd)",
             [key.row],
             |r| r.get(0),
@@ -2007,7 +2012,7 @@ impl Writer<'_> {
             return Ok(false);
         }
         if !data.is_empty() && data.len() as i64 <= cap {
-            self.tx.execute(
+            self.tx.run(
                 "INSERT INTO media_cache (row, used, data, hd)
                  VALUES (?1, (SELECT COALESCE(MAX(used), 0) + 1 FROM media_cache), ?2, ?3)
                  ON CONFLICT (row) DO UPDATE SET
@@ -2022,7 +2027,7 @@ impl Writer<'_> {
 
     /// Keep the newest prefix that fits, also when the cap drops at startup.
     pub fn trim_media(&self, cap: i64) -> Result<()> {
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM media_cache WHERE row IN (
                 SELECT row FROM (
                     SELECT row, SUM(length(data)) OVER (ORDER BY used DESC) AS bytes
@@ -2041,7 +2046,7 @@ impl Writer<'_> {
         }
         let canonical: Option<String> = self
             .tx
-            .query_row(
+            .one(
                 "SELECT canonical FROM aliases WHERE alias = ?1",
                 [jid],
                 |r| r.get(0),
@@ -2058,29 +2063,29 @@ impl Writer<'_> {
         if alias == canonical || alias_now == canonical {
             return Ok(());
         }
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO aliases (alias, canonical) VALUES (?1, ?2)
              ON CONFLICT (alias) DO UPDATE SET canonical = excluded.canonical",
             params![alias, canonical],
         )?;
         // Anything that pointed at the alias now points at the canonical id.
-        self.tx.execute(
+        self.tx.run(
             "UPDATE aliases SET canonical = ?2 WHERE canonical = ?1",
             params![alias, canonical],
         )?;
         self.merge_chat(alias, &canonical)?;
         // Senders in groups: drop duplicates first, then rename the rest.
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM messages WHERE sender_jid = ?1 AND EXISTS (
                  SELECT 1 FROM messages o WHERE o.chat_jid = messages.chat_jid
                    AND o.sender_jid = ?2 AND o.msg_id = messages.msg_id)",
             params![alias, canonical],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1",
             params![alias, canonical],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO contacts (jid, full_name, push_name)
              SELECT ?2, full_name, push_name FROM contacts WHERE jid = ?1
              ON CONFLICT (jid) DO UPDATE SET
@@ -2092,7 +2097,7 @@ impl Writer<'_> {
     }
 
     fn merge_chat(&self, from: &str, to: &str) -> Result<()> {
-        let exists: bool = self.tx.query_row(
+        let exists: bool = self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1)",
             [from],
             |r| r.get(0),
@@ -2100,7 +2105,7 @@ impl Writer<'_> {
         if !exists {
             return Ok(());
         }
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO chats (jid, name, last_ts, unread, pinned, archived, cleared_ts,
                  read_upto, read_at, marked_at)
              SELECT ?2, name, last_ts, unread, pinned, archived, cleared_ts,
@@ -2117,28 +2122,27 @@ impl Writer<'_> {
                  marked_at = MAX(chats.marked_at, excluded.marked_at)",
             params![from, to],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM messages WHERE chat_jid = ?1 AND EXISTS (
                  SELECT 1 FROM messages o WHERE o.chat_jid = ?2
                    AND o.sender_jid = messages.sender_jid AND o.msg_id = messages.msg_id)",
             params![from, to],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE messages SET chat_jid = ?2 WHERE chat_jid = ?1",
             params![from, to],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR IGNORE INTO tombstones SELECT ?2, sender_jid, msg_id FROM tombstones WHERE chat_jid = ?1",
             params![from, to],
         )?;
         self.tx
-            .execute("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
-        self.tx.execute(
+            .run("DELETE FROM tombstones WHERE chat_jid = ?1", [from])?;
+        self.tx.run(
             "UPDATE security_changes SET chat_jid = ?2 WHERE chat_jid = ?1",
             params![from, to],
         )?;
-        self.tx
-            .execute("DELETE FROM chats WHERE jid = ?1", [from])?;
+        self.tx.run("DELETE FROM chats WHERE jid = ?1", [from])?;
         // Each side may have known about reading the other didn't.
         self.clamp_unread(to)
     }
@@ -2153,7 +2157,7 @@ impl Writer<'_> {
         archived: Option<bool>,
     ) -> Result<()> {
         let jid = self.resolve(jid)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO chats (jid, name, unread, pinned, archived)
              VALUES (?1, ?2, COALESCE(?3, 0), COALESCE(?4, 0), COALESCE(?5, 0))
              ON CONFLICT (jid) DO UPDATE SET
@@ -2184,7 +2188,7 @@ impl Writer<'_> {
         if full.is_none() && push.is_none() {
             return Ok(());
         }
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO contacts (jid, full_name, push_name) VALUES (?1, ?2, ?3)
              ON CONFLICT (jid) DO UPDATE SET
                  full_name = COALESCE(excluded.full_name, contacts.full_name),
@@ -2202,13 +2206,13 @@ impl Writer<'_> {
         } else {
             self.resolve(&m.sender_jid)?
         };
-        let hidden: bool = self.tx.query_row(
+        let hidden: bool = self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM hidden
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3)",
             params![chat, sender, m.msg_id],
             |r| r.get(0),
         )?;
-        let cleared: bool = self.tx.query_row(
+        let cleared: bool = self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND cleared_ts >= ?2)",
             params![chat, m.ts],
             |r| r.get(0),
@@ -2219,7 +2223,7 @@ impl Writer<'_> {
         if m.kind == Kind::Call && self.has_call_line(&chat, m)? {
             return Ok(false);
         }
-        let revoked: bool = self.tx.query_row(
+        let revoked: bool = self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM tombstones
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3)",
             params![chat, sender, m.msg_id],
@@ -2248,7 +2252,7 @@ impl Writer<'_> {
             Some(jid) => Some(self.resolve(jid)?),
             None => None,
         };
-        let inserted = self.tx.execute(
+        let inserted = self.tx.run(
             "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw,
                                    reply_id, reply_sender, reply_preview, forwarded, twin_of,
                                    reply_chat)
@@ -2274,7 +2278,7 @@ impl Writer<'_> {
         )? == 1;
         if !inserted && !revoked && kind == Kind::ViewOnce {
             // A more complete copy can reveal that an old import was private.
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE messages SET kind = 'view_once', raw = NULL, body = NULL,
                      reply_id = NULL, reply_sender = NULL, reply_preview = NULL, reply_chat = NULL,
                      edited = 0
@@ -2284,7 +2288,7 @@ impl Writer<'_> {
         } else if !inserted && !revoked {
             // Seen again (e.g. history after a live copy): fill in what the
             // stored copy lacks, and upgrade a type wasabi couldn't read before.
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE messages SET
                      raw = COALESCE(raw, ?4),
                      kind = CASE WHEN kind = 'unsupported' THEN ?5 ELSE kind END,
@@ -2295,7 +2299,7 @@ impl Writer<'_> {
         }
         if inserted {
             let unread = m.count_unread && !m.from_me && !self.is_read(&chat, m.ts)?;
-            self.tx.execute(
+            self.tx.run(
                 "INSERT INTO chats (jid, last_ts, unread) VALUES (?1, ?2, ?3)
                  ON CONFLICT (jid) DO UPDATE SET
                      last_ts = MAX(chats.last_ts, excluded.last_ts),
@@ -2313,7 +2317,7 @@ impl Writer<'_> {
             // Its other copies may have come first.
             let waiting: Vec<(String, Vec<u8>)> = self
                 .tx
-                .prepare(
+                .prepare_cached(
                     "SELECT msg_id, raw FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2
                          AND twin_of = ?3 AND raw IS NOT NULL",
                 )?
@@ -2326,7 +2330,7 @@ impl Writer<'_> {
                 if self.join_twin(&chat, &sender, &m.msg_id, &id, better.then_some(&raw))? && unread
                 {
                     // Both were counted.
-                    self.tx.execute(
+                    self.tx.run(
                         "UPDATE chats SET unread = MAX(unread - 1, 1) WHERE jid = ?1",
                         [&chat],
                     )?;
@@ -2368,7 +2372,7 @@ impl Writer<'_> {
     ) -> Result<bool> {
         let found: Option<i64> = self
             .tx
-            .query_row(
+            .one(
                 "SELECT row FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2
                      AND msg_id = ?3 AND msg_id != ?4
                      AND kind IN ('image', 'video', 'deleted')",
@@ -2380,7 +2384,7 @@ impl Writer<'_> {
             return Ok(false);
         };
         if let Some(better) = better {
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE messages SET hd = ?2
                  WHERE row = ?1 AND kind != 'deleted' AND hd IS NOT ?2",
                 params![row, better],
@@ -2392,9 +2396,9 @@ impl Writer<'_> {
             "UPDATE OR IGNORE stars SET msg_id = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
             "UPDATE messages SET reply_id = ?3 WHERE chat_jid = ?1 AND reply_id = ?2",
         ] {
-            self.tx.execute(sql, params![chat, id, parent])?;
+            self.tx.run(sql, params![chat, id, parent])?;
         }
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, id],
         )?;
@@ -2404,7 +2408,7 @@ impl Writer<'_> {
     /// Join the pairs saved before wasabi knew about them.
     pub fn join_twins(&self) -> Result<()> {
         let mut twins = Vec::new();
-        let mut read = self.tx.prepare(
+        let mut read = self.tx.prepare_cached(
             "SELECT row, chat_jid, sender_jid, msg_id, raw FROM messages
              WHERE kind IN ('image', 'video') AND raw IS NOT NULL",
         )?;
@@ -2420,7 +2424,7 @@ impl Writer<'_> {
         }
         for ((row, chat, sender, id), parent, better) in twins {
             if !self.join_twin(&chat, &sender, &parent, &id, better.as_deref())? {
-                self.tx.execute(
+                self.tx.run(
                     "UPDATE messages SET twin_of = ?2 WHERE row = ?1",
                     params![row, parent],
                 )?;
@@ -2442,7 +2446,7 @@ impl Writer<'_> {
         let sender = self.author(sender, from_me)?;
         Ok(self
             .tx
-            .query_row(
+            .one(
                 "SELECT ts, body FROM messages
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3
                    AND kind NOT IN ('deleted', 'view_once')",
@@ -2455,7 +2459,7 @@ impl Writer<'_> {
     pub fn is_deleted(&self, chat: &str, sender: &str, msg_id: &str) -> Result<bool> {
         let chat = self.resolve(chat)?;
         let sender = self.resolve(sender)?;
-        Ok(self.tx.query_row(
+        Ok(self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM messages
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind = 'deleted')",
             params![chat, sender, msg_id],
@@ -2467,20 +2471,20 @@ impl Writer<'_> {
     pub fn revoke(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
         let sender = self.author(sender, from_me)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR IGNORE INTO tombstones (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
             params![chat, sender, msg_id],
         )?;
         // What plugins made of its text goes with the text. Not a second
         // time: what they say about the deletion stays.
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM plugin_shown
              WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND EXISTS (
                  SELECT 1 FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2
                    AND msg_id = ?3 AND kind <> 'deleted')",
             params![chat, sender, msg_id],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE messages SET kind = 'deleted', body = NULL, raw = NULL, edited = 0
              WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, msg_id],
@@ -2492,11 +2496,11 @@ impl Writer<'_> {
     pub fn hide(&self, chat: &str, sender: &str, from_me: bool, msg_id: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
         let sender = self.author(sender, from_me)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR IGNORE INTO hidden (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
             params![chat, sender, msg_id],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, msg_id],
         )?;
@@ -2506,7 +2510,7 @@ impl Writer<'_> {
             "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
             "DELETE FROM plugin_shown WHERE chat_jid = ?1 AND msg_id = ?2",
         ] {
-            self.tx.execute(sql, params![chat, msg_id])?;
+            self.tx.run(sql, params![chat, msg_id])?;
         }
         Ok(())
     }
@@ -2519,7 +2523,7 @@ impl Writer<'_> {
         } else {
             "DELETE FROM stars WHERE chat_jid = ?1 AND msg_id = ?2"
         };
-        self.tx.execute(sql, params![chat, msg_id])?;
+        self.tx.run(sql, params![chat, msg_id])?;
         Ok(())
     }
 
@@ -2528,7 +2532,7 @@ impl Writer<'_> {
     /// one stored doesn't undo it.
     pub fn set_pin(&self, chat: &str, msg_id: &str, ts: i64, until: Option<i64>) -> Result<()> {
         let chat = self.resolve(chat)?;
-        let newer: bool = self.tx.query_row(
+        let newer: bool = self.tx.one(
             "SELECT NOT EXISTS (SELECT 1 FROM pins WHERE chat_jid = ?1 AND msg_id = ?2 AND ts > ?3)",
             params![chat, msg_id, ts],
             |r| r.get(0),
@@ -2537,12 +2541,12 @@ impl Writer<'_> {
             return Ok(());
         }
         match until {
-            Some(until) => self.tx.execute(
+            Some(until) => self.tx.run(
                 "INSERT INTO pins (chat_jid, msg_id, ts, until) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (chat_jid, msg_id) DO UPDATE SET ts = ?3, until = ?4",
                 params![chat, msg_id, ts, until],
             )?,
-            None => self.tx.execute(
+            None => self.tx.run(
                 "DELETE FROM pins WHERE chat_jid = ?1 AND msg_id = ?2",
                 params![chat, msg_id],
             )?,
@@ -2561,7 +2565,7 @@ impl Writer<'_> {
     ) -> Result<()> {
         let chat = self.resolve(chat)?;
         let sender = self.author(sender, from_me)?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE messages SET body = ?4, edited = 1
              WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')",
             params![chat, sender, msg_id, body],
@@ -2574,7 +2578,7 @@ impl Writer<'_> {
     pub fn message_target(&self, row: i64) -> Result<Option<MessageTarget>> {
         Ok(self
             .tx
-            .query_row(
+            .one(
                 "SELECT m.chat_jid, m.msg_id, m.sender_jid, m.from_me, r.emoji, r.ts, m.ts
                  FROM messages m
                  LEFT JOIN reactions r ON r.chat_jid = m.chat_jid AND r.msg_id = m.msg_id
@@ -2603,7 +2607,7 @@ impl Writer<'_> {
     pub fn queue_forward(&self, chat: &str, msg_id: &str, source: i64, ts: i64) -> Result<bool> {
         let found = self
             .tx
-            .query_row(
+            .one(
                 "SELECT kind, body, raw FROM messages WHERE row = ?1
                  AND NOT EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
                 [source],
@@ -2641,7 +2645,7 @@ impl Writer<'_> {
             quote: None,
             forwarded: true,
         })?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO outbox (row) SELECT row FROM messages
              WHERE sender_jid = 'me' AND msg_id = ?1",
             [msg_id],
@@ -2654,7 +2658,7 @@ impl Writer<'_> {
     pub fn queue_sticker(&self, chat: &str, msg_id: &str, source: i64, ts: i64) -> Result<bool> {
         let raw = self
             .tx
-            .query_row(
+            .one(
                 "SELECT raw FROM messages WHERE row = ?1 AND kind = 'sticker'
                  AND NOT EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
                 [source],
@@ -2679,7 +2683,7 @@ impl Writer<'_> {
             quote: None,
             forwarded: false,
         })?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO outbox (row) SELECT row FROM messages
              WHERE sender_jid = 'me' AND msg_id = ?1",
             [msg_id],
@@ -2691,7 +2695,7 @@ impl Writer<'_> {
     pub fn set_draft(&self, chat: &str, text: &str) -> Result<()> {
         let chat = self.resolve(chat)?;
         let text = Some(text).filter(|t| !t.trim().is_empty());
-        self.tx.execute(
+        self.tx.run(
             "UPDATE chats SET draft = ?2 WHERE jid = ?1",
             params![chat, text],
         )?;
@@ -2703,7 +2707,7 @@ impl Writer<'_> {
         let chat = self.resolve(chat)?;
         let row: Option<i64> = self
             .tx
-            .query_row(
+            .one(
                 "SELECT row FROM messages WHERE chat_jid = ?1 AND msg_id NOT LIKE 'call:%'
                  ORDER BY ts DESC, row DESC LIMIT 1",
                 [chat],
@@ -2724,12 +2728,12 @@ impl Writer<'_> {
         previous: Option<&(String, i64)>,
     ) -> Result<()> {
         match previous {
-            Some((emoji, ts)) => self.tx.execute(
+            Some((emoji, ts)) => self.tx.run(
                 "INSERT OR REPLACE INTO reactions (chat_jid, msg_id, reactor, emoji, ts)
                  VALUES (?1, ?2, 'me', ?3, ?4)",
                 params![chat, msg_id, emoji, ts],
             )?,
-            None => self.tx.execute(
+            None => self.tx.run(
                 "DELETE FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2 AND reactor = 'me'",
                 params![chat, msg_id],
             )?,
@@ -2749,7 +2753,7 @@ impl Writer<'_> {
     pub fn security_changed(&self, user: &str, lid: Option<&str>, ts: i64) -> Result<bool> {
         for id in std::iter::once(user).chain(lid) {
             let chat = self.resolve(id)?;
-            let known: bool = self.tx.query_row(
+            let known: bool = self.tx.one(
                 "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND last_ts > 0)",
                 [&chat],
                 |r| r.get(0),
@@ -2757,7 +2761,7 @@ impl Writer<'_> {
             if !known {
                 continue;
             }
-            let added = self.tx.execute(
+            let added = self.tx.run(
                 "INSERT INTO security_changes (chat_jid, ts)
                  SELECT ?1, ?2 WHERE NOT EXISTS (
                      SELECT 1 FROM security_changes WHERE chat_jid = ?1 AND ts > ?2 - 600)",
@@ -2788,13 +2792,13 @@ impl Writer<'_> {
         };
         let before: Option<String> = self
             .tx
-            .query_row(
+            .one(
                 "SELECT emoji FROM reactions WHERE chat_jid = ?1 AND msg_id = ?2 AND reactor = ?3",
                 params![chat, msg_id, reactor],
                 |r| r.get(0),
             )
             .optional()?;
-        let kept = self.tx.execute(
+        let kept = self.tx.run(
             "INSERT INTO reactions (chat_jid, msg_id, reactor, emoji, ts)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (chat_jid, msg_id, reactor) DO UPDATE
@@ -2817,7 +2821,7 @@ impl Writer<'_> {
         let quote = match reply_to {
             Some(row) => self
                 .tx
-                .query_row(
+                .one(
                     "SELECT msg_id, sender_jid, kind, body, raw, chat_jid
                      FROM messages WHERE row = ?1",
                     [row],
@@ -2858,7 +2862,7 @@ impl Writer<'_> {
             quote,
             forwarded: false,
         })?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO outbox (row) SELECT row FROM messages
              WHERE sender_jid = 'me' AND msg_id = ?1",
             [msg_id],
@@ -2878,7 +2882,7 @@ impl Writer<'_> {
         response: &[u8],
     ) -> Result<()> {
         self.queue_text(chat, msg_id, label, ts, Some(reply_to))?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
             params![msg_id, response],
         )?;
@@ -2896,7 +2900,7 @@ impl Writer<'_> {
         raw: &[u8],
     ) -> Result<()> {
         self.queue_text(chat, msg_id, body, ts, None)?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE messages SET raw = ?2 WHERE sender_jid = 'me' AND msg_id = ?1",
             params![msg_id, raw],
         )?;
@@ -2924,15 +2928,14 @@ impl Writer<'_> {
         if !self.insert_message(message)? {
             return Ok(());
         }
-        let row = self.tx.query_row(
+        let row = self.tx.one(
             "SELECT row FROM messages WHERE chat_jid=?1 AND msg_id=?2 AND sender_jid='me'",
             params![self.resolve(&message.chat_jid)?, message.msg_id],
             |r| r.get::<_, i64>(0),
         )?;
-        self.tx
-            .execute("INSERT INTO outbox(row) VALUES (?1)", [row])?;
+        self.tx.run("INSERT INTO outbox(row) VALUES (?1)", [row])?;
         if !bytes.is_empty() {
-            self.tx.execute(
+            self.tx.run(
                 "INSERT INTO uploads(row,data) VALUES (?1,?2)",
                 params![row, bytes],
             )?;
@@ -2943,7 +2946,7 @@ impl Writer<'_> {
     pub fn upload_bytes(&self, key: &MediaKey) -> Result<Option<Vec<u8>>> {
         Ok(self
             .tx
-            .query_row(
+            .one(
                 "SELECT u.data FROM uploads u JOIN messages m ON m.row=u.row
             WHERE m.row=?1 AND m.msg_id=?2 AND m.chat_jid=?3 AND m.sender_jid='me'",
                 params![key.row, key.id, key.chat],
@@ -2955,17 +2958,16 @@ impl Writer<'_> {
     /// Commit CDN credentials before handing the message to WhatsApp.
     /// A deliberate retry can reuse them without uploading the file twice.
     pub fn uploaded(&self, key: &MediaKey, raw: &[u8], cap: i64) -> Result<()> {
-        anyhow::ensure!(self.has_media(key)? && self.tx.execute(
+        anyhow::ensure!(self.has_media(key)? && self.tx.run(
             "UPDATE messages SET raw=?2 WHERE row=?1 AND EXISTS(SELECT 1 FROM uploads WHERE row=?1)",
             params![key.row,raw])?==1,"attachment was removed");
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR REPLACE INTO media_cache(row,used,data)
             SELECT row,(SELECT COALESCE(MAX(used),0)+1 FROM media_cache),data FROM uploads
             WHERE row=?1 AND length(data)<=?2",
             params![key.row, cap],
         )?;
-        self.tx
-            .execute("DELETE FROM uploads WHERE row=?1", [key.row])?;
+        self.tx.run("DELETE FROM uploads WHERE row=?1", [key.row])?;
         self.trim_media(cap)
     }
 
@@ -3056,7 +3058,7 @@ impl Writer<'_> {
         selectable: u32,
     ) -> Result<()> {
         let chat = self.resolve(chat)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR REPLACE INTO polls (chat_jid, poll_id, selectable) VALUES (?1, ?2, ?3)",
             rusqlite::params![chat, poll_id, selectable],
         )?;
@@ -3090,7 +3092,7 @@ impl Writer<'_> {
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO poll_votes (chat_jid, poll_id, voter, ts, choices) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (chat_jid, poll_id, voter) DO UPDATE
                  SET ts = excluded.ts, choices = excluded.choices
@@ -3121,7 +3123,7 @@ impl Writer<'_> {
         };
         let raw: Option<Vec<u8>> = self
             .tx
-            .query_row(
+            .one(
                 "SELECT raw FROM messages WHERE row = ?1 AND kind = 'poll'",
                 [row],
                 |r| r.get(0),
@@ -3146,7 +3148,7 @@ impl Writer<'_> {
         } else {
             self.resolve(&vote.voter)?
         };
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR IGNORE INTO poll_pending (chat_jid, poll_id, voter, ts, payload, iv)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![chat, vote.poll_id, voter, vote.ts_ms, vote.payload, vote.iv],
@@ -3185,7 +3187,7 @@ impl Writer<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(st);
         for (v, _) in &taken {
-            self.tx.execute(
+            self.tx.run(
                 "DELETE FROM poll_pending
                  WHERE chat_jid = ?1 AND poll_id = ?2 AND voter = ?3 AND ts = ?4",
                 rusqlite::params![v.chat_jid, v.poll_id, v.voter, v.ts_ms],
@@ -3196,7 +3198,7 @@ impl Writer<'_> {
 
     /// Keep what a group says about itself, members included.
     pub fn set_group(&self, chat: &str, facts: &GroupFacts) -> Result<()> {
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO groups (chat_jid, description, created, creator) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (chat_jid) DO UPDATE SET description = excluded.description,
                  created = excluded.created, creator = excluded.creator",
@@ -3228,7 +3230,7 @@ impl Writer<'_> {
             Shown::Replace(text) => (false, Some(text.as_str()), None),
             Shown::Note(text) => (false, None, Some(text.as_str())),
         };
-        self.tx.execute(
+        self.tx.run(
             "INSERT OR REPLACE INTO plugin_shown (chat_jid, sender_jid, msg_id, plugin, hide, replace, note)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![chat, sender, msg_id, plugin, hide, replace, note],
@@ -3240,7 +3242,7 @@ impl Writer<'_> {
     /// message arrives.
     pub fn joined(&self, chat: &str, ts: i64) -> Result<()> {
         self.upsert_chat(chat, None, None, None, None)?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE chats SET last_ts = MAX(last_ts, ?2) WHERE jid = ?1",
             rusqlite::params![chat, ts],
         )?;
@@ -3251,7 +3253,7 @@ impl Writer<'_> {
     /// admin.
     pub fn set_members(&self, chat: &str, members: &[(String, bool)]) -> Result<()> {
         self.tx
-            .execute("DELETE FROM members WHERE chat_jid = ?1", [chat])?;
+            .run("DELETE FROM members WHERE chat_jid = ?1", [chat])?;
         let mut st = self.tx.prepare_cached(
             "INSERT OR IGNORE INTO members (chat_jid, jid, admin) VALUES (?1, ?2, ?3)",
         )?;
@@ -3265,7 +3267,7 @@ impl Writer<'_> {
     /// leaves its fate unknown, so it's never resent automatically.
     pub fn mark_attempted(&self, row: i64) -> Result<()> {
         self.tx
-            .execute("UPDATE outbox SET attempted = 1 WHERE row = ?1", [row])?;
+            .run("UPDATE outbox SET attempted = 1 WHERE row = ?1", [row])?;
         Ok(())
     }
 
@@ -3274,7 +3276,7 @@ impl Writer<'_> {
     pub fn server_ack(&self, msg_id: &str, ok: bool) -> Result<bool> {
         let row: Option<i64> = self
             .tx
-            .query_row(
+            .one(
                 "SELECT o.row FROM outbox o JOIN messages m ON m.row = o.row
                  WHERE m.sender_jid = 'me' AND m.msg_id = ?1",
                 [msg_id],
@@ -3291,24 +3293,23 @@ impl Writer<'_> {
     pub fn finish(&self, row: i64, status: Status) -> Result<()> {
         let current: i64 =
             self.tx
-                .query_row("SELECT status FROM messages WHERE row = ?1", [row], |r| {
+                .one("SELECT status FROM messages WHERE row = ?1", [row], |r| {
                     r.get(0)
                 })?;
         if Status::from_i64(current).can_advance_to(status) {
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE messages SET status = ?2 WHERE row = ?1",
                 params![row, status as i64],
             )?;
         }
-        self.tx
-            .execute("DELETE FROM outbox WHERE row = ?1", [row])?;
+        self.tx.run("DELETE FROM outbox WHERE row = ?1", [row])?;
         Ok(())
     }
 
     /// Put a failed or unknown message of ours back in the outbox. It keeps
     /// its id, so if the first send did arrive, recipients see it only once.
     pub fn requeue(&self, row: i64) -> Result<bool> {
-        let changed = self.tx.execute(
+        let changed = self.tx.run(
             "UPDATE messages SET status = ?2
              WHERE row = ?1 AND sender_jid = 'me' AND kind IN ('text','image','video','sticker','document','voice','album','audio') AND status IN (?3, ?4)",
             params![
@@ -3319,7 +3320,7 @@ impl Writer<'_> {
             ],
         )? == 1;
         if changed {
-            self.tx.execute(
+            self.tx.run(
                 "INSERT INTO outbox (row) VALUES (?1)
                  ON CONFLICT (row) DO UPDATE SET attempted = 0",
                 [row],
@@ -3334,7 +3335,7 @@ impl Writer<'_> {
         let chat = self.resolve(chat)?;
         let unread: i64 = self
             .tx
-            .query_row("SELECT unread FROM chats WHERE jid = ?1", [&chat], |r| {
+            .one("SELECT unread FROM chats WHERE jid = ?1", [&chat], |r| {
                 r.get(0)
             })
             .optional()?
@@ -3344,7 +3345,7 @@ impl Writer<'_> {
         }
         let ids = self
             .tx
-            .prepare(
+            .prepare_cached(
                 "SELECT sender_jid, msg_id FROM messages
                  WHERE chat_jid = ?1 AND from_me = 0
                  ORDER BY ts DESC, row DESC LIMIT ?2",
@@ -3357,10 +3358,10 @@ impl Writer<'_> {
             })
             .collect::<rusqlite::Result<_>>()?;
         self.tx
-            .execute("UPDATE chats SET unread = 0 WHERE jid = ?1", [&chat])?;
+            .run("UPDATE chats SET unread = 0 WHERE jid = ?1", [&chat])?;
         // Remember it, so a later history sync can't bring the count back.
         if !is_update(&chat) {
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE chats SET marked_at = 0, read_at = MAX(read_at, ?2),
                      read_upto = MAX(read_upto, COALESCE(
                          (SELECT MAX(ts) FROM messages WHERE chat_jid = ?1), 0))
@@ -3377,7 +3378,7 @@ impl Writer<'_> {
         let chat = self.resolve(chat)?;
         let mut newest = 0;
         for id in ids {
-            let ts: Option<i64> = self.tx.query_row(
+            let ts: Option<i64> = self.tx.one(
                 "SELECT MAX(ts) FROM messages WHERE chat_jid = ?1 AND msg_id = ?2",
                 params![chat, id],
                 |r| r.get(0),
@@ -3395,11 +3396,11 @@ impl Writer<'_> {
     /// ever lowers the unread count.
     pub fn read_upto(&self, chat: &str, upto: i64, at: i64) -> Result<()> {
         let chat = self.resolve(chat)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO chats (jid) VALUES (?1) ON CONFLICT (jid) DO NOTHING",
             [&chat],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE chats SET read_upto = MAX(read_upto, ?2), read_at = MAX(read_at, ?3),
                  marked_at = CASE WHEN marked_at > ?3 THEN marked_at ELSE 0 END
              WHERE jid = ?1",
@@ -3413,7 +3414,7 @@ impl Writer<'_> {
     /// far, as then we can't tell how many of the unread are newer. A mark
     /// made by hand keeps one.
     pub fn clamp_unread(&self, chat: &str) -> Result<()> {
-        self.tx.execute(
+        self.tx.run(
             "UPDATE chats SET unread = MAX(
                  MIN(unread, (
                      SELECT CASE WHEN n = 0 OR EXISTS (
@@ -3432,7 +3433,7 @@ impl Writer<'_> {
     /// Whether a message of this time was already read somewhere.
     pub fn is_read(&self, chat: &str, ts: i64) -> Result<bool> {
         let chat = self.resolve(chat)?;
-        Ok(self.tx.query_row(
+        Ok(self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1 AND read_upto >= ?2)",
             params![chat, ts],
             |r| r.get(0),
@@ -3443,7 +3444,7 @@ impl Writer<'_> {
     /// there is from `newest`: live messages newer than that stay unread.
     pub fn history_unread(&self, chat: &str, count: u32, newest: i64) -> Result<u32> {
         let chat = self.resolve(chat)?;
-        let newer: u32 = self.tx.query_row(
+        let newer: u32 = self.tx.one(
             "SELECT MIN(
                  (SELECT COUNT(*) FROM messages
                   WHERE chat_jid = ?1 AND NOT from_me AND ts > ?2),
@@ -3458,7 +3459,7 @@ impl Writer<'_> {
     /// chat has been read since: it's an old mark arriving again.
     pub fn marked_unread(&self, chat: &str, at: i64) -> Result<()> {
         let chat = self.resolve(chat)?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE chats SET unread = MAX(unread, 1), marked_at = ?2
              WHERE jid = ?1 AND read_at <= ?2",
             params![chat, at],
@@ -3478,7 +3479,7 @@ impl Writer<'_> {
 
     /// Whether a jid is this account (its phone number or linked id).
     pub fn is_me(&self, jid: &str) -> Result<bool> {
-        Ok(self.tx.query_row(
+        Ok(self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM meta WHERE key IN ('own_pn', 'own_lid') AND value = ?1)",
             [jid],
             |r| r.get(0),
@@ -3490,16 +3491,16 @@ impl Writer<'_> {
     /// until something newer arrives.
     pub fn clear_chat(&self, chat: &str, upto: i64, remove: bool) -> Result<()> {
         let chat = self.resolve(chat)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO chats (jid, cleared_ts) VALUES (?1, ?2)
              ON CONFLICT (jid) DO UPDATE SET cleared_ts = MAX(chats.cleared_ts, excluded.cleared_ts)",
             params![chat, upto],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM messages WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
         )?;
-        self.tx.execute(
+        self.tx.run(
             "DELETE FROM security_changes WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
         )?;
@@ -3513,7 +3514,7 @@ impl Writer<'_> {
             ("poll_votes", "poll_id"),
             ("poll_pending", "poll_id"),
         ] {
-            self.tx.execute(
+            self.tx.run(
                 &format!(
                     "DELETE FROM {table} WHERE chat_jid = ?1
                      AND {id} NOT IN (SELECT msg_id FROM messages WHERE chat_jid = ?1)"
@@ -3521,22 +3522,22 @@ impl Writer<'_> {
                 [&chat],
             )?;
         }
-        let left: i64 = self.tx.query_row(
+        let left: i64 = self.tx.one(
             "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND NOT from_me",
             [&chat],
             |r| r.get(0),
         )?;
-        self.tx.execute(
+        self.tx.run(
             "UPDATE chats SET unread = MIN(unread, ?2) WHERE jid = ?1",
             params![chat, left],
         )?;
-        let empty: bool = self.tx.query_row(
+        let empty: bool = self.tx.one(
             "SELECT NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1)",
             [&chat],
             |r| r.get(0),
         )?;
         if remove && empty {
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, draft = NULL
                  WHERE jid = ?1",
                 [&chat],
@@ -3552,7 +3553,7 @@ impl Writer<'_> {
         let chat = self.resolve(chat)?;
         let value: Option<String> = self
             .tx
-            .query_row("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
+            .one("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
                 r.get(0)
             })
             .optional()?;
@@ -3575,7 +3576,7 @@ impl Writer<'_> {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
@@ -3588,7 +3589,7 @@ impl Writer<'_> {
         let jid = self.resolve(chat)?;
         let mut flags = self
             .tx
-            .query_row(
+            .one(
                 "SELECT pinned, archived, muted_until, unread FROM chats WHERE jid = ?1",
                 [&jid],
                 |r| {
@@ -3605,7 +3606,7 @@ impl Writer<'_> {
             .unwrap_or_default();
         let favorites: Option<String> = self
             .tx
-            .query_row("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
+            .one("SELECT value FROM meta WHERE key = ?1", [FAVORITES], |r| {
                 r.get(0)
             })
             .optional()?;
@@ -3618,7 +3619,7 @@ impl Writer<'_> {
     /// Mute a chat until `until_ms` (unix ms, -1 = always), or unmute (0).
     pub fn set_muted(&self, chat: &str, until_ms: i64) -> Result<()> {
         let chat = self.resolve(chat)?;
-        self.tx.execute(
+        self.tx.run(
             "INSERT INTO chats (jid, muted_until) VALUES (?1, ?2)
              ON CONFLICT (jid) DO UPDATE SET muted_until = excluded.muted_until",
             params![chat, until_ms],
@@ -3634,7 +3635,7 @@ impl Writer<'_> {
         }
         let known: Vec<String> = self
             .tx
-            .prepare("SELECT jid FROM chats WHERE jid LIKE '%@newsletter'")?
+            .prepare_cached("SELECT jid FROM chats WHERE jid LIKE '%@newsletter'")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for gone in known
@@ -3653,9 +3654,8 @@ impl Writer<'_> {
             return Ok(());
         }
         self.tx
-            .execute("DELETE FROM messages WHERE chat_jid = ?1", [chat])?;
-        self.tx
-            .execute("DELETE FROM chats WHERE jid = ?1", [chat])?;
+            .run("DELETE FROM messages WHERE chat_jid = ?1", [chat])?;
+        self.tx.run("DELETE FROM chats WHERE jid = ?1", [chat])?;
         Ok(())
     }
 
@@ -3664,7 +3664,7 @@ impl Writer<'_> {
     pub fn status_seen(&self, sender: &str, ts: i64) -> Result<Vec<String>> {
         let ids = self
             .tx
-            .prepare(
+            .prepare_cached(
                 "UPDATE messages SET status = ?4
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND ts <= ?3 AND NOT from_me AND status < ?4
                  RETURNING msg_id",
@@ -3677,12 +3677,12 @@ impl Writer<'_> {
     pub fn set_read(&self, chat: &str, read: bool) -> Result<()> {
         let chat = self.resolve(chat)?;
         if read {
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE chats SET unread = 0, marked_at = 0 WHERE jid = ?1",
                 [chat],
             )?;
         } else {
-            self.tx.execute(
+            self.tx.run(
                 "UPDATE chats SET unread = MAX(unread, 1), marked_at = ?2 WHERE jid = ?1",
                 params![chat, chrono::Utc::now().timestamp()],
             )?;
@@ -3695,7 +3695,7 @@ impl Writer<'_> {
     pub fn recover_outbox(&self) -> Result<()> {
         let rows: Vec<i64> = self
             .tx
-            .prepare("SELECT row FROM outbox WHERE attempted = 1")?
+            .prepare_cached("SELECT row FROM outbox WHERE attempted = 1")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for row in rows {
@@ -3738,7 +3738,7 @@ impl Writer<'_> {
                      delivered = COALESCE(delivered, excluded.delivered)"
         );
         for id in msg_ids {
-            self.tx.execute(&sql, params![chat, id, member, ts])?;
+            self.tx.run(&sql, params![chat, id, member, ts])?;
             self.settle_receipts(&chat, id)?;
         }
         Ok(())
@@ -3756,7 +3756,7 @@ impl Writer<'_> {
         let chat = self.resolve(chat)?;
         self.apply_receipt(&chat, msg_ids, status)?;
         for id in msg_ids {
-            let known: bool = self.tx.query_row(
+            let known: bool = self.tx.one(
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1 AND msg_id = ?2)",
                 params![chat, id],
                 |r| r.get(0),
@@ -3771,7 +3771,7 @@ impl Writer<'_> {
     /// Move our message's ticks to what its receipts add up to.
     fn settle_receipts(&self, chat: &str, id: &str) -> Result<()> {
         let members: i64 = if chat.ends_with("@g.us") {
-            self.tx.query_row(
+            self.tx.one(
                 "SELECT count(*) FROM members m WHERE m.chat_jid = ?1
                  AND m.jid NOT IN (SELECT value FROM meta WHERE key IN ('own_pn', 'own_lid'))",
                 [chat],
@@ -3784,7 +3784,7 @@ impl Writer<'_> {
             return Ok(());
         }
         // Someone may have answered under both their addresses.
-        let (delivered, read): (i64, i64) = self.tx.query_row(
+        let (delivered, read): (i64, i64) = self.tx.one(
             "SELECT count(d), count(rd) FROM (
                  SELECT MIN(r.delivered) AS d, MIN(COALESCE(r.read, r.played)) AS rd
                  FROM receipts r LEFT JOIN aliases a ON a.alias = r.member

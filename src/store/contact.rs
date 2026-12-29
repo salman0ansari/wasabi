@@ -2,7 +2,7 @@
 //! disappearing-message timer and the groups shared with someone.
 use std::collections::HashSet;
 
-use super::{Member, Store, Writer};
+use super::{Member, Store, Writer, sql::Sql};
 use anyhow::Result;
 
 impl Writer<'_> {
@@ -45,7 +45,7 @@ impl Writer<'_> {
 fn read_list(conn: &rusqlite::Connection) -> Result<Vec<String>> {
     use rusqlite::OptionalExtension;
     let list: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'blocked'", [], |r| {
+        .one("SELECT value FROM meta WHERE key = 'blocked'", [], |r| {
             r.get(0)
         })
         .optional()?;
