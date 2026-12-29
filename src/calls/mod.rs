@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod camera;
+pub mod check;
 pub mod picture;
 pub mod voice;
 pub mod wall;

@@ -55,7 +55,12 @@ fn room(sound: &[f32], delay: usize, loud: f32) -> Vec<f32> {
 }
 
 fn clean(near: &[f32], far: &[f32]) -> (Vec<f32>, Vec<bool>) {
+    clean_as(near, far, true, NoiseLevel::Standard)
+}
+
+fn clean_as(near: &[f32], far: &[f32], echoless: bool, noise: NoiseLevel) -> (Vec<f32>, Vec<bool>) {
     let mut cleaner = Cleaner::new();
+    (cleaner.echoless, cleaner.noise) = (echoless, noise);
     near.iter()
         .zip(far)
         .map(|(n, f)| (cleaner.push(*n, *f), cleaner.speaking()))
@@ -238,4 +243,49 @@ fn what_waits_too_long_is_cut_short() {
     // A microphone that never opens leaves no pile.
     (0..100_000).for_each(|_| played.put(0.));
     assert!(played.waiting.len() <= WAITING);
+}
+
+#[test]
+fn each_level_takes_out_more_noise_and_leaves_the_words() {
+    let mut dice = Dice(3);
+    let ours = talk(12, 21, 190.);
+    let hiss: Vec<f32> = ours.iter().map(|_| dice.roll() * 0.02).collect();
+    let near: Vec<f32> = ours.iter().zip(&hiss).map(|(a, b)| a + b).collect();
+    let quiet = vec![0.; near.len()];
+    let late = 4 * RATE;
+    let mut before = 1.;
+    for (level, least, words) in [
+        (NoiseLevel::Off, -1., 0.98),
+        (NoiseLevel::Low, -9., 0.96),
+        (NoiseLevel::Standard, -20., 0.95),
+        (NoiseLevel::High, -30., 0.9),
+    ] {
+        let (alone, _) = clean_as(&hiss, &quiet, true, level);
+        let less = db(&alone[late..], &hiss[late..]);
+        let (out, _) = clean_as(&near, &quiet, true, level);
+        let same = alike(&out[late..], &ours[late..]);
+        println!("{level:?}: noise {less:.1} dB, words {same:.3} alike");
+        assert!(
+            less < before - 0.5 && less > least - 6.,
+            "{level:?}: {less}"
+        );
+        assert!(same > words, "{level:?}: {same}");
+        before = less;
+    }
+}
+
+#[test]
+fn echo_and_noise_are_chosen_apart() {
+    let far = talk(12, 5, 130.);
+    let echo = room(&far, 1600, 0.8);
+    let late = 6 * RATE;
+    // Echo goes even where the noise is to stay.
+    let (out, _) = clean_as(&echo, &far, true, NoiseLevel::Off);
+    let less = db(&out[late..], &echo[late..]);
+    println!("echo with the noise kept: {less:.1} dB");
+    assert!(less < -20., "{less}");
+    // And stays when it is to.
+    let (out, _) = clean_as(&echo, &far, false, NoiseLevel::Off);
+    let less = db(&out[late..], &echo[late..]);
+    assert!(less.abs() < 1., "{less}");
 }

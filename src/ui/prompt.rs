@@ -324,6 +324,7 @@ impl Wasabi {
     }
 
     pub(super) fn close_prompt(&mut self, tx: &mut Tx) {
+        self.end_check();
         self.prompt = None;
         self.focus_main(tx);
     }
@@ -368,7 +369,7 @@ impl Wasabi {
             }
             Ask::Join if crate::calls::read_link(&text).is_some() => {
                 self.close_prompt(tx);
-                self.join_call(text);
+                self.ask(Ask::JoinCall(text), "", tx);
                 return;
             }
             // Only once it's clear who it reaches, and with the file it was
@@ -436,6 +437,13 @@ impl Wasabi {
             .when_some(question.clone(), |d, q| {
                 d.child(text(q).font(BODY).color(color(theme::muted())).wrap())
             })
+            .when(
+                matches!(
+                    prompt.ask,
+                    Ask::JoinCall(_) | Ask::CallLink(_) | Ask::CallGroup(..)
+                ),
+                |d| d.child(self.sound_check()),
+            )
             .when(question.is_none(), |d| {
                 d.child(field_box(
                     prompt

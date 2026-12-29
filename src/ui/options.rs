@@ -7,6 +7,7 @@ use super::prefs::{Confirm, Load, radio, segmented, setting, switch, two_lines};
 use super::rt::{When, color, list_row, pill_button, style};
 use super::updates::heading;
 use super::{Icon, Wasabi, icon, muted, read, theme};
+use crate::calls::voice::NoiseLevel;
 use crate::model::Kind;
 use crate::settings::{ChatColour, Preview, TextSize};
 use crate::wa::{Command, account::Request};
@@ -342,18 +343,44 @@ impl Wasabi {
             .child(heading("Calls"))
             .child(
                 setting(
-                    "Clear sound",
-                    Some("Takes echo and background noise out of your microphone"),
+                    "Echo removal",
+                    Some("Keeps the others from hearing themselves"),
                 )
                 .child(
-                    switch("clean-sound", "Clear sound", s.clean_sound).on_press(
+                    switch("clean-sound", "Echo removal", s.clean_sound).on_press(
                         |w: &mut Wasabi| {
+                            // The noise keeps the level it has.
+                            w.settings.noise_suppression = Some(w.settings.noise());
                             w.settings.clean_sound = !w.settings.clean_sound;
                             w.save_settings();
                         },
                     ),
                 ),
             )
+            .child(setting(
+                "Noise suppression",
+                Some(match s.noise() {
+                    NoiseLevel::Off => "The others hear all of your room",
+                    NoiseLevel::Low => "Quietens the room, for the most natural voice",
+                    NoiseLevel::Standard => "Takes out most steady noise",
+                    NoiseLevel::High => "For loud places. Your voice may sound thinner",
+                }),
+            ))
+            .child(row().px(20.).pb(8.).child(segmented(
+                "noise",
+                [
+                    ("Off", s.noise() == NoiseLevel::Off),
+                    ("Low", s.noise() == NoiseLevel::Low),
+                    ("Standard", s.noise() == NoiseLevel::Standard),
+                    ("High", s.noise() == NoiseLevel::High),
+                ],
+                |w, i, _tx| {
+                    w.settings.noise_suppression = NoiseLevel::ALL.get(i).copied();
+                    w.save_settings();
+                },
+            )))
+            .child(setting("Microphone and speaker", None))
+            .child(col().px(20.).pb(12.).child(self.sound_check()))
             .child(
                 setting(
                     "Hold Space to talk",

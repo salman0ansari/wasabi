@@ -305,6 +305,33 @@ impl Noise {
     }
 }
 
+/// How much of the noise around us is taken out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseLevel {
+    Off,
+    /// Leaves some of the room, for the most natural voice.
+    Low,
+    #[default]
+    Standard,
+    /// For a loud place; a voice may sound thinner.
+    High,
+}
+
+impl NoiseLevel {
+    pub const ALL: [NoiseLevel; 4] = [Self::Off, Self::Low, Self::Standard, Self::High];
+
+    /// How far a frequency is turned down that `gain` was worked out for.
+    fn apply(self, gain: f32) -> f32 {
+        match self {
+            Self::Off => 1.,
+            Self::Low => gain.max(0.4),
+            Self::Standard => gain,
+            Self::High => gain * gain.sqrt(),
+        }
+    }
+}
+
 /// Turns down what is noise or left-over echo, frequency by frequency.
 struct Quieten {
     window: [f32; SIZE],
@@ -346,6 +373,7 @@ impl Quieten {
         &mut self,
         sound: &[f32; BLOCK],
         echo: &[f32; BLOCK],
+        level: NoiseLevel,
         fft: &mut Transform,
     ) -> [f32; BLOCK] {
         let mut spectrum = self.windowed(&self.sound, sound, fft);
@@ -371,7 +399,9 @@ impl Quieten {
             let ratio = (0.94 * self.through[bin] + 0.06 * clear) / unwanted;
             let gain = (ratio / (1. + ratio)).max(floor);
             self.through[bin] = power[bin] * gain * gain;
-            *value = value.scale(gain);
+            // What is mostly echo goes whatever the level.
+            let share = echo / unwanted;
+            *value = value.scale(gain * share + level.apply(gain) * (1. - share));
             // Where voices are: 200 Hz to 4 kHz.
             if (6..=128).contains(&bin) {
                 voice += self.through[bin];
@@ -487,6 +517,9 @@ pub struct Cleaner {
     far: [f32; BLOCK],
     out: [f32; BLOCK],
     filled: usize,
+    /// Whether echo is taken out, and how much noise.
+    pub echoless: bool,
+    pub noise: NoiseLevel,
 }
 
 impl Cleaner {
@@ -499,6 +532,8 @@ impl Cleaner {
             far: [0.; BLOCK],
             out: [0.; BLOCK],
             filled: 0,
+            echoless: true,
+            noise: NoiseLevel::default(),
         }
     }
 
@@ -512,7 +547,13 @@ impl Cleaner {
         if self.filled == BLOCK {
             self.filled = 0;
             let (left, guess) = self.echo.run(&self.near, &self.far, &mut self.fft);
-            self.out = self.quieten.run(&left, &guess, &mut self.fft);
+            // The filter goes on learning while it isn't wanted.
+            let (sound, guess) = if self.echoless {
+                (&left, &guess)
+            } else {
+                (&self.near, &[0.; BLOCK])
+            };
+            self.out = self.quieten.run(sound, guess, self.noise, &mut self.fft);
         }
         out
     }

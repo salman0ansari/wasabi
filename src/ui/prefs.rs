@@ -25,7 +25,7 @@ pub(super) fn apply(settings: &Settings) {
     COMPACT.set(settings.compact);
     crate::media::set_hd_uploads(settings.hd_uploads);
     super::media::set_animate(settings.animate_stickers);
-    crate::calls::audio::set_cleaning(settings.clean_sound);
+    crate::calls::audio::set_cleaning(settings.clean_sound, settings.noise());
 }
 
 pub(super) fn clock_24h() -> bool {
@@ -201,6 +201,7 @@ impl Wasabi {
         self.prefs.sub = None;
         self.prefs.confirm = None;
         self.close_files();
+        self.end_check();
         self.prefs.search.set("");
         self.prefs.privacy.choosing = None;
         self.leave_profile();
@@ -239,6 +240,7 @@ impl Wasabi {
             || self.prefs.sub.take().is_some();
         if stepped {
             self.unlink_armed = false;
+            self.end_check();
             tx.blur();
         } else if !self.prefs.search.text().is_empty() {
             self.prefs.search.set("");

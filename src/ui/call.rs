@@ -207,6 +207,11 @@ impl Wasabi {
         let _ = self.commands.send(Command::Call(command));
     }
 
+    /// Whether there is a call, ringing or under way.
+    pub(super) fn has_call(&self) -> bool {
+        self.calls.call.as_ref().is_some_and(Call::active)
+    }
+
     /// Say which camera, ahead of anything that may open it.
     fn choose_camera(&self) {
         self.call_command(CallCommand::ChooseCamera(self.settings.camera.clone()));
@@ -334,6 +339,7 @@ impl Wasabi {
         };
         let fresh = self.calls.call.as_ref().is_none_or(|c| c.seq != call.seq);
         if fresh {
+            self.end_check();
             self.calls = State {
                 // They may be told just ahead of the call itself.
                 screens: self.calls.screens.take(),

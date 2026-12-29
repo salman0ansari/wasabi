@@ -4,7 +4,7 @@
 //! falls behind, the oldest sound goes.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 // Only for its channels, which the library's ports are made of.
 use whatsapp_rust::async_channel::{self, Receiver, Sender};
 
-use super::voice::{BLOCK, Cleaner, Played};
+use super::voice::{BLOCK, Cleaner, NoiseLevel, Played};
 
 /// The rate calls carry.
 pub const RATE: u32 = 16_000;
@@ -109,12 +109,21 @@ impl Biquad {
     }
 }
 
-/// Whether echo and noise are taken out of what the microphone hears.
-static CLEANING: AtomicBool = AtomicBool::new(true);
+/// Whether echo is taken out of what the microphone hears, and how much
+/// noise, as its place in [`NoiseLevel::ALL`].
+static ECHOLESS: AtomicBool = AtomicBool::new(true);
+static NOISE: AtomicU8 = AtomicU8::new(2);
 
 /// Heard at once, also by a call under way.
-pub fn set_cleaning(on: bool) {
-    CLEANING.store(on, Ordering::Relaxed);
+pub fn set_cleaning(echoless: bool, noise: NoiseLevel) {
+    ECHOLESS.store(echoless, Ordering::Relaxed);
+    let place = NoiseLevel::ALL.iter().position(|l| *l == noise);
+    NOISE.store(place.unwrap_or(2) as u8, Ordering::Relaxed);
+}
+
+fn noise_level() -> NoiseLevel {
+    let place = usize::from(NOISE.load(Ordering::Relaxed));
+    NoiseLevel::ALL.get(place).copied().unwrap_or_default()
 }
 
 /// What the two devices of a call tell each other, and who is heard.
@@ -179,8 +188,10 @@ impl Capture {
                 let mut played = voices.played();
                 (played.take(), played.speaking())
             };
-            // It goes on learning while it isn't wanted.
-            let wanted = CLEANING.load(Ordering::Relaxed);
+            cleaner.echoless = ECHOLESS.load(Ordering::Relaxed);
+            cleaner.noise = noise_level();
+            // With neither, the sound goes as it came, and at once.
+            let wanted = cleaner.echoless || cleaner.noise != NoiseLevel::Off;
             for (near, far) in block.drain(..).zip(far) {
                 let clean = cleaner.push(near, far);
                 let s = if wanted { clean } else { near };

@@ -129,6 +129,7 @@ impl Wasabi {
         self.selected = None; // leave without saving a draft to the next account
         self.leave_chat();
         self.show_call(None, tx);
+        self.end_check();
         self.close_plugins(tx);
         self.portraits.clear();
         self.pictures = Default::default();

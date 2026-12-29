@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::calls::voice::NoiseLevel;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -44,9 +46,11 @@ pub struct Settings {
     pub hd_photos: bool,
     /// The note about headphones, on the first call, has been read.
     pub headphones_noted: bool,
-    /// Echo and steady noise are taken out of what the microphone hears in a
-    /// call.
+    /// Echo is taken out of what the microphone hears in a call.
     pub clean_sound: bool,
+    /// How much noise is. Without it, as much as `clean_sound` once meant for
+    /// both.
+    pub noise_suppression: Option<NoiseLevel>,
     /// Smaller rows, so that more of them fit.
     pub compact: bool,
     /// Things appear where they belong instead of moving there, even if the
@@ -177,6 +181,7 @@ impl Default for Settings {
             hd_photos: false,
             headphones_noted: false,
             clean_sound: true,
+            noise_suppression: None,
             compact: false,
             reduce_motion: false,
             push_to_talk: false,
@@ -194,6 +199,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn noise(&self) -> NoiseLevel {
+        self.noise_suppression.unwrap_or(if self.clean_sound {
+            NoiseLevel::Standard
+        } else {
+            NoiseLevel::Off
+        })
+    }
+
     fn path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -252,6 +265,12 @@ mod tests {
         assert_eq!(s.chat_colour, ChatColour::Default);
         assert!(!s.headphones_noted && s.clean_sound && !s.push_to_talk && s.float_calls);
         assert!(!s.compact && !s.reduce_motion);
+        assert_eq!(s.noise(), NoiseLevel::Standard);
+        // One who turned off the switch for both keeps both off.
+        let off: Settings = toml::from_str("clean_sound = false").unwrap();
+        assert_eq!(off.noise(), NoiseLevel::Off);
+        let high: Settings = toml::from_str("noise_suppression = \"high\"").unwrap();
+        assert_eq!(high.noise(), NoiseLevel::High);
         assert!(s.camera.is_empty());
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);

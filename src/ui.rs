@@ -42,6 +42,7 @@ mod select;
 mod share;
 mod sidebar;
 mod smiley;
+mod sound_check;
 mod storage;
 mod theme;
 mod thread;
@@ -83,6 +84,7 @@ pub struct Wasabi {
     focused: bool,
     keys: keys::Keys,
     calls: call::State,
+    check: sound_check::Check,
     portraits: portrait::Portraits,
     /// Decoded photos and stickers, loaded the first time they're drawn.
     pictures: media::Pictures,
@@ -397,6 +399,7 @@ impl Wasabi {
             focused: false,
             keys: keys::Keys::load(&[]),
             calls: Default::default(),
+            check: Default::default(),
             portraits: Default::default(),
             pictures: Default::default(),
             gifs: Default::default(),
