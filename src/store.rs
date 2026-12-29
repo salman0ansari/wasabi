@@ -9,6 +9,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+#[cfg(test)]
+mod bench;
 mod contact;
 
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};
