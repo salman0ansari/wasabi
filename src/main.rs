@@ -134,6 +134,7 @@ fn main() {
     {
         app = app.on_quit(|s: &mut ui::Wasabi, _| s.end_calls());
     }
+    ui::float::attach(&mut app);
     if let Some(saved) = placement.saved() {
         app = app.window_placement(saved);
     }

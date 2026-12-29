@@ -49,6 +49,9 @@ pub struct Settings {
     pub clean_sound: bool,
     /// Muted in a call unless Space is held.
     pub push_to_talk: bool,
+    /// A call goes on in a small window above the others while wasabi's own
+    /// isn't in use.
+    pub float_calls: bool,
     /// The camera for video calls, by name; empty for whichever works.
     pub camera: String,
     /// Photos we send keep more detail.
@@ -165,6 +168,7 @@ impl Default for Settings {
             headphones_noted: false,
             clean_sound: true,
             push_to_talk: false,
+            float_calls: true,
             camera: String::new(),
             hd_uploads: false,
             auto_photos: true,
@@ -234,7 +238,7 @@ mod tests {
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
         assert_eq!(s.chat_colour, ChatColour::Default);
-        assert!(!s.headphones_noted && s.clean_sound && !s.push_to_talk);
+        assert!(!s.headphones_noted && s.clean_sound && !s.push_to_talk && s.float_calls);
         assert!(s.camera.is_empty());
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);

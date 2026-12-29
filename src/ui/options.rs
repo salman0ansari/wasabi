@@ -337,6 +337,21 @@ impl Wasabi {
                     ),
                 ),
             )
+            .child(
+                setting(
+                    "Floating call window",
+                    Some("A small one above the others while you use another app"),
+                )
+                .child(
+                    switch("float-calls", "Floating call window", s.float_calls).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.float_calls = !w.settings.float_calls;
+                            w.save_settings();
+                            w.float_call();
+                        },
+                    ),
+                ),
+            )
             .when(self.prefs.cameras.len() > 1, |d| {
                 let cameras = &self.prefs.cameras;
                 // The one a call would use: the saved one, or the first.

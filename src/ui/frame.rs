@@ -227,6 +227,7 @@ impl Wasabi {
     /// The window was focused or left: online only while it's in use.
     pub(crate) fn set_looking(&mut self, looking: bool, _tx: &mut Tx) {
         self.focused = looking;
+        self.float_call();
         if !looking {
             // The key coming up won't be seen from here on.
             self.talk(false);

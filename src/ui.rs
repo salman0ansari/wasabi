@@ -11,6 +11,7 @@ mod compose;
 mod contact;
 mod emoji;
 mod files;
+pub(crate) mod float;
 pub(crate) mod frame;
 mod fuzzy;
 mod gif;
@@ -129,6 +130,8 @@ pub struct Wasabi {
     has_tray: bool,
     phone: PhoneLink,
     opener: notify::Opener,
+    /// The small window of a call, once there is one.
+    float: Option<float::Float>,
     /// The message the next one sent replies to.
     replying_to: Option<Message>,
     /// Our message being edited in the message box.
@@ -372,6 +375,7 @@ impl Wasabi {
                 result: None,
             },
             opener,
+            float: None,
             replying_to: None,
             editing: None,
             problem: None,

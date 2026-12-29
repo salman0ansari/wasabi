@@ -8,11 +8,11 @@ use rune::{Cursor, El, SurfaceFit, Transition, Tx, col, el, row, text};
 use super::prompt::Ask as Prompted;
 use super::rt::{BODY, SMALL, Task, When, color, list_row, pill_button, style};
 use super::thread::QUICK_REACTIONS;
-use super::{Icon, PickerMode, Wasabi, frame, icon, theme};
+use super::{Icon, PickerMode, Wasabi, float, frame, icon, theme};
 use crate::calls::audio::{self, Tone};
 use crate::calls::camera::{self, Window};
 use crate::calls::{
-    Ask, Call, Direction, End, Group, Knock, Phase, Reaction, Speaking, clock, is_group,
+    Ask, Call, Direction, End, Group, Knock, Person, Phase, Reaction, Speaking, clock, is_group,
 };
 use crate::model::{Kind, Link};
 use crate::notify;
@@ -75,7 +75,7 @@ struct Tile<'a> {
 /// The room the window's own buttons take in the top right corner.
 const WINDOW_BUTTONS: f32 = 104.;
 /// The colour around whoever speaks.
-const SPEAKING: u32 = 0x25d366;
+pub(super) const SPEAKING: u32 = 0x25d366;
 
 /// How many tiles go in each row, as near to a square as they come.
 fn rows_of(tiles: usize) -> Vec<usize> {
@@ -232,6 +232,7 @@ impl Wasabi {
 
     pub(super) fn show_speaking(&mut self, seq: u64, speaking: Speaking) {
         self.calls.speaking = Some((seq, speaking));
+        self.float_call();
     }
 
     /// Who speaks in this call, us only while we're heard.
@@ -306,13 +307,18 @@ impl Wasabi {
         self.call_command(CallCommand::Decline(seq));
     }
 
-    fn hang_up(&mut self, seq: u64) {
+    pub(super) fn hang_up(&mut self, seq: u64) {
         self.calls.tone = None;
         self.call_command(CallCommand::HangUp(seq));
     }
 
     /// The call changed.
     pub(super) fn show_call(&mut self, call: Option<Call>, tx: &mut Tx) {
+        self.follow_call(call, tx);
+        self.float_call();
+    }
+
+    fn follow_call(&mut self, call: Option<Call>, tx: &mut Tx) {
         let Some(call) = call else {
             self.calls = State::default();
             return;
@@ -377,6 +383,7 @@ impl Wasabi {
             self.calls.clear = Some(self.after(LINGER, move |s, _| {
                 if s.calls.call.as_ref().is_some_and(|c| c.seq == seq) {
                     s.calls = State::default();
+                    s.float_call();
                 }
             }));
         }
@@ -388,8 +395,78 @@ impl Wasabi {
         self.after(Duration::from_millis(500), |s, _| {
             if s.calls.tick.is_some() {
                 s.calls.tick = Some(s.call_tick());
+                s.float_call();
             }
         })
+    }
+
+    /// Keep the small window with the call: there while wasabi's own isn't in
+    /// use, and gone otherwise.
+    pub(super) fn float_call(&mut self) {
+        let wanted = !self.focused && self.settings.float_calls;
+        let call = self.calls.call.as_ref();
+        let shown = call
+            .filter(|c| wanted && c.phase != Phase::Incoming)
+            // One we never took up is on its card.
+            .filter(|c| c.active() || c.connected.is_some())
+            .map(|c| self.small_call(c));
+        if let Some(float) = &mut self.float {
+            float.show(shown);
+        }
+    }
+
+    fn small_call(&self, call: &Call) -> float::Shown {
+        let speaking = self.speaking(call);
+        let screens = self.calls.screens.as_ref().filter(|s| s.0 == call.seq);
+        let screens = screens.map(|s| &s.1);
+        let mut shown = float::Shown {
+            seq: call.seq,
+            chat: call.chat.clone(),
+            name: self.call_title(call),
+            status: status(call, now()),
+            photo: self.portraits.photo(&call.chat),
+            picture: None,
+            screen: false,
+            speaking: speaking.theirs && call.group.is_none(),
+            muted: call.muted,
+        };
+        let Some(group) = &call.group else {
+            shown.picture = screens
+                .filter(|_| call.active() && call.their_camera)
+                .map(|s| s.theirs.clone())
+                .filter(|p| p.size().0 > 0);
+            return shown;
+        };
+        // A shared screen first, then whoever speaks, then anyone seen.
+        let here = || group.people.iter().filter(|p| p.here);
+        let talks = |p: &&Person| speaking.people.contains(&p.id);
+        let picture = |p: &Person| screens.and_then(|s| s.person(&p.id));
+        let seen = |p: &&Person| picture(p).is_some();
+        let one = here()
+            .find(|p| p.sharing && seen(p))
+            .or_else(|| here().find(|p| talks(p)))
+            .or_else(|| here().find(seen));
+        if let Some(person) = one.filter(|_| call.active()) {
+            shown.speaking = talks(&person);
+            if shown.speaking {
+                shown.status = format!("{} is speaking", person.name);
+            }
+            shown.picture = picture(person);
+            shown.screen = person.sharing;
+        }
+        shown
+    }
+
+    pub(super) fn return_to_call(&mut self, tx: &mut Tx) {
+        if self.calls.call.is_some() {
+            self.calls.open = true;
+            self.make_way_for_call();
+            tx.blur();
+        }
+    }
+
+    pub(super) fn mute_call(&mut self, seq: u64, on: bool) {
+        self.call_command(CallCommand::Mute { seq, on });
     }
 
     /// Stop what is playing: it would be heard in the call.
@@ -519,11 +596,7 @@ impl Wasabi {
                         .child(icon(Icon::Phone, 16.).color(on))
                         .child(text(label).font(style(14., 600.)).color(on).truncate())
                         .child(text("Tap to return").font(SMALL).color(on))
-                        .on_press(|s: &mut Wasabi, tx: &mut Tx| {
-                            s.calls.open = true;
-                            s.make_way_for_call();
-                            tx.blur();
-                        }),
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| s.return_to_call(tx)),
                 )
                 .child(frame::drag(el().grow(1.).h_full()))
                 .when(call.active(), |d| {
@@ -1314,7 +1387,7 @@ fn emoji_text(emoji: &str, size: f32) -> El {
 }
 
 /// A round button of a call's controls.
-fn round_action(
+pub(super) fn round_action(
     key: &'static str,
     label: &'static str,
     name: Icon,
