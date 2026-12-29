@@ -152,6 +152,42 @@ impl Wasabi {
         });
     }
 
+    /// A warm first page usually takes a fraction of a millisecond.
+    /// Give it a small part of this frame, so we don't draw an empty
+    /// thread and lay out the whole window twice for a local hit.
+    /// Disk I/O stays on the worker, including after the budget runs out.
+    pub(super) fn first_page<T: Default + Send + 'static>(
+        &mut self,
+        tx: &mut Tx,
+        job: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Wasabi, T, &mut Tx) + Send + 'static,
+    ) -> Option<Task> {
+        // No buffer: either this handler takes the result, or dropping
+        // the receiver hands it back to the normal cancellable UI task.
+        // Moving the completion along with the page makes delivery exclusive.
+        let (send, ready) = std::sync::mpsc::sync_channel(0);
+        let task = self.work(
+            move || {
+                let page =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_default();
+                send.send((page, done)).err()
+            },
+            |this, deferred, tx| {
+                if let Some(std::sync::mpsc::SendError((page, done))) = deferred {
+                    done(this, page, tx);
+                }
+            },
+        );
+        match ready.recv_timeout(Duration::from_millis(2)) {
+            Ok((page, done)) => {
+                drop(task);
+                done(self, page, tx);
+                None
+            }
+            Err(_) => Some(task),
+        }
+    }
+
     /// [`work`] with this window's handle.
     pub(crate) fn work<T: Send + 'static>(
         &self,

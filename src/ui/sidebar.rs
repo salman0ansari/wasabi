@@ -161,7 +161,7 @@ impl Wasabi {
                 .child(header(None, "Updates"))
                 .child(self.status_strip())
                 .child(self.channels_heading())
-                .child(if self.inbox.is_empty() {
+                .child(if self.inbox_len() == 0 {
                     nothing_here("Channels you follow on your phone show here")
                 } else {
                     self.chat_list()
@@ -221,7 +221,7 @@ impl Wasabi {
             .when(!searching, |d| {
                 d.child(self.filters())
                     .when_some(self.archived_row(), |d, row| d.child(row))
-                    .child(if self.inbox.is_empty() {
+                    .child(if self.inbox_len() == 0 {
                         nothing_here("No chats here")
                     } else {
                         self.chat_list()
@@ -306,13 +306,13 @@ impl Wasabi {
                     .transition(Transition::none())
                     .mount_whole()
                     .virtual_rows(
-                        self.inbox.len(),
+                        self.inbox_len(),
                         chat_row_height(),
-                        |s: &Wasabi, i| match s.inbox.get(i) {
+                        |s: &Wasabi, i| match s.inbox_chat(i) {
                             Some(chat) => Cow::Borrowed(chat.jid.as_str()),
                             None => Cow::Owned(format!("gone-{i}")),
                         },
-                        |s: &Wasabi, i| match s.inbox.get(i) {
+                        |s: &Wasabi, i| match s.inbox_chat(i) {
                             Some(chat) => {
                                 let selected = s.selected.as_deref() == Some(chat.jid.as_str());
                                 s.chat_row(chat, selected)
@@ -329,9 +329,7 @@ impl Wasabi {
         if self.show_archived || self.chat_filter != nav::Filter::All {
             return None;
         }
-        let mut archived = self.chats.iter().filter(|c| c.archived).peekable();
-        archived.peek()?;
-        let unread = archived.filter(|c| c.unread > 0).count();
+        let unread = self.inbox.archived?;
         Some(
             col().px(10.).pb(2.).child(
                 row()

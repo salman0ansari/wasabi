@@ -3,6 +3,48 @@
 use super::*;
 use crate::wa::account::Request;
 
+/// Positions in the current snapshot, in display order. No second copy
+/// of names, previews or drafts. Count badges once per snapshot or filter
+/// change, even when only a few of the rows are on screen.
+#[derive(Default)]
+pub(super) struct Inbox {
+    pub rows: Vec<usize>,
+    pub unread: usize,
+    pub favourites: usize,
+    pub archived: Option<usize>,
+    selected: Option<usize>,
+}
+
+impl Inbox {
+    fn rebuild(
+        &mut self,
+        chats: &[ChatSummary],
+        selected: Option<&str>,
+        archive: bool,
+        filter: nav::Filter,
+    ) {
+        self.rows.clear();
+        self.unread = 0;
+        self.favourites = 0;
+        self.archived = None;
+        self.selected = None;
+        for (ix, chat) in chats.iter().enumerate() {
+            if Some(chat.jid.as_str()) == selected {
+                self.selected = Some(ix);
+            }
+            if chat.archived {
+                *self.archived.get_or_insert(0) += usize::from(chat.unread > 0);
+            } else if chat.unread > 0 {
+                self.unread += 1;
+                self.favourites += usize::from(chat.favorite);
+            }
+            if chat.archived == archive && filter.matches(chat) {
+                self.rows.push(ix);
+            }
+        }
+    }
+}
+
 /// What the chat list and the Updates page show.
 #[derive(Default)]
 pub(super) struct Loaded {
@@ -14,8 +56,38 @@ pub(super) struct Loaded {
     blocked: std::collections::HashSet<String>,
 }
 
+/// Start the first read while the window and renderer are being set up.
+/// A slow disk or a busy database must never hold up the first frame.
+pub(crate) struct InitialInbox(tokio::sync::oneshot::Receiver<Option<Loaded>>);
+
+impl InitialInbox {
+    pub(crate) fn start(paths: Paths) -> Self {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        background().spawn_blocking(move || {
+            let _ = tx.send(load(&paths).ok());
+        });
+        Self(rx)
+    }
+
+    pub(super) fn show(mut self, app: &mut Wasabi) {
+        if let Ok(loaded) = self.0.try_recv() {
+            if let Some(loaded) = loaded {
+                app.show_chats(loaded);
+            }
+            return;
+        }
+        // Join the normal refresh sequence so a newer update wins. The
+        // account check in wait also discards this result after unlink.
+        app.chats_refresh.begin();
+        app.wait(self.0, |this, result, _| {
+            this.finish_chats(result.ok().flatten());
+        })
+        .detach();
+    }
+}
+
 pub(super) fn load(paths: &Paths) -> anyhow::Result<Loaded> {
-    read(paths, |s| {
+    read_on(&INBOX, paths, |s| {
         Ok(Loaded {
             chats: s.chats()?,
             own_jid: s.meta("own_pn")?.or(s.meta("own_lid")?),
@@ -139,7 +211,7 @@ impl Wasabi {
         self.own_name = None;
         self.chats.clear();
         self.channels.clear();
-        self.inbox = Rc::default();
+        self.inbox = Default::default();
         self.updates = Default::default();
         self.status = None;
         self.starred = Rc::default();
@@ -153,6 +225,7 @@ impl Wasabi {
         self.smileys = Default::default();
         self.search = Default::default();
         self.picker = Default::default();
+        self.emoji_tabs = Default::default();
         self.phone = Default::default();
         self.new_chat = Default::default();
         self.info = Default::default();
@@ -178,35 +251,47 @@ impl Wasabi {
         let paths = self.paths.clone();
         self.reread(
             move || load(&paths),
-            |this, loaded, _tx| {
-                if this.chats_refresh.end() {
-                    this.reload_chats();
-                }
-                // What's showing is better than nothing.
-                loaded.is_some_and(|loaded| this.show_chats(loaded))
-            },
+            |this, loaded, _tx| this.finish_chats(loaded),
         );
+    }
+
+    fn finish_chats(&mut self, loaded: Option<Loaded>) -> bool {
+        if self.chats_refresh.end() {
+            self.reload_chats();
+        }
+        // Keep what's showing on a failed read.
+        loaded.is_some_and(|loaded| self.show_chats(loaded))
     }
 
     /// Returns whether anything is different.
     pub(super) fn show_chats(&mut self, loaded: Loaded) -> bool {
-        let same = self.chats == loaded.chats
+        let chats_changed = self.chats != loaded.chats;
+        let channels_changed = self.channels != loaded.channels;
+        let same = !chats_changed
+            && !channels_changed
             && self.own_jid == loaded.own_jid
             && self.own_name == loaded.own_name
-            && self.channels == loaded.channels
             && self.updates.posters == loaded.posters
             && *self.info.contact.blocked == loaded.blocked;
         if same {
             return false;
         }
-        self.chats = loaded.chats;
+        // Status, channels and account settings update independently.
+        // Keep the row index and badges when the chat list hasn't changed.
+        if chats_changed {
+            self.chats = loaded.chats;
+            self.rebuild_inbox();
+        }
+        if channels_changed {
+            self.channels = loaded.channels;
+        }
+        if chats_changed || channels_changed {
+            self.name_thread();
+        }
         self.own_jid = loaded.own_jid;
         self.own_name = loaded.own_name;
-        self.channels = loaded.channels;
         self.updates.posters = loaded.posters;
         self.info.contact.blocked = Rc::new(loaded.blocked);
-        self.name_thread();
-        self.rebuild_inbox();
         true
     }
 
@@ -214,10 +299,11 @@ impl Wasabi {
     fn name_thread(&mut self) {
         if let Some(thread) = self.thread.as_mut()
             && let Some(chat) = self
-                .chats
-                .iter()
-                .chain(&self.channels)
-                .find(|c| c.jid == thread.jid)
+                .inbox
+                .selected
+                .and_then(|ix| self.chats.get(ix))
+                .filter(|c| c.jid == thread.jid)
+                .or_else(|| self.channels.iter().find(|c| c.jid == thread.jid))
             && *thread.name != *chat.name
         {
             thread.name = chat.name.clone().into();
@@ -225,18 +311,28 @@ impl Wasabi {
     }
 
     pub(super) fn rebuild_inbox(&mut self) {
+        self.inbox.rebuild(
+            &self.chats,
+            self.selected.as_deref(),
+            self.show_archived,
+            self.chat_filter,
+        );
+    }
+
+    pub(super) fn inbox_len(&self) -> usize {
         if self.page == nav::Page::Updates {
-            self.inbox = Rc::new(self.channels.clone());
-            return;
+            self.channels.len()
+        } else {
+            self.inbox.rows.len()
         }
-        let archived = self.show_archived;
-        let inbox: Vec<ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.archived == archived && self.chat_filter.matches(c))
-            .cloned()
-            .collect();
-        self.inbox = Rc::new(inbox);
+    }
+
+    pub(super) fn inbox_chat(&self, index: usize) -> Option<&ChatSummary> {
+        if self.page == nav::Page::Updates {
+            self.channels.get(index)
+        } else {
+            self.chats.get(*self.inbox.rows.get(index)?)
+        }
     }
 
     pub(super) fn toggle_archive(&mut self, tx: &mut Tx) {
@@ -280,6 +376,7 @@ impl Wasabi {
         self.info = Default::default();
         self.info.contact.blocked = blocked;
         self.close_media();
+        self.pictures.leave_chat();
         self.replying_to = None;
         self.editing = None;
         self.problem = None;
@@ -303,15 +400,17 @@ impl Wasabi {
         }
         self.leave_chat();
         self.highlight = at.map(|(row, _)| row);
+        self.inbox.selected = self.chats.iter().position(|c| c.jid == jid);
         self.selected = Some(jid.clone());
-        self.mentions_open(&jid);
+        let group = jid.ends_with("@g.us").then(|| jid.clone());
         self.restore_draft(&jid, tx);
-        if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
+        if self.selected_chat().is_some_and(|c| c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
         let paths = self.paths.clone();
         let chat = jid.clone();
-        self.opening = Some(self.work(
+        self.opening = self.first_page(
+            tx,
             move || {
                 read(&paths, |s| {
                     // Read before the messages, so a change in between
@@ -330,10 +429,10 @@ impl Wasabi {
                     let security = s.security_changes(&chat)?;
                     Ok((s.chat_name(&chat)?, messages, version, pinned, security))
                 })
+                .unwrap_or_default()
             },
-            move |this, loaded, tx| {
+            move |this, (name, messages, version, pinned, security), tx| {
                 this.opening = None;
-                let (name, messages, version, pinned, security) = loaded.unwrap_or_default();
                 this.thread = Some(Thread {
                     reached_start: at.is_none() && messages.len() < PAGE,
                     jid,
@@ -355,7 +454,11 @@ impl Wasabi {
                 // Changes stored while this was read found no chat to reload.
                 this.refresh_thread();
             },
-        ));
+        );
+        // Let the page take the reader before a large member list.
+        if let Some(chat) = group {
+            self.mentions_open(&chat);
+        }
     }
 
     /// Bring a message of the open chat to the top and tint it for a moment.
@@ -792,9 +895,9 @@ impl Wasabi {
         match self.drafts.get(chat) {
             Some(text) => text,
             None => self
-                .chats
-                .iter()
-                .find(|c| c.jid == chat)
+                .selected_chat()
+                .filter(|c| c.jid == chat)
+                .or_else(|| self.chats.iter().find(|c| c.jid == chat))
                 .and_then(|c| c.draft.as_deref())
                 .unwrap_or(""),
         }
@@ -1107,17 +1210,24 @@ impl Wasabi {
 
     /// Open the chat `by` places down (or up) the list from the open one.
     pub(super) fn step_chat(&mut self, by: isize, tx: &mut Tx) {
-        let here = self
-            .selected
-            .as_deref()
-            .and_then(|jid| self.inbox.iter().position(|c| c.jid == jid));
+        let here = self.selected.as_deref().and_then(|jid| {
+            if self.page == nav::Page::Updates {
+                self.channels.iter().position(|c| c.jid == jid)
+            } else {
+                // Filtering preserves the snapshot's order.
+                self.inbox.rows.binary_search(&self.inbox.selected?).ok()
+            }
+        });
         let next = match here {
             Some(ix) => ix
                 .checked_add_signed(by)
-                .filter(|&ix| ix < self.inbox.len()),
-            None => (!self.inbox.is_empty()).then_some(0),
+                .filter(|&ix| ix < self.inbox_len()),
+            None => (self.inbox_len() > 0).then_some(0),
         };
-        if let Some(chat) = next.map(|ix| self.inbox[ix].jid.clone()) {
+        if let Some(chat) = next
+            .and_then(|ix| self.inbox_chat(ix))
+            .map(|c| c.jid.clone())
+        {
             self.open_chat(chat, tx);
             tx.focus_when_shown(self.composer.key, false);
         }
@@ -1139,6 +1249,158 @@ impl Wasabi {
 
     pub(super) fn selected_chat(&self) -> Option<&ChatSummary> {
         let jid = self.selected.as_deref()?;
-        self.chats.iter().find(|c| c.jid == jid)
+        self.chats
+            .get(self.inbox.selected?)
+            .filter(|c| c.jid == jid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_keeps_order_and_counts_chats_across_filters_and_reloads() {
+        let mut chats = (0..6)
+            .map(|ix| ChatSummary {
+                jid: ix.to_string(),
+                archived: ix >= 4,
+                unread: if ix % 2 == 0 { 7 } else { 0 },
+                favorite: ix > 0,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let mut inbox = Inbox::default();
+        inbox.rebuild(&chats, Some("3"), false, nav::Filter::Unread);
+        assert_eq!(inbox.rows, [0, 2]);
+        assert_eq!(inbox.selected, Some(3));
+        assert_eq!(
+            (inbox.unread, inbox.favourites, inbox.archived),
+            (2, 1, Some(1))
+        );
+
+        chats.reverse();
+        chats[1].unread = 0;
+        inbox.rebuild(&chats, Some("3"), true, nav::Filter::All);
+        assert_eq!(inbox.rows, [0, 1]);
+        assert_eq!(inbox.selected, Some(2));
+        assert_eq!(inbox.archived, Some(0));
+
+        chats.drain(..3);
+        inbox.rebuild(&chats, Some("3"), false, nav::Filter::Favourites);
+        assert_eq!(inbox.rows, [0, 1]);
+        assert_eq!(inbox.selected, None);
+        assert_eq!(inbox.archived, None);
+    }
+
+    fn test_app(dir: &std::path::Path) -> rune::App<Wasabi> {
+        let spec = rune::AppSpec::without_init("test", (800., 600.), |_: &Wasabi, _| el());
+        let handle = Rc::new(std::cell::OnceCell::<rune::AppHandle<Wasabi>>::new());
+        let slot = handle.clone();
+        let paths = Paths {
+            account: dir.join("account"),
+            wa_db: dir.join("whatsapp.db"),
+            app_db: dir.join("wasabi.db"),
+            root: dir.to_owned(),
+        };
+        let app = rune::App::new_with(spec, move || {
+            Wasabi::empty(
+                slot.get().unwrap().clone(),
+                paths,
+                tokio::sync::mpsc::unbounded_channel().0,
+                Settings::default(),
+                false,
+                futures::channel::mpsc::unbounded().0,
+            )
+        });
+        let _ = handle.set(app.handle());
+        app
+    }
+
+    #[test]
+    fn slow_page_yields_to_the_window_and_only_the_latest_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut rt = app.headless_runtime((800., 600.), rune::Env::new(false, 1.));
+        let (seen, results) = std::sync::mpsc::channel();
+        let mut gates = Vec::new();
+        for page in [1, 2] {
+            let (release, gate) = std::sync::mpsc::channel();
+            gates.push(release);
+            let seen = seen.clone();
+            rt.update(move |state, tx| {
+                state.opening = state.first_page(
+                    tx,
+                    move || {
+                        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                        page
+                    },
+                    move |_, result, _| seen.send(result).unwrap(),
+                );
+                assert!(state.opening.is_some());
+            });
+        }
+        // The cancelled worker may already have dropped its gate.
+        let _ = gates[0].send(());
+        gates[1].send(()).unwrap();
+        drop(seen);
+        let start = std::time::Instant::now();
+        let mut delivered = Vec::new();
+        loop {
+            rt.frame(1. / 60.);
+            match results.try_recv() {
+                Ok(page) => delivered.push(page),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        assert_eq!(delivered, [2]);
+    }
+
+    #[test]
+    fn startup_uses_ready_chats_and_unlink_resets_a_pending_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut rt = app.headless_runtime((800., 600.), rune::Env::new(false, 1.));
+        rt.update(|state, tx| {
+            let snapshot = || {
+                Some(Loaded {
+                    chats: vec![ChatSummary {
+                        jid: "old".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            };
+            let (sender, rx) = tokio::sync::oneshot::channel();
+            assert!(sender.send(snapshot()).is_ok());
+            InitialInbox(rx).show(state);
+            assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
+            let mut update = snapshot().unwrap();
+            update.channels.push(ChatSummary {
+                jid: "news@newsletter".into(),
+                ..Default::default()
+            });
+            let original = state.chats.as_ptr();
+            assert!(state.show_chats(update));
+            assert_eq!(state.chats.as_ptr(), original);
+            state.page = nav::Page::Updates;
+            assert_eq!(state.inbox_chat(0).unwrap().jid, "news@newsletter");
+            state.page = nav::Page::Chats;
+            assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
+
+            let (sender, rx) = tokio::sync::oneshot::channel();
+            InitialInbox(rx).show(state);
+            assert!(!state.chats_refresh.begin());
+            let account = state.account_generation;
+            state.apply(vec![Update::Wiped], tx);
+            assert!(sender.send(snapshot()).is_ok());
+            assert_ne!(account, state.account_generation);
+            assert_eq!(state.inbox_len(), 0);
+            assert!(state.chats_refresh.begin());
+        });
+        rt.frame(1. / 60.);
+        rt.update(|state, _| assert_eq!(state.inbox_len(), 0));
     }
 }

@@ -70,27 +70,27 @@ impl Portraits {
     /// The small photo, if it has arrived and there is one.
     pub fn photo(&self, jid: &str) -> Option<rune::Pixels> {
         let mut state = self.state.borrow_mut();
-        let entry = state.cache.get(&jid.to_owned())?;
+        let entry = state.cache.get(jid)?;
         entry.image.as_ref().map(|i| i.pixels.clone())
     }
 
-    pub fn clear(&mut self) {
+    pub fn release_images(&mut self) {
         let state = self.state.get_mut();
         state.pending.clear();
         state.after_connecting.clear();
-        state.online = false;
         state.cache.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.release_images();
+        self.state.get_mut().online = false;
     }
 }
 
 impl Wasabi {
     pub(super) fn portrait(&self, jid: &str, name: &str, size: f32) -> El {
         let mut state = self.portraits.state.borrow_mut();
-        if let Some(entry) = state
-            .cache
-            .get(&jid.to_owned())
-            .filter(|e| e.expires > Instant::now())
-        {
+        if let Some(entry) = state.cache.get(jid).filter(|e| e.expires > Instant::now()) {
             let pixels = entry.image.as_ref().map(|i| i.pixels.clone());
             drop(state);
             return match pixels {

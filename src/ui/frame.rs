@@ -227,6 +227,7 @@ impl Wasabi {
     /// The window was focused or left: online only while it's in use.
     pub(crate) fn set_looking(&mut self, looking: bool, _tx: &mut Tx) {
         self.focused = looking;
+        media::set_focused(looking);
         self.float_call();
         if !looking {
             // The key coming up won't be seen from here on.
@@ -242,6 +243,10 @@ impl Wasabi {
         self.set_looking(false, tx);
         self.placement.save();
         self.close_media();
+        // No visible rows in the tray. Keep messages and scroll anchors,
+        // release the decoded pixels and any outstanding preview requests.
+        self.pictures.reload();
+        self.portraits.release_images();
         if !self.keeps_running_when_closed() {
             tx.quit();
         }

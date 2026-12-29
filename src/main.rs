@@ -78,6 +78,7 @@ fn main() {
         video::sweep();
         playback::sweep(&paths.account);
     }
+    let inbox = ui::InitialInbox::start(paths.clone());
     let settings = settings::Settings::load();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
     let commands = wa::start(paths.clone(), ui_tx.clone(), settings.media_cache_mib);
@@ -113,6 +114,7 @@ fn main() {
             paths,
             commands,
             ui_rx,
+            inbox,
             settings,
             has_tray,
             app_tx,
