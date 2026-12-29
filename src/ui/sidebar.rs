@@ -18,7 +18,7 @@ fn portrait_size() -> f32 {
 }
 
 /// A name in the list, 16 px.
-const NAME: rune::TextStyle = rune::TextStyle::new(16., 400.).lh(24.);
+pub(super) const NAME: rune::TextStyle = rune::TextStyle::new(16., 400.).lh(24.);
 
 /// Comes in from `(x, y)` while fading in; leaves with a plain fade.
 fn enter(x: f32, y: f32) -> Transition {
@@ -101,6 +101,7 @@ impl Wasabi {
                 let count = hits.len();
                 let rows = col()
                     .key("hits")
+                    .growth(GrowthSpec::default())
                     .transition(Transition::none())
                     .virtual_rows(
                         count,
@@ -148,6 +149,9 @@ impl Wasabi {
         }
         if self.page == nav::Page::Starred {
             return panel.child(self.starred_page().grow(1.).min_h(0.));
+        }
+        if self.page == nav::Page::Calls {
+            return panel.child(self.calls_page().grow(1.).min_h(0.));
         }
         if self.page == nav::Page::NewChat {
             return panel.child(self.new_chat_page().grow(1.).min_h(0.));
@@ -551,7 +555,7 @@ impl Wasabi {
 }
 
 /// What an empty list says, in the middle of the space it would take.
-fn nothing_here(label: &'static str) -> El {
+pub(super) fn nothing_here(label: &'static str) -> El {
     col().grow(1.).min_h(0.).center().child(muted(label))
 }
 

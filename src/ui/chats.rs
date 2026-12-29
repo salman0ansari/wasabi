@@ -107,6 +107,9 @@ impl Wasabi {
             if self.page == nav::Page::Starred {
                 self.load_starred();
             }
+            if self.page == nav::Page::Calls {
+                self.load_calls();
+            }
             self.reload_chats();
             self.refresh_thread();
             self.mentions_refresh();
@@ -139,6 +142,7 @@ impl Wasabi {
         self.updates = Default::default();
         self.status = None;
         self.starred = Rc::default();
+        self.history = Default::default();
         self.revealed.clear();
         self.drafts.clear();
         self.typing = None;

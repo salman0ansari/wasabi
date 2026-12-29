@@ -282,6 +282,16 @@ pub fn describe(video: bool, outcome: Outcome) -> String {
     }
 }
 
+/// Whether a call's line says that nobody took it.
+pub fn is_missed(body: &str) -> bool {
+    body.starts_with("Missed ")
+}
+
+/// Whether a call's line names a video call.
+fn is_video(body: &str) -> bool {
+    body.to_lowercase().contains("video")
+}
+
 /// The length a call's line names, if it names one.
 fn length(body: &str) -> i64 {
     let Some((_, time)) = body.rsplit_once(" · ") else {
@@ -294,9 +304,8 @@ fn length(body: &str) -> i64 {
 
 /// Whether two call lines, one ours and one WhatsApp's, are the same call.
 pub fn same_record(a_ts: i64, a_body: &str, b_ts: i64, b_body: &str) -> bool {
-    let video = |body: &str| body.to_lowercase().contains("video");
     let slack = RECORD_SLACK + length(a_body).max(length(b_body));
-    video(a_body) == video(b_body) && a_ts.abs_diff(b_ts) <= slack as u64
+    is_video(a_body) == is_video(b_body) && a_ts.abs_diff(b_ts) <= slack as u64
 }
 
 /// Which wait a timer is for.

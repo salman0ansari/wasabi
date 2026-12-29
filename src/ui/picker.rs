@@ -50,6 +50,7 @@ impl Wasabi {
             let mut commands = vec![
                 ("Search messages".to_owned(), PaletteCommand::Search),
                 ("Starred messages".to_owned(), PaletteCommand::Starred),
+                ("Calls".to_owned(), PaletteCommand::Calls),
                 ("New group".to_owned(), PaletteCommand::NewGroup),
                 ("Plugins".to_owned(), PaletteCommand::Plugins),
                 (
@@ -314,6 +315,7 @@ impl Wasabi {
                     self.arm_leave(tx);
                 }
                 PaletteCommand::ToggleArchive => self.toggle_archive(tx),
+                PaletteCommand::Calls => self.navigate(nav::Page::Calls, false, tx),
                 PaletteCommand::Starred => self.navigate(nav::Page::Starred, false, tx),
                 PaletteCommand::SelectMessages => self.start_selecting(tx),
                 PaletteCommand::ToggleCloseToTray => self.toggle_close_to_tray(tx),

@@ -12,6 +12,8 @@ pub(super) enum Page {
     Updates,
     /// Starred messages from every chat.
     Starred,
+    /// Every call, missed or not.
+    Calls,
     /// Who to start a chat with.
     NewChat,
 }
@@ -94,6 +96,15 @@ impl Wasabi {
             )
             .child(
                 item(
+                    "calls-rail",
+                    "Calls",
+                    Icon::Phone,
+                    !self.plugins.open && self.page == Page::Calls,
+                )
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.navigate(Page::Calls, false, tx)),
+            )
+            .child(
+                item(
                     "archive-rail",
                     "Archived chats",
                     Icon::Archive,
@@ -138,6 +149,9 @@ impl Wasabi {
         }
         if page == Page::Starred {
             self.load_starred();
+        }
+        if page == Page::Calls {
+            self.load_calls();
         }
         self.page = page;
         self.plugins.open = false;

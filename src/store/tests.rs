@@ -1,10 +1,10 @@
 use super::*;
 
-fn store() -> Store {
+pub(super) fn store() -> Store {
     Store::open(Path::new(":memory:")).unwrap()
 }
 
-fn msg(chat: &str, sender: &str, id: &str, ts: i64, body: &str) -> NewMessage {
+pub(super) fn msg(chat: &str, sender: &str, id: &str, ts: i64, body: &str) -> NewMessage {
     NewMessage {
         chat_jid: chat.into(),
         sender_jid: sender.into(),
@@ -21,9 +21,9 @@ fn msg(chat: &str, sender: &str, id: &str, ts: i64, body: &str) -> NewMessage {
     }
 }
 
-const A: &str = "111@s.whatsapp.net";
+pub(super) const A: &str = "111@s.whatsapp.net";
 const A_LID: &str = "999@lid";
-const B: &str = "222@s.whatsapp.net";
+pub(super) const B: &str = "222@s.whatsapp.net";
 const G: &str = "123-456@g.us";
 
 #[test]

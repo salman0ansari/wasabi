@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 #[cfg(test)]
 mod bench;
+mod calls;
 mod chats;
 mod contact;
 mod expiry;
@@ -27,6 +28,7 @@ mod schema;
 mod search;
 mod sql;
 
+pub use calls::CallEntry;
 pub use search::was_stopped;
 use sql::Sql;
 

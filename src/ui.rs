@@ -15,6 +15,7 @@ pub(crate) mod float;
 pub(crate) mod frame;
 mod fuzzy;
 mod gif;
+mod history;
 mod icons;
 mod info;
 mod interactive;
@@ -152,6 +153,8 @@ pub struct Wasabi {
     selecting: Option<select::Selection>,
     /// Starred messages, newest first, for the Starred page.
     starred: Rc<Vec<SearchHit>>,
+    /// The Calls page.
+    history: history::Calls,
     mentions: mention::Mentions,
     info: info::InfoPanel,
     poll_form: Option<poll::PollForm>,
@@ -241,6 +244,7 @@ enum PaletteCommand {
     Preview(crate::settings::Preview),
     Chat(crate::wa::ChatAction),
     Starred,
+    Calls,
     SelectMessages,
 }
 
@@ -442,6 +446,7 @@ impl Wasabi {
             popup: None,
             selecting: None,
             starred: Rc::default(),
+            history: Default::default(),
             mentions: Default::default(),
             info: Default::default(),
             poll_form: None,

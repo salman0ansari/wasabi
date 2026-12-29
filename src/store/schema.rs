@@ -463,6 +463,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     INSERT INTO messages_fts (messages_fts, rank) VALUES ('secure-delete', 1);
     ",
+    // 35: the list of calls.
+    "CREATE INDEX calls_by_time ON messages (ts, row) WHERE kind = 'call';",
 ];
 
 /// The migration after which saved messages learn when they disappear.
