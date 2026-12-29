@@ -92,21 +92,8 @@ impl Wasabi {
                     self.phone.result = Some(result);
                 }
                 Update::Wiped => {
-                    self.compose_form = None;
-                    self.show_call(None, tx);
-                    self.portraits.clear();
-                    self.photo = None;
-                    self.own_jid = None;
-                    self.chats.clear();
-                    self.info = Default::default();
-                    // Nothing read for the old account stays up.
-                    self.prefs = Default::default();
-                    self.rebuild_inbox();
-                    self.selected = None;
-                    self.popup = None;
-                    self.thread = None;
-                    self.close_media();
-                    self.unlink_armed = false;
+                    data_changed = false;
+                    self.forget_account(tx);
                 }
             }
         }
@@ -121,6 +108,55 @@ impl Wasabi {
             draw |= self.info.open;
         }
         draw
+    }
+
+    /// The next account uses the same window and database path. Drop
+    /// cached results, editor undo history and pending work from this one.
+    fn forget_account(&mut self, tx: &mut Tx) {
+        self.account_generation += 1;
+        self.link = Link::Starting;
+        self.chats_refresh = Default::default();
+        self.thread_refresh = Default::default();
+        self.selected = None; // leave without saving a draft to the next account
+        self.leave_chat();
+        self.show_call(None, tx);
+        self.close_plugins(tx);
+        self.portraits.clear();
+        self.pictures = Default::default();
+        self.photo = None;
+        self.once = Default::default();
+        self.own_jid = None;
+        self.own_name = None;
+        self.chats.clear();
+        self.channels.clear();
+        self.inbox = Rc::default();
+        self.updates = Default::default();
+        self.status = None;
+        self.starred = Rc::default();
+        self.revealed.clear();
+        self.drafts.clear();
+        self.typing = None;
+        self.set_by_us = None;
+        self.composer = TextField::new("composer", "Type a message").multiline();
+        self.smileys = Default::default();
+        self.search = Default::default();
+        self.picker = Default::default();
+        self.phone = Default::default();
+        self.new_chat = Default::default();
+        self.info = Default::default();
+        self.prefs = Default::default();
+        self.interactive = Default::default();
+        self.shared = Default::default();
+        self.flash = None;
+        self.poll_form = None;
+        self.compose_form = None;
+        self.prompt = None;
+        self.unlink_armed = false;
+        self.page = Default::default();
+        self.show_archived = false;
+        self.chat_filter = Default::default();
+        self.more_filters = false;
+        tx.blur();
     }
 
     pub(super) fn reload_chats(&mut self) {
@@ -222,6 +258,7 @@ impl Wasabi {
             self.save_draft(&previous, &text);
         }
         self.selected = None;
+        self.opening = None;
         self.thread = None;
         self.selecting = None;
         self.popup = None;
@@ -262,7 +299,7 @@ impl Wasabi {
         }
         let paths = self.paths.clone();
         let chat = jid.clone();
-        self.work(
+        self.opening = Some(self.work(
             move || {
                 read(&paths, |s| {
                     // Read before the messages, so a change in between
@@ -283,10 +320,7 @@ impl Wasabi {
                 })
             },
             move |this, loaded, tx| {
-                // The user may have moved on while this loaded.
-                if this.selected.as_deref() != Some(jid.as_str()) {
-                    return;
-                }
+                this.opening = None;
                 let (name, messages, version, pinned, security) = loaded.unwrap_or_default();
                 this.thread = Some(Thread {
                     reached_start: at.is_none() && messages.len() < PAGE,
@@ -309,8 +343,7 @@ impl Wasabi {
                 // Changes stored while this was read found no chat to reload.
                 this.refresh_thread();
             },
-        )
-        .detach();
+        ));
     }
 
     /// Bring a message of the open chat to the top and tint it for a moment.

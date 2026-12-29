@@ -133,19 +133,22 @@ pub(crate) fn wait<T: Send + 'static>(
 }
 
 impl Wasabi {
-    /// Read again what is already showing. `done` always runs, with None if
-    /// the read failed, and says whether there is anything new to draw.
+    /// For the current account, `done` runs even when a read fails,
+    /// and says whether there is anything new to draw.
     pub(crate) fn reread<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
         done: impl FnOnce(&mut Wasabi, Option<T>, &mut Tx) -> bool + Send + 'static,
     ) {
         let app = self.app.clone();
+        let generation = self.account_generation;
         super::background().spawn_blocking(move || {
             // A panic must not leave a `Refresh` waiting for this forever.
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             let fresh = read.ok().and_then(anyhow::Result::ok);
-            app.update_if(move |this, tx| done(this, fresh, tx));
+            app.update_if(move |this, tx| {
+                this.account_generation == generation && done(this, fresh, tx)
+            });
         });
     }
 
@@ -155,7 +158,12 @@ impl Wasabi {
         job: impl FnOnce() -> T + Send + 'static,
         done: impl FnOnce(&mut Wasabi, T, &mut Tx) + Send + 'static,
     ) -> Task {
-        work(&self.app, job, done)
+        let generation = self.account_generation;
+        work(&self.app, job, move |this, result, tx| {
+            if this.account_generation == generation {
+                done(this, result, tx);
+            }
+        })
     }
 
     /// [`wait`] with this window's handle.
@@ -164,7 +172,12 @@ impl Wasabi {
         future: impl Future<Output = T> + Send + 'static,
         done: impl FnOnce(&mut Wasabi, T, &mut Tx) + Send + 'static,
     ) -> Task {
-        wait(&self.app, future, done)
+        let generation = self.account_generation;
+        wait(&self.app, future, move |this, result, tx| {
+            if this.account_generation == generation {
+                done(this, result, tx);
+            }
+        })
     }
 
     /// Run `then` on the UI thread after a while.

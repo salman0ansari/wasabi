@@ -95,6 +95,8 @@ pub struct Wasabi {
     commands: UnboundedSender<Command>,
     link: Link,
     chats: Vec<ChatSummary>,
+    /// Changes on unlink so delayed reads cannot repopulate the window.
+    account_generation: u64,
     chats_refresh: rt::Refresh,
     thread_refresh: rt::Refresh,
     /// The chats the sidebar lists: the inbox or the archive.
@@ -104,6 +106,7 @@ pub struct Wasabi {
     chat_filter: nav::Filter,
     more_filters: bool,
     selected: Option<String>,
+    opening: Option<Task>,
     thread: Option<Thread>,
     viewer: Option<media::Viewer>,
     /// The profile photo showing full size.
@@ -178,6 +181,16 @@ struct Picker {
     query: String,
 }
 
+impl Default for Picker {
+    fn default() -> Self {
+        Picker {
+            mode: None,
+            filter: TextField::new("picker", "Type to filter"),
+            query: String::new(),
+        }
+    }
+}
+
 enum PickerMode {
     /// Where to forward the messages in these rows, oldest first.
     Forward(Vec<i64>),
@@ -244,6 +257,19 @@ struct Search {
     task: Option<Task>,
 }
 
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            input: TextField::new("search", "Search or start new chat"),
+            query: "".into(),
+            hits: Rc::default(),
+            contacts: Vec::new(),
+            scope: None,
+            task: None,
+        }
+    }
+}
+
 /// Linking by phone number instead of the QR code.
 struct PhoneLink {
     /// Showing the phone-number form instead of the QR code.
@@ -252,6 +278,17 @@ struct PhoneLink {
     waiting: bool,
     /// Invalid number, the code to enter, or why there is none.
     result: Option<Result<String, String>>,
+}
+
+impl Default for PhoneLink {
+    fn default() -> Self {
+        PhoneLink {
+            active: false,
+            input: TextField::new("phone", "Phone number with country code"),
+            waiting: false,
+            result: None,
+        }
+    }
 }
 
 struct Thread {
@@ -324,7 +361,23 @@ impl Wasabi {
 
         theme::apply(theme::load(settings.dark_mode));
         prefs::apply(&settings);
-        let mut this = Wasabi {
+        let mut this = Self::empty(app, paths, commands, settings, has_tray, opener);
+        this.watch_config();
+        // Read before the first frame, so it opens on the chats.
+        let chats = chats::load(&this.paths).unwrap_or_default();
+        this.show_chats(chats);
+        this
+    }
+
+    fn empty(
+        app: rune::AppHandle<Wasabi>,
+        paths: Paths,
+        commands: UnboundedSender<Command>,
+        settings: Settings,
+        has_tray: bool,
+        opener: notify::Opener,
+    ) -> Self {
+        Wasabi {
             app,
             window: Cell::new((1360., 920.)),
             maximized: Cell::new(false),
@@ -342,6 +395,7 @@ impl Wasabi {
             commands,
             link: Link::Starting,
             chats: Vec::new(),
+            account_generation: 0,
             chats_refresh: Default::default(),
             thread_refresh: Default::default(),
             inbox: Rc::default(),
@@ -350,6 +404,7 @@ impl Wasabi {
             chat_filter: Default::default(),
             more_filters: false,
             selected: None,
+            opening: None,
             thread: None,
             viewer: None,
             photo: None,
@@ -368,25 +423,13 @@ impl Wasabi {
             settings,
             prefs: Default::default(),
             has_tray,
-            phone: PhoneLink {
-                active: false,
-                input: TextField::new("phone", "Phone number with country code"),
-                waiting: false,
-                result: None,
-            },
+            phone: Default::default(),
             opener,
             float: None,
             replying_to: None,
             editing: None,
             problem: None,
-            search: Search {
-                input: TextField::new("search", "Search or start new chat"),
-                query: "".into(),
-                hits: Rc::default(),
-                contacts: Vec::new(),
-                scope: None,
-                task: None,
-            },
+            search: Default::default(),
             new_chat: Default::default(),
             highlight: None,
             flash: None,
@@ -402,21 +445,12 @@ impl Wasabi {
             shared: Default::default(),
             plugins: Default::default(),
             revealed: Default::default(),
-            picker: Picker {
-                mode: None,
-                filter: TextField::new("picker", "Type to filter"),
-                query: String::new(),
-            },
+            picker: Default::default(),
             emoji_tabs: Default::default(),
             typing: None,
             typing_seq: 0,
             set_by_us: None,
-        };
-        this.watch_config();
-        // Read before the first frame, so it opens on the chats.
-        let chats = chats::load(&this.paths).unwrap_or_default();
-        this.show_chats(chats);
-        this
+        }
     }
 
     /// Every text field there is right now.
@@ -755,6 +789,46 @@ fn day_label(ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlink_drops_account_state_without_saving_a_draft() {
+        let spec = rune::AppSpec::without_init("test", (800., 600.), |_: &Wasabi, _| el());
+        let app = rune::App::new_with(spec, || unreachable!());
+        let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let paths = Paths {
+            account: root.join("account"),
+            wa_db: root.join("whatsapp.db"),
+            app_db: root.join("wasabi.db"),
+            root,
+        };
+        let mut state = Wasabi::empty(
+            app.handle(),
+            paths,
+            commands,
+            Settings::default(),
+            false,
+            futures::channel::mpsc::unbounded().0,
+        );
+        state.selected = Some("chat".into());
+        state.composer.set("unsaved");
+        state.drafts.insert("chat".into(), "private".into());
+        state.search.input.set("search");
+        state.search.scope = Some(("chat".into(), "name".into()));
+        state.revealed.insert(10);
+        state.own_name = Some("first account".into());
+        let generation = state.account_generation;
+        assert!(state.chats_refresh.begin());
+        assert!(state.apply(vec![Update::Wiped], &mut Tx::default()));
+        assert_ne!(state.account_generation, generation);
+        assert!(state.chats_refresh.begin());
+        assert!(state.selected.is_none() && state.own_name.is_none());
+        assert!(state.composer.text().is_empty() && state.drafts.is_empty());
+        assert!(state.search.input.text().is_empty() && state.search.scope.is_none());
+        assert!(state.revealed.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
 
     /// Unlinking, with the window still holding its connection.
     #[test]
