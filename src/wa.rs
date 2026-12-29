@@ -15,6 +15,9 @@ mod details;
 mod ears;
 mod expiry;
 mod files;
+mod held;
+#[cfg(test)]
+mod held_tests;
 mod ingest;
 mod interactive;
 mod media;
@@ -424,8 +427,17 @@ async fn supervise(
     ui: UiSender<Update>,
     mut cache_cap: i64,
 ) {
+    let mut held = held::Held::default();
     loop {
-        let end = session(&paths, &mut commands, &ui, &mut cache_cap).await;
+        let (event_tx, mut events) = unbounded_channel();
+        let ends = (event_tx, &mut events);
+        let end = session(&paths, &mut commands, &ui, &mut cache_cap, &mut held, ends).await;
+        // Nothing of one account may reach the next.
+        if let Ok(End::LoggedOut) = end {
+            held = held::Held::default();
+        } else {
+            held.keep(&mut events);
+        }
         match end {
             Ok(End::Quit) => return,
             Ok(End::LoggedOut) => {
@@ -461,6 +473,11 @@ async fn session(
     commands: &mut UnboundedReceiver<Command>,
     ui: &UiSender<Update>,
     cap: &mut i64,
+    held: &mut held::Held,
+    (event_tx, events): (
+        UnboundedSender<Arc<Event>>,
+        &mut UnboundedReceiver<Arc<Event>>,
+    ),
 ) -> Result<End> {
     // Changed from Settings while the session runs, and kept for the next.
     let mut cache_cap = *cap;
@@ -482,7 +499,6 @@ async fn session(
         .await
         .context("open WhatsApp store")?;
 
-    let (event_tx, mut events) = unbounded_channel();
     let bot = Bot::builder()
         .with_backend(backend)
         .with_event_handler(Forward(event_tx))
@@ -533,6 +549,7 @@ async fn session(
     let mut looked = tokio::time::Instant::now();
 
     loop {
+        let turn: Result<Option<End>> = async {
         let now_available = files.available();
         if now_available != available {
             available = now_available;
@@ -541,7 +558,14 @@ async fn session(
         let expiring = expiry::sweep(&mut store, ui);
         media.start(&mut store, &client, online);
         files.pump(&mut store, online.then(|| client.clone()), cache_cap);
+        let again = held.next();
         tokio::select! {
+            () = tokio::time::sleep_until(again.unwrap_or(looked)), if again.is_some() => {
+                if held.retry(&mut store, ui, &mut files) && online {
+                    remember_own_ids(&client, &mut store)?;
+                    flush_outbox(&mut store, &sender)?;
+                }
+            }
             // The next turn removes it.
             () = tokio::time::sleep(expiring.unwrap_or_default()), if expiring.is_some() => {}
             () = tokio::time::sleep_until(looked + network::every(calls.busy())), if online => {
@@ -566,7 +590,7 @@ async fn session(
                 }
             }
             event = events.recv() => {
-                let Some(event) = event else { continue };
+                let Some(event) = event else { return Ok(None) };
                 match &*event {
                     Event::Connected(_) => {
                         online = true;
@@ -581,14 +605,18 @@ async fn session(
                 if let Err(e) = calls.event(&event, &mut store) {
                     log::error!("could not handle a call: {e:#}");
                 }
-                match on_event(&event, &mut store, ui, &mut files) {
+                match held.event(&event, &mut store, ui, &mut files) {
                     Ok(Some(End::LoggedOut)) => {
                         calls.clear();
-                        stop(running).await;
-                        return Ok(End::LoggedOut);
+                        return Ok(Some(End::LoggedOut));
                     }
                     Ok(_) => {}
-                    Err(e) => log::error!("could not store a WhatsApp event: {e:#}"),
+                    Err(e) => {
+                        log::error!("could not store a WhatsApp event: {e:#}");
+                        if held::passes(&e) {
+                            held.tell(ui);
+                        }
+                    }
                 }
                 if matches!(&*event, Event::Messages(_) | Event::HistorySync(_) | Event::DeleteMessageForMeUpdate(_)) {
                     files.prune(&mut store);
@@ -719,9 +747,9 @@ async fn session(
                 }
                 Some(Command::Older { chat, id, from_me, ts, mut reply }) => {
                     if !online || reply.is_closed() {
-                        continue;
+                        return Ok(None);
                     }
-                    let Ok(jid) = chat.parse() else {continue};
+                    let Ok(jid) = chat.parse() else {return Ok(None)};
                     let client = client.clone();
                     tokio::spawn(async move {
                         tokio::select! {
@@ -752,7 +780,7 @@ async fn session(
                 Some(Command::Block { jid, blocked }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     // Shown at once; set back if WhatsApp doesn't take it.
                     store.write(|w| w.set_blocked(std::slice::from_ref(&jid), blocked))?;
@@ -762,7 +790,7 @@ async fn session(
                 Some(Command::SetTimer { chat, secs }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     let before = store.timer(&chat)?;
                     if before.is_some() {
@@ -802,8 +830,7 @@ async fn session(
                     calls.clear();
                     let report = client.logout().await;
                     log::info!("logout: {report:?}");
-                    stop(running).await;
-                    return Ok(End::LoggedOut);
+                    return Ok(Some(End::LoggedOut));
                 }
                 Some(Command::SendText { chat, text, reply_to }) => {
                     let id = new_message_id();
@@ -889,10 +916,10 @@ async fn session(
                 Some(Command::React { row, emoji }) => {
                     if !online {
                         log::info!("not reacting while offline");
-                        continue;
+                        return Ok(None);
                     }
                     let Some(target) = store.write(|w| w.message_target(row))? else {
-                        continue;
+                        return Ok(None);
                     };
                     let now = chrono::Utc::now().timestamp_millis();
                     store.write(|w| w.react(&target.chat_jid, &target.msg_id, ME, true, &emoji, now))?;
@@ -913,17 +940,17 @@ async fn session(
                 }
                 Some(Command::Delete { row, for_everyone }) => {
                     let Some(t) = store.write(|w| w.message_target(row))? else {
-                        continue;
+                        return Ok(None);
                     };
                     if for_everyone {
                         // Others' messages only in groups, as an admin; the
                         // server checks that we are one.
                         if !t.from_me && !t.chat_jid.ends_with("@g.us") {
-                            continue;
+                            return Ok(None);
                         }
                         if !online {
                             let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                            continue;
+                            return Ok(None);
                         }
                         tokio::spawn(send_revoke(client.clone(), t, done_tx.clone()));
                     } else {
@@ -938,7 +965,7 @@ async fn session(
                 }
                 Some(Command::Star { row, starred }) => {
                     let Some(t) = store.write(|w| w.message_target(row))? else {
-                        continue;
+                        return Ok(None);
                     };
                     // Shown at once; set back if WhatsApp doesn't take it.
                     store.write(|w| w.set_starred(&t.chat_jid, &t.msg_id, starred))?;
@@ -952,18 +979,18 @@ async fn session(
                 }
                 Some(Command::Pin { row, secs }) => {
                     let Some(t) = store.write(|w| w.message_target(row))? else {
-                        continue;
+                        return Ok(None);
                     };
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(send_pin(client.clone(), t, secs, done_tx.clone()));
                 }
                 Some(Command::ChatAction { chat, action }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     let last = store.write(|w| w.last_message_target(&chat))?;
                     let favorites = match action {
@@ -979,14 +1006,14 @@ async fn session(
                 Some(Command::CreatePoll { chat, question, options, multiple }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(create_poll(client.clone(), chat, question, options, multiple, done_tx.clone()));
                 }
                 Some(Command::Vote { row, choices }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     if let Some((target, poll)) = store.write(|w| w.poll_source(row))? {
                         tokio::spawn(send_vote(client.clone(), target, poll, choices, done_tx.clone()));
@@ -995,21 +1022,21 @@ async fn session(
                 Some(Command::Group { chat, act }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(group_act(client.clone(), chat, act, ui.clone(), done_tx.clone()));
                 }
                 Some(Command::CreateGroup { name }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(create_group(client.clone(), name, ui.clone(), done_tx.clone()));
                 }
                 Some(Command::JoinGroup { link }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(join_group(client.clone(), link, ui.clone(), done_tx.clone()));
                 }
@@ -1041,7 +1068,7 @@ async fn session(
                 Some(Command::PostStatus { text, file }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     // Worked out again at send time, never taken from the form.
                     match status_audience(&store, &client) {
@@ -1056,21 +1083,21 @@ async fn session(
                 Some(Command::FollowChannel { link }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(channels::follow(client.clone(), link, done_tx.clone()));
                 }
                 Some(Command::UnfollowChannel { chat }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     tokio::spawn(channels::unfollow(client.clone(), chat, done_tx.clone()));
                 }
                 Some(Command::DeleteStatus { id }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
-                        continue;
+                        return Ok(None);
                     }
                     match status_audience(&store, &client) {
                         Ok(audience) => {
@@ -1140,15 +1167,31 @@ async fn session(
                     }
                 }
                 None => {
-                    stop(running).await;
-                    return Ok(End::Quit);
+                    return Ok(Some(End::Quit));
                 }
             },
             outcome = &mut running => {
                 log::warn!("WhatsApp client stopped: {outcome:?}");
                 calls.lost(&mut store)?;
-                return Ok(End::Stopped);
+                return Ok(Some(End::Stopped));
             }
+        }
+        Ok(None)
+        }
+        .await;
+        match turn {
+            Ok(None) => {}
+            Ok(Some(End::Stopped)) => return Ok(End::Stopped),
+            Ok(Some(end)) => {
+                stop(running).await;
+                return Ok(end);
+            }
+            // No reason to hang up on anyone.
+            Err(e) if held::passes(&e) => {
+                log::error!("could not save: {e:#}");
+                held.tell(ui);
+            }
+            Err(e) => return Err(e),
         }
     }
 }
