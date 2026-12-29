@@ -616,7 +616,6 @@ impl Wasabi {
                             .group_color(color(theme::text())),
                     )
             };
-            let message = m.clone();
             // Stacked only beside a collage, which is tall enough for it.
             let actions = if grouped { col() } else { row() };
             actions
@@ -634,9 +633,10 @@ impl Wasabi {
                             },
                         ),
                     )
-                    .child(button("reply", "Reply", Icon::Reply).on_press(
-                        move |s: &mut Wasabi, tx: &mut Tx| s.start_reply(message.clone(), tx),
-                    ))
+                    .child(
+                        button("reply", "Reply", Icon::Reply)
+                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| s.reply_to_row(at, tx)),
+                    )
                 })
                 .child(
                     button("menu", "Message options", Icon::ChevronDown).on_press(

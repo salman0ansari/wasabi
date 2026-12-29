@@ -578,6 +578,17 @@ impl Wasabi {
         self.smileys.sending(text, original)
     }
 
+    /// Reply to the message in this row of the open chat.
+    pub(super) fn reply_to_row(&mut self, row: i64, tx: &mut Tx) {
+        let message = self
+            .thread
+            .as_ref()
+            .and_then(|t| t.messages.iter().find(|m| m.row == row).cloned());
+        if let Some(message) = message {
+            self.start_reply(message, tx);
+        }
+    }
+
     pub(super) fn start_reply(&mut self, message: Message, tx: &mut Tx) {
         if self.attachment.is_some() {
             return;
