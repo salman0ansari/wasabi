@@ -42,7 +42,10 @@ impl Wasabi {
             .take(20)
             .collect();
         let hits = self.search.hits.clone();
-        let nothing = chats.is_empty() && hits.is_empty() && self.search.contacts.is_empty();
+        let nothing = chats.is_empty()
+            && hits.is_empty()
+            && self.search.contacts.is_empty()
+            && !self.search.pending;
         let section = |title: &'static str| {
             col().px(20.).h(40.).justify_center().child(
                 text(title)
@@ -95,11 +98,29 @@ impl Wasabi {
                     }))
             })
             .when(!hits.is_empty(), |d| {
-                let rows: Vec<_> = hits
-                    .iter()
-                    .map(|h| hit_row(h, self.highlight == Some(h.row)))
-                    .collect();
-                d.child(section("Messages")).children(rows)
+                let count = hits.len();
+                let rows = col()
+                    .key("hits")
+                    .transition(Transition::none())
+                    .virtual_rows(
+                        count,
+                        HIT_ROW,
+                        |s: &Wasabi, i| match s.search.hits.get(i) {
+                            Some(hit) => Cow::Owned(format!("hit-{}", hit.row)),
+                            None => Cow::Owned(format!("gone-{i}")),
+                        },
+                        |s: &Wasabi, i| match s.search.hits.get(i) {
+                            Some(hit) => hit_row(hit, s.highlight == Some(hit.row)),
+                            None => el().h(HIT_ROW),
+                        },
+                    )
+                    .on_visible_rows(move |s: &mut Wasabi, visible| {
+                        if visible.end + 20 >= count {
+                            s.find_more();
+                        }
+                        false
+                    });
+                d.child(section("Messages")).child(rows)
             })
             .when(nothing, |d| {
                 d.child(col().px(16.).py(24.).child(muted("Nothing found")))
@@ -575,6 +596,9 @@ pub(super) fn hit_row(hit: &SearchHit, selected: bool) -> El {
             ),
     )
 }
+
+/// Height of a message found.
+const HIT_ROW: f32 = 72.;
 
 /// How long a chat can be muted for, as on the phone: the label and the
 /// end time (unix ms, -1 for always).

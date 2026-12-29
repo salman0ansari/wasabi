@@ -27,6 +27,7 @@ mod schema;
 mod search;
 mod sql;
 
+pub use search::was_stopped;
 use sql::Sql;
 
 use crate::model::{ChatSummary, Kind, MediaKey, Message, Quote, Reaction, Status, StatusPoster};

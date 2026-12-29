@@ -287,8 +287,8 @@ fn status_and_channels_stay_out_of_the_inbox() {
     assert_eq!(s.status_posters(0).unwrap()[0].unseen, 0);
     assert!(s.status_posters(2).unwrap().is_empty());
     // Kept for the Updates page, and searchable only from there.
-    assert_eq!(s.search("hello", None, 10).unwrap().len(), 1);
-    assert_eq!(s.search("hello", Some(channel), 10).unwrap().len(), 1);
+    assert_eq!(s.search("hello", None, None, 10).unwrap().len(), 1);
+    assert_eq!(s.search("hello", Some(channel), None, 10).unwrap().len(), 1);
 }
 
 fn photo(s: &mut Store, id: &str) -> MediaKey {
@@ -1282,7 +1282,7 @@ fn search_finds_words_and_prefixes_and_follows_edits() {
     })
     .unwrap();
     fn ids(s: &Store, q: &str, chat: Option<&str>) -> Vec<i64> {
-        s.search(q, chat, 10)
+        s.search(q, chat, None, 10)
             .unwrap()
             .iter()
             .map(|h| h.ts)
@@ -1296,7 +1296,7 @@ fn search_finds_words_and_prefixes_and_follows_edits() {
     // Query syntax typed by the user is just text.
     assert_eq!(ids(&s, "\"quoted\" OR", None), vec![4]);
     assert!(ids(&s, "   ", None).is_empty());
-    let hit = &s.search("noon", None, 10).unwrap()[0];
+    let hit = &s.search("noon", None, None, 10).unwrap()[0];
     assert_eq!(
         (hit.author.as_str(), hit.chat_name.as_str()),
         ("Asha", "Asha")
@@ -1480,7 +1480,7 @@ fn an_import_is_searchable_and_keeps_the_index_sound() {
         w.revoke(A, A, false, "n3")
     })
     .unwrap();
-    let found = |s: &Store, q: &str| s.search(q, None, 10).unwrap().len();
+    let found = |s: &Store, q: &str| s.search(q, None, None, 10).unwrap().len();
     assert_eq!(found(&s, "words"), 2);
     assert_eq!(found(&s, "changed"), 1);
     for gone in ["first", "second", "fourth", "fifth"] {
@@ -1599,7 +1599,7 @@ fn learning_an_alias_cannot_restore_deleted_content() {
         assert_eq!(group.len(), 2);
         assert_eq!(group[0].kind, Kind::Deleted);
         assert_eq!(group[1].body.as_deref(), Some("other sender"));
-        assert!(s.search("secret", None, 10).unwrap().is_empty());
+        assert!(s.search("secret", None, None, 10).unwrap().is_empty());
     }
 }
 
@@ -1670,4 +1670,52 @@ fn pages_go_backwards_without_gaps() {
     let from = s.messages_from(A, (older[0].ts, older[0].row)).unwrap();
     assert_eq!(from.len(), 20);
     assert_eq!(from.first().unwrap().ts, 5);
+}
+
+#[test]
+fn search_goes_on_page_after_page_without_gaps_or_repeats() {
+    let mut s = store();
+    s.write(|w| {
+        // Several in the same second, across two chats.
+        for i in 0..257 {
+            let chat = if i % 3 == 0 { A } else { B };
+            w.insert_message(&msg(chat, chat, &format!("m{i}"), 100 + i / 10, "lunch"))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (mut seen, mut last) = (Vec::new(), None);
+    loop {
+        let page = s.search("lunch", None, last, 50).unwrap();
+        let Some(end) = page.last() else { break };
+        last = Some((end.ts, end.row));
+        seen.extend(page.iter().map(|h| (h.ts, h.row)));
+    }
+    assert_eq!(seen.len(), 257);
+    assert!(seen.is_sorted_by(|a, b| a > b), "newest first, each once");
+}
+
+#[test]
+fn a_running_search_can_be_stopped_and_the_next_one_works() {
+    let mut s = store();
+    s.write(|w| w.insert_message(&msg(A, A, "1", 1, "hi")))
+        .unwrap();
+    let stop = s.conn.get_interrupt_handle();
+    // Stopping when nothing runs does nothing.
+    stop.interrupt();
+    assert_eq!(s.search("hi", None, None, 5).unwrap().len(), 1);
+    let stopper = std::thread::spawn(move || {
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            stop.interrupt();
+        }
+    });
+    let endless: rusqlite::Result<i64> = s.conn.query_row(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n",
+        [],
+        |r| r.get(0),
+    );
+    assert!(was_stopped(&endless.unwrap_err().into()));
+    stopper.join().unwrap();
+    assert_eq!(s.search("hi", None, None, 5).unwrap().len(), 1);
 }

@@ -127,7 +127,7 @@ fn every_version_upgrades_without_losing_anything() {
             wanted.insert(2, "unsent");
         }
         assert_eq!(ids, wanted, "{}", at("messages, in order"));
-        assert_eq!(s.search("cafe", None, 5).unwrap().len(), 1);
+        assert_eq!(s.search("cafe", None, None, 5).unwrap().len(), 1);
         let pending = s.write(|w| w.outbox_pending()).unwrap();
         assert_eq!(pending.len(), usize::from(version >= 3));
         assert_eq!(s.media_bytes().unwrap(), if version >= 12 { 5 } else { 0 });

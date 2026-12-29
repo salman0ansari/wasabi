@@ -357,7 +357,7 @@ fn an_older_database_gains_the_read_marks() {
     from_them(&mut db, &[("c", 40)]);
     // Search finds what was there before as well as what came since.
     for text in ["a", "c"] {
-        assert_eq!(db.search(text, None, 10).unwrap().len(), 1);
+        assert_eq!(db.search(text, None, None, 10).unwrap().len(), 1);
     }
 }
 

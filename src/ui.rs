@@ -249,11 +249,15 @@ struct Search {
     input: TextField,
     query: SharedString,
     hits: Rc<Vec<SearchHit>>,
+    /// Older messages may match too.
+    more: bool,
+    /// Nothing has been found yet for what's typed now.
+    pending: bool,
     contacts: Vec<crate::store::Member>,
     /// Search only this chat: its jid and name.
     scope: Option<(String, SharedString)>,
-    /// The search under way. The next one replaces it, which drops it if it
-    /// hasn't started and its results if it has.
+    /// The search under way, or the wait before it. The next one replaces it,
+    /// see `Wasabi::stop_search`.
     task: Option<Task>,
 }
 
@@ -263,6 +267,8 @@ impl Default for Search {
             input: TextField::new("search", "Search or start new chat"),
             query: "".into(),
             hits: Rc::default(),
+            more: false,
+            pending: false,
             contacts: Vec::new(),
             scope: None,
             task: None,
@@ -667,6 +673,18 @@ static READER: Slot = Slot::new(None);
 /// Searching reads far more than anything else, so it has a connection of its
 /// own: a chat opens at once while a search is still running.
 static SEARCHER: Slot = Slot::new(None);
+/// Ends what [`SEARCHER`] is reading.
+static STOP_SEARCHER: std::sync::Mutex<Option<rusqlite::InterruptHandle>> =
+    std::sync::Mutex::new(None);
+
+/// End the search that is running, if one is. One that hasn't started yet
+/// isn't touched.
+fn stop_reading_aside() {
+    let stop = STOP_SEARCHER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(stop) = &*stop {
+        stop.interrupt();
+    }
+}
 
 /// Run a read on the UI's connection. A missing database (nothing linked yet)
 /// reads as empty.
@@ -701,6 +719,10 @@ fn read_on<T: Default>(
             file: id,
             store: Store::open_read(&paths.app_db)?,
         });
+        if std::ptr::eq(slot, &SEARCHER) {
+            let stop = reader.as_ref().map(|r| r.store.stopper());
+            *STOP_SEARCHER.lock().unwrap_or_else(|e| e.into_inner()) = stop;
+        }
     }
     let Some(Reader { store, .. }) = reader.as_ref() else {
         return Ok(T::default());
@@ -709,7 +731,11 @@ fn read_on<T: Default>(
     if !store.is_ready()? {
         return Ok(T::default());
     }
-    f(store).inspect_err(|e| log::error!("read failed: {e:#}"))
+    f(store).inspect_err(|e| {
+        if !crate::store::was_stopped(e) {
+            log::error!("read failed: {e:#}");
+        }
+    })
 }
 
 /// Tells a database from one made in its place.

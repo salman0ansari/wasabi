@@ -1,9 +1,29 @@
 //! Finding messages by their words.
 use super::*;
 
+/// Whether a read ended because it was told to, see
+/// [`Store::stopper`].
+pub fn was_stopped(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::OperationInterrupted)
+}
+
 impl Store {
+    /// Ends whatever this connection is reading, from any thread.
+    pub fn stopper(&self) -> rusqlite::InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
     /// Messages matching `query`, newest first, in one chat or all of them.
-    pub fn search(&self, query: &str, chat: Option<&str>, limit: usize) -> Result<Vec<SearchHit>> {
+    /// `before` is the time and row of the last one on the page before.
+    pub fn search(
+        &self,
+        query: &str,
+        chat: Option<&str>,
+        before: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
         let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -25,12 +45,14 @@ impl Store {
                    AND (m.chat_jid = ?2 OR ?2 IS NULL AND m.chat_jid != 'status@broadcast'
                         AND m.chat_jid NOT LIKE '%@newsletter')
                    AND m.kind != 'deleted'
+                   AND (m.ts, m.row) < (?4, ?5)
                  ORDER BY m.ts DESC, m.row DESC
                  LIMIT ?3)
              ORDER BY m.ts DESC, m.row DESC",
         )?;
+        let (ts, row) = before.unwrap_or((i64::MAX, i64::MAX));
         let hits = stmt
-            .query_map(params![fts, chat, limit as i64], |r| {
+            .query_map(params![fts, chat, limit as i64, ts, row], |r| {
                 let chat_jid: String = r.get(2)?;
                 let from_me: bool = r.get(4)?;
                 let sender: String = r.get(5)?;

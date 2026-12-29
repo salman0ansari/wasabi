@@ -27,6 +27,12 @@ pub(super) fn load(paths: &Paths) -> anyhow::Result<Loaded> {
     })
 }
 
+/// How long typing has to pause before a search starts.
+const TYPING_PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Messages found at a time.
+const FOUND: usize = 100;
+
 impl Wasabi {
     /// Returns whether there is anything new to draw already. Stored data is
     /// read first, and draws what it changes once it's here.
@@ -672,33 +678,70 @@ impl Wasabi {
         tx.focus_when_shown(self.composer.key, false);
     }
 
+    /// Drop the search under way, and end what it is reading. It must come
+    /// before the next one is started, which would be ended as well.
+    fn stop_search(&mut self) {
+        if self.search.task.take().is_some() {
+            stop_reading_aside();
+        }
+    }
+
+    /// What's typed changed: search for it, once the typing pauses.
     pub(super) fn run_search(&mut self, query: SharedString) {
-        self.search.task = None;
+        self.stop_search();
         self.search.query = query.clone();
         self.search.contacts.clear();
-        if query.trim().is_empty() {
+        self.search.more = false;
+        self.search.pending = !query.trim().is_empty();
+        if !self.search.pending {
             self.search.hits = Rc::default();
             return;
         }
+        self.search.task = Some(self.after(TYPING_PAUSE, |this, _| this.find(None)));
+    }
+
+    /// The next page of messages found, once the end of this one is near.
+    pub(super) fn find_more(&mut self) {
+        if self.search.more && self.search.task.is_none() {
+            let last = self.search.hits.last().map(|h| (h.ts, h.row));
+            self.find(last);
+        }
+    }
+
+    /// Read a page of what matches, from the newest or `before` one.
+    fn find(&mut self, before: Option<(i64, i64)>) {
         let paths = self.paths.clone();
+        let query = self.search.query.clone();
         let scope = self.search.scope.as_ref().map(|(jid, _)| jid.clone());
         self.search.task = Some(self.work(
             move || {
                 read_aside(&paths, |s| {
-                    let contacts = if scope.is_none() {
+                    let contacts = if scope.is_none() && before.is_none() {
                         s.new_contacts(&query, 20)?
                     } else {
                         Vec::new()
                     };
-                    Ok((s.search(&query, scope.as_deref(), 100)?, contacts))
+                    let hits = s.search(&query, scope.as_deref(), before, FOUND)?;
+                    Ok((hits, contacts))
                 })
             },
-            move |this, hits, _tx| match hits {
-                Ok((hits, contacts)) => {
+            move |this, found, _tx| {
+                this.search.task = None;
+                this.search.pending = false;
+                let (hits, contacts) = match found {
+                    Ok(found) => found,
+                    Err(e) => {
+                        log::warn!("search failed: {e:#}");
+                        return;
+                    }
+                };
+                this.search.more = hits.len() == FOUND;
+                if before.is_some() {
+                    Rc::make_mut(&mut this.search.hits).extend(hits);
+                } else {
                     this.search.hits = Rc::new(hits);
                     this.search.contacts = contacts;
                 }
-                Err(e) => log::warn!("search failed: {e:#}"),
             },
         ));
     }

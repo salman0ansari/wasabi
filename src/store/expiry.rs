@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(s.write(|w| w.expire(now + DAY - 1)).unwrap(), 0);
         assert_eq!(s.write(|w| w.expire(now + DAY)).unwrap(), 1);
         assert_eq!(ids(&s).len(), 2);
-        assert!(s.search("tomorrow", None, 10).unwrap().is_empty());
+        assert!(s.search("tomorrow", None, None, 10).unwrap().is_empty());
         assert!(s.starred(10).unwrap().is_empty());
         assert_eq!(s.chats().unwrap()[0].unread, 2);
         let left: i64 = s

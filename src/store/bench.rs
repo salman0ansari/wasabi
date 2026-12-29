@@ -209,13 +209,13 @@ fn an_account_of_a_real_size() {
             .unwrap()
     });
     time("searching a common word", 20, |_| {
-        read.search("the", None, 100).unwrap()
+        read.search("the", None, None, 100).unwrap()
     });
     time("searching its first letters", 20, |_| {
-        read.search("th", None, 100).unwrap()
+        read.search("th", None, None, 100).unwrap()
     });
     time("searching one chat", 20, |_| {
-        read.search("lunch", Some(&person(1)), 100).unwrap()
+        read.search("lunch", Some(&person(1)), None, 100).unwrap()
     });
 
     let before = read.thread_version(BUSY).unwrap();
