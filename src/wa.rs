@@ -135,6 +135,11 @@ pub enum Command {
         draft: Box<crate::model::Composed>,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// Share these people's names and numbers with a chat.
+    SendContacts {
+        chat: String,
+        people: Vec<crate::store::Member>,
+    },
     /// React to a stored message. An empty emoji takes our reaction back.
     React {
         row: i64,
@@ -784,6 +789,20 @@ async fn session(
                         }
                     }
                 }
+                Some(Command::SendContacts { chat, people }) => {
+                    let now = chrono::Utc::now().timestamp();
+                    match vcard::queue(&mut store, &chat, &people, &new_message_id(), now) {
+                        Ok(()) => {
+                            let _ = ui.unbounded_send(Update::DataChanged);
+                            if online {
+                                flush_outbox(&mut store, &sender)?;
+                            }
+                        }
+                        Err(problem) => {
+                            let _ = ui.unbounded_send(Update::Problem(problem));
+                        }
+                    }
+                }
                 Some(Command::Respond { row, pick }) => {
                     let now = chrono::Utc::now().timestamp();
                     if queue_response(&mut store, row, pick, &new_message_id(), now)? {
@@ -1229,7 +1248,12 @@ fn quoting(
 fn stored_ready(raw: &[u8]) -> Option<wa::Message> {
     <wa::Message as waproto::protobuf::Message>::decode_from_slice(raw)
         .ok()
-        .filter(|m| interactive::is_response(m) || m.interactive_message.is_set())
+        .filter(|m| {
+            interactive::is_response(m)
+                || m.interactive_message.is_set()
+                || m.contact_message.is_set()
+                || m.contacts_array_message.is_set()
+        })
 }
 
 /// A response with the message it answers quoted.

@@ -37,6 +37,7 @@ mod profile;
 mod prompt;
 mod rt;
 mod select;
+mod share;
 mod sidebar;
 mod smiley;
 mod theme;
@@ -185,6 +186,8 @@ enum PickerMode {
     AddMember(String),
     /// The chats this plugin may see and send to.
     PluginScope(String),
+    /// Contacts to share with a chat.
+    Contacts(share::Sharing),
 }
 
 /// One choice in the picker.

@@ -29,7 +29,7 @@ impl Default for State {
 
 /// Whose name or number has `typed` in it. A number may be typed with
 /// spaces, dashes or a plus.
-fn matching(contacts: &[Member], typed: &str) -> Vec<Member> {
+pub(super) fn matching(contacts: &[Member], typed: &str) -> Vec<Member> {
     let needle = typed.trim().to_lowercase();
     let digits: String = needle.chars().filter(char::is_ascii_digit).collect();
     let number = !digits.is_empty()

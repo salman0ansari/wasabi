@@ -53,6 +53,7 @@ enum Action {
     MuteChoices,
     Pick(Pick),
     Poll,
+    ShareContacts,
     Compose(ComposeKind),
     /// Open the chat with whoever sent it.
     ReplyPrivately,
@@ -102,6 +103,7 @@ impl Popup {
                         "Photos and videos",
                         Pick(crate::media::Pick::Media),
                     ),
+                    (Icon::CircleUserRound, "Contact", ShareContacts),
                     (Icon::ChartColumn, "Poll", Poll),
                     (Icon::Sticker, "Sticker", Pick(crate::media::Pick::Sticker)),
                 ];
@@ -531,6 +533,7 @@ impl Wasabi {
             }
             Action::Pick(pick) => self.pick(pick, tx),
             Action::Poll => self.start_poll(tx),
+            Action::ShareContacts => self.start_sharing(tx),
             Action::Compose(kind) => self.start_compose(kind, tx),
             Action::Chat(action) => {
                 if let Some(chat) = chat {
@@ -914,6 +917,7 @@ fn attach_tint(action: Action) -> u32 {
         Action::Pick(Pick::File) => 0x7f66ff,
         Action::Pick(Pick::Media) => 0x007bfc,
         Action::Poll => 0xffbc38,
+        Action::ShareContacts => 0x009de2,
         Action::Pick(Pick::Sticker) => 0x02a698,
         Action::Compose(ComposeKind::Template) => 0xff2e74,
         Action::Compose(ComposeKind::List) => 0x00a5f4,

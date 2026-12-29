@@ -1,9 +1,11 @@
 //! Shared contacts: what a message's vCards say. All of it is untrusted, so
 //! only plain names and numbers are taken, with counts and lengths capped.
+use waproto::protobuf::MessageField;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Phone, SharedContact};
+use crate::model::{Kind, Phone, SharedContact};
+use crate::store::{Member, Store};
 
 const MAX_CONTACTS: usize = 100;
 const MAX_PHONES: usize = 6;
@@ -27,6 +29,73 @@ pub(super) fn shared(message: &wa::Message) -> Vec<SharedContact> {
     } else {
         Vec::new()
     }
+}
+
+/// A message sharing `people`. `None` if any of them has no phone number to
+/// share, or there are none or too many.
+fn message(people: &[Member]) -> Option<wa::Message> {
+    if people.is_empty() || people.len() > MAX_CONTACTS {
+        return None;
+    }
+    let mut cards = people.iter().map(written).collect::<Option<Vec<_>>>()?;
+    let mut message = wa::Message::default();
+    if cards.len() == 1 {
+        message.contact_message = MessageField::some(cards.remove(0));
+    } else {
+        let mut list = wa::message::ContactsArrayMessage::default();
+        list.display_name = Some(format!("{} contacts", cards.len()));
+        list.contacts = cards;
+        message.contacts_array_message = MessageField::some(list);
+    }
+    Some(message)
+}
+
+/// One person's vCard, in WhatsApp's own form.
+fn written(person: &Member) -> Option<wa::message::ContactMessage> {
+    let digits = person.jid.strip_suffix("@s.whatsapp.net")?;
+    if !(5..=20).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut name = plain(&person.name, NAME);
+    if name.is_empty() {
+        name = format!("+{digits}");
+    }
+    let mut value = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '\\' | ';' | ',') {
+            value.push('\\');
+        }
+        value.push(c);
+    }
+    let mut card = wa::message::ContactMessage::default();
+    card.vcard = Some(format!(
+        "BEGIN:VCARD\nVERSION:3.0\nN:;{value};;;\nFN:{value}\n\
+         TEL;type=CELL;waid={digits}:+{digits}\nEND:VCARD"
+    ));
+    card.display_name = Some(name);
+    Some(card)
+}
+
+/// Put `people` in the outbox for `chat`, or say why not.
+pub(super) fn queue(
+    store: &mut Store,
+    chat: &str,
+    people: &[Member],
+    id: &str,
+    now: i64,
+) -> Result<(), String> {
+    if chat.ends_with("@newsletter") || chat == crate::store::STATUS {
+        return Err("Contacts can only go to a chat or group.".into());
+    }
+    let message = message(people).ok_or("Couldn't share these contacts.")?;
+    let names = summary(&shared(&message)).unwrap_or_default();
+    let bytes = waproto::protobuf::Message::encode_to_vec(&message);
+    store
+        .write(|w| w.queue_composed(chat, id, Kind::Contact, &names, now, &bytes))
+        .map_err(|e| {
+            log::warn!("could not queue contacts: {e:#}");
+            "Couldn't save the message. Try again.".to_owned()
+        })
 }
 
 /// The names in one line: "Asha", "Asha and Ravi", "Asha, Ravi and 3 others".
@@ -401,10 +470,55 @@ mod tests {
 
     /// Live and history messages are stored under the names they share, and
     /// rows stored without one get it from their bytes when read.
+    fn person(jid: &str, name: &str) -> Member {
+        Member {
+            jid: jid.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn what_is_written_reads_back() {
+        let odd = person("15550100@s.whatsapp.net", "Asha; \"R\\D\", Ltd\nEND:VCARD");
+        let sent = message(std::slice::from_ref(&odd)).unwrap();
+        let read = shared(&sent);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].name, "Asha; \"R\\D\", Ltd END:VCARD");
+        assert_eq!(read[0].phones, [phone("+15550100", Some("15550100"))]);
+
+        let several = [odd, person("15550101@s.whatsapp.net", "")];
+        let read = shared(&message(&several).unwrap());
+        assert_eq!(read[1].name, "+15550101");
+        assert_eq!(read.len(), 2);
+
+        assert!(message(&[]).is_none());
+        // No phone number is known for a linked id.
+        assert!(message(&[person("999999@lid", "Ravi")]).is_none());
+    }
+
+    #[test]
+    fn contacts_wait_in_the_outbox_ready_to_send() {
+        let chat = "1@s.whatsapp.net";
+        let mut db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let people = [person("15550100@s.whatsapp.net", "Asha")];
+        queue(&mut db, chat, &people, "one", 5).unwrap();
+        assert!(queue(&mut db, crate::store::STATUS, &people, "two", 6).is_err());
+
+        let shown = db.messages(chat, None, 10).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].kind, Kind::Contact);
+        assert_eq!(shown[0].body.as_deref(), Some("Asha"));
+        assert_eq!(shown[0].details.contacts.len(), 1);
+
+        let waiting = db.write(|w| w.outbox_pending()).unwrap();
+        // Not a file: nothing to upload.
+        assert!(waiting[0].media.is_none());
+        let ready = super::super::stored_ready(waiting[0].response.as_deref().unwrap()).unwrap();
+        assert!(ready.contact_message.is_set());
+    }
+
     #[test]
     fn stored_messages_show_their_contacts() {
-        use crate::model::Kind;
-        use waproto::protobuf::MessageField;
         let chat = "1@s.whatsapp.net";
         let mut list = wa::message::ContactsArrayMessage::default();
         list.contacts = ["Asha", "Ravi"].map(one).to_vec();

@@ -40,6 +40,9 @@ impl Wasabi {
         if matches!(self.picker.mode, Some(PickerMode::Emoji(_))) {
             return Vec::new();
         }
+        if let Some(PickerMode::Contacts(sharing)) = &self.picker.mode {
+            return sharing.choices(&self.picker.query);
+        }
         let mut fuzzy = fuzzy::Fuzzy::new(&self.picker.query);
         let mut out = Vec::new();
         if matches!(self.picker.mode, Some(PickerMode::Palette)) {
@@ -197,6 +200,15 @@ impl Wasabi {
 
     /// Do what was picked.
     pub(super) fn choose(&mut self, choice: Choice, tx: &mut Tx) {
+        // Stays open, so several people can be picked in a row.
+        if let (Some(PickerMode::Contacts(sharing)), Choice::Chat { jid, .. }) =
+            (&mut self.picker.mode, &choice)
+        {
+            sharing.toggle(jid);
+            self.picker.filter.set("");
+            self.picker.query.clear();
+            return;
+        }
         let mode = self.picker.mode.take();
         // The message box gets the keyboard back, unless the choice moves it
         // elsewhere; whatever it opens asks for focus after this.
@@ -309,6 +321,7 @@ impl Wasabi {
             Some(PickerMode::AddMember(_)) => "Add to the group",
             Some(PickerMode::Emoji(_)) => "Choose an emoji",
             Some(PickerMode::PluginScope(_)) => "Chats the plugin may use",
+            Some(PickerMode::Contacts(_)) => "Share contacts",
             _ => "Go to a chat or command",
         };
         let label = |label: String| {
@@ -333,7 +346,7 @@ impl Wasabi {
                         .label(name.clone())
                         .child(self.portrait(jid, name, 40.))
                         .child(label(name.clone()).grow(1.).min_w(0.))
-                        .when(self.plugin_scope_has(jid), |d| {
+                        .when(self.plugin_scope_has(jid) || self.sharing_has(jid), |d| {
                             d.child(icon(Icon::Check, 20.).color(color(theme::accent())))
                         }),
                     Choice::Command(name, _) => row
@@ -401,7 +414,8 @@ impl Wasabi {
                     .min_h(0.)
                     .pb(8.)
                     .children(rows),
-            );
+            )
+            .when_some(self.share_footer(), |d, footer| d.child(footer));
         el().key("picker-overlay")
             .size(width, height)
             .fill(color(0).alpha(0.6))

@@ -9,7 +9,7 @@ use waproto::protobuf::MessageField;
 use whatsapp_rust::serde_json::{Value, json};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{ComposeKind, Composed, ComposedAction};
+use crate::model::{ComposeKind, Composed, ComposedAction, Kind};
 use crate::store::Store;
 
 pub const MAX_BUTTONS: usize = 3;
@@ -284,7 +284,7 @@ pub(super) fn queue(
     let message = message(draft)?;
     let bytes = waproto::protobuf::Message::encode_to_vec(&message);
     store
-        .write(|w| w.queue_composed(chat, id, draft.body.trim(), now, &bytes))
+        .write(|w| w.queue_composed(chat, id, Kind::Text, draft.body.trim(), now, &bytes))
         .map_err(|e| {
             log::warn!("could not queue a composed message: {e:#}");
             "Couldn't save the message. Try again.".to_owned()
