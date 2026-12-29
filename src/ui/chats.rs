@@ -47,7 +47,7 @@ impl Inbox {
 
 /// What the chat list and the Updates page show.
 #[derive(Default)]
-struct Loaded {
+pub(super) struct Loaded {
     chats: Vec<ChatSummary>,
     own_jid: Option<String>,
     own_name: Option<String>,
@@ -86,7 +86,7 @@ impl InitialInbox {
     }
 }
 
-fn load(paths: &Paths) -> anyhow::Result<Loaded> {
+pub(super) fn load(paths: &Paths) -> anyhow::Result<Loaded> {
     read_on(&INBOX, paths, |s| {
         Ok(Loaded {
             chats: s.chats()?,
@@ -252,24 +252,34 @@ impl Wasabi {
     }
 
     /// Returns whether anything is different.
-    fn show_chats(&mut self, loaded: Loaded) -> bool {
-        let same = self.chats == loaded.chats
+    pub(super) fn show_chats(&mut self, loaded: Loaded) -> bool {
+        let chats_changed = self.chats != loaded.chats;
+        let channels_changed = self.channels != loaded.channels;
+        let same = !chats_changed
+            && !channels_changed
             && self.own_jid == loaded.own_jid
             && self.own_name == loaded.own_name
-            && self.channels == loaded.channels
             && self.updates.posters == loaded.posters
             && *self.info.contact.blocked == loaded.blocked;
         if same {
             return false;
         }
-        self.chats = loaded.chats;
+        // Status, channels and account settings update independently.
+        // Keep the row index and badges when the chat list hasn't changed.
+        if chats_changed {
+            self.chats = loaded.chats;
+            self.rebuild_inbox();
+        }
+        if channels_changed {
+            self.channels = loaded.channels;
+        }
+        if chats_changed || channels_changed {
+            self.name_thread();
+        }
         self.own_jid = loaded.own_jid;
         self.own_name = loaded.own_name;
-        self.channels = loaded.channels;
         self.updates.posters = loaded.posters;
         self.info.contact.blocked = Rc::new(loaded.blocked);
-        self.name_thread();
-        self.rebuild_inbox();
         true
     }
 
@@ -277,10 +287,11 @@ impl Wasabi {
     fn name_thread(&mut self) {
         if let Some(thread) = self.thread.as_mut()
             && let Some(chat) = self
-                .chats
-                .iter()
-                .chain(&self.channels)
-                .find(|c| c.jid == thread.jid)
+                .inbox
+                .selected
+                .and_then(|ix| self.chats.get(ix))
+                .filter(|c| c.jid == thread.jid)
+                .or_else(|| self.channels.iter().find(|c| c.jid == thread.jid))
             && *thread.name != *chat.name
         {
             thread.name = chat.name.clone().into();
@@ -830,9 +841,9 @@ impl Wasabi {
         match self.drafts.get(chat) {
             Some(text) => text,
             None => self
-                .chats
-                .iter()
-                .find(|c| c.jid == chat)
+                .selected_chat()
+                .filter(|c| c.jid == chat)
+                .or_else(|| self.chats.iter().find(|c| c.jid == chat))
                 .and_then(|c| c.draft.as_deref())
                 .unwrap_or(""),
         }
@@ -1146,7 +1157,12 @@ impl Wasabi {
     /// Open the chat `by` places down (or up) the list from the open one.
     pub(super) fn step_chat(&mut self, by: isize, tx: &mut Tx) {
         let here = self.selected.as_deref().and_then(|jid| {
-            (0..self.inbox_len()).position(|ix| self.inbox_chat(ix).is_some_and(|c| c.jid == jid))
+            if self.page == nav::Page::Updates {
+                self.channels.iter().position(|c| c.jid == jid)
+            } else {
+                // Filtering preserves the snapshot's order.
+                self.inbox.rows.binary_search(&self.inbox.selected?).ok()
+            }
         });
         let next = match here {
             Some(ix) => ix
@@ -1256,6 +1272,18 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(tx.send(snapshot()).is_ok());
         InitialInbox(rx).show(&mut state);
+        assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
+        let mut update = snapshot().unwrap();
+        update.channels.push(ChatSummary {
+            jid: "news@newsletter".into(),
+            ..Default::default()
+        });
+        let original = state.chats.as_ptr();
+        assert!(state.show_chats(update));
+        assert_eq!(state.chats.as_ptr(), original);
+        state.page = nav::Page::Updates;
+        assert_eq!(state.inbox_chat(0).unwrap().jid, "news@newsletter");
+        state.page = nav::Page::Chats;
         assert_eq!(state.inbox_chat(0).unwrap().jid, "old");
 
         let (tx, rx) = tokio::sync::oneshot::channel();
