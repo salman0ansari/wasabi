@@ -50,6 +50,8 @@ wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 ksni = "0.3"
 
 [dev-dependencies]
+# `hooks`: to count the database's steps.
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 # The library's fake server, to test calls without a network.
 whatsapp-rust = { version = "=0.8.0", features = ["voip", "test-support"] }
 

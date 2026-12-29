@@ -2,6 +2,8 @@
 //! with the other tests:
 //!
 //! `cargo test --locked store::bench -- --ignored --nocapture --test-threads=1`
+//!
+//! `MESSAGES=3000000` in front makes it an account of that many messages.
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -10,10 +12,9 @@ use waproto::whatsapp as wa;
 
 use super::*;
 
-const CHATS: usize = 400;
-const MESSAGES: usize = 60_000;
+pub(super) const CHATS: usize = 400;
 /// One chat in four messages: the busy group that is open.
-const BUSY: &str = "1000-1@g.us";
+pub(super) const BUSY: &str = "1000-1@g.us";
 const PAGE: usize = 60;
 
 const WORDS: [&str; 16] = [
@@ -21,11 +22,11 @@ const WORDS: [&str; 16] = [
     "message", "where", "house", "number", "later", "again",
 ];
 
-fn person(n: usize) -> String {
+pub(super) fn person(n: usize) -> String {
     format!("9198{n:08}@s.whatsapp.net")
 }
 
-fn chat(n: usize) -> String {
+pub(super) fn chat(n: usize) -> String {
     match n {
         0 => BUSY.to_owned(),
         n if n % 4 == 0 => format!("1000-{n}@g.us"),
@@ -33,7 +34,7 @@ fn chat(n: usize) -> String {
     }
 }
 
-fn message(n: usize) -> NewMessage {
+pub(super) fn message(n: usize) -> NewMessage {
     let chat = chat(if n.is_multiple_of(4) { 0 } else { n % CHATS });
     let from_me = n.is_multiple_of(5);
     let sender = if chat.ends_with("@g.us") {
@@ -99,15 +100,8 @@ fn time<T>(name: &str, runs: usize, mut f: impl FnMut(usize) -> T) {
     );
 }
 
-#[test]
-#[ignore = "a benchmark"]
-fn an_account_of_a_real_size() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("wasabi.db");
-    let mut db = Store::open(&path).unwrap();
-
-    let messages: Vec<NewMessage> = (0..MESSAGES).map(message).collect();
-    let start = Instant::now();
+/// A made-up account of `count` messages. Returns how long storing them took.
+pub(super) fn fill(db: &mut Store, count: usize) -> Duration {
     db.write(|w| {
         for n in 0..2_000 {
             w.set_contact(&person(n), Some(&format!("Person {n}")), None)?;
@@ -118,41 +112,45 @@ fn an_account_of_a_real_size() {
         Ok(())
     })
     .unwrap();
-    for part in messages.chunks(5_000) {
-        db.import(|w| {
-            for m in part {
-                w.insert_message(m)?;
+    let mut took = Duration::ZERO;
+    for from in (0..count).step_by(5_000) {
+        // Made a part at a time: millions don't fit in memory.
+        let part: Vec<NewMessage> = (from..count.min(from + 5_000)).map(message).collect();
+        let start = Instant::now();
+        db.import(|w| part.iter().try_for_each(|m| w.insert_message(m).map(drop)))
+            .unwrap();
+        took += start.elapsed();
+        db.write(|w| {
+            for m in part.iter().step_by(20) {
+                for who in 0..3 {
+                    let (chat, id, at) = (&m.chat_jid, &m.msg_id, m.ts * 1000);
+                    w.react(chat, id, &person(who), false, "👍", at)?;
+                }
             }
             Ok(())
         })
         .unwrap();
     }
-    let took = start.elapsed();
-    println!(
-        "history import: {MESSAGES} messages in {:.2} s ({:.0}/s)",
-        took.as_secs_f64(),
-        MESSAGES as f64 / took.as_secs_f64()
-    );
-    db.write(|w| {
-        for n in (0..MESSAGES).step_by(20) {
-            let m = &messages[n];
-            for who in 0..3 {
-                w.react(
-                    &m.chat_jid,
-                    &m.msg_id,
-                    &person(who),
-                    false,
-                    "👍",
-                    m.ts * 1000,
-                )?;
-            }
-        }
-        Ok(())
-    })
-    .unwrap();
-    drop(messages);
+    took
+}
 
-    let mut next = MESSAGES;
+#[test]
+#[ignore = "a benchmark"]
+fn an_account_of_a_real_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wasabi.db");
+    let mut db = Store::open(&path).unwrap();
+
+    let count = std::env::var("MESSAGES").map_or(60_000, |n| n.parse().unwrap());
+    let took = fill(&mut db, count);
+    println!(
+        "history import: {count} messages in {:.2} s ({:.0}/s), {} MB on disk",
+        took.as_secs_f64(),
+        count as f64 / took.as_secs_f64(),
+        std::fs::metadata(&path).unwrap().len() / 1_000_000
+    );
+
+    let mut next = count;
     time("a live message, stored", 1_000, |_| {
         next += 1;
         db.write(|w| {
@@ -216,6 +214,15 @@ fn an_account_of_a_real_size() {
     });
     time("searching one chat", 20, |_| {
         read.search("lunch", Some(&person(1)), None, 100).unwrap()
+    });
+
+    time("a page of found messages, deep down", 20, |_| {
+        let old = 1_700_000_000 + count as i64 * 3;
+        read.search("the", None, Some((old, i64::MAX)), 100)
+            .unwrap()
+    });
+    time("the list of calls", 20, |_| {
+        read.calls(false, None, 100).unwrap()
     });
 
     let before = read.thread_version(BUSY).unwrap();

@@ -14,6 +14,8 @@ mod bench;
 mod calls;
 mod chats;
 mod contact;
+#[cfg(test)]
+mod cost_tests;
 mod edits;
 mod expiry;
 mod groups;
