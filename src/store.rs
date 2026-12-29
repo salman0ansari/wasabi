@@ -1392,12 +1392,17 @@ impl Store {
              LEFT JOIN chats c ON c.jid = m.chat_jid
              LEFT JOIN contacts cc ON cc.jid = m.chat_jid
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
-             WHERE messages_fts MATCH ?1
-               AND (m.chat_jid = ?2 OR ?2 IS NULL AND m.chat_jid != 'status@broadcast'
-                    AND m.chat_jid NOT LIKE '%@newsletter')
-               AND m.kind != 'deleted'
-             ORDER BY m.ts DESC, m.row DESC
-             LIMIT ?3",
+             -- The snippets are the slow part: only for the rows shown. The +
+             -- has the matches read once, not once for each of those rows.
+             WHERE messages_fts MATCH ?1 AND +messages_fts.rowid IN (
+                 SELECT m.row FROM messages_fts f JOIN messages m ON m.row = f.rowid
+                 WHERE f.messages_fts MATCH ?1
+                   AND (m.chat_jid = ?2 OR ?2 IS NULL AND m.chat_jid != 'status@broadcast'
+                        AND m.chat_jid NOT LIKE '%@newsletter')
+                   AND m.kind != 'deleted'
+                 ORDER BY m.ts DESC, m.row DESC
+                 LIMIT ?3)
+             ORDER BY m.ts DESC, m.row DESC",
         )?;
         let hits = stmt
             .query_map(params![fts, chat, limit as i64], |r| {
