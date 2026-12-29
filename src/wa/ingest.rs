@@ -608,9 +608,14 @@ pub(super) fn apply_content(
                 }));
             }
         }
-        Content::Edit(target, body) => {
+        Content::Edit {
+            target,
+            body,
+            ts_ms,
+        } => {
+            let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
             let (author, author_is_me) = target.author(sender, from_me);
-            w.edit(chat, &author, author_is_me, &target.id, &body)?;
+            w.edit(chat, &author, author_is_me, &target.id, &body, ts_ms)?;
         }
         Content::Pin { id, secs, ts_ms } => {
             let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };

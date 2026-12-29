@@ -22,7 +22,7 @@ pub(super) fn msg(chat: &str, sender: &str, id: &str, ts: i64, body: &str) -> Ne
 }
 
 pub(super) const A: &str = "111@s.whatsapp.net";
-const A_LID: &str = "999@lid";
+pub(super) const A_LID: &str = "999@lid";
 pub(super) const B: &str = "222@s.whatsapp.net";
 const G: &str = "123-456@g.us";
 
@@ -436,7 +436,7 @@ fn private_messages_cannot_be_restored_by_edits_or_replays() {
             let mut private = msg(A, A, id, 2, "secret");
             private.kind = Kind::ViewOnce;
             w.insert_message(&private)?;
-            w.edit(A, A, false, id, "edited secret")?;
+            w.edit(A, A, false, id, "edited secret", 1)?;
             w.insert_message(&msg(A, A, id, 2, "duplicate"))?;
         }
         Ok(())
@@ -593,7 +593,7 @@ fn edit_after_revoke_stays_deleted() {
     s.write(|w| {
         w.insert_message(&msg(A, A, "1", 10, "v1"))?;
         w.revoke(A, A, false, "1")?;
-        w.edit(A, A, false, "1", "v2")
+        w.edit(A, A, false, "1", "v2", 1)
     })
     .unwrap();
     assert_eq!(s.messages(A, None, 50).unwrap()[0].kind, Kind::Deleted);
@@ -1303,7 +1303,7 @@ fn search_finds_words_and_prefixes_and_follows_edits() {
     );
     // Edits and deletes keep the index right.
     s.write(|w| {
-        w.edit(A, A, false, "1", "tea later")?;
+        w.edit(A, A, false, "1", "tea later", 1)?;
         w.revoke(A, ME, true, "2")
     })
     .unwrap();
@@ -1476,7 +1476,7 @@ fn an_import_is_searchable_and_keeps_the_index_sound() {
         w.insert_message(&msg(A, A, "n1", 3, "third words"))?;
         w.insert_message(&msg(A, A, "n2", 4, "fourth words"))?;
         w.insert_message(&msg(A, A, "n3", 5, "fifth words"))?;
-        w.edit(A, A, false, "n2", "changed words")?;
+        w.edit(A, A, false, "n2", "changed words", 1)?;
         w.revoke(A, A, false, "n3")
     })
     .unwrap();

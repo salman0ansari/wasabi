@@ -94,6 +94,7 @@ impl Writer<'_> {
 
     /// Remove what has disappeared by `now`. Returns how many messages.
     pub fn expire(&self, now: i64) -> Result<usize> {
+        self.drop_old_edits(now)?;
         let due: Vec<(i64, String, String)> = self
             .tx
             .prepare_cached(

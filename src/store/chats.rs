@@ -244,6 +244,10 @@ impl Writer<'_> {
             params![chat, upto],
         )?;
         self.tx.run(
+            "DELETE FROM edits WHERE chat_jid = ?1 AND ts_ms / 1000 <= ?2",
+            params![chat, upto],
+        )?;
+        self.tx.run(
             "DELETE FROM security_changes WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
         )?;

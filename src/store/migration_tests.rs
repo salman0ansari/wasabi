@@ -188,6 +188,7 @@ fn an_upgrade_cut_short_goes_on_where_it_stopped() {
 /// Undo the newest steps, for tests that fill a database the usual way first.
 pub(crate) fn rewind(conn: &Connection, to: i64) {
     for (version, undo) in [
+        (36, "DROP TABLE edits;"),
         (35, "DROP INDEX calls_by_time;"),
         (
             34,

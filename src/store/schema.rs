@@ -465,6 +465,16 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ",
     // 35: the list of calls.
     "CREATE INDEX calls_by_time ON messages (ts, row) WHERE kind = 'call';",
+    // 36: edits, until their message arrives, and how new the last one was.
+    "CREATE TABLE edits (
+        chat_jid TEXT NOT NULL,
+        sender_jid TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        body TEXT,
+        ts_ms INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, sender_jid, msg_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX edits_by_sender ON edits (sender_jid);",
 ];
 
 /// The migration after which saved messages learn when they disappear.

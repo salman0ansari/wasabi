@@ -4,6 +4,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod calls;
+#[cfg(test)]
+mod chance;
 mod ffmpeg;
 mod format;
 mod icon;

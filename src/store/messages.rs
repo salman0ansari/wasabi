@@ -254,7 +254,13 @@ impl Writer<'_> {
         // The phone may send again what has disappeared.
         let gone = expires.is_some_and(|at| at <= chrono::Utc::now().timestamp())
             && !self.is_kept(&chat, &m.msg_id)?;
+        // Replying from the phone reads what came before, even if the reply
+        // is gone again. Only live: history carries the phone's own count.
+        let replied = m.count_unread && m.from_me && !is_update(&chat);
         if hidden || cleared || gone {
+            if replied && hidden {
+                self.read_upto(&chat, m.ts - 1, m.ts)?;
+            }
             return Ok(false);
         }
         if m.kind == Kind::Call && self.has_call_line(&chat, m)? {
@@ -334,7 +340,7 @@ impl Writer<'_> {
                      expires = COALESCE(expires, ?7),
                      raw = COALESCE(raw, ?4),
                      kind = CASE WHEN kind = 'unsupported' THEN ?5 ELSE kind END,
-                     body = CASE WHEN kind = 'unsupported' THEN ?6 ELSE body END
+                     body = CASE WHEN kind = 'unsupported' AND NOT edited THEN ?6 ELSE body END
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')
                      AND (raw IS NULL AND ?4 IS NOT NULL OR kind = 'unsupported')",
                 params![chat, sender, m.msg_id, raw, kind.as_str(), body, expires],
@@ -349,9 +355,7 @@ impl Writer<'_> {
                      unread = chats.unread + excluded.unread",
                 params![chat, m.ts, i64::from(unread)],
             )?;
-            // Replying from the phone reads what came before. Only live:
-            // history carries the phone's own count.
-            if m.count_unread && m.from_me && !is_update(&chat) {
+            if replied {
                 self.read_upto(&chat, m.ts - 1, m.ts)?;
             }
             if m.from_me {
@@ -380,6 +384,7 @@ impl Writer<'_> {
                 }
             }
         }
+        self.apply_edit(&chat, &sender, &m.msg_id)?;
         Ok(inserted && !revoked)
     }
 
@@ -518,6 +523,7 @@ impl Writer<'_> {
             "INSERT OR IGNORE INTO tombstones (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
             params![chat, sender, msg_id],
         )?;
+        self.drop_edit(&chat, &sender, msg_id)?;
         // What plugins made of its text goes with the text. Not a second
         // time: what they say about the deletion stays.
         self.tx.run(
@@ -544,6 +550,19 @@ impl Writer<'_> {
             "INSERT OR IGNORE INTO hidden (chat_jid, sender_jid, msg_id) VALUES (?1, ?2, ?3)",
             params![chat, sender, msg_id],
         )?;
+        self.drop_edit(&chat, &sender, msg_id)?;
+        // The unread ones are the newest that came. With one of them goes its
+        // place in the count, but not a mark made by hand.
+        self.tx.run(
+            "UPDATE chats SET unread = MAX(unread - 1, marked_at > 0)
+             WHERE jid = ?1 AND unread > 0 AND EXISTS (
+                 SELECT 1 FROM messages m WHERE m.chat_jid = ?1 AND m.sender_jid = ?2
+                   AND m.msg_id = ?3 AND NOT m.from_me AND m.ts > chats.read_upto
+                   AND chats.unread > (
+                       SELECT COUNT(*) FROM messages n WHERE n.chat_jid = ?1
+                         AND NOT n.from_me AND (n.ts, n.row) > (m.ts, m.row)))",
+            params![chat, sender, msg_id],
+        )?;
         self.tx.run(
             "DELETE FROM messages WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
             params![chat, sender, msg_id],
@@ -568,25 +587,6 @@ impl Writer<'_> {
         ] {
             self.tx.run(sql, params![chat, msg_id])?;
         }
-        Ok(())
-    }
-
-    /// Replace a message's text with its edited version. Deleted messages stay deleted.
-    pub fn edit(
-        &self,
-        chat: &str,
-        sender: &str,
-        from_me: bool,
-        msg_id: &str,
-        body: &str,
-    ) -> Result<()> {
-        let chat = self.resolve(chat)?;
-        let sender = self.author(sender, from_me)?;
-        self.tx.run(
-            "UPDATE messages SET body = ?4, edited = 1
-             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')",
-            params![chat, sender, msg_id, body],
-        )?;
         Ok(())
     }
 

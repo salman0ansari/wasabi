@@ -14,6 +14,7 @@ mod bench;
 mod calls;
 mod chats;
 mod contact;
+mod edits;
 mod expiry;
 mod groups;
 mod marks;
@@ -90,7 +91,10 @@ const OLDEST: (i64, i64) = (i64::MIN, i64::MIN);
 
 /// The migration after which saved HD pairs are joined.
 const JOIN_TWINS: usize = 25;
-const RECONCILE_DELETIONS: usize = 33;
+/// The migration after which earlier deletions reach both addresses of a
+/// person. Needed since the 33rd, but today's code for it also uses the table
+/// of the 36th. Doing it twice changes nothing.
+const RECONCILE_DELETIONS: usize = 36;
 
 /// One member's receipt for our message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -356,6 +360,14 @@ impl Store {
         Ok(out)
     }
 
+    /// Pretend the disk has this much room, in kilobytes, beyond what is used.
+    #[cfg(test)]
+    pub fn room(&self, kb: u32) {
+        let count = |what: &str| -> u32 { self.conn.one(what, [], |r| r.get(0)).unwrap() };
+        let pages = count("PRAGMA page_count") + kb * 1024 / count("PRAGMA page_size");
+        count(&format!("PRAGMA max_page_count = {pages}"));
+    }
+
     /// [`Self::write`] for many messages at once. Added one by one, each would
     /// become a piece of the search index of its own, to be merged with the
     /// others; here the new ones are indexed together at the end.
@@ -512,6 +524,8 @@ pub fn display_jid(jid: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod migration_tests;
+#[cfg(test)]
+mod rough_tests;
 #[cfg(test)]
 mod tests;
 mod usage;

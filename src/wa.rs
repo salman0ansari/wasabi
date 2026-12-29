@@ -19,6 +19,8 @@ mod ingest;
 mod interactive;
 mod media;
 mod network;
+#[cfg(test)]
+mod order_tests;
 mod portrait;
 mod protocol;
 #[cfg(test)]
@@ -624,7 +626,10 @@ async fn session(
             Some(d) = done.recv() => {
                 store.write(|w| match &d {
                     Done::Unreacted(t) => w.restore_reaction(&t.chat_jid, &t.msg_id, t.mine.as_ref()),
-                    Done::Edited(t, text) => w.edit(&t.chat_jid, ME, true, &t.msg_id, text),
+                    Done::Edited(t, text) => {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        w.edit(&t.chat_jid, ME, true, &t.msg_id, text, now)
+                    },
                     Done::Revoked(t) => w.revoke(&t.chat_jid, &t.sender_jid, t.from_me, &t.msg_id),
                     Done::Starred(t, on) => w.set_starred(&t.chat_jid, &t.msg_id, *on),
                     Done::Pinned(t, ts_ms, until) => w.set_pin(&t.chat_jid, &t.msg_id, *ts_ms, *until),

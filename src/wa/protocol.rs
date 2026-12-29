@@ -180,7 +180,11 @@ pub(super) const DEFAULT_PIN_SECS: u32 = 7 * 24 * 60 * 60;
 pub(super) enum Content {
     Show(Kind, Option<String>),
     Revoke(Target),
-    Edit(Target, String),
+    Edit {
+        target: Target,
+        body: String,
+        ts_ms: i64,
+    },
     /// A message pinned in its chat for this many seconds, or unpinned
     /// (None), at this time in milliseconds.
     Pin {
@@ -284,7 +288,11 @@ pub(super) fn classify(message: &wa::Message) -> Content {
             (Some(Type::Revoke), Some(t)) => Content::Revoke(t),
             (Some(Type::MessageEdit), Some(t)) => {
                 let body = pm.edited_message.as_option().and_then(text_of);
-                body.map_or(Content::Skip, |b| Content::Edit(t, b))
+                body.map_or(Content::Skip, |body| Content::Edit {
+                    target: t,
+                    body,
+                    ts_ms: pm.timestamp_ms.unwrap_or(0),
+                })
             }
             _ => Content::Skip,
         };

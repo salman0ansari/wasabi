@@ -173,6 +173,7 @@ impl Writer<'_> {
             "UPDATE aliases SET canonical = ?2 WHERE canonical = ?1",
             params![alias, canonical],
         )?;
+        let edits = self.take_edits(alias, &canonical)?;
         self.merge_chat(alias, &canonical)?;
         // Senders in groups: drop duplicates first, then rename the rest.
         self.tx.run(
@@ -186,6 +187,7 @@ impl Writer<'_> {
             params![alias, canonical],
         )?;
         self.merge_deletions(alias, &canonical)?;
+        self.put_edits(edits)?;
         self.tx.run(
             "INSERT INTO contacts (jid, full_name, push_name)
              SELECT ?2, full_name, push_name FROM contacts WHERE jid = ?1
