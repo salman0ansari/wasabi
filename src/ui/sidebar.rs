@@ -8,7 +8,14 @@ use super::thread::tick;
 use super::*;
 
 /// Height of a chat in the list.
-const CHAT_ROW: f32 = 76.;
+fn chat_row_height() -> f32 {
+    if prefs::compact() { 60. } else { 76. }
+}
+
+/// How wide its portrait is.
+fn portrait_size() -> f32 {
+    if prefs::compact() { 40. } else { 48. }
+}
 
 /// A name in the list, 16 px.
 const NAME: rune::TextStyle = rune::TextStyle::new(16., 400.).lh(24.);
@@ -275,7 +282,7 @@ impl Wasabi {
                     .mount_whole()
                     .virtual_rows(
                         self.inbox.len(),
-                        CHAT_ROW,
+                        chat_row_height(),
                         |s: &Wasabi, i| match s.inbox.get(i) {
                             Some(chat) => Cow::Borrowed(chat.jid.as_str()),
                             None => Cow::Owned(format!("gone-{i}")),
@@ -285,7 +292,7 @@ impl Wasabi {
                                 let selected = s.selected.as_deref() == Some(chat.jid.as_str());
                                 s.chat_row(chat, selected)
                             }
-                            None => el().h(CHAT_ROW),
+                            None => el().h(chat_row_height()),
                         },
                     ),
             )
@@ -318,7 +325,7 @@ impl Wasabi {
                     .on_press(|s: &mut Wasabi, tx: &mut Tx| s.toggle_archive(tx))
                     .child(
                         row()
-                            .w(48.)
+                            .w(portrait_size())
                             .justify_center()
                             .child(icon(Icon::Archive, 20.)),
                     )
@@ -436,7 +443,7 @@ impl Wasabi {
         let menu_jid = chat.jid.clone();
         col()
             .key(chat.jid.clone())
-            .h(CHAT_ROW)
+            .h(chat_row_height())
             .px(10.)
             .py(2.)
             .child(
@@ -465,17 +472,22 @@ impl Wasabi {
                             s.show_popup(popup::Target::Chat(menu_jid.clone()), p.x, p.y, tx);
                         }
                     })
-                    .child(self.portrait(&chat.jid, &chat.name, 48.))
+                    .child(self.portrait(&chat.jid, &chat.name, portrait_size()))
                     .child(
-                        col().grow(1.).min_w(0.).gap(2.).child(top).child(
-                            row()
-                                .h(20.)
-                                .center_y()
-                                .justify_between()
-                                .gap(8.)
-                                .child(message)
-                                .child(marks),
-                        ),
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(if prefs::compact() { 0. } else { 2. })
+                            .child(top)
+                            .child(
+                                row()
+                                    .h(20.)
+                                    .center_y()
+                                    .justify_between()
+                                    .gap(8.)
+                                    .child(message)
+                                    .child(marks),
+                            ),
                     ),
             )
     }

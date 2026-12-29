@@ -522,6 +522,7 @@ impl Wasabi {
         self.window.set((width, height));
         self.maximized.set(cx.is_maximized());
         self.follow_system(cx.system_dark());
+        cx.reduced_motion(self.settings.reduce_motion || cx.system_reduced_motion());
         // Named, or Rune takes one screen for another and slides its parts over.
         // A call put away sits above the app, which gets what is left.
         let bar = self.call_bar(width);

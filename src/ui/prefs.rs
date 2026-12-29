@@ -15,12 +15,14 @@ thread_local! {
     // Read by free functions that draw messages; the UI runs on one thread.
     static CLOCK_24H: Cell<bool> = const { Cell::new(false) };
     static TEXT_SIZE: Cell<TextSize> = const { Cell::new(TextSize::Normal) };
+    static COMPACT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Use these settings for everything drawn from now on.
 pub(super) fn apply(settings: &Settings) {
     CLOCK_24H.set(settings.clock_24h);
     TEXT_SIZE.set(settings.text_size);
+    COMPACT.set(settings.compact);
     crate::media::set_hd_uploads(settings.hd_uploads);
     super::media::set_animate(settings.animate_stickers);
     crate::calls::audio::set_cleaning(settings.clean_sound);
@@ -28,6 +30,11 @@ pub(super) fn apply(settings: &Settings) {
 
 pub(super) fn clock_24h() -> bool {
     CLOCK_24H.get()
+}
+
+/// Whether rows are to be small.
+pub(super) fn compact() -> bool {
+    COMPACT.get()
 }
 
 /// The text of a message, at the chosen size.
@@ -94,7 +101,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::MessageSquare,
         title: "Chats",
         note: "Theme, wallpaper, text size",
-        also: "dark light system appearance enter send clock time 12 24 hour photo upload \
+        also: "dark light system appearance compact dense reduce motion animation background colour enter send clock time 12 24 hour photo upload \
                quality hd standard replace text emoji smiley animate stickers calls camera video echo noise microphone push hold space talk floating window",
     },
     Section {

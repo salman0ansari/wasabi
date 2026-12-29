@@ -668,7 +668,12 @@ impl Wasabi {
 
         col()
             .w_full()
-            .pt(if same_sender { 2. } else { 12. })
+            .pt(match (same_sender, prefs::compact()) {
+                (true, false) => 2.,
+                (true, true) => 1.,
+                (false, false) => 12.,
+                (false, true) => 6.,
+            })
             .when(new_day, |d| {
                 d.child(row().justify_center().py(8.).child(chip(day_label(m.ts))))
             })

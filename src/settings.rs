@@ -47,6 +47,11 @@ pub struct Settings {
     /// Echo and steady noise are taken out of what the microphone hears in a
     /// call.
     pub clean_sound: bool,
+    /// Smaller rows, so that more of them fit.
+    pub compact: bool,
+    /// Things appear where they belong instead of moving there, even if the
+    /// system doesn't ask for it.
+    pub reduce_motion: bool,
     /// Muted in a call unless Space is held.
     pub push_to_talk: bool,
     /// A call goes on in a small window above the others while wasabi's own
@@ -172,6 +177,8 @@ impl Default for Settings {
             hd_photos: false,
             headphones_noted: false,
             clean_sound: true,
+            compact: false,
+            reduce_motion: false,
             push_to_talk: false,
             float_calls: true,
             camera: String::new(),
@@ -244,6 +251,7 @@ mod tests {
         assert_eq!(s.text_size, TextSize::Normal);
         assert_eq!(s.chat_colour, ChatColour::Default);
         assert!(!s.headphones_noted && s.clean_sound && !s.push_to_talk && s.float_calls);
+        assert!(!s.compact && !s.reduce_motion);
         assert!(s.camera.is_empty());
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);

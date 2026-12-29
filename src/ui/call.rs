@@ -717,6 +717,7 @@ impl Wasabi {
         };
         col()
             .key("call-windows")
+            .transition(Transition::offset(0., 8.).combined(Transition::opacity()))
             .w(360.)
             .max_h((height * 0.4).max(120.))
             .padding(8.)
@@ -776,6 +777,7 @@ impl Wasabi {
     fn reaction_row(&self, seq: u64) -> El {
         row()
             .key("call-reactions")
+            .transition(Transition::offset(0., 8.).combined(Transition::opacity()))
             .h(54.)
             .px(8.)
             .gap(4.)

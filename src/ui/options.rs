@@ -222,6 +222,28 @@ impl Wasabi {
                     s.save_settings();
                 }),
             )
+            .child(
+                setting("Compact", Some("Smaller rows, more on the screen")).child(
+                    switch("compact", "Compact", s.compact).on_press(|w: &mut Wasabi| {
+                        w.settings.compact = !w.settings.compact;
+                        w.save_settings();
+                    }),
+                ),
+            )
+            .child(
+                setting(
+                    "Reduce motion",
+                    Some("Always on when your system asks for it"),
+                )
+                .child(
+                    switch("reduce-motion", "Reduce motion", s.reduce_motion).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.reduce_motion = !w.settings.reduce_motion;
+                            w.save_settings();
+                        },
+                    ),
+                ),
+            )
             .child(setting("Message text size", None))
             .child(row().px(20.).pb(8.).child(segmented(
                 "text-size",
