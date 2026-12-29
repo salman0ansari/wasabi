@@ -124,6 +124,7 @@ fn main() {
         // In the tray, hold no graphics memory.
         .release_gpu_when_closed()
         .on_key_capture(ui::Wasabi::key)
+        .on_key_up_capture(ui::Wasabi::key_up)
         .on_focus(ui::Wasabi::set_looking)
         .on_placement(ui::Wasabi::moved)
         .on_close(ui::Wasabi::closed);

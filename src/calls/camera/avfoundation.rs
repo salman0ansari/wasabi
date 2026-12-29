@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::listing::{self, Listed};
-use super::{Camera, Choice, Encoder};
+use super::{Camera, Choice, Encoder, Window};
 
 pub(super) const DEVICE: &str = "avfoundation";
 pub(super) const SCREEN_DEVICE: &str = DEVICE;
@@ -185,8 +185,13 @@ pub(super) fn failed(said: &str, timed_out: bool) -> &'static str {
     }
 }
 
+/// A window can't be asked for by itself.
+pub(super) fn windows() -> Vec<Window> {
+    Vec::new()
+}
+
 /// What to give `ffmpeg` for the main screen.
-pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
+pub(super) fn screen(_window: Option<&str>) -> Result<Vec<OsString>, &'static str> {
     Ok([
         "-f",
         "avfoundation",

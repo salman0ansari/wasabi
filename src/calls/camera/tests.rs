@@ -1058,10 +1058,55 @@ fn a_screen_is_sent_whole_and_a_camera_fills_the_picture() {
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn wayland_is_told_apart_instead_of_sending_black() {
-    assert!(linux::screen_on(true, Some(":0".into())).is_err());
-    assert!(linux::screen_on(false, None).is_err());
-    let args = linux::screen_on(false, Some(":7".into())).unwrap();
+    assert!(linux::screen_on(true, Some(":0".into()), None).is_err());
+    assert!(linux::screen_on(false, None, None).is_err());
+    let args = linux::screen_on(false, Some(":7".into()), None).unwrap();
     assert_eq!(args.last().unwrap(), ":7");
+    assert!(!args.contains(&"-window_id".into()));
+    let args = linux::screen_on(false, Some(":7".into()), Some("42")).unwrap();
+    let at = args.iter().position(|a| a == "-window_id").unwrap();
+    assert_eq!(args[at + 1], "42");
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn windows_are_read_from_what_xprop_says() {
+    let said = |state: &str, class: &str| {
+        format!(
+            "_NET_WM_NAME = \"Caf\u{e9} \\\"menu\\\"\"\nWM_NAME = \"Cafe\"\n\
+             WM_CLASS = \"{class}\", \"{class}\"\n_NET_WM_STATE = {state}\n"
+        )
+    };
+    let found = linux::window_from("0x2a", &said("", "editor")).unwrap();
+    assert_eq!((&*found.id, &*found.title), ("42", "Caf\u{e9} \"menu\""));
+    assert!(linux::window_from("0x2a", &said("_NET_WM_STATE_HIDDEN", "editor")).is_none());
+    assert!(linux::window_from("0x2a", &said("", "wasabi")).is_none());
+    let old = "_NET_WM_NAME:  not found.\nWM_NAME = \"xterm\"\n";
+    assert_eq!(linux::window_from("0x1", old).unwrap().title, "xterm");
+    assert!(linux::window_from("0x1", "WM_NAME:  not found.\n").is_none());
+}
+
+#[test]
+fn windows_are_read_from_what_powershell_says() {
+    let said = "12 65538 Notes - a b\r\n7 9 wasabi\r\nrubbish\r\n5 0x3 bad\r\n";
+    let found = dshow::windows_from(said, 7);
+    assert_eq!(found.len(), 1);
+    assert_eq!((&*found[0].id, &*found[0].title), ("65538", "Notes - a b"));
+}
+
+/// Captures a window of the display it is run on, see below.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "captures a window of the screen it is run on"]
+fn a_window_is_captured_and_encoded() {
+    let window = windows().pop().expect("a window");
+    println!("capturing {window:?}");
+    let (_capture, source) = Capture::start(Choice::Screen(Some(window.id)), |event| {
+        if let Event::Stopped(why) = event {
+            println!("stopped: {why:?}");
+        }
+    });
+    assert!(au_has_idr(&unit(&source.timed_frames().unwrap()).data));
 }
 
 /// Captures the display it is run on, so it is asked for by name:
@@ -1071,7 +1116,7 @@ fn wayland_is_told_apart_instead_of_sending_black() {
 #[ignore = "captures the screen it is run on"]
 fn the_screen_is_captured_and_encoded() {
     let (tx, rx) = mpsc::channel();
-    let (capture, source) = Capture::start(Choice::Screen, move |event| {
+    let (capture, source) = Capture::start(Choice::Screen(None), move |event| {
         let _ = tx.send(matches!(event, Event::Preview(_)));
     });
     let first = unit(&source.timed_frames().unwrap());

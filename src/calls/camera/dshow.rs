@@ -2,10 +2,11 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use super::listing::{self, Listed};
-use super::{Camera, Choice, Encoder};
+use super::{ANSWER, Camera, Choice, Encoder, Window, run};
 
 pub(super) const DEVICE: &str = "dshow";
 pub(super) const SCREEN_DEVICE: &str = "gdigrab";
@@ -138,9 +139,10 @@ pub(super) fn failed(_said: &str, _timed_out: bool) -> &'static str {
     NOT_OPENED
 }
 
-/// What to give `ffmpeg` for the whole screen.
-pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
-    Ok([
+/// What to give `ffmpeg` for the whole screen, or one window.
+pub(super) fn screen(window: Option<&str>) -> Result<Vec<OsString>, &'static str> {
+    let what = window.map_or_else(|| "desktop".to_owned(), |w| format!("hwnd={w}"));
+    let args = [
         "-f",
         "gdigrab",
         "-framerate",
@@ -148,8 +150,36 @@ pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
         "-draw_mouse",
         "1",
         "-i",
-        "desktop",
-    ]
-    .map(OsString::from)
-    .into())
+    ];
+    let mut args: Vec<OsString> = args.map(OsString::from).into();
+    args.push(what.into());
+    Ok(args)
+}
+
+/// Names and numbers of the windows of other programs, one to a line.
+const WINDOWS: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+    Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | \
+    ForEach-Object { \"$($_.Id) $($_.MainWindowHandle) $($_.MainWindowTitle)\" }";
+
+pub(super) fn windows() -> Vec<Window> {
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS]);
+    run(command, 0, ANSWER).map_or_else(Vec::new, |ran| {
+        windows_from(&String::from_utf8_lossy(&ran.out), std::process::id())
+    })
+}
+
+pub(super) fn windows_from(said: &str, ours: u32) -> Vec<Window> {
+    said.lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(3, ' ');
+            let process: u32 = parts.next()?.parse().ok()?;
+            let id: u64 = parts.next()?.parse().ok()?;
+            let title = parts.next()?.trim().to_owned();
+            (process != ours && !title.is_empty()).then(|| Window {
+                id: id.to_string(),
+                title,
+            })
+        })
+        .collect()
 }

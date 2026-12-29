@@ -44,6 +44,7 @@ impl Wasabi {
                 Update::OnceAvailable(keys) => self.once = Rc::new(keys),
                 Update::Call(call) => self.show_call(call, tx),
                 Update::CallScreens(seq, screens) => self.show_call_screens(seq, screens),
+                Update::CallSpeaking(seq, speaking) => self.show_speaking(seq, speaking),
                 Update::MissedCall { chat, name, video } => self.notify_missed(chat, &name, video),
                 Update::HistoryStored => {
                     if let Some(t) = self.thread.as_mut().filter(|t| t.reached_start) {
@@ -920,7 +921,7 @@ impl Wasabi {
     }
 
     pub(super) fn cancel(&mut self, tx: &mut Tx) {
-        if self.minimize_call(tx) {
+        if self.picker.mode.is_none() && self.minimize_call(tx) {
         } else if self.photo.is_some() {
             self.close_photo(tx);
         } else if self.interactive.choosing() {

@@ -184,6 +184,8 @@ enum PickerMode {
     Emoji(emoji::EmojiTarget),
     /// Someone to add to this group.
     AddMember(String),
+    /// Someone to ring into the call with this number.
+    AddToCall(u64),
     /// The chats this plugin may see and send to.
     PluginScope(String),
     /// Contacts to share with a chat.

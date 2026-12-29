@@ -47,6 +47,8 @@ pub struct Settings {
     /// Echo and steady noise are taken out of what the microphone hears in a
     /// call.
     pub clean_sound: bool,
+    /// Muted in a call unless Space is held.
+    pub push_to_talk: bool,
     /// The camera for video calls, by name; empty for whichever works.
     pub camera: String,
     /// Photos we send keep more detail.
@@ -162,6 +164,7 @@ impl Default for Settings {
             hd_photos: false,
             headphones_noted: false,
             clean_sound: true,
+            push_to_talk: false,
             camera: String::new(),
             hd_uploads: false,
             auto_photos: true,
@@ -231,7 +234,7 @@ mod tests {
         assert!(!s.follow_system && !s.ctrl_enter_sends && !s.clock_24h);
         assert_eq!(s.text_size, TextSize::Normal);
         assert_eq!(s.chat_colour, ChatColour::Default);
-        assert!(!s.headphones_noted && s.clean_sound);
+        assert!(!s.headphones_noted && s.clean_sound && !s.push_to_talk);
         assert!(s.camera.is_empty());
         assert!(s.notification_sound);
         assert!(!s.sent_sound && !s.notify_reactions && !s.notify_status);

@@ -6,11 +6,14 @@ use std::time::{Duration, Instant};
 use rune::{Cursor, El, SurfaceFit, Transition, Tx, col, el, row, text};
 
 use super::prompt::Ask as Prompted;
-use super::rt::{BODY, SMALL, Task, When, color, pill_button, style};
+use super::rt::{BODY, SMALL, Task, When, color, list_row, pill_button, style};
 use super::thread::QUICK_REACTIONS;
-use super::{Icon, Wasabi, frame, icon, theme};
+use super::{Icon, PickerMode, Wasabi, frame, icon, theme};
 use crate::calls::audio::{self, Tone};
-use crate::calls::{Ask, Call, Direction, End, Group, Knock, Phase, Reaction, clock, is_group};
+use crate::calls::camera::{self, Window};
+use crate::calls::{
+    Ask, Call, Direction, End, Group, Knock, Phase, Reaction, Speaking, clock, is_group,
+};
 use crate::model::{Kind, Link};
 use crate::notify;
 use crate::wa::{CallCommand, Command, Screens};
@@ -42,6 +45,12 @@ pub(super) struct State {
     moved: Option<Instant>,
     /// The reactions to pick from are showing.
     reacting: bool,
+    /// The windows to share one of are showing.
+    windows: Option<Vec<Window>>,
+    /// Who speaks in the call with this number.
+    speaking: Option<(u64, Speaking)>,
+    /// Space is held to talk.
+    talking: bool,
 }
 
 /// People drawn at once; the rest are counted on a last tile.
@@ -60,7 +69,13 @@ struct Tile<'a> {
     /// What they show is a screen: all of it is to be seen.
     screen: bool,
     ours: bool,
+    speaking: bool,
 }
+
+/// The room the window's own buttons take in the top right corner.
+const WINDOW_BUTTONS: f32 = 104.;
+/// The colour around whoever speaks.
+const SPEAKING: u32 = 0x25d366;
 
 /// How many tiles go in each row, as near to a square as they come.
 fn rows_of(tiles: usize) -> Vec<usize> {
@@ -215,6 +230,56 @@ impl Wasabi {
         self.calls.screens = Some((seq, screens));
     }
 
+    pub(super) fn show_speaking(&mut self, seq: u64, speaking: Speaking) {
+        self.calls.speaking = Some((seq, speaking));
+    }
+
+    /// Who speaks in this call, us only while we're heard.
+    fn speaking(&self, call: &Call) -> Speaking {
+        let now = self.calls.speaking.as_ref().filter(|s| s.0 == call.seq);
+        let mut now = now
+            .filter(|_| call.phase == Phase::Connected)
+            .map_or_else(Speaking::default, |s| s.1.clone());
+        now.ours &= !call.muted;
+        now
+    }
+
+    /// Space went down or up over a call. Says whether that was to talk.
+    pub(super) fn talk(&mut self, on: bool) -> bool {
+        let call = self.calls.call.as_ref();
+        let Some(call) = call.filter(|c| c.phase == Phase::Connected) else {
+            return false;
+        };
+        // Muted while it is held is as good as letting go.
+        if (on && !self.settings.push_to_talk) || (!on && !self.calls.talking) {
+            return false;
+        }
+        let seq = call.seq;
+        // A key held down comes again and again.
+        if std::mem::replace(&mut self.calls.talking, on) != on {
+            self.call_command(CallCommand::Mute { seq, on: !on });
+        }
+        true
+    }
+
+    /// Where Space has to be held to talk, a call under way is muted.
+    pub(super) fn hush(&mut self) {
+        let call = self.calls.call.as_ref();
+        if let Some(call) = call.filter(|c| c.active() && c.phase != Phase::Incoming)
+            && self.settings.push_to_talk
+        {
+            self.calls.talking = false;
+            self.call_command(CallCommand::Mute {
+                seq: call.seq,
+                on: true,
+            });
+        }
+    }
+
+    pub(super) fn add_to_call(&mut self, seq: u64, chat: String) {
+        self.call_command(CallCommand::Invite { seq, chat });
+    }
+
     /// Answer the call ringing, from its card or notification.
     pub(crate) fn answer_call(&mut self, seq: u64, camera: bool, tx: &mut Tx) {
         let ringing = |c: &Call| c.seq == seq && c.phase == Phase::Incoming;
@@ -257,6 +322,7 @@ impl Wasabi {
             self.calls = State {
                 // They may be told just ahead of the call itself.
                 screens: self.calls.screens.take(),
+                speaking: self.calls.speaking.take(),
                 ..State::default()
             };
             if call.active() {
@@ -296,6 +362,13 @@ impl Wasabi {
         }
 
         let seq = call.seq;
+        // From the first moment that we could be heard.
+        let before = self.calls.call.as_ref().map(|c| c.phase);
+        let taken_up = |p: Phase| !matches!(p, Phase::Incoming | Phase::Ended(_));
+        if taken_up(call.phase) && (fresh || !before.is_some_and(taken_up)) {
+            self.calls.call = Some(call.clone());
+            self.hush();
+        }
         if gone_at_once(&call) {
             self.calls = State::default();
             return;
@@ -489,6 +562,7 @@ impl Wasabi {
             return None;
         }
         let (seq, on) = (call.seq, call.sharing);
+        let choosing = self.calls.windows.is_some();
         let button = round_action(
             "call-share",
             if on {
@@ -498,12 +572,91 @@ impl Wasabi {
             },
             Icon::MonitorUp,
             56.,
-            if on { theme::accent() } else { theme::raised() },
-            if on { theme::panel() } else { theme::text() },
+            if on || choosing {
+                theme::accent()
+            } else {
+                theme::raised()
+            },
+            if on || choosing {
+                theme::panel()
+            } else {
+                theme::text()
+            },
         );
         Some(button.on_press(move |s: &mut Wasabi| {
-            s.call_command(CallCommand::Share { seq, on: !on });
+            if on {
+                s.share(seq, false, None);
+            } else if s.calls.windows.take().is_none() {
+                s.choose_window(seq);
+            }
         }))
+    }
+
+    fn share(&mut self, seq: u64, on: bool, window: Option<String>) {
+        self.calls.windows = None;
+        self.call_command(CallCommand::Share { seq, on, window });
+    }
+
+    /// Ask which window to share, or share the screen where there is no
+    /// choice.
+    fn choose_window(&mut self, seq: u64) {
+        self.work(camera::windows, move |s, windows, _tx| {
+            let now = s.calls.call.as_ref();
+            if !now.is_some_and(|c| c.seq == seq && c.active() && !c.sharing) {
+                return;
+            }
+            if windows.is_empty() {
+                s.share(seq, true, None);
+            } else {
+                s.calls.reacting = false;
+                s.calls.windows = Some(windows);
+            }
+        })
+        .detach();
+    }
+
+    /// The windows to pick from.
+    fn window_list(&self, seq: u64, windows: &[Window], height: f32) -> El {
+        let choice = |key: String, name: &str, glyph, window: Option<String>| {
+            list_row()
+                .key(key)
+                .h(44.)
+                .label(name.to_owned())
+                .hover_fill(color(theme::selected()))
+                .child(icon(glyph, 18.).color(color(theme::muted())))
+                .child(
+                    col().grow(1.).min_w(0.).child(
+                        text(name.to_owned())
+                            .font(BODY)
+                            .color(color(theme::text()))
+                            .truncate(),
+                    ),
+                )
+                .on_press(move |s: &mut Wasabi| s.share(seq, true, window.clone()))
+        };
+        col()
+            .key("call-windows")
+            .w(360.)
+            .max_h((height * 0.4).max(120.))
+            .padding(8.)
+            .radius(16.)
+            .fill(color(theme::raised()))
+            .label("What to share")
+            .scroll(rune::ScrollSpec::default())
+            .child(choice(
+                "share-screen".into(),
+                "The whole screen",
+                Icon::MonitorUp,
+                None,
+            ))
+            .children(windows.iter().map(|w| {
+                choice(
+                    format!("share-{}", w.id),
+                    &w.title,
+                    Icon::AppWindow,
+                    Some(w.id.clone()),
+                )
+            }))
     }
 
     /// The hand and the reactions, in a call with several people.
@@ -529,8 +682,12 @@ impl Wasabi {
             button("call-hand", label, Icon::Hand, up).on_press(move |s: &mut Wasabi| {
                 s.call_command(CallCommand::Hand { seq, on: !up });
             }),
-            button("call-react", "React", Icon::FaceSlightlySmiling, open)
-                .on_press(|s: &mut Wasabi| s.calls.reacting = !s.calls.reacting),
+            button("call-react", "React", Icon::FaceSlightlySmiling, open).on_press(
+                |s: &mut Wasabi| {
+                    s.calls.reacting = !s.calls.reacting;
+                    s.calls.windows = None;
+                },
+            ),
         ]
     }
 
@@ -640,6 +797,17 @@ impl Wasabi {
                     .fill(color(0x000000).alpha(0.55))
                     .child(text(line).font(SMALL).color(color(0xffffff)).truncate()),
             )
+            // Over the picture, which would cover a border.
+            .when(tile.speaking, |d| {
+                d.child(
+                    el().key("speaking")
+                        .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                        .radius(12.)
+                        .border(3., color(SPEAKING))
+                        .label(format!("{} is speaking", tile.name))
+                        .transition(Transition::opacity()),
+                )
+            })
             .when(tile.hand, |d| {
                 d.child(
                     el().pin(None, Some(8.), Some(8.), None)
@@ -663,6 +831,7 @@ impl Wasabi {
     /// the others.
     fn group_stage(&self, call: &Call, group: &Group) -> El {
         let screens = self.calls.screens.as_ref().filter(|s| s.0 == call.seq);
+        let speaking = self.speaking(call);
         let mut tiles: Vec<Tile> = group
             .people
             .iter()
@@ -676,6 +845,7 @@ impl Wasabi {
                 reaction: p.reaction.as_ref(),
                 screen: p.sharing,
                 ours: false,
+                speaking: speaking.people.contains(&p.id),
             })
             .collect();
         tiles.push(Tile {
@@ -689,6 +859,7 @@ impl Wasabi {
             reaction: call.reaction.as_ref(),
             screen: call.sharing,
             ours: true,
+            speaking: speaking.ours,
         });
         // Theirs, not ours: we see our own screen already.
         let shared = tiles.iter().position(|t| t.screen && !t.ours);
@@ -804,7 +975,16 @@ impl Wasabi {
                     .pin(Some(0.), Some(0.), Some(0.), Some(0.))
                     .center()
                     .gap(12.)
-                    .child(self.portrait(&call.chat, name, 160.))
+                    .child(
+                        el().size(176., 176.)
+                            .radius(88.)
+                            .center()
+                            .when(self.speaking(call).theirs, |d| {
+                                d.border(4., color(SPEAKING))
+                                    .label(format!("{name} is speaking"))
+                            })
+                            .child(self.portrait(&call.chat, name, 160.)),
+                    )
                     .child(
                         text(name.to_owned())
                             .font(style(24., 600.))
@@ -887,34 +1067,59 @@ impl Wasabi {
         // Over a picture the controls leave while the pointer rests.
         let resting = picture
             && !self.calls.reacting
+            && self.calls.windows.is_none()
             && call.phase == Phase::Connected
             && self.calls.moved.is_none_or(|at| at.elapsed() >= REST);
         let shown = if resting { 0. } else { 1. };
-        let top = row()
-            .key("call-top")
-            .h(64.)
-            .px(12.)
-            .gap(8.)
-            .center_y()
-            .opacity(shown)
-            .transition(Transition::opacity())
-            .child(
-                super::rt::round_button("call-back", "Back to chats", Icon::ArrowLeft).on_press(
-                    |s: &mut Wasabi, tx: &mut Tx| {
-                        s.minimize_call(tx);
-                    },
-                ),
-            )
-            // Under their picture nothing else says who and how long.
-            .when(watching, |d| {
-                d.child(
-                    text(format!("{name} · {}", status(call, now())))
-                        .font(style(16., 600.))
-                        .color(color(theme::text()))
-                        .truncate(),
+        let top =
+            row()
+                .key("call-top")
+                .h(64.)
+                .px(12.)
+                .gap(8.)
+                .center_y()
+                .opacity(shown)
+                .transition(Transition::opacity())
+                .child(
+                    super::rt::round_button("call-back", "Back to chats", Icon::ArrowLeft)
+                        .on_press(|s: &mut Wasabi, tx: &mut Tx| {
+                            s.minimize_call(tx);
+                        }),
                 )
-            })
-            .child(frame::drag(el().grow(1.).h_full()));
+                // Under their picture nothing else says who and how long.
+                .when(watching, |d| {
+                    d.child(
+                        text(format!("{name} · {}", status(call, now())))
+                            .font(style(16., 600.))
+                            .color(color(theme::text()))
+                            .truncate(),
+                    )
+                })
+                .child(frame::drag(el().grow(1.).h_full()))
+                .when(call.phase == Phase::Connected, |d| {
+                    let seq = call.seq;
+                    d.child(
+                        super::rt::round_button("call-add", "Add someone", Icon::UserPlus)
+                            .on_press(move |s: &mut Wasabi, tx: &mut Tx| {
+                                s.open_picker(PickerMode::AddToCall(seq), tx);
+                            }),
+                    )
+                    // The window's own buttons are in that corner.
+                    .child(el().w(WINDOW_BUTTONS))
+                });
+        let quiet = |line: String| text(line).font(BODY).color(color(theme::muted()));
+        // Whoever speaks into a muted microphone wants to know.
+        let heard = self.calls.speaking.as_ref();
+        let unheard = heard.is_some_and(|(seq, s)| *seq == call.seq && s.ours);
+        let microphone = (call.phase == Phase::Connected && call.muted).then(|| {
+            if self.settings.push_to_talk {
+                Some("Hold Space to talk")
+            } else {
+                unheard.then_some("You’re muted")
+            }
+        });
+        let inviting = call.inviting.as_ref();
+        let inviting = inviting.map(|i| quiet(format!("Calling {}…", i.name)));
         let note = (!self.settings.headphones_noted && call.active()).then(|| {
             row()
                 .key("call-headphones")
@@ -980,6 +1185,15 @@ impl Wasabi {
                                 && call.phase == Phase::Connected)
                                 .then(|| self.reaction_row(call.seq)),
                         )
+                        .children(
+                            self.calls
+                                .windows
+                                .as_deref()
+                                .filter(|_| call.phase == Phase::Connected)
+                                .map(|w| self.window_list(call.seq, w, height)),
+                        )
+                        .children(inviting)
+                        .children(microphone.flatten().map(|m| quiet(m.to_owned())))
                         .children(problem.map(danger))
                         .children(call.problem.map(danger))
                         .children(note),

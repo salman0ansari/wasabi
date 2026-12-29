@@ -185,8 +185,11 @@ impl Wasabi {
                 Some((fuzzy.score(&label)?, Choice::Command(label, command)))
             }));
         }
-        // Only people can be added to a group.
-        let people_only = matches!(self.picker.mode, Some(PickerMode::AddMember(_)));
+        // Only people can be added to a group or a call.
+        let people_only = matches!(
+            self.picker.mode,
+            Some(PickerMode::AddMember(_) | PickerMode::AddToCall(_))
+        );
         let mut chats: Vec<_> = self
             .chats
             .iter()
@@ -254,6 +257,9 @@ impl Wasabi {
                     chat,
                     act: crate::wa::GroupAct::Add(jid),
                 });
+            }
+            (Some(PickerMode::AddToCall(seq)), Choice::Chat { jid, .. }) => {
+                self.add_to_call(seq, jid);
             }
             (_, Choice::Chat { jid, .. }) => {
                 if let Some(chat) = self.chats.iter().find(|c| c.jid == jid)
@@ -331,6 +337,7 @@ impl Wasabi {
             Some(PickerMode::Forward(rows)) if rows.len() > 1 => "Forward messages",
             Some(PickerMode::Forward(_)) => "Forward message",
             Some(PickerMode::AddMember(_)) => "Add to the group",
+            Some(PickerMode::AddToCall(_)) => "Add someone to the call",
             Some(PickerMode::Emoji(_)) => "Choose an emoji",
             Some(PickerMode::PluginScope(_)) => "Chats the plugin may use",
             Some(PickerMode::Contacts(_)) => "Share contacts",

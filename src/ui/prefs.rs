@@ -95,7 +95,7 @@ const SECTIONS: [Section; 7] = [
         title: "Chats",
         note: "Theme, wallpaper, text size",
         also: "dark light system appearance enter send clock time 12 24 hour photo upload \
-               quality hd standard replace text emoji smiley animate stickers calls camera video echo noise microphone",
+               quality hd standard replace text emoji smiley animate stickers calls camera video echo noise microphone push hold space talk",
     },
     Section {
         sub: Sub::Notifications,

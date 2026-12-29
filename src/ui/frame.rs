@@ -228,6 +228,8 @@ impl Wasabi {
     pub(crate) fn set_looking(&mut self, looking: bool, _tx: &mut Tx) {
         self.focused = looking;
         if !looking {
+            // The key coming up won't be seen from here on.
+            self.talk(false);
             self.stop_typing();
             self.capture_drawn();
             self.save_placement();

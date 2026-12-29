@@ -54,7 +54,8 @@ fn fake_eye(look: Look, report: OnCamera) -> (Box<dyn Lens>, camera::Source) {
         c.on.fetch_add(1, Ordering::SeqCst);
         c.asked.push(match look {
             Look::Camera(name) => name.to_owned(),
-            Look::Screen => "the screen".to_owned(),
+            Look::Screen(None) => "the screen".to_owned(),
+            Look::Screen(Some(window)) => format!("window {window}"),
         });
         c.report = Some(report);
         let lens: Box<dyn Lens> = Box::new(FakeLens(c.on.clone()));
@@ -699,11 +700,19 @@ async fn sharing_the_screen_in_a_video_call_lets_go_of_the_camera() {
     rig.command(CallCommand::Accept { seq, camera: true });
     assert_eq!(cameras_on(), 1);
     rig.calls.rules.connected(seq, now());
-    rig.command(CallCommand::Share { seq, on: true });
+    rig.command(CallCommand::Share {
+        seq,
+        on: true,
+        window: None,
+    });
     assert_eq!(cameras_on(), 1);
     CAMERAS.with_borrow(|c| assert_eq!(c.asked.last().unwrap(), "the screen"));
     assert!(rig.call().sharing);
-    rig.command(CallCommand::Share { seq, on: false });
+    rig.command(CallCommand::Share {
+        seq,
+        on: false,
+        window: None,
+    });
     assert_eq!(cameras_on(), 0);
     assert!(!rig.call().camera);
     rig.fixture.shutdown().await.unwrap();
@@ -731,5 +740,40 @@ async fn one_persons_camera_does_not_ask_a_group_to_switch() {
             .unwrap();
         assert!(!rig.call().video_on && rig.call().ask.is_none());
     }
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_go_elsewhere_once_someone_is_added_to_a_video_call() {
+    let mut rig = Rig::new().await;
+    let node = video_offer(&rig, "V2");
+    rig.peer_says(false, node).await;
+    let seq = rig.call().seq;
+    rig.command(CallCommand::Accept { seq, camera: false });
+    rig.calls.rules.connected(seq, now());
+    let decoder = held(&rig);
+    let route = rig.calls.route.clone().expect("a route");
+    rig.calls.regroup(seq);
+    assert!(rig.call().group.is_some());
+    assert!(rig.calls.picture.is_none() && rig.calls.wall.is_some());
+    assert!(decoder.is_closed());
+    let wall = route.lock().unwrap().clone();
+    assert!(!wall.is_closed());
+    rig.command(CallCommand::HangUp(seq));
+    assert!(rig.calls.wall.is_none() && wall.is_closed());
+    rig.fixture.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_speaks_is_told_only_when_it_changes_and_ends_with_the_call() {
+    let mut rig = Rig::new().await;
+    let voices = Arc::<audio::Voices>::default();
+    let ears = rig.calls.ears.clone();
+    ears.listen_to("C", [("a@lid".into(), "a@lid".into())]);
+    rig.calls.listening = Some(rig.calls.listen(9, voices));
+    tokio::time::sleep(LISTEN * 3).await;
+    assert!(rig.ui.try_recv().is_err());
+    rig.calls.release();
+    assert!(rig.calls.listening.is_none());
     rig.fixture.shutdown().await.unwrap();
 }

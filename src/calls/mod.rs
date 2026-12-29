@@ -134,6 +134,25 @@ pub struct Group {
     pub link: bool,
 }
 
+/// Someone being rung into the call by us.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub chat: String,
+    pub name: String,
+    number: u32,
+}
+
+/// Who is heard at the moment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Speaking {
+    /// Our microphone hears a voice, muted or not.
+    pub ours: bool,
+    /// The one person of a call for two.
+    pub theirs: bool,
+    /// Those of a call with several, by their address in it.
+    pub people: Vec<String>,
+}
+
 /// The current call, or the one just over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -167,6 +186,8 @@ pub struct Call {
     pub hand: bool,
     pub reaction: Option<Reaction>,
     reactions: u32,
+    pub inviting: Option<Invite>,
+    invites: u32,
     pub their_camera: bool,
     pub ask: Option<Ask>,
     /// Numbers the questions, so a late timer ends only its own.
@@ -287,12 +308,14 @@ pub enum Wait {
     Ask(u32),
     /// The reaction with this number.
     Reaction(u32),
+    /// The person rung with this number.
+    Invite(u32),
 }
 
 impl Wait {
     pub fn secs(self, ask: Option<Ask>) -> u64 {
         match self {
-            Wait::Ring | Wait::Connect => RING_SECS,
+            Wait::Ring | Wait::Connect | Wait::Invite(_) => RING_SECS,
             Wait::Ask(_) if ask == Some(Ask::Theirs) => ASKED_SECS,
             Wait::Ask(_) => ASKING_SECS,
             Wait::Reaction(_) => REACTION_SECS,
@@ -376,6 +399,8 @@ pub enum Effect {
     Screen {
         seq: u64,
         ask: bool,
+        /// One window, by its number; the whole screen without.
+        window: Option<String>,
     },
     Hand {
         seq: u64,
@@ -384,6 +409,14 @@ pub enum Effect {
     React {
         seq: u64,
         emoji: String,
+    },
+    /// Ring this person into the call; `again` when they belong to it already
+    /// and aren't there.
+    Invite {
+        seq: u64,
+        chat: String,
+        again: bool,
+        number: u32,
     },
     /// Call [`Calls::timeout`] after [`Wait::secs`].
     Timer {
@@ -449,6 +482,8 @@ impl Calls {
             hand: false,
             reaction: None,
             reactions: 0,
+            inviting: None,
+            invites: 0,
             their_camera: video,
             ask: None,
             asks: 0,
@@ -470,6 +505,7 @@ impl Calls {
         call.video_off();
         call.hand = false;
         call.reaction = None;
+        call.inviting = None;
         call.their_camera = false;
         call.ask = None;
         call.problem = None;
@@ -774,6 +810,60 @@ impl Calls {
         }
     }
 
+    /// The user rings someone into the call. A call for two becomes one with
+    /// several that way.
+    pub fn invite(&mut self, seq: u64, chat: String, name: String) -> Vec<Effect> {
+        let Some(call) = self.call(seq).filter(|c| c.phase == Phase::Connected) else {
+            return Vec::new();
+        };
+        let people = call.group.as_ref().map_or(&[][..], |g| &g.people);
+        let known = people.iter().find(|p| p.chat == chat);
+        if known.is_some_and(|p| p.here) || (call.group.is_none() && call.chat == chat) {
+            call.problem = Some("They’re already in the call");
+            return Vec::new();
+        }
+        let again = known.is_some();
+        call.problem = None;
+        call.invites += 1;
+        let number = call.invites;
+        call.inviting = Some(Invite {
+            chat: chat.clone(),
+            name,
+            number,
+        });
+        vec![
+            Effect::Invite {
+                seq,
+                chat,
+                again,
+                number,
+            },
+            Effect::Timer {
+                seq,
+                wait: Wait::Invite(number),
+            },
+        ]
+    }
+
+    /// They couldn't be rung.
+    pub fn invite_failed(&mut self, seq: u64, number: u32) {
+        if let Some(call) = self.call(seq)
+            && call.inviting.take_if(|i| i.number == number).is_some()
+        {
+            call.problem = Some("They couldn’t be added to the call");
+        }
+    }
+
+    /// Someone was added to a call for two, by us or by them.
+    pub fn becomes_group(&mut self, seq: u64) {
+        if let Some(call) = self.call(seq)
+            && call.group.is_none()
+        {
+            call.group = Some(Group::default());
+            call.ask = None;
+        }
+    }
+
     /// Who is in the call, and who waits to be let in.
     pub fn roster(
         &mut self,
@@ -797,6 +887,8 @@ impl Calls {
                 .and_then(|p| p.reaction.clone());
         }
         let answered = people.iter().any(|p| p.here);
+        call.inviting
+            .take_if(|i| people.iter().any(|p| p.here && p.chat == i.chat));
         group.people = people;
         group.knocking = knocking;
         if answered && matches!(phase, Phase::Calling | Phase::Ringing) {
@@ -924,25 +1016,26 @@ impl Calls {
                 ask: false,
             }];
         }
-        self.send_video(seq, false)
+        self.send_video(seq, false, None)
     }
 
-    /// Show the others our screen, in place of our camera, or stop. Stopping
+    /// Show the others our screen, or one window of it, in place of our
+    /// camera, or stop. Stopping
     /// leaves the camera off, whatever it was.
-    pub fn share(&mut self, seq: u64, on: bool) -> Vec<Effect> {
+    pub fn share(&mut self, seq: u64, on: bool, window: Option<String>) -> Vec<Effect> {
         match self.call(seq) {
             Some(call) if call.sharing != on => {}
             _ => return Vec::new(),
         }
         if on {
-            self.send_video(seq, true)
+            self.send_video(seq, true, window)
         } else {
             self.camera(seq, false)
         }
     }
 
     /// Send our camera, or our screen, instead of whatever is sent now.
-    fn send_video(&mut self, seq: u64, screen: bool) -> Vec<Effect> {
+    fn send_video(&mut self, seq: u64, screen: bool, window: Option<String>) -> Vec<Effect> {
         let Some(call) = self.call(seq) else {
             return Vec::new();
         };
@@ -963,7 +1056,7 @@ impl Calls {
         call.sharing = screen;
         let ask = !call.video_on;
         let mut out = vec![if screen {
-            Effect::Screen { seq, ask }
+            Effect::Screen { seq, ask, window }
         } else {
             Effect::Camera { seq, on: true, ask }
         }];
@@ -1097,6 +1190,9 @@ impl Calls {
                 for person in call.group.iter_mut().flat_map(|g| &mut g.people) {
                     person.reaction.take_if(old);
                 }
+            }
+            (Wait::Invite(n), _) if call.inviting.take_if(|i| i.number == n).is_some() => {
+                call.problem = Some("They didn’t answer");
             }
             (Wait::Ask(n), _) if n == call.asks => match call.ask {
                 Some(Ask::Ours) => out.extend(not_switched(call)),

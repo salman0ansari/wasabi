@@ -97,11 +97,18 @@ impl Keys {
     }
 }
 
+fn is_space(event: &KeyEvent) -> bool {
+    matches!(&event.key, rune::Key::Text(t) if &**t == " ")
+}
+
 impl Wasabi {
     /// Sees every key before the focused element. Returns whether it was used.
     pub fn key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         // Over a call only Close works: the rest would act on what's hidden.
-        if self.call_screen_open() {
+        if self.call_screen_open() && self.picker.mode.is_none() {
+            if is_space(event) && self.talk(true) {
+                return true;
+            }
             let close = matches!(self.keys.find(event, tx), Some(Shortcut::App("cancel")));
             return close && self.minimize_call(tx);
         }
@@ -142,6 +149,11 @@ impl Wasabi {
             }
             None => false,
         }
+    }
+
+    /// Sees every key that is let go.
+    pub fn key_up(&mut self, event: &KeyEvent, _tx: &mut Tx) -> bool {
+        is_space(event) && self.talk(false)
     }
 
     fn shortcut(&mut self, shortcut: Shortcut, tx: &mut Tx) {

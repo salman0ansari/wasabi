@@ -9,6 +9,7 @@ mod channels;
 pub mod compose;
 mod contact;
 mod details;
+mod ears;
 mod files;
 mod interactive;
 mod media;
@@ -316,6 +317,8 @@ pub enum Update {
     Call(Option<crate::calls::Call>),
     /// Where the pictures of the call with this number are drawn.
     CallScreens(u64, Screens),
+    /// Who is speaking in the call with this number changed.
+    CallSpeaking(u64, crate::calls::Speaking),
     /// The link to a call was made.
     CallLink(String),
     /// A call rang and nobody here took it.

@@ -322,6 +322,21 @@ impl Wasabi {
                     ),
                 ),
             )
+            .child(
+                setting(
+                    "Hold Space to talk",
+                    Some("You’re muted in a call unless you hold it"),
+                )
+                .child(
+                    switch("push-to-talk", "Hold Space to talk", s.push_to_talk).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.push_to_talk = !w.settings.push_to_talk;
+                            w.save_settings();
+                            w.hush();
+                        },
+                    ),
+                ),
+            )
             .when(self.prefs.cameras.len() > 1, |d| {
                 let cameras = &self.prefs.cameras;
                 // The one a call would use: the saved one, or the first.

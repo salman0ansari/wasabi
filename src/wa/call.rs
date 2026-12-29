@@ -5,13 +5,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::Pixels;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedSender as UiSender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use whatsapp_rust::async_channel;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::voip::{
@@ -23,12 +24,13 @@ use whatsapp_rust::wacore::types::call::{
 };
 use whatsapp_rust::{CallError, Jid, Server};
 
+use super::ears::{Ears, Listening};
 use super::{Update, jid};
 use crate::calls::picture::{self, Frame, Picture};
 use crate::calls::wall::Wall;
 use crate::calls::{
-    self, Effect, Knock, Outcome, PeerVideo, Person, Phase, RECORD_ID, Record, Signal, Wait, audio,
-    camera,
+    self, Effect, Knock, Outcome, PeerVideo, Person, Phase, RECORD_ID, Record, Signal, Speaking,
+    Wait, audio, camera,
 };
 use crate::model::{Kind, Status};
 use crate::store::{ME, NewMessage, Store};
@@ -56,10 +58,17 @@ pub enum CallCommand {
         seq: u64,
         on: bool,
     },
-    /// Show the others our whole screen, or stop.
+    /// Show the others our whole screen, or the window with this number, or
+    /// stop.
     Share {
         seq: u64,
         on: bool,
+        window: Option<String>,
+    },
+    /// Ring someone into the call.
+    Invite {
+        seq: u64,
+        chat: String,
     },
     Hand {
         seq: u64,
@@ -137,7 +146,8 @@ type OnCamera = Box<dyn Fn(camera::Event) + Send + Sync>;
 enum Look<'a> {
     /// The camera of this name.
     Camera(&'a str),
-    Screen,
+    /// One window of it, by its number, or all.
+    Screen(Option<String>),
 }
 type Eye = fn(Look, OnCamera) -> (Box<dyn Lens>, camera::Source);
 
@@ -145,7 +155,7 @@ fn real_eye(look: Look, on_event: OnCamera) -> (Box<dyn Lens>, camera::Source) {
     let (capture, source) = camera::Capture::start(
         match look {
             Look::Camera(name) => camera::choice(name),
-            Look::Screen => camera::Choice::Screen,
+            Look::Screen(window) => camera::Choice::Screen(window),
         },
         on_event,
     );
@@ -201,10 +211,27 @@ pub(super) enum Note {
         seq: u64,
         on: bool,
     },
+    InviteFailed {
+        seq: u64,
+        number: u32,
+    },
+}
+
+/// How often it is looked who speaks.
+const LISTEN: Duration = Duration::from_millis(120);
+
+/// Work that ends with what it is for.
+struct Task(tokio::task::AbortHandle);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 type Report = Box<dyn Fn(bool, bool) + Send>;
 type Sound = fn(Report) -> audio::Endpoints;
+type Route = Arc<Mutex<async_channel::Sender<VideoFrame>>>;
 
 fn real_sound(report: Report) -> audio::Endpoints {
     audio::start(report)
@@ -233,8 +260,16 @@ pub(super) struct Calls {
     device: String,
     /// Decodes their picture; dropped with the call.
     picture: Option<Picture>,
+    /// Where the pictures of a call for two go; elsewhere once it is one with
+    /// several.
+    route: Option<Route>,
     /// Decodes everyone's, in a call with several people.
     wall: Option<Wall>,
+    /// Tells the voices of a call with several people apart.
+    ears: Arc<Ears>,
+    listening: Option<Task>,
+    /// Whether to be muted, for the call with this number.
+    muting: Option<(u64, watch::Sender<bool>)>,
     /// Joining by a link, which can wait long for someone to let us in.
     joining: Option<(u64, tokio::task::AbortHandle)>,
     /// The pictures of the call with this number.
@@ -255,6 +290,8 @@ impl Calls {
         ui: UiSender<Update>,
     ) -> (Self, UnboundedReceiver<Note>) {
         let (notes, heard) = unbounded_channel();
+        let ears = Arc::new(Ears::default());
+        client.set_relay_transport_provider(Arc::new(Listening(ears.clone())));
         let calls = Self {
             rules: Default::default(),
             client,
@@ -271,7 +308,11 @@ impl Calls {
             source: None,
             device: String::new(),
             picture: None,
+            route: None,
             wall: None,
+            ears,
+            listening: None,
+            muting: None,
             joining: None,
             screens: Default::default(),
             video: None,
@@ -332,7 +373,11 @@ impl Calls {
                 });
                 return Ok(());
             }
-            CallCommand::Share { seq, on } => self.rules.share(seq, on),
+            CallCommand::Share { seq, on, window } => self.rules.share(seq, on, window),
+            CallCommand::Invite { seq, chat } => {
+                let name = store.chat_name(&chat)?;
+                self.rules.invite(seq, chat, name)
+            }
             CallCommand::Hand { seq, on } => self.rules.hand(seq, on),
             CallCommand::React { seq, emoji } => self.rules.react(seq, emoji),
             CallCommand::Admit { seq, id, yes } => {
@@ -404,12 +449,20 @@ impl Calls {
         let Some(state) = handle.group_state() else {
             return Ok(Vec::new());
         };
+        let (state, call_id) = (state.clone(), handle.call_id().to_owned());
+        if self.rules.active().is_some_and(|c| c.group.is_none()) {
+            self.regroup(seq);
+        }
         let own = [self.client.lid(), self.client.pn()].map(|own| own.map(|own| jid(&own)));
         let mut people = Vec::new();
+        let mut devices = Vec::new();
         for p in state.snapshot().iter().flat_map(|s| &s.participants) {
             let id = jid(&p.jid);
             if own.iter().flatten().any(|own| *own == id) {
                 continue;
+            }
+            if p.is_connected() {
+                devices.extend(p.devices.iter().map(|d| (id.clone(), jid(&d.jid))));
             }
             let (chat, name) = known(store, &p.jid, p.pn.as_ref())?;
             let user = p.jid.to_non_ad();
@@ -426,6 +479,7 @@ impl Calls {
                 ..Person::default()
             });
         }
+        self.ears.listen_to(&call_id, devices);
         let mut knocking = Vec::new();
         let room = state.waiting_room().filter(|r| r.is_admin && r.enabled);
         for user in room.iter().flat_map(|r| &r.users) {
@@ -452,6 +506,18 @@ impl Calls {
             }
         }
         Ok(self.rules.roster(seq, people, knocking, now()))
+    }
+
+    /// Someone was added to a call for two: from now on it has a picture for
+    /// each.
+    fn regroup(&mut self, seq: u64) {
+        self.rules.becomes_group(seq);
+        if let Some(route) = self.route.take() {
+            let wall = self.picture_sink(seq);
+            *route.lock().unwrap_or_else(|e| e.into_inner()) = wall;
+            self.picture = None;
+            let _ = self.notes.send(Note::NeedKeyframe(seq));
+        }
     }
 
     /// This person's picture is over, and must not show when it comes back.
@@ -608,6 +674,7 @@ impl Calls {
                         let id = handle.call_id().to_owned();
                         self.watch(seq, handle.clone());
                         self.video = Some((seq, self.drive_video(seq, handle.clone())));
+                        self.muting = Some((seq, drive_mute(handle.clone())));
                         self.handle = Some((seq, handle));
                         // A camera turned on while the call was being set up.
                         self.attach(seq, false, false);
@@ -687,6 +754,10 @@ impl Calls {
             }
             Note::NoPicture(seq) => {
                 self.rules.picture_failed(seq);
+                Vec::new()
+            }
+            Note::InviteFailed { seq, number } => {
+                self.rules.invite_failed(seq, number);
                 Vec::new()
             }
             Note::HandFailed { seq, on } => {
@@ -773,24 +844,41 @@ impl Calls {
             });
             return wall.sink();
         }
-        self.picture
-            .get_or_insert_with(|| {
-                Picture::start(move |event| match event {
-                    picture::Event::Frame(frame) => {
-                        show(&screens.theirs, frame, seq, &screens, &ui);
-                    }
-                    picture::Event::NeedKeyframe => {
-                        let _ = notes.send(Note::NeedKeyframe(seq));
-                    }
-                    picture::Event::Unavailable => {
-                        let _ = notes.send(Note::NoPicture(seq));
-                    }
-                })
+        let picture = self.picture.get_or_insert_with(|| {
+            Picture::start(move |event| match event {
+                picture::Event::Frame(frame) => {
+                    show(&screens.theirs, frame, seq, &screens, &ui);
+                }
+                picture::Event::NeedKeyframe => {
+                    let _ = notes.send(Note::NeedKeyframe(seq));
+                }
+                picture::Event::Unavailable => {
+                    let _ = notes.send(Note::NoPicture(seq));
+                }
             })
-            .sink()
+        });
+        let to = picture.sink();
+        let route = self
+            .route
+            .get_or_insert_with(|| Arc::new(Mutex::new(to)))
+            .clone();
+        let (sink, frames) = async_channel::bounded(1);
+        tokio::spawn(async move {
+            while let Ok(frame) = frames.recv().await {
+                let to = route.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if to.send(frame).await.is_err() {
+                    // Its decoder is gone; unless there is another, so is it.
+                    let next = route.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if next.is_closed() {
+                        return;
+                    }
+                }
+            }
+        });
+        sink
     }
 
-    fn open_camera(&mut self, seq: u64, screen: bool) {
+    fn open_camera(&mut self, seq: u64, screen: Option<Option<String>>) {
         self.cameras += 1;
         let number = self.cameras;
         let live = self.live.clone();
@@ -798,10 +886,9 @@ impl Calls {
         let screens = self.screens(seq);
         let (ui, notes) = (self.ui.clone(), self.notes.clone());
         let (lens, source) = (self.eye)(
-            if screen {
-                Look::Screen
-            } else {
-                Look::Camera(&self.device)
+            match screen {
+                Some(window) => Look::Screen(window),
+                None => Look::Camera(&self.device),
             },
             Box::new(move |event| match event {
                 camera::Event::Preview(mut frame) if live.load(Relaxed) == number => {
@@ -911,7 +998,11 @@ impl Calls {
         self.audio = None;
         self.close_camera();
         self.picture = None;
+        self.route = None;
         self.wall = None;
+        self.listening = None;
+        self.ears.forget();
+        self.muting = None;
         self.video = None;
         self.request = None;
         self.offer = None;
@@ -985,24 +1076,23 @@ impl Calls {
                     }
                 }
                 Effect::Mute { seq, on } => {
-                    if let Some((_, handle)) = self.handle.as_ref().filter(|h| h.0 == seq) {
-                        let handle = handle.clone();
-                        tokio::spawn(async move {
-                            // The microphone is muted here even if they
-                            // aren't told.
-                            if let Err(e) = handle.set_muted(on).await {
-                                log::warn!("mute: {}", redact(&e.to_string()));
-                            }
-                        });
+                    if let Some((_, muting)) = self.muting.as_ref().filter(|m| m.0 == seq) {
+                        let _ = muting.send(on);
                     }
                 }
+                Effect::Invite {
+                    seq,
+                    chat,
+                    again,
+                    number,
+                } => self.invite(seq, &chat, again, number),
                 Effect::Camera { seq, on: true, ask } => {
-                    self.open_camera(seq, false);
+                    self.open_camera(seq, None);
                     self.attach(seq, ask, false);
                 }
-                Effect::Screen { seq, ask } => {
+                Effect::Screen { seq, ask, window } => {
                     self.screens(seq).ours.set(0, 0, Vec::new());
-                    self.open_camera(seq, true);
+                    self.open_camera(seq, Some(window));
                     self.attach(seq, ask, true);
                 }
                 Effect::Hand { seq, on } => {
@@ -1064,13 +1154,57 @@ impl Calls {
 
     fn open_sound(&mut self, seq: u64) -> audio::Endpoints {
         let notes = self.notes.clone();
-        (self.sound)(Box::new(move |microphone, speaker| {
+        let sound = (self.sound)(Box::new(move |microphone, speaker| {
             let _ = notes.send(Note::Devices {
                 seq,
                 microphone,
                 speaker,
             });
-        }))
+        }));
+        self.listening = Some(self.listen(seq, sound.voices.clone()));
+        sound
+    }
+
+    /// Tell the screens who speaks, whenever that changes.
+    fn listen(&self, seq: u64, voices: Arc<audio::Voices>) -> Task {
+        let (ears, ui) = (self.ears.clone(), self.ui.clone());
+        let task = tokio::spawn(async move {
+            let mut told = Speaking::default();
+            let mut look = tokio::time::interval(LISTEN);
+            loop {
+                look.tick().await;
+                let now = Speaking {
+                    ours: voices.ours(),
+                    theirs: voices.theirs(),
+                    people: ears.speaking(Instant::now()),
+                };
+                if now != told {
+                    told = now.clone();
+                    let _ = ui.unbounded_send(Update::CallSpeaking(seq, now));
+                }
+            }
+        });
+        Task(task.abort_handle())
+    }
+
+    fn invite(&self, seq: u64, chat: &str, again: bool, number: u32) {
+        let handle = self.handle.as_ref().filter(|h| h.0 == seq);
+        let (Some((_, handle)), Ok(who)) = (handle, chat.parse::<Jid>()) else {
+            let _ = self.notes.send(Note::InviteFailed { seq, number });
+            return;
+        };
+        let (handle, notes) = (handle.clone(), self.notes.clone());
+        tokio::spawn(async move {
+            let rung = if again {
+                handle.ring_participant(&who).await
+            } else {
+                handle.invite_participant(&who).await
+            };
+            if let Err(e) = rung {
+                log::warn!("adding to a call: {}", redact(&e.to_string()));
+                let _ = notes.send(Note::InviteFailed { seq, number });
+            }
+        });
     }
 
     /// Our end of a video call: the camera's pictures, or none, and where
@@ -1193,6 +1327,22 @@ impl Calls {
         }
         Ok(())
     }
+}
+
+/// Mutes and unmutes one after another. Of several changes waiting only the
+/// last counts, as when a key is tapped.
+fn drive_mute(handle: CallHandle) -> watch::Sender<bool> {
+    let (muting, mut wanted) = watch::channel(false);
+    tokio::spawn(async move {
+        while wanted.changed().await.is_ok() {
+            let on = *wanted.borrow_and_update();
+            // The microphone is muted here even if they aren't told.
+            if let Err(e) = handle.set_muted(on).await {
+                log::warn!("mute: {}", redact(&e.to_string()));
+            }
+        }
+    });
+    muting
 }
 
 fn media(video: bool) -> CallLinkMedia {

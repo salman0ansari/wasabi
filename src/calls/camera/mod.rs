@@ -134,6 +134,20 @@ pub fn cameras() -> Vec<Camera> {
     system::cameras()
 }
 
+/// A window that can be shared by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// The system's number for it.
+    pub id: String,
+    pub title: String,
+}
+
+/// The windows open now, or none where one can't be captured by itself. It
+/// runs a program, so not on the thread that draws.
+pub fn windows() -> Vec<Window> {
+    system::windows()
+}
+
 /// The camera by this name, or whichever works if it isn't there.
 pub fn choice(name: &str) -> Choice {
     system::choice(name)
@@ -144,8 +158,8 @@ pub enum Choice {
     /// The first that works.
     Default,
     Device(PathBuf),
-    /// The whole screen.
-    Screen,
+    /// One window, by the number [`windows`] gave it, or the whole screen.
+    Screen(Option<String>),
     /// A test picture in place of a camera.
     #[allow(dead_code)]
     Test,
@@ -283,7 +297,7 @@ impl Capture {
     ) -> (Capture, Source) {
         let (units, taken) = async_channel::bounded(UNITS);
         let shape = match choice {
-            Choice::Screen => SCREEN,
+            Choice::Screen(_) => SCREEN,
             _ => CAMERA,
         };
         let shared = Arc::new(Shared {
@@ -330,8 +344,8 @@ fn ready(shared: &Arc<Shared>, choice: Choice) -> Result<(OsString, Encoder), &'
     let wanted = match choice {
         Choice::Default => None,
         Choice::Device(path) => Some(path),
-        Choice::Screen => {
-            let input = system::screen()?;
+        Choice::Screen(window) => {
+            let input = system::screen(window.as_deref())?;
             let (program, encoder) = tools(Some(system::SCREEN_DEVICE)).ok_or(NO_SCREEN_FFMPEG)?;
             return match open(shared, &program, &input) {
                 Ok(()) => Ok((program, encoder)),

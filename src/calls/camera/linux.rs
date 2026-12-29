@@ -2,9 +2,10 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
-use super::{Camera, Choice, Encoder, NOT_OPENED};
+use super::{ANSWER, Camera, Choice, Encoder, NOT_OPENED, Window, run};
 
 /// What `ffmpeg -devices` calls it.
 pub(super) const DEVICE: &str = "v4l2";
@@ -94,10 +95,15 @@ pub(super) fn failed(_said: &str, _timed_out: bool) -> &'static str {
     NOT_OPENED
 }
 
-/// What to give `ffmpeg` for the whole screen.
-pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
+/// What to give `ffmpeg` for the whole screen, or one window.
+pub(super) fn screen(window: Option<&str>) -> Result<Vec<OsString>, &'static str> {
+    let (wayland, display) = session();
+    screen_on(wayland, display, window)
+}
+
+fn session() -> (bool, Option<OsString>) {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
-    screen_on(set("WAYLAND_DISPLAY").is_some(), set("DISPLAY"))
+    (set("WAYLAND_DISPLAY").is_some(), set("DISPLAY"))
 }
 
 /// Under Wayland X11 may be there too, but sees only its own windows: what it
@@ -105,21 +111,67 @@ pub(super) fn screen() -> Result<Vec<OsString>, &'static str> {
 pub(super) fn screen_on(
     wayland: bool,
     display: Option<OsString>,
+    window: Option<&str>,
 ) -> Result<Vec<OsString>, &'static str> {
     if wayland {
         return Err(WAYLAND);
     }
-    let mut args: Vec<OsString> = [
-        "-f",
-        "x11grab",
-        "-framerate",
-        "20",
-        "-draw_mouse",
-        "1",
-        "-i",
-    ]
-    .map(OsString::from)
-    .into();
-    args.push(display.ok_or(SCREEN_NOT_OPENED)?);
+    let mut args: Vec<OsString> = ["-f", "x11grab", "-framerate", "20", "-draw_mouse", "1"]
+        .map(OsString::from)
+        .into();
+    if let Some(window) = window {
+        args.extend(["-window_id".into(), window.into()]);
+    }
+    args.extend(["-i".into(), display.ok_or(SCREEN_NOT_OPENED)?]);
     Ok(args)
+}
+
+/// Asked of `xprop`, which comes with X11. Without it there are none.
+pub(super) fn windows() -> Vec<Window> {
+    if session().0 {
+        return Vec::new();
+    }
+    let ask = |args: &[&str]| {
+        let mut command = Command::new("xprop");
+        command.env("LC_ALL", "C.UTF-8").args(args);
+        let ran = run(command, 0, ANSWER)?;
+        Some(String::from_utf8_lossy(&ran.out).into_owned())
+    };
+    let Some(list) = ask(&["-root", "-notype", "_NET_CLIENT_LIST"]) else {
+        return Vec::new();
+    };
+    let ids = list.split([' ', ',', '\n']).filter(|w| w.starts_with("0x"));
+    ids.filter_map(|id| {
+        let said = ask(&[
+            "-id",
+            id,
+            "-notype",
+            "_NET_WM_NAME",
+            "WM_NAME",
+            "WM_CLASS",
+            "_NET_WM_STATE",
+        ])?;
+        window_from(id, &said)
+    })
+    .collect()
+}
+
+/// What `xprop` says of a window, unless it is ours or can't be seen.
+pub(super) fn window_from(id: &str, said: &str) -> Option<Window> {
+    let value = |name: &str| {
+        said.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(" = "))
+    };
+    let hidden = value("_NET_WM_STATE").is_some_and(|s| s.contains("_NET_WM_STATE_HIDDEN"));
+    if hidden || value("WM_CLASS").is_some_and(|c| c.contains("\"wasabi\"")) {
+        return None;
+    }
+    let number = u32::from_str_radix(id.strip_prefix("0x")?, 16).ok()?;
+    let title = value("_NET_WM_NAME").or_else(|| value("WM_NAME"))?;
+    let title = title.strip_prefix('"')?.strip_suffix('"')?;
+    let title = title.replace("\\\"", "\"").replace("\\\\", "\\");
+    (!title.is_empty()).then(|| Window {
+        id: number.to_string(),
+        title,
+    })
 }

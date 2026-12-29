@@ -633,8 +633,15 @@ fn hands_and_reactions_are_for_groups_and_reactions_go_by_themselves() {
 fn a_screen_takes_the_cameras_place_and_stopping_leaves_both_off() {
     let (mut calls, seq) = group_call(true);
     assert!(calls.current().unwrap().camera);
-    assert_eq!(calls.share(seq, true), [Effect::Screen { seq, ask: false }]);
-    assert!(calls.share(seq, true).is_empty());
+    assert_eq!(
+        calls.share(seq, true, None),
+        [Effect::Screen {
+            seq,
+            ask: false,
+            window: None
+        }]
+    );
+    assert!(calls.share(seq, true, None).is_empty());
     // Straight back to the camera.
     assert_eq!(
         calls.camera(seq, true),
@@ -645,9 +652,9 @@ fn a_screen_takes_the_cameras_place_and_stopping_leaves_both_off() {
         }]
     );
     assert!(!calls.current().unwrap().sharing);
-    calls.share(seq, true);
+    calls.share(seq, true, None);
     assert_eq!(
-        calls.share(seq, false),
+        calls.share(seq, false, None),
         [Effect::Camera {
             seq,
             on: false,
@@ -663,15 +670,22 @@ fn a_screen_in_a_voice_call_asks_first_and_a_groups_voice_call_has_none() {
     let mut calls = Calls::default();
     calls.start(CHAT.into(), false, 100);
     let seq = calls.current().unwrap().seq;
-    assert!(calls.share(seq, true).is_empty());
+    assert!(calls.share(seq, true, None).is_empty());
     calls.connected(seq, 101);
-    assert_eq!(calls.share(seq, true)[0], Effect::Screen { seq, ask: true });
+    assert_eq!(
+        calls.share(seq, true, None)[0],
+        Effect::Screen {
+            seq,
+            ask: true,
+            window: None
+        }
+    );
     calls.peer_video(seq, PeerVideo::Refuses);
     let call = calls.current().unwrap();
     assert!(!call.sharing && !call.camera);
 
     let (mut calls, seq) = group_call(false);
-    assert!(calls.share(seq, true).is_empty());
+    assert!(calls.share(seq, true, None).is_empty());
     assert!(calls.camera(seq, true).is_empty());
 }
 
@@ -696,4 +710,107 @@ fn call_links_are_read_however_they_are_written() {
         assert_eq!(read_link(bad), None, "{bad}");
     }
     assert_eq!(read_link(&write_link(false, "T")), Some((false, "T")));
+}
+
+fn connected() -> (Calls, u64) {
+    let mut calls = Calls::default();
+    calls.start("a@s.whatsapp.net".into(), false, 100);
+    let seq = calls.current().unwrap().seq;
+    calls.placed(seq, "X".into(), 100);
+    calls.connected(seq, 101);
+    (calls, seq)
+}
+
+#[test]
+fn adding_someone_makes_a_call_for_two_one_with_several() {
+    let (mut calls, seq) = connected();
+    let person = |id: &str, here| Person {
+        chat: format!("{id}@s.whatsapp.net"),
+        ..person(id, here)
+    };
+    let theirs = person("b", true).chat;
+    let out = calls.invite(seq, theirs.clone(), "B".into());
+    assert_eq!(
+        out[0],
+        Effect::Invite {
+            seq,
+            chat: theirs.clone(),
+            again: false,
+            number: 1
+        }
+    );
+    assert_eq!(
+        calls.current().unwrap().inviting.as_ref().unwrap().name,
+        "B"
+    );
+    calls.becomes_group(seq);
+    calls.roster(
+        seq,
+        vec![person("a", true), person("b", false)],
+        vec![],
+        110,
+    );
+    let call = calls.current().unwrap();
+    assert!(call.inviting.is_some() && call.phase == Phase::Connected);
+    calls.roster(seq, vec![person("a", true), person("b", true)], vec![], 111);
+    assert!(calls.current().unwrap().inviting.is_none());
+    // The wait that ran along ends nothing any more.
+    calls.timeout(seq, Wait::Invite(1));
+    assert!(calls.current().unwrap().problem.is_none());
+    // Left since: rung again rather than added.
+    calls.roster(
+        seq,
+        vec![person("a", true), person("b", false)],
+        vec![],
+        112,
+    );
+    let out = calls.invite(seq, theirs, "B".into());
+    assert!(matches!(out[0], Effect::Invite { again: true, .. }));
+    // The call goes on until it is hung up, and is written down once.
+    let out = calls.hang_up(seq, 160);
+    let records = out.iter().filter(|e| matches!(e, Effect::Record(_)));
+    assert_eq!(records.count(), 1);
+}
+
+#[test]
+fn adding_someone_can_fail_in_words() {
+    let (mut calls, seq) = connected();
+    assert!(
+        calls
+            .invite(seq, "a@s.whatsapp.net".into(), "A".into())
+            .is_empty()
+    );
+    assert!(calls.current().unwrap().problem.is_some());
+    calls.invite(seq, "b".into(), "B".into());
+    assert!(calls.current().unwrap().problem.is_none());
+    calls.invite_failed(seq, 7);
+    assert!(calls.current().unwrap().inviting.is_some());
+    calls.invite_failed(seq, 1);
+    let call = calls.current().unwrap();
+    assert!(call.inviting.is_none() && call.problem.is_some());
+    calls.invite(seq, "c".into(), "C".into());
+    calls.timeout(seq, Wait::Invite(2));
+    assert_eq!(
+        calls.current().unwrap().problem,
+        Some("They didn\u{2019}t answer")
+    );
+    calls.hang_up(seq, 120);
+    assert!(calls.invite(seq, "b".into(), "B".into()).is_empty());
+}
+
+#[test]
+fn one_window_is_asked_for_by_its_number() {
+    let mut calls = Calls::default();
+    calls.start("a".into(), true, 100);
+    let seq = calls.current().unwrap().seq;
+    calls.placed(seq, "X".into(), 100);
+    calls.connected(seq, 101);
+    assert_eq!(
+        calls.share(seq, true, Some("42".into())),
+        [Effect::Screen {
+            seq,
+            ask: false,
+            window: Some("42".into())
+        }]
+    );
 }
