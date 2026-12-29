@@ -353,6 +353,7 @@ impl Wasabi {
         self.info = Default::default();
         self.info.contact.blocked = blocked;
         self.close_media();
+        self.pictures.leave_chat();
         self.replying_to = None;
         self.editing = None;
         self.problem = None;

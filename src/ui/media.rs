@@ -66,7 +66,10 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
     }
 
     /// Look an entry up, marking it as used.
-    pub fn get(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         let epoch = self.epoch;
         self.entries.get_mut(key).map(|held| {
             held.used = epoch;
@@ -135,6 +138,14 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
 /// Whether animated stickers move by themselves.
 static ANIMATE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(true));
 
+/// Focus is independent of the animation preference. A hovered sticker
+/// must stop too when the window is no longer in use.
+static FOCUSED: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+
+pub(super) fn set_focused(focused: bool) {
+    FOCUSED.send_if_modified(|now| std::mem::replace(now, focused) != focused);
+}
+
 /// Applies to stickers already on screen too.
 pub(super) fn set_animate(on: bool) {
     ANIMATE.send_if_modified(|now| std::mem::replace(now, on) != on);
@@ -146,10 +157,17 @@ async fn animate(
     delays: Vec<Duration>,
     mut animate: watch::Receiver<bool>,
     mut hovered: watch::Receiver<bool>,
+    mut focused: watch::Receiver<bool>,
     show: impl Fn(usize),
 ) {
     let mut at = 0;
     loop {
+        if !*focused.borrow_and_update() {
+            if focused.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
         if !(*animate.borrow_and_update() || *hovered.borrow_and_update()) {
             if at != 0 {
                 at = 0;
@@ -164,7 +182,13 @@ async fn animate(
             }
             continue;
         }
-        tokio::time::sleep(delays[at]).await;
+        tokio::select! {
+            _ = tokio::time::sleep(delays[at]) => {}
+            changed = focused.changed() => {
+                if changed.is_err() { return; }
+                continue;
+            }
+        }
         at = (at + 1) % delays.len();
         show(at);
     }
@@ -174,7 +198,7 @@ async fn animate(
 pub(super) struct Image {
     pub pixels: Pixels,
     bytes: usize,
-    _playing: Option<Abort>,
+    playing: Option<Abort>,
     /// Says the pointer is over it, for when stickers don't move by themselves.
     hovered: Option<watch::Sender<bool>>,
 }
@@ -197,7 +221,7 @@ impl Image {
             return Some(Self {
                 pixels: Pixels::from_rgba(width, height, rgba),
                 bytes,
-                _playing: None,
+                playing: None,
                 hovered: None,
             });
         }
@@ -210,14 +234,20 @@ impl Image {
         let shown = pixels.clone();
         let delays = frames.iter().map(|f| f.0).collect();
         let (hovered, over) = watch::channel(false);
-        let playing = Abort::spawn(animate(delays, ANIMATE.subscribe(), over, move |at| {
-            let (_, width, height, rgba) = &frames[at];
-            shown.set_shared(*width, *height, rgba.clone());
-        }));
+        let playing = Abort::spawn(animate(
+            delays,
+            ANIMATE.subscribe(),
+            over,
+            FOCUSED.subscribe(),
+            move |at| {
+                let (_, width, height, rgba) = &frames[at];
+                shown.set_shared(*width, *height, rgba.clone());
+            },
+        ));
         Some(Self {
             pixels,
             bytes,
-            _playing: Some(playing),
+            playing: Some(playing),
             hovered: Some(hovered),
         })
     }
@@ -322,6 +352,25 @@ impl Pictures {
         for slot in previews {
             cache.remove(&slot);
         }
+    }
+
+    /// Animated pictures keep advancing their pixels without a redraw.
+    /// Don't let cached stickers from previous chats keep timers alive.
+    pub(super) fn leave_chat(&mut self) {
+        let cache = self.cache.get_mut();
+        cache.entries.retain(|_, held| {
+            // A pending preview might itself be an animation.
+            let keep = held.value.request.is_none()
+                && !held
+                    .value
+                    .image
+                    .as_ref()
+                    .is_some_and(|i| i.playing.is_some());
+            if !keep {
+                cache.total -= held.cost;
+            }
+            keep
+        });
     }
 
     /// Forget everything decoded, to load it again as it's drawn.
@@ -1627,6 +1676,33 @@ mod tests {
         assert!(album_run(&messages, 5).unwrap().is_empty());
     }
 
+    #[test]
+    fn leaving_keeps_stills_but_stops_animated_and_pending_previews() {
+        let mut pictures = Pictures::default();
+        let cache = pictures.cache.get_mut();
+        for count in [1, 2] {
+            let mut picture = Picture::default();
+            picture.arrived(Ok(Preview {
+                frames: (0..count)
+                    .map(|_| image::Frame::new(image::RgbaImage::new(3, 3)))
+                    .collect(),
+                thumbnail: false,
+            }));
+            let bytes = picture.bytes();
+            cache.insert(Slot::Link(count.to_string().into()), picture, bytes);
+        }
+        cache.insert(
+            Slot::Link("pending".into()),
+            Picture::loading(Abort::spawn(std::future::pending())),
+            0,
+        );
+        pictures.leave_chat();
+        let cache = pictures.cache.get_mut();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total, 36);
+        assert!(cache.get(&Slot::Link("1".into())).is_some());
+    }
+
     #[tokio::test]
     async fn a_still_sticker_moves_only_under_the_pointer() {
         let (on, animate_rx) = watch::channel(false);
@@ -1634,7 +1710,8 @@ mod tests {
         let shown = Arc::new(Mutex::new(Vec::new()));
         let seen = shown.clone();
         let delays = vec![Duration::from_millis(5); 3];
-        let task = tokio::spawn(animate(delays, animate_rx, hovered, move |at| {
+        let (focus, focused) = watch::channel(true);
+        let task = tokio::spawn(animate(delays, animate_rx, hovered, focused, move |at| {
             seen.lock().unwrap().push(at);
         }));
         // Long enough for three frames on Windows, whose timers tick every 16 ms.
@@ -1646,6 +1723,14 @@ mod tests {
             switch.send_replace(true);
             wait().await;
             assert!(taken().starts_with(&[1, 2, 0]));
+            focus.send_replace(false);
+            wait().await;
+            taken();
+            wait().await;
+            assert!(taken().is_empty(), "background animation woke up");
+            focus.send_replace(true);
+            wait().await;
+            assert!(!taken().is_empty(), "focus should resume playback");
             switch.send_replace(false);
             wait().await;
             // It ends on the first frame, and stays there.
