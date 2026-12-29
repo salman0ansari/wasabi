@@ -8,11 +8,11 @@ icon 22 676 20 20
 fill 12 710 40 40 r20 #2d2e2e/100
 icon 22 720 20 20
 icon 18 758 28 28
-fill 64 0 512 800 r0 #161717/100
+fill 64 0 420 800 r0 #161717/100
 text 85 39 #fafafa/100 "Settings"
 icon 85 74 72 72
 text 172 107 #fafafa/100 "You"
-fill 85 164 470 40 r20 #242626/100
+fill 85 164 378 40 r20 #242626/100
 icon 101 176 16 16
 text 129 189 #a2a2a2/100 "Search settings"
 icon 87 235 20 20
@@ -36,23 +36,23 @@ text 129 596 #a2a2a2/100 "Keys for quick actions"
 icon 87 637 20 20
 text 129 642 #fafafa/100 "Help"
 text 129 663 #a2a2a2/100 "Version, licence, about wasabi"
-fill 576 0 704 800 r0 #1d1f1f/100
-icon 904 281 48 48
-text 895 358 #fafafa/100 "wasabi"
-text 822 388 #a2a2a2/100 "Select a chat to start messaging"
-fill 770 425 64 64 r16 #161717/100
-icon 790 445 24 24
-text 771 514 #a2a2a2/100 "New chat"
-fill 854 425 64 64 r16 #161717/100
-icon 874 445 24 24
-text 850 514 #a2a2a2/100 "New group"
-fill 938 425 64 64 r16 #161717/100
-icon 958 445 24 24
-text 946 514 #a2a2a2/100 "Starred"
-fill 1022 425 64 64 r16 #161717/100
-icon 1042 445 24 24
-text 1027 514 #a2a2a2/100 "Settings"
-fill 576 0 1 800 r0 #2d2e2e/100
+fill 484 0 796 800 r0 #1d1f1f/100
+icon 858 281 48 48
+text 849 358 #fafafa/100 "wasabi"
+text 776 388 #a2a2a2/100 "Select a chat to start messaging"
+fill 724 425 64 64 r16 #161717/100
+icon 744 445 24 24
+text 725 514 #a2a2a2/100 "New chat"
+fill 808 425 64 64 r16 #161717/100
+icon 828 445 24 24
+text 804 514 #a2a2a2/100 "New group"
+fill 892 425 64 64 r16 #161717/100
+icon 912 445 24 24
+text 900 514 #a2a2a2/100 "Starred"
+fill 976 425 64 64 r16 #161717/100
+icon 996 445 24 24
+text 981 514 #a2a2a2/100 "Settings"
+fill 484 0 1 800 r0 #2d2e2e/100
 icon 1188 24 15 15
 icon 1217 24 15 15
 icon 1246 24 15 15

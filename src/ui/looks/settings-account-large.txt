@@ -8,34 +8,35 @@ icon 22 956 20 20
 fill 12 990 40 40 r20 #f0eeec/100
 icon 22 1000 20 20
 icon 18 1038 28 28
-fill 64 0 512 1080 r0 #ffffff/100
+fill 64 0 420 1080 r0 #ffffff/100
 icon 87 22 20 20
 text 125 39 #0a0a0a/100 "Account"
 text 85 91 #0a0a0a/100 "Linked number"
-text 492 90 #636261/100 "Unknown"
+text 400 90 #636261/100 "Unknown"
 text 85 134 #0a0a0a/100 "Security notifications"
-text 85 155 #636261/100 "Say in a chat when a contact's security code changes"
-fill 515 126 40 24 r12 #636261/100
-fill 518 129 18 18 r9 #ffffff/100
-icon 87 188 20 20
-text 129 203 #c83732/100 "Unlink this device"
-fill 576 0 1344 1080 r0 #f7f5f3/100
-icon 1224 421 48 48
-text 1215 498 #0a0a0a/100 "wasabi"
-text 1142 528 #636261/100 "Select a chat to start messaging"
-fill 1090 565 64 64 r16 #ffffff/100
-icon 1110 585 24 24
-text 1091 654 #636261/100 "New chat"
-fill 1174 565 64 64 r16 #ffffff/100
-icon 1194 585 24 24
-text 1170 654 #636261/100 "New group"
-fill 1258 565 64 64 r16 #ffffff/100
-icon 1278 585 24 24
-text 1266 654 #636261/100 "Starred"
-fill 1342 565 64 64 r16 #ffffff/100
-icon 1362 585 24 24
-text 1347 654 #636261/100 "Settings"
-fill 576 0 1 1080 r0 #e5e4e2/100
+text 85 155 #636261/100 "Say in a chat when a contact's security code "
+text 85 175 #636261/100 "changes"
+fill 423 136 40 24 r12 #636261/100
+fill 426 139 18 18 r9 #ffffff/100
+icon 87 208 20 20
+text 129 223 #c83732/100 "Unlink this device"
+fill 484 0 1436 1080 r0 #f7f5f3/100
+icon 1178 421 48 48
+text 1169 498 #0a0a0a/100 "wasabi"
+text 1096 528 #636261/100 "Select a chat to start messaging"
+fill 1044 565 64 64 r16 #ffffff/100
+icon 1064 585 24 24
+text 1045 654 #636261/100 "New chat"
+fill 1128 565 64 64 r16 #ffffff/100
+icon 1148 585 24 24
+text 1124 654 #636261/100 "New group"
+fill 1212 565 64 64 r16 #ffffff/100
+icon 1232 585 24 24
+text 1220 654 #636261/100 "Starred"
+fill 1296 565 64 64 r16 #ffffff/100
+icon 1316 585 24 24
+text 1301 654 #636261/100 "Settings"
+fill 484 0 1 1080 r0 #e5e4e2/100
 icon 1828 24 15 15
 icon 1857 24 15 15
 icon 1886 24 15 15

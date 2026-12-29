@@ -8,7 +8,7 @@ icon 22 956 20 20
 fill 12 990 40 40 r20 #f0eeec/100
 icon 22 1000 20 20
 icon 18 1038 28 28
-fill 64 0 512 1080 r0 #ffffff/100
+fill 64 0 420 1080 r0 #ffffff/100
 icon 87 22 20 20
 text 125 39 #0a0a0a/100 "Chats"
 text 85 89 #636261/100 "Appearance"
@@ -19,8 +19,8 @@ text 160 170 #636261/100 "Dark"
 text 218 170 #636261/100 "System"
 text 85 218 #0a0a0a/100 "Wallpaper pattern"
 text 85 239 #636261/100 "The doodles behind a chat"
-fill 515 210 40 24 r12 #187a4c/100
-fill 534 213 18 18 r9 #ffffff/100
+fill 423 210 40 24 r12 #187a4c/100
+fill 442 213 18 18 r9 #ffffff/100
 text 85 281 #0a0a0a/100 "Chat background"
 text 85 302 #636261/100 "Default"
 fill 85 317 32 32 r16 #f5f1eb/100
@@ -34,12 +34,12 @@ fill 325 317 32 32 r16 #f5e7cb/100
 fill 365 317 32 32 r16 #e4e6e8/100
 text 85 388 #0a0a0a/100 "Compact"
 text 85 408 #636261/100 "Smaller rows, more on the screen"
-fill 515 380 40 24 r12 #636261/100
-fill 518 383 18 18 r9 #ffffff/100
+fill 423 380 40 24 r12 #636261/100
+fill 426 383 18 18 r9 #ffffff/100
 text 85 450 #0a0a0a/100 "Reduce motion"
 text 85 471 #636261/100 "Always on when your system asks for it"
-fill 515 443 40 24 r12 #187a4c/100
-fill 534 446 18 18 r9 #ffffff/100
+fill 423 443 40 24 r12 #187a4c/100
+fill 442 446 18 18 r9 #ffffff/100
 text 85 513 #0a0a0a/100 "Message text size"
 text 100 552 #636261/100 "Small"
 fill 151 532 73 30 r15 #d9fdd3/100
@@ -57,8 +57,8 @@ text 100 786 #15603e/100 "Standard"
 text 187 786 #636261/100 "HD"
 text 85 834 #0a0a0a/100 "Animate stickers and GIFs"
 text 85 855 #636261/100 "They move by themselves"
-fill 515 826 40 24 r12 #187a4c/100
-fill 534 829 18 18 r9 #ffffff/100
+fill 423 826 40 24 r12 #187a4c/100
+fill 442 829 18 18 r9 #ffffff/100
 text 85 895 #636261/100 "Typing"
 text 85 937 #0a0a0a/100 "Send with"
 text 85 958 #636261/100 "Shift+Enter starts a new line"
@@ -67,25 +67,25 @@ text 100 996 #15603e/100 "Enter"
 text 162 996 #636261/100 "Ctrl+Enter"
 text 85 1044 #0a0a0a/100 "Replace text with emoji"
 text 85 1065 #636261/100 "Such as :) when a space follows"
-fill 515 1036 40 24 r12 #187a4c/100
-fill 534 1039 18 18 r9 #ffffff/100
-fill 576 0 1344 1080 r0 #f7f5f3/100
-icon 1224 421 48 48
-text 1215 498 #0a0a0a/100 "wasabi"
-text 1142 528 #636261/100 "Select a chat to start messaging"
-fill 1090 565 64 64 r16 #ffffff/100
-icon 1110 585 24 24
-text 1091 654 #636261/100 "New chat"
-fill 1174 565 64 64 r16 #ffffff/100
-icon 1194 585 24 24
-text 1170 654 #636261/100 "New group"
-fill 1258 565 64 64 r16 #ffffff/100
-icon 1278 585 24 24
-text 1266 654 #636261/100 "Starred"
-fill 1342 565 64 64 r16 #ffffff/100
-icon 1362 585 24 24
-text 1347 654 #636261/100 "Settings"
-fill 576 0 1 1080 r0 #e5e4e2/100
+fill 423 1036 40 24 r12 #187a4c/100
+fill 442 1039 18 18 r9 #ffffff/100
+fill 484 0 1436 1080 r0 #f7f5f3/100
+icon 1178 421 48 48
+text 1169 498 #0a0a0a/100 "wasabi"
+text 1096 528 #636261/100 "Select a chat to start messaging"
+fill 1044 565 64 64 r16 #ffffff/100
+icon 1064 585 24 24
+text 1045 654 #636261/100 "New chat"
+fill 1128 565 64 64 r16 #ffffff/100
+icon 1148 585 24 24
+text 1124 654 #636261/100 "New group"
+fill 1212 565 64 64 r16 #ffffff/100
+icon 1232 585 24 24
+text 1220 654 #636261/100 "Starred"
+fill 1296 565 64 64 r16 #ffffff/100
+icon 1316 585 24 24
+text 1301 654 #636261/100 "Settings"
+fill 484 0 1 1080 r0 #e5e4e2/100
 icon 1828 24 15 15
 icon 1857 24 15 15
 icon 1886 24 15 15

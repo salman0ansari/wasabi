@@ -8,12 +8,12 @@ icon 22 154 20 20
 icon 22 676 20 20
 icon 22 720 20 20
 icon 18 758 28 28
-fill 64 0 512 800 r0 #161717/100
+fill 64 0 420 800 r0 #161717/100
 text 85 39 #fafafa/100 "Chats"
-icon 481 22 20 20
-fill 519 14 36 36 r18 #21c063/100
-icon 527 22 20 20
-fill 85 66 470 40 r20 #2d2e2e/100
+icon 389 22 20 20
+fill 427 14 36 36 r18 #21c063/100
+icon 435 22 20 20
+fill 85 66 378 40 r20 #2d2e2e/100
 icon 101 77 18 18
 text 133 91 #a2a2a2/100 "Search or start new chat"
 fill 85 116 42 32 r16 #103529/100
@@ -26,41 +26,41 @@ icon 422 124 16 16
 fill 88 170 48 48 r24 #23482b/100
 icon 99 181 26 26
 text 151 189 #fafafa/100 "Walking club"
-text 495 187 #21c063/100 "05/03/24"
+text 403 187 #21c063/100 "05/03/24"
 text 151 212 #a2a2a2/100 "Both"
-icon 511 200 15 15
-fill 530 197 20 20 r10 #21c063/100
-text 536 211 #161717/100 "2"
+icon 419 200 15 15
+fill 438 197 20 20 r10 #21c063/100
+text 444 211 #161717/100 "2"
 fill 88 246 48 48 r24 #234827/100
 text 99 276 #92e89c/100 "ME"
 text 151 265 #fafafa/100 "Mia Example"
-text 497 263 #a2a2a2/100 "05/03/24"
+text 405 263 #a2a2a2/100 "05/03/24"
 text 151 288 #a2a2a2/100 "Photo: The view"
 fill 88 322 48 48 r24 #483123/100
 text 102 352 #e8b192/100 "LS"
 text 151 341 #fafafa/100 "Lee Sample"
-text 495 339 #21c063/100 "03/03/24"
+text 403 339 #21c063/100 "03/03/24"
 text 151 364 #21c063/100 "Draft:"
 text 192 364 #a2a2a2/100 "You’re wel"
-fill 530 349 20 20 r10 #21c063/100
-text 537 363 #161717/100 "1"
-fill 576 0 704 800 r0 #1d1f1f/100
-icon 904 281 48 48
-text 895 358 #fafafa/100 "wasabi"
-text 822 388 #a2a2a2/100 "Select a chat to start messaging"
-fill 770 425 64 64 r16 #161717/100
-icon 790 445 24 24
-text 771 514 #a2a2a2/100 "New chat"
-fill 854 425 64 64 r16 #161717/100
-icon 874 445 24 24
-text 850 514 #a2a2a2/100 "New group"
-fill 938 425 64 64 r16 #161717/100
-icon 958 445 24 24
-text 946 514 #a2a2a2/100 "Starred"
-fill 1022 425 64 64 r16 #161717/100
-icon 1042 445 24 24
-text 1027 514 #a2a2a2/100 "Settings"
-fill 576 0 1 800 r0 #2d2e2e/100
+fill 438 349 20 20 r10 #21c063/100
+text 445 363 #161717/100 "1"
+fill 484 0 796 800 r0 #1d1f1f/100
+icon 858 281 48 48
+text 849 358 #fafafa/100 "wasabi"
+text 776 388 #a2a2a2/100 "Select a chat to start messaging"
+fill 724 425 64 64 r16 #161717/100
+icon 744 445 24 24
+text 725 514 #a2a2a2/100 "New chat"
+fill 808 425 64 64 r16 #161717/100
+icon 828 445 24 24
+text 804 514 #a2a2a2/100 "New group"
+fill 892 425 64 64 r16 #161717/100
+icon 912 445 24 24
+text 900 514 #a2a2a2/100 "Starred"
+fill 976 425 64 64 r16 #161717/100
+icon 996 445 24 24
+text 981 514 #a2a2a2/100 "Settings"
+fill 484 0 1 800 r0 #2d2e2e/100
 fill 0 0 1280 800 r0 #1d1f1f/100
 icon 22 22 20 20
 fill 560 231 160 160 r80 #234827/100

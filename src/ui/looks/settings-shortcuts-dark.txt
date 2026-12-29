@@ -8,72 +8,72 @@ icon 22 676 20 20
 fill 12 710 40 40 r20 #2d2e2e/100
 icon 22 720 20 20
 icon 18 758 28 28
-fill 64 0 512 800 r0 #161717/100
+fill 64 0 420 800 r0 #161717/100
 icon 87 22 20 20
 text 125 39 #fafafa/100 "Keyboard shortcuts"
 text 85 89 #a2a2a2/100 "Anywhere"
 text 85 126 #fafafa/100 "Command palette"
-fill 501 110 54 21 r6 #242626/100
-text 509 125 #a2a2a2/100 "Ctrl+K"
+fill 409 110 54 21 r6 #242626/100
+text 417 125 #a2a2a2/100 "Ctrl+K"
 text 85 159 #fafafa/100 "Close or go back"
-fill 497 143 58 21 r6 #242626/100
-text 505 158 #a2a2a2/100 "Escape"
+fill 405 143 58 21 r6 #242626/100
+text 413 158 #a2a2a2/100 "Escape"
 text 85 192 #fafafa/100 "Search chats"
-fill 503 176 52 21 r6 #242626/100
-text 511 191 #a2a2a2/100 "Ctrl+F"
+fill 411 176 52 21 r6 #242626/100
+text 419 191 #a2a2a2/100 "Ctrl+F"
 text 85 238 #fafafa/100 "Next chat"
-fill 489 209 66 22 r6 #242626/100
-text 497 224 #a2a2a2/100 "Ctrl+Tab"
-fill 471 235 84 21 r6 #242626/100
-text 479 250 #a2a2a2/100 "Ctrl+Shift+]"
+fill 397 209 66 22 r6 #242626/100
+text 405 224 #a2a2a2/100 "Ctrl+Tab"
+fill 379 235 84 21 r6 #242626/100
+text 387 250 #a2a2a2/100 "Ctrl+Shift+]"
 text 85 296 #fafafa/100 "Previous chat"
-fill 455 268 100 21 r6 #242626/100
-text 463 283 #a2a2a2/100 "Ctrl+Shift+Tab"
-fill 471 293 84 21 r6 #242626/100
-text 479 308 #a2a2a2/100 "Ctrl+Shift+["
+fill 363 268 100 21 r6 #242626/100
+text 371 283 #a2a2a2/100 "Ctrl+Shift+Tab"
+fill 379 293 84 21 r6 #242626/100
+text 387 308 #a2a2a2/100 "Ctrl+Shift+["
 text 85 342 #fafafa/100 "Archive or unarchive chat"
-fill 502 326 53 21 r6 #242626/100
-text 510 341 #a2a2a2/100 "Ctrl+E"
+fill 410 326 53 21 r6 #242626/100
+text 418 341 #a2a2a2/100 "Ctrl+E"
 text 85 375 #fafafa/100 "Mute or unmute chat"
-fill 464 359 91 21 r6 #242626/100
-text 472 374 #a2a2a2/100 "Ctrl+Shift+M"
+fill 372 359 91 21 r6 #242626/100
+text 380 374 #a2a2a2/100 "Ctrl+Shift+M"
 text 85 408 #fafafa/100 "Mark chat as unread"
-fill 466 392 89 22 r6 #242626/100
-text 474 407 #a2a2a2/100 "Ctrl+Shift+U"
+fill 374 392 89 22 r6 #242626/100
+text 382 407 #a2a2a2/100 "Ctrl+Shift+U"
 text 85 441 #fafafa/100 "Pin or unpin chat"
-fill 467 426 88 21 r6 #242626/100
-text 475 441 #a2a2a2/100 "Ctrl+Shift+P"
+fill 375 426 88 21 r6 #242626/100
+text 383 441 #a2a2a2/100 "Ctrl+Shift+P"
 text 85 478 #a2a2a2/100 "Writing"
 text 85 514 #fafafa/100 "Send message"
-fill 508 499 47 21 r6 #242626/100
-text 516 514 #a2a2a2/100 "Enter"
+fill 416 499 47 21 r6 #242626/100
+text 424 514 #a2a2a2/100 "Enter"
 text 85 547 #fafafa/100 "New line"
-fill 474 532 81 21 r6 #242626/100
-text 482 547 #a2a2a2/100 "Shift+Enter"
+fill 382 532 81 21 r6 #242626/100
+text 390 547 #a2a2a2/100 "Shift+Enter"
 text 85 584 #a2a2a2/100 "Photos and Status"
 text 85 633 #fafafa/100 "Previous and next"
-fill 517 605 38 21 r6 #242626/100
-text 525 620 #a2a2a2/100 "Left"
-fill 509 630 46 21 r6 #242626/100
-text 517 645 #a2a2a2/100 "Right"
+fill 425 605 38 21 r6 #242626/100
+text 433 620 #a2a2a2/100 "Left"
+fill 417 630 46 21 r6 #242626/100
+text 425 645 #a2a2a2/100 "Right"
 text 85 684 #a2a2a2/100 "Change these in ~/.config/wasabi/keymap.toml."
-fill 576 0 704 800 r0 #1d1f1f/100
-icon 904 281 48 48
-text 895 358 #fafafa/100 "wasabi"
-text 822 388 #a2a2a2/100 "Select a chat to start messaging"
-fill 770 425 64 64 r16 #161717/100
-icon 790 445 24 24
-text 771 514 #a2a2a2/100 "New chat"
-fill 854 425 64 64 r16 #161717/100
-icon 874 445 24 24
-text 850 514 #a2a2a2/100 "New group"
-fill 938 425 64 64 r16 #161717/100
-icon 958 445 24 24
-text 946 514 #a2a2a2/100 "Starred"
-fill 1022 425 64 64 r16 #161717/100
-icon 1042 445 24 24
-text 1027 514 #a2a2a2/100 "Settings"
-fill 576 0 1 800 r0 #2d2e2e/100
+fill 484 0 796 800 r0 #1d1f1f/100
+icon 858 281 48 48
+text 849 358 #fafafa/100 "wasabi"
+text 776 388 #a2a2a2/100 "Select a chat to start messaging"
+fill 724 425 64 64 r16 #161717/100
+icon 744 445 24 24
+text 725 514 #a2a2a2/100 "New chat"
+fill 808 425 64 64 r16 #161717/100
+icon 828 445 24 24
+text 804 514 #a2a2a2/100 "New group"
+fill 892 425 64 64 r16 #161717/100
+icon 912 445 24 24
+text 900 514 #a2a2a2/100 "Starred"
+fill 976 425 64 64 r16 #161717/100
+icon 996 445 24 24
+text 981 514 #a2a2a2/100 "Settings"
+fill 484 0 1 800 r0 #2d2e2e/100
 icon 1188 24 15 15
 icon 1217 24 15 15
 icon 1246 24 15 15

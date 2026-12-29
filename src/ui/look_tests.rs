@@ -136,6 +136,7 @@ impl Window {
             let app = slot.get().unwrap().clone();
             let chats = chats::load(&paths).unwrap();
             let mut this = Wasabi::empty(app, paths, commands, settings, false, opener);
+            this.placement = frame::Placement::default();
             this.link = Link::Online;
             this.show_chats(chats);
             this

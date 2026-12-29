@@ -8,58 +8,58 @@ icon 22 676 20 20
 fill 12 710 40 40 r20 #2d2e2e/100
 icon 22 720 20 20
 icon 18 758 28 28
-fill 64 0 512 800 r0 #161717/100
+fill 64 0 420 800 r0 #161717/100
 icon 87 22 20 20
 text 125 39 #fafafa/100 "Notifications"
 text 85 91 #fafafa/100 "Message notifications"
 text 85 112 #a2a2a2/100 "On"
-fill 515 83 40 24 r12 #21c063/100
-fill 534 86 18 18 r9 #ffffff/100
+fill 423 83 40 24 r12 #21c063/100
+fill 442 86 18 18 r9 #ffffff/100
 text 85 154 #fafafa/100 "Group notifications"
 text 85 175 #a2a2a2/100 "New messages in groups"
-fill 515 146 40 24 r12 #21c063/100
-fill 534 149 18 18 r9 #ffffff/100
+fill 423 146 40 24 r12 #21c063/100
+fill 442 149 18 18 r9 #ffffff/100
 text 85 217 #fafafa/100 "Reaction notifications"
 text 85 238 #a2a2a2/100 "Reactions to your messages"
-fill 515 209 40 24 r12 #a2a2a2/100
-fill 518 212 18 18 r9 #ffffff/100
+fill 423 209 40 24 r12 #a2a2a2/100
+fill 426 212 18 18 r9 #ffffff/100
 text 85 280 #fafafa/100 "Status notifications"
 text 85 300 #a2a2a2/100 "When a contact posts a Status"
-fill 515 272 40 24 r12 #a2a2a2/100
-fill 518 275 18 18 r9 #ffffff/100
+fill 423 272 40 24 r12 #a2a2a2/100
+fill 426 275 18 18 r9 #ffffff/100
 text 85 342 #fafafa/100 "Play sound"
 text 85 363 #a2a2a2/100 "For incoming notifications"
-fill 515 335 40 24 r12 #21c063/100
-fill 534 338 18 18 r9 #ffffff/100
+fill 423 335 40 24 r12 #21c063/100
+fill 442 338 18 18 r9 #ffffff/100
 text 85 403 #a2a2a2/100 "Show in notifications"
 fill 90 437 10 9 r4 #21c063/100
 text 125 447 #fafafa/100 "Chat, sender and message"
 text 125 494 #fafafa/100 "Only who it's from"
 text 125 541 #fafafa/100 "Only “New message”"
 text 85 595 #fafafa/100 "Send test notification"
-text 496 594 #21c063/100 "Send"
+text 404 594 #21c063/100 "Send"
 text 85 644 #a2a2a2/100 "Sent messages"
 text 85 686 #fafafa/100 "Play sound for outgoing messages"
 text 85 707 #a2a2a2/100 "A short tick when a message goes out"
-fill 515 678 40 24 r12 #a2a2a2/100
-fill 518 681 18 18 r9 #ffffff/100
-fill 576 0 704 800 r0 #1d1f1f/100
-icon 904 281 48 48
-text 895 358 #fafafa/100 "wasabi"
-text 822 388 #a2a2a2/100 "Select a chat to start messaging"
-fill 770 425 64 64 r16 #161717/100
-icon 790 445 24 24
-text 771 514 #a2a2a2/100 "New chat"
-fill 854 425 64 64 r16 #161717/100
-icon 874 445 24 24
-text 850 514 #a2a2a2/100 "New group"
-fill 938 425 64 64 r16 #161717/100
-icon 958 445 24 24
-text 946 514 #a2a2a2/100 "Starred"
-fill 1022 425 64 64 r16 #161717/100
-icon 1042 445 24 24
-text 1027 514 #a2a2a2/100 "Settings"
-fill 576 0 1 800 r0 #2d2e2e/100
+fill 423 678 40 24 r12 #a2a2a2/100
+fill 426 681 18 18 r9 #ffffff/100
+fill 484 0 796 800 r0 #1d1f1f/100
+icon 858 281 48 48
+text 849 358 #fafafa/100 "wasabi"
+text 776 388 #a2a2a2/100 "Select a chat to start messaging"
+fill 724 425 64 64 r16 #161717/100
+icon 744 445 24 24
+text 725 514 #a2a2a2/100 "New chat"
+fill 808 425 64 64 r16 #161717/100
+icon 828 445 24 24
+text 804 514 #a2a2a2/100 "New group"
+fill 892 425 64 64 r16 #161717/100
+icon 912 445 24 24
+text 900 514 #a2a2a2/100 "Starred"
+fill 976 425 64 64 r16 #161717/100
+icon 996 445 24 24
+text 981 514 #a2a2a2/100 "Settings"
+fill 484 0 1 800 r0 #2d2e2e/100
 icon 1188 24 15 15
 icon 1217 24 15 15
 icon 1246 24 15 15

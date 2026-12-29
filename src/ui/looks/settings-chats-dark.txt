@@ -8,7 +8,7 @@ icon 22 676 20 20
 fill 12 710 40 40 r20 #2d2e2e/100
 icon 22 720 20 20
 icon 18 758 28 28
-fill 64 0 512 800 r0 #161717/100
+fill 64 0 420 800 r0 #161717/100
 icon 87 22 20 20
 text 125 39 #fafafa/100 "Chats"
 text 85 89 #a2a2a2/100 "Appearance"
@@ -19,8 +19,8 @@ text 160 170 #d9fdd3/100 "Dark"
 text 218 170 #a2a2a2/100 "System"
 text 85 218 #fafafa/100 "Wallpaper pattern"
 text 85 239 #a2a2a2/100 "The doodles behind a chat"
-fill 515 210 40 24 r12 #21c063/100
-fill 534 213 18 18 r9 #ffffff/100
+fill 423 210 40 24 r12 #21c063/100
+fill 442 213 18 18 r9 #ffffff/100
 text 85 281 #fafafa/100 "Chat background"
 text 85 302 #a2a2a2/100 "Default"
 fill 85 317 32 32 r16 #161717/100
@@ -34,12 +34,12 @@ fill 325 317 32 32 r16 #221c12/100
 fill 365 317 32 32 r16 #1b1d1f/100
 text 85 388 #fafafa/100 "Compact"
 text 85 408 #a2a2a2/100 "Smaller rows, more on the screen"
-fill 515 380 40 24 r12 #a2a2a2/100
-fill 518 383 18 18 r9 #ffffff/100
+fill 423 380 40 24 r12 #a2a2a2/100
+fill 426 383 18 18 r9 #ffffff/100
 text 85 450 #fafafa/100 "Reduce motion"
 text 85 471 #a2a2a2/100 "Always on when your system asks for it"
-fill 515 443 40 24 r12 #21c063/100
-fill 534 446 18 18 r9 #ffffff/100
+fill 423 443 40 24 r12 #21c063/100
+fill 442 446 18 18 r9 #ffffff/100
 text 85 513 #fafafa/100 "Message text size"
 text 100 552 #a2a2a2/100 "Small"
 fill 151 532 73 30 r15 #103529/100
@@ -55,23 +55,23 @@ text 85 748 #a2a2a2/100 "Smaller, and quicker to send"
 fill 88 766 85 30 r15 #103529/100
 text 100 786 #d9fdd3/100 "Standard"
 text 187 786 #a2a2a2/100 "HD"
-fill 576 0 704 800 r0 #1d1f1f/100
-icon 904 281 48 48
-text 895 358 #fafafa/100 "wasabi"
-text 822 388 #a2a2a2/100 "Select a chat to start messaging"
-fill 770 425 64 64 r16 #161717/100
-icon 790 445 24 24
-text 771 514 #a2a2a2/100 "New chat"
-fill 854 425 64 64 r16 #161717/100
-icon 874 445 24 24
-text 850 514 #a2a2a2/100 "New group"
-fill 938 425 64 64 r16 #161717/100
-icon 958 445 24 24
-text 946 514 #a2a2a2/100 "Starred"
-fill 1022 425 64 64 r16 #161717/100
-icon 1042 445 24 24
-text 1027 514 #a2a2a2/100 "Settings"
-fill 576 0 1 800 r0 #2d2e2e/100
+fill 484 0 796 800 r0 #1d1f1f/100
+icon 858 281 48 48
+text 849 358 #fafafa/100 "wasabi"
+text 776 388 #a2a2a2/100 "Select a chat to start messaging"
+fill 724 425 64 64 r16 #161717/100
+icon 744 445 24 24
+text 725 514 #a2a2a2/100 "New chat"
+fill 808 425 64 64 r16 #161717/100
+icon 828 445 24 24
+text 804 514 #a2a2a2/100 "New group"
+fill 892 425 64 64 r16 #161717/100
+icon 912 445 24 24
+text 900 514 #a2a2a2/100 "Starred"
+fill 976 425 64 64 r16 #161717/100
+icon 996 445 24 24
+text 981 514 #a2a2a2/100 "Settings"
+fill 484 0 1 800 r0 #2d2e2e/100
 icon 1188 24 15 15
 icon 1217 24 15 15
 icon 1246 24 15 15
