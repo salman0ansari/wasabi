@@ -437,6 +437,9 @@ const MIGRATIONS: &[&str] = &[
     ",
 ];
 
+/// Before every message: a page that starts here has no lower end.
+const OLDEST: (i64, i64) = (i64::MIN, i64::MIN);
+
 /// The migration after which saved HD pairs are joined.
 const JOIN_TWINS: usize = 25;
 
@@ -826,24 +829,10 @@ impl Store {
     /// One person's Status posts after `since`, oldest first, however many
     /// others have posted meanwhile.
     pub fn status_posts(&self, sender: &str, since: i64) -> Result<Vec<Message>> {
-        const PAGE: usize = 500;
-        let mut posts = Vec::new();
-        let mut before = None;
-        loop {
-            let page = self.messages(STATUS, before, PAGE)?;
-            let Some(oldest) = page.first() else { break };
-            let last = page.len() < PAGE || oldest.ts <= since;
-            before = Some((oldest.ts, oldest.row));
-            posts.extend(page.into_iter().rev().filter(|m| {
-                m.sender_jid == sender
-                    && m.ts > since
-                    && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
-            }));
-            if last {
-                break;
-            }
-        }
-        posts.reverse();
+        let mut posts = self.read_page(STATUS, None, (since + 1, i64::MIN), usize::MAX, false)?;
+        posts.retain(|m| {
+            m.sender_jid == sender && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
+        });
         Ok(posts)
     }
 
@@ -1161,7 +1150,7 @@ impl Store {
         before: Option<(i64, i64)>,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        self.read_page(chat, before, limit, false)
+        self.read_page(chat, before, OLDEST, limit, false)
     }
 
     /// Newest visible shared items, independent of the thread's scroll position.
@@ -1174,7 +1163,7 @@ impl Store {
         let mut items = Vec::new();
         while items.len() < limit {
             let count = (limit - items.len()).max(6);
-            let page = self.read_page(chat, before, count, true)?;
+            let page = self.read_page(chat, before, OLDEST, count, true)?;
             let end = page.len() < count;
             before = page.last().map(|m| (m.ts, m.row));
             items.extend(
@@ -1193,10 +1182,12 @@ impl Store {
         &self,
         chat: &str,
         before: Option<(i64, i64)>,
+        from: (i64, i64),
         limit: usize,
         shared: bool,
     ) -> Result<Vec<Message>> {
         let (ts, row) = before.unwrap_or((i64::MAX, i64::MAX));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare_cached(
             "SELECT m.row, m.chat_jid, m.msg_id, m.sender_jid,
                     COALESCE(ct.full_name, ct.push_name),
@@ -1216,6 +1207,7 @@ impl Store {
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
              WHERE m.chat_jid = ?1 AND (m.ts, m.row) < (?2, ?3)
+               AND (m.ts, m.row) >= (?6, ?7)
                AND (NOT ?5 OR (
                    ((m.kind IN ('image','video','document') AND m.raw IS NOT NULL)
                     OR (m.kind='text' AND (instr(m.body,'http') OR instr(m.body,'www.'))))
@@ -1227,7 +1219,7 @@ impl Store {
              LIMIT ?4",
         )?;
         let mut out = stmt
-            .query_map(params![chat, ts, row, limit as i64, shared], |r| {
+            .query_map(params![chat, ts, row, limit, shared, from.0, from.1], |r| {
                 let mut kind = Kind::parse(&r.get::<_, String>(7)?);
                 let mut body: Option<String> = r.get(8)?;
                 let raw = r.get_ref(17)?.as_blob().ok();
@@ -1277,7 +1269,7 @@ impl Store {
             return Ok(out);
         }
         out.reverse();
-        let mut reactions = self.reactions(chat, ts, row, limit)?;
+        let mut reactions = self.reactions(chat, (ts, row), from, limit)?;
         if !reactions.is_empty() {
             for m in &mut out {
                 if let Some(r) = reactions.remove(&m.msg_id) {
@@ -1354,21 +1346,21 @@ impl Store {
     fn reactions(
         &self,
         chat: &str,
-        ts: i64,
-        row: i64,
-        limit: usize,
+        (ts, row): (i64, i64),
+        from: (i64, i64),
+        limit: i64,
     ) -> Result<std::collections::HashMap<String, Vec<Reaction>>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT msg_id, emoji, COUNT(*), MAX(reactor = 'me') FROM reactions
              WHERE chat_jid = ?1 AND emoji != '' AND msg_id IN (
                  SELECT msg_id FROM messages
-                 WHERE chat_jid = ?1 AND (ts, row) < (?2, ?3)
+                 WHERE chat_jid = ?1 AND (ts, row) < (?2, ?3) AND (ts, row) >= (?5, ?6)
                  ORDER BY ts DESC, row DESC LIMIT ?4)
              GROUP BY msg_id, emoji
              ORDER BY MIN(ts)",
         )?;
         let mut out: std::collections::HashMap<String, Vec<Reaction>> = Default::default();
-        let rows = stmt.query_map(params![chat, ts, row, limit as i64], |r| {
+        let rows = stmt.query_map(params![chat, ts, row, limit, from.0, from.1], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 Reaction {
@@ -1610,17 +1602,7 @@ impl Store {
     /// Every message of a chat from `from` (inclusive) to the newest, oldest
     /// first. Used to refresh an open thread without losing its loaded range.
     pub fn messages_from(&self, chat: &str, from: (i64, i64)) -> Result<Vec<Message>> {
-        let mut out = Vec::new();
-        let mut before = None;
-        loop {
-            let page = self.messages(chat, before, 500)?;
-            let done = page.len() < 500 || page.first().is_some_and(|m| (m.ts, m.row) <= from);
-            before = page.first().map(|m| (m.ts, m.row));
-            out.splice(0..0, page.into_iter().filter(|m| (m.ts, m.row) >= from));
-            if done {
-                return Ok(out);
-            }
-        }
+        self.read_page(chat, None, from, usize::MAX, false)
     }
 
     /// Where a chat's messages stand: it changes whenever anything shown in
@@ -5259,6 +5241,25 @@ mod tests {
         s.write(|w| w.queue_text(A, "X1", "hi", 10, None)).unwrap();
         s.write(|w| w.server_ack("X1", false)).unwrap();
         assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Failed);
+    }
+
+    #[test]
+    fn a_refresh_reads_what_is_loaded_and_newer() {
+        let mut s = store();
+        s.write(|w| {
+            for i in 0..700 {
+                // Several share a second: their rows order them.
+                w.insert_message(&msg(A, A, &format!("m{i}"), 1 + i / 3, "x"))?;
+                w.react(A, &format!("m{i}"), B, false, "👍", 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let all = s.messages(A, None, 1000).unwrap();
+        for at in [0, 1, 350, 640, 699] {
+            let from = (all[at].ts, all[at].row);
+            assert_eq!(s.messages_from(A, from).unwrap(), all[at..], "{at}");
+        }
     }
 
     #[test]
