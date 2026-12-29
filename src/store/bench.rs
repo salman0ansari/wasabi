@@ -1,7 +1,7 @@
 //! How long the store takes on an account the size of a real one. Not run
 //! with the other tests:
 //!
-//! `cargo test --release store::bench -- --ignored --nocapture`
+//! `cargo test --locked store::bench -- --ignored --nocapture --test-threads=1`
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -93,7 +93,7 @@ fn time<T>(name: &str, runs: usize, mut f: impl FnMut(usize) -> T) {
     took.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.;
     println!(
-        "{name:<34} median {:>9.3} ms   p95 {:>9.3} ms",
+        "{name:<34} median {:>10.5} ms   p95 {:>10.5} ms",
         ms(took[runs / 2]),
         ms(took[(runs * 95 / 100).min(runs - 1)])
     );
@@ -227,4 +227,80 @@ fn an_account_of_a_real_size() {
         "reloads after the same name twice: {}",
         read.thread_version(BUSY).unwrap().1 - before.1
     );
+}
+
+/// Exercise the writer in isolation, without filesystem sync latency.
+/// Seed in bulk so even a version that scans the cache per insert can run it.
+#[test]
+#[ignore = "a benchmark"]
+fn busy_chat_and_full_cache() {
+    let mut db = Store::open(Path::new(":memory:")).unwrap();
+    const CAP: i64 = 10_000 * 4096;
+    db.import(|w| {
+        w.upsert_chat(BUSY, None, Some(3), None, None)?;
+        w.tx.run(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20000)
+             INSERT INTO messages(chat_jid,sender_jid,msg_id,from_me,ts,kind,raw)
+             SELECT ?1, 'sender', CAST(i AS TEXT), 0, i, 'image', x'01' FROM seq",
+            [BUSY],
+        )?;
+        w.tx.run(
+            "INSERT INTO media_cache(row,used,data)
+             SELECT row,row,zeroblob(4096) FROM messages WHERE row<=10000",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    time("history count, 3 unread", 100, |_| {
+        assert_eq!(db.write(|w| w.history_unread(BUSY, 0, 1000)).unwrap(), 3);
+    });
+    time("older read, 3 unread", 100, |n| {
+        db.write(|w| w.read_upto(BUSY, 1000 + n as i64, 20000))
+            .unwrap()
+    });
+    time("cache size, 10k items", 100, |_| {
+        assert_eq!(db.media_bytes().unwrap(), CAP as u64);
+    });
+    time("cache insert with one eviction", 100, |n| {
+        let row = 10001 + n as i64;
+        let key = MediaKey {
+            row,
+            chat: BUSY.into(),
+            sender: "sender".into(),
+            id: row.to_string(),
+        };
+        assert!(db.write(|w| w.cache_media(&key, &[1; 4096], CAP)).unwrap());
+    });
+    assert_eq!(db.media_bytes().unwrap(), CAP as u64);
+    assert_eq!(
+        db.conn
+            .one("SELECT MIN(row) FROM media_cache", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        101
+    );
+}
+
+#[test]
+#[ignore = "a benchmark"]
+fn one_status_poster() {
+    let mut db = Store::open(Path::new(":memory:")).unwrap();
+    db.import(|w| {
+        for i in 0..1200 {
+            let mut m = message(i);
+            m.chat_jid = STATUS.into();
+            m.from_me = false;
+            m.sender_jid = person(i % 400);
+            w.insert_message(&m)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    time("3 posts among 1200", 100, |n| {
+        let posts = db.status_posts(&person(n), 0).unwrap();
+        assert_eq!(posts.len(), 3);
+        posts
+    });
 }
