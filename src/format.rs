@@ -30,14 +30,25 @@ enum Style {
     Italic,
     Strike,
     Mono,
+    Link,
 }
 
 pub fn parse(input: &str) -> Formatted {
+    // Plain messages need neither the marker parser nor URL detection.
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'`' | b':' | b'.' | b'@'))
+    {
+        return Formatted {
+            text: input.to_owned(),
+            ..Default::default()
+        };
+    }
     let mut text = String::with_capacity(input.len());
     let mut spans = Vec::new();
     walk(input, &mut text, &mut spans);
     let links = find_links(&text);
-    let runs = flatten(&text, &spans, &links);
+    let runs = flatten(&spans, &links);
     Formatted { text, runs, links }
 }
 
@@ -60,7 +71,13 @@ fn walk(s: &str, out: &mut String, spans: &mut Vec<(Range<usize>, Style)>) {
     let b = s.as_bytes();
     let mut i = 0;
     let mut literal = 0;
+    // Once a search reaches the end of the line, another opener of
+    // that style on the same line cannot find a closer either.
+    let mut exhausted = [false; 4];
     while i < b.len() {
+        if b[i] == b'\n' {
+            exhausted.fill(false);
+        }
         // Code blocks: ```...```, across lines, nothing inside them counts.
         // Markers are ASCII, so `i` is a character boundary whenever b[i] is one.
         if b[i] == b'`'
@@ -72,13 +89,17 @@ fn walk(s: &str, out: &mut String, spans: &mut Vec<(Range<usize>, Style)>) {
             let start = out.len();
             out.push_str(&s[i + 3..i + 3 + end]);
             spans.push((start..out.len(), Style::Mono));
+            if s[i..i + 3 + end].contains('\n') {
+                exhausted.fill(false);
+            }
             i += 3 + end + 3;
             literal = i;
             continue;
         }
         if let Some(style) = marker(b[i])
+            && !exhausted[style as usize]
             && !wordy(s[..i].chars().next_back())
-            && let Some(close) = closer(s, i)
+            && let Some(close) = closer(s, i, &mut exhausted[style as usize])
         {
             out.push_str(&s[literal..i]);
             let start = out.len();
@@ -99,7 +120,7 @@ fn walk(s: &str, out: &mut String, spans: &mut Vec<(Range<usize>, Style)>) {
 }
 
 /// Where the marker opened at `open` closes, on the same line.
-fn closer(s: &str, open: usize) -> Option<usize> {
+fn closer(s: &str, open: usize, exhausted: &mut bool) -> Option<usize> {
     let b = s.as_bytes();
     let m = b[open];
     let first = s[open + 1..].chars().next()?;
@@ -109,7 +130,7 @@ fn closer(s: &str, open: usize) -> Option<usize> {
     let mut k = open + 1;
     while k < b.len() {
         match b[k] {
-            b'\n' => return None,
+            b'\n' => break,
             c if c == m => {
                 let before = s[..k].chars().next_back();
                 let after = s[k + 1..].chars().next();
@@ -121,6 +142,7 @@ fn closer(s: &str, open: usize) -> Option<usize> {
         }
         k += 1;
     }
+    *exhausted = true;
     None
 }
 
@@ -150,37 +172,48 @@ fn find_links(text: &str) -> Vec<(Range<usize>, String)> {
 
 /// Cut overlapping styles into stretches that each carry all their styles.
 fn flatten(
-    text: &str,
     spans: &[(Range<usize>, Style)],
     links: &[(Range<usize>, String)],
 ) -> Vec<(Range<usize>, Marks)> {
-    let mut cuts: Vec<usize> = spans
-        .iter()
-        .flat_map(|(r, _)| [r.start, r.end])
-        .chain(links.iter().flat_map(|(r, _)| [r.start, r.end]))
-        .collect();
-    cuts.sort_unstable();
-    cuts.dedup();
+    // Sweep the boundaries once. Checking every span at every boundary
+    // made drawing a long, heavily formatted message quadratic.
+    let mut edges = Vec::with_capacity(2 * (spans.len() + links.len()));
+    let mut add = |range: &Range<usize>, style| {
+        if !range.is_empty() {
+            edges.push((range.start, style, true));
+            edges.push((range.end, style, false));
+        }
+    };
+    for (range, style) in spans {
+        add(range, *style);
+    }
+    for (range, _) in links {
+        add(range, Style::Link);
+    }
+    edges.sort_unstable_by_key(|edge| edge.0);
+    let mut active = [0usize; 5];
     let mut runs: Vec<(Range<usize>, Marks)> = Vec::new();
-    for pair in cuts.windows(2) {
-        let range = pair[0]..pair[1];
-        if range.is_empty() || !text.is_char_boundary(range.start) {
+    for pair in edges.windows(2) {
+        let (start, style, opening) = pair[0];
+        let count = &mut active[style as usize];
+        if opening {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+        // All boundaries come from the parser or linkify. Apply all
+        // changes at one byte offset before emitting the following run.
+        let range = start..pair[1].0;
+        if range.is_empty() {
             continue;
         }
-        let mut marks = Marks::default();
-        for (r, style) in spans {
-            if r.start <= range.start && range.end <= r.end {
-                match style {
-                    Style::Bold => marks.bold = true,
-                    Style::Italic => marks.italic = true,
-                    Style::Strike => marks.strike = true,
-                    Style::Mono => marks.mono = true,
-                }
-            }
-        }
-        marks.link = links
-            .iter()
-            .any(|(r, _)| r.start <= range.start && range.end <= r.end);
+        let marks = Marks {
+            bold: active[Style::Bold as usize] > 0,
+            italic: active[Style::Italic as usize] > 0,
+            strike: active[Style::Strike as usize] > 0,
+            mono: active[Style::Mono as usize] > 0,
+            link: active[Style::Link as usize] > 0,
+        };
         if marks == Marks::default() {
             continue;
         }
@@ -279,6 +312,45 @@ mod tests {
                 "mailto:me@example.com"
             ]
         );
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_ranges_preserve_all_active_styles() {
+        let spans = [
+            (0..4, Style::Bold),
+            (2..5, Style::Bold),
+            (5..6, Style::Bold),
+            (2..4, Style::Italic),
+            (3..3, Style::Mono),
+        ];
+        let links = [(2..5, "url".to_owned())];
+        assert_eq!(
+            flatten(&spans, &links),
+            vec![
+                (0..2, B),
+                (
+                    2..4,
+                    Marks {
+                        italic: true,
+                        link: true,
+                        ..B
+                    }
+                ),
+                (4..5, Marks { link: true, ..B }),
+                (5..6, B),
+            ]
+        );
+    }
+
+    #[test]
+    fn unmatched_markers_do_not_hide_later_lines_or_other_styles() {
+        let prefix = "*open ".repeat(4096);
+        let result = parse(&format!("{prefix}_yes_\n*ok*"));
+        assert_eq!(result.text, format!("{prefix}yes\nok"));
+        assert_eq!(result.runs.len(), 2);
+        assert!(result.runs[0].1.italic && result.runs[1].1.bold);
+        assert_eq!(parse("*bad ```a\nb``` *ok*").text, "*bad a\nb ok");
+        assert_eq!(parse("* *valid*").text, "* valid");
     }
 
     #[test]
