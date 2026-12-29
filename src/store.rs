@@ -1942,6 +1942,17 @@ impl Store {
             .optional()?)
     }
 
+    /// A later event in the same batch can retract or replace a message
+    /// before notifications and plugins receive it.
+    pub fn matches_message(&self, chat: &str, sender: &str, id: &str, kind: Kind) -> Result<bool> {
+        Ok(self.conn.one(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind = ?4)",
+            params![chat, sender, id, kind.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// A message as WhatsApp sent it, and its chat.
     pub fn raw_message(&self, row: i64) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self
@@ -2338,7 +2349,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Store a message once. Returns true if it was new.
+    /// Store a message once. A tombstone gets a placeholder, but its
+    /// original content must never be treated as a new message.
     pub fn insert_message(&self, m: &NewMessage) -> Result<bool> {
         let chat = self.resolve(&m.chat_jid)?;
         let sender = if m.from_me {
@@ -2385,7 +2397,10 @@ impl Writer<'_> {
         {
             return Ok(false);
         }
-        let quote = m.quote.as_ref().filter(|_| kind != Kind::ViewOnce);
+        let quote = m
+            .quote
+            .as_ref()
+            .filter(|_| !matches!(kind, Kind::ViewOnce | Kind::Deleted));
         let quote_sender = match quote.and_then(|q| q.sender.as_deref()) {
             Some(ME) => Some(ME.to_owned()),
             Some(jid) if self.is_me(jid)? => Some(ME.to_owned()),
@@ -2478,7 +2493,7 @@ impl Writer<'_> {
                 }
             }
         }
-        Ok(inserted)
+        Ok(inserted && !revoked)
     }
 
     /// Whether this call already has its line: wasabi writes one for the
@@ -2626,8 +2641,9 @@ impl Writer<'_> {
             params![chat, sender, msg_id],
         )?;
         self.tx.run(
-            "UPDATE messages SET kind = 'deleted', body = NULL, raw = NULL, edited = 0
-             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3",
+            "UPDATE messages SET kind = 'deleted', body = NULL, raw = NULL, edited = 0,
+                 reply_id = NULL, reply_sender = NULL, reply_preview = NULL, reply_chat = NULL
+             WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind != 'deleted'",
             params![chat, sender, msg_id],
         )?;
         Ok(())
@@ -4633,14 +4649,31 @@ mod tests {
     fn revoke_before_message_never_shows_content() {
         let mut s = store();
         s.write(|w| {
-            w.revoke(A, A, false, "1")?;
-            w.insert_message(&msg(A, A, "1", 10, "secret"))?;
+            for id in ["before", "after"] {
+                let mut m = msg(A, A, id, 10, "secret");
+                m.quote = Some(NewQuote {
+                    msg_id: "q".into(),
+                    sender: Some(A.into()),
+                    preview: "private".into(),
+                    chat: None,
+                });
+                if id == "before" {
+                    w.revoke(A, A, false, id)?;
+                    assert!(!w.insert_message(&m)?);
+                } else {
+                    assert!(w.insert_message(&m)?);
+                    w.revoke(A, A, false, id)?;
+                }
+            }
             Ok(())
         })
         .unwrap();
-        let m = &s.messages(A, None, 50).unwrap()[0];
-        assert_eq!(m.kind, Kind::Deleted);
-        assert_eq!(m.body, None);
+        let messages = s.messages(A, None, 50).unwrap();
+        assert_eq!(messages.len(), 2);
+        for m in messages {
+            assert_eq!(m.kind, Kind::Deleted);
+            assert!(m.body.is_none() && m.quote.is_none() && !m.has_original);
+        }
     }
 
     #[test]

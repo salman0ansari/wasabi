@@ -28,18 +28,25 @@ fn arrive(
     ts: i64,
     message: wa::Message,
 ) -> Vec<Notice> {
+    deliver(db, vec![inbound(chat, sender, id, ts, message)])
+}
+
+fn inbound(chat: &str, sender: &str, id: &str, ts: i64, message: wa::Message) -> InboundMessage {
     let mut info = MessageInfo::default();
     info.source.chat = chat.parse().unwrap();
     info.source.sender = sender.parse().unwrap();
     info.source.is_from_me = sender == ME_PN;
     info.id = id.into();
     info.timestamp = whatsapp_rust::wacore::time::from_secs_or_now(ts);
-    let item = InboundMessage::builder()
+    InboundMessage::builder()
         .message(Arc::new(message))
         .info(Arc::new(info))
-        .build();
+        .build()
+}
+
+fn deliver(db: &mut Store, messages: Vec<InboundMessage>) -> Vec<Notice> {
     let batch = MessageBatch::builder()
-        .messages(vec![item].into())
+        .messages(messages.into())
         .origin(BatchOrigin::Live)
         .build();
     let (ui, mut rx) = futures::channel::mpsc::unbounded();
@@ -87,6 +94,21 @@ fn revoke(chat: &str, id: &str) -> wa::Message {
 }
 
 #[test]
+fn deleted_messages_do_not_notify_in_either_delivery_order() {
+    let mut db = store();
+    let t = now();
+    let original = |id| inbound(PN, PN, id, t, wa::Message::text("private"));
+    let deletion = |id| inbound(PN, PN, "revoke", t + 1, revoke(PN, id));
+    assert!(deliver(&mut db, vec![deletion("a")]).is_empty());
+    assert!(deliver(&mut db, vec![original("a")]).is_empty());
+    let notices = deliver(&mut db, vec![original("b"), deletion("b"), original("c")]);
+    assert_eq!(notices.len(), 1);
+    let messages = db.messages(PN, None, 10).unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(messages[..2].iter().all(|m| m.kind == Kind::Deleted));
+}
+
+#[test]
 fn a_reaction_to_ours_is_told_once() {
     let mut db = store();
     let t = now();
@@ -109,7 +131,17 @@ fn a_reaction_to_ours_is_told_once() {
     // An older one arriving late changes nothing.
     assert!(arrive(&mut db, PN, PN, "r4", t, reaction(PN, "mine", "❤️", 1500)).is_empty());
     // Ours, theirs' message, and one we don't hold.
-    assert!(arrive(&mut db, PN, ME_PN, "r5", t, reaction(PN, "mine", "🙏", 5000)).is_empty());
+    assert!(
+        arrive(
+            &mut db,
+            PN,
+            ME_PN,
+            "r5",
+            t,
+            reaction(PN, "mine", "🙏", 5000)
+        )
+        .is_empty()
+    );
     assert!(arrive(&mut db, PN, PN, "r6", t, reaction(PN, "theirs", "🙏", 6000)).is_empty());
     assert!(arrive(&mut db, PN, PN, "r7", t, reaction(PN, "gone", "🙏", 7000)).is_empty());
     // A muted chat says nothing.

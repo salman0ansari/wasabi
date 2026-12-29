@@ -4,6 +4,8 @@
 //! This is the only module that sees whatsapp-rust types.
 
 pub mod account;
+#[cfg(test)]
+mod alert_tests;
 mod call;
 mod channels;
 pub mod compose;
@@ -2189,6 +2191,14 @@ fn on_event(
                     if !f.from_me && chrono::Utc::now().timestamp() - f.ts < 86_400 {
                         notices.extend(store.status_notice(&f.sender, &f.id)?);
                     }
+                    continue;
+                }
+                // Keep intentional deletion events for plugins, but never
+                // announce a superseded original from the same batch.
+                if batch.messages.len() > 1
+                    && f.kind != Kind::Deleted
+                    && !store.matches_message(&f.chat, &f.sender, &f.id, f.kind)?
+                {
                     continue;
                 }
                 if let Some((key, message)) = f.once {
