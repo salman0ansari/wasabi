@@ -477,7 +477,37 @@ const MIGRATIONS: &[&str] = &[
         UPDATE media_usage SET bytes = bytes - length(old.data) + length(new.data);
     END;
     ",
+    // 32: the Status viewer opens one person's posts at a time.
+    "CREATE INDEX status_by_sender ON messages(sender_jid, ts, row)
+     WHERE chat_jid = 'status@broadcast';",
 ];
+
+/// The page and its reactions must use the same bounds and sender filter.
+#[derive(Clone, Copy)]
+enum ThreadSource<'a> {
+    Chat(&'a str),
+    Status(&'a str),
+}
+
+impl<'a> ThreadSource<'a> {
+    /// Only static SQL goes into the query. The chat or sender binds to ?1.
+    fn filter(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Chat(chat) => ("m.chat_jid = ?1", chat),
+            Self::Status(sender) => (
+                "m.chat_jid = 'status@broadcast' AND m.sender_jid = ?1",
+                sender,
+            ),
+        }
+    }
+
+    fn chat(self) -> &'a str {
+        match self {
+            Self::Chat(chat) => chat,
+            Self::Status(_) => STATUS,
+        }
+    }
+}
 
 /// Before every message: a page that starts here has no lower end.
 const OLDEST: (i64, i64) = (i64::MIN, i64::MIN);
@@ -754,7 +784,7 @@ impl Store {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.set_prepared_statement_cache_capacity(STATEMENTS);
+        Self::configure_statements(&conn)?;
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)
@@ -774,8 +804,20 @@ impl Store {
         )
         .with_context(|| format!("open {} read-only", path.display()))?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
-        conn.set_prepared_statement_cache_capacity(STATEMENTS);
+        Self::configure_statements(&conn)?;
         Ok(Store { conn })
+    }
+
+    fn configure_statements(conn: &Connection) -> Result<()> {
+        // Our indexed queries follow the same plan for every chat and
+        // page size. Avoid recompiling cached statements on each bind
+        // (particularly LIMIT and comparisons against partial indexes).
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            true,
+        )?;
+        conn.set_prepared_statement_cache_capacity(STATEMENTS);
+        Ok(())
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -896,10 +938,17 @@ impl Store {
     /// One person's Status posts after `since`, oldest first, however many
     /// others have posted meanwhile.
     pub fn status_posts(&self, sender: &str, since: i64) -> Result<Vec<Message>> {
-        let mut posts = self.read_page(STATUS, None, (since + 1, i64::MIN), usize::MAX, false)?;
-        posts.retain(|m| {
-            m.sender_jid == sender && !matches!(m.kind, Kind::Deleted | Kind::Unsupported)
-        });
+        let Some(first) = since.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let mut posts = self.read_page(
+            ThreadSource::Status(sender),
+            None,
+            (first, i64::MIN),
+            usize::MAX,
+            false,
+        )?;
+        posts.retain(|m| !matches!(m.kind, Kind::Deleted | Kind::Unsupported));
         Ok(posts)
     }
 
@@ -1221,7 +1270,7 @@ impl Store {
         before: Option<(i64, i64)>,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        self.read_page(chat, before, OLDEST, limit, false)
+        self.read_page(ThreadSource::Chat(chat), before, OLDEST, limit, false)
     }
 
     /// Newest visible shared items, independent of the thread's scroll position.
@@ -1234,7 +1283,7 @@ impl Store {
         let mut items = Vec::new();
         while items.len() < limit {
             let count = (limit - items.len()).max(6);
-            let page = self.read_page(chat, before, OLDEST, count, true)?;
+            let page = self.read_page(ThreadSource::Chat(chat), before, OLDEST, count, true)?;
             let end = page.len() < count;
             before = page.last().map(|m| (m.ts, m.row));
             items.extend(
@@ -1251,7 +1300,7 @@ impl Store {
 
     fn read_page(
         &self,
-        chat: &str,
+        source: ThreadSource<'_>,
         before: Option<(i64, i64)>,
         from: (i64, i64),
         limit: usize,
@@ -1259,7 +1308,9 @@ impl Store {
     ) -> Result<Vec<Message>> {
         let (ts, row) = before.unwrap_or((i64::MAX, i64::MAX));
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = self.conn.prepare_cached(
+        let (filter, key) = source.filter();
+        let chat = source.chat();
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT m.row, m.chat_jid, m.msg_id, m.sender_jid,
                     COALESCE(ct.full_name, ct.push_name),
                     m.from_me, m.ts, m.kind, m.body, m.edited, m.status,
@@ -1277,7 +1328,7 @@ impl Store {
              FROM messages m
              LEFT JOIN contacts ct ON ct.jid = m.sender_jid
              LEFT JOIN contacts rc ON rc.jid = m.reply_sender
-             WHERE m.chat_jid = ?1 AND (m.ts, m.row) < (?2, ?3)
+             WHERE {filter} AND (m.ts, m.row) < (?2, ?3)
                AND (m.ts, m.row) >= (?6, ?7)
                AND (NOT ?5 OR (
                    ((m.kind IN ('image','video','document') AND m.raw IS NOT NULL)
@@ -1287,10 +1338,10 @@ impl Store {
                          AND p.sender_jid=m.sender_jid AND p.msg_id=m.msg_id
                          AND (p.hide OR p.replace IS NOT NULL))))
              ORDER BY m.ts DESC, m.row DESC
-             LIMIT ?4",
-        )?;
+             LIMIT ?4"
+        ))?;
         let mut out = stmt
-            .query_map(params![chat, ts, row, limit, shared, from.0, from.1], |r| {
+            .query_map(params![key, ts, row, limit, shared, from.0, from.1], |r| {
                 let mut kind = Kind::parse(&r.get::<_, String>(7)?);
                 let mut body: Option<String> = r.get(8)?;
                 let raw = r.get_ref(17)?.as_blob().ok();
@@ -1340,7 +1391,7 @@ impl Store {
             return Ok(out);
         }
         out.reverse();
-        let mut reactions = self.reactions(chat, (ts, row), from, limit)?;
+        let mut reactions = self.reactions(source, (ts, row), from, limit)?;
         if !reactions.is_empty() {
             for m in &mut out {
                 if let Some(r) = reactions.remove(&m.msg_id) {
@@ -1416,31 +1467,35 @@ impl Store {
     /// message id.
     fn reactions(
         &self,
-        chat: &str,
+        source: ThreadSource<'_>,
         (ts, row): (i64, i64),
         from: (i64, i64),
         limit: i64,
     ) -> Result<std::collections::HashMap<String, Vec<Reaction>>> {
-        let mut stmt = self.conn.prepare_cached(
+        let (filter, key) = source.filter();
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT msg_id, emoji, COUNT(*), MAX(reactor = 'me') FROM reactions
-             WHERE chat_jid = ?1 AND emoji != '' AND msg_id IN (
-                 SELECT msg_id FROM messages
-                 WHERE chat_jid = ?1 AND (ts, row) < (?2, ?3) AND (ts, row) >= (?5, ?6)
+             WHERE chat_jid = ?7 AND emoji != '' AND msg_id IN (
+                 SELECT msg_id FROM messages m
+                 WHERE {filter} AND (ts, row) < (?2, ?3) AND (ts, row) >= (?5, ?6)
                  ORDER BY ts DESC, row DESC LIMIT ?4)
              GROUP BY msg_id, emoji
-             ORDER BY MIN(ts)",
-        )?;
+             ORDER BY MIN(ts)"
+        ))?;
         let mut out: std::collections::HashMap<String, Vec<Reaction>> = Default::default();
-        let rows = stmt.query_map(params![chat, ts, row, limit, from.0, from.1], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                Reaction {
-                    emoji: r.get(1)?,
-                    count: r.get(2)?,
-                    mine: r.get(3)?,
-                },
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![key, ts, row, limit, from.0, from.1, source.chat()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Reaction {
+                        emoji: r.get(1)?,
+                        count: r.get(2)?,
+                        mine: r.get(3)?,
+                    },
+                ))
+            },
+        )?;
         for row in rows {
             let (id, reaction) = row?;
             out.entry(id).or_default().push(reaction);
@@ -1678,7 +1733,7 @@ impl Store {
     /// Every message of a chat from `from` (inclusive) to the newest, oldest
     /// first. Used to refresh an open thread without losing its loaded range.
     pub fn messages_from(&self, chat: &str, from: (i64, i64)) -> Result<Vec<Message>> {
-        self.read_page(chat, None, from, usize::MAX, false)
+        self.read_page(ThreadSource::Chat(chat), None, from, usize::MAX, false)
     }
 
     /// Where a chat's messages stand: it changes whenever anything shown in
@@ -4107,6 +4162,7 @@ mod tests {
             w.insert_message(&msg(STATUS, A, "expired", 10, "gone"))?;
             w.insert_message(&msg(STATUS, A, "one", 101, "first"))?;
             w.insert_message(&msg(STATUS, A, "two", 102, "second"))?;
+            w.react(STATUS, "two", ME, true, "👍", 102_000)?;
             for i in 0..1100 {
                 w.insert_message(&msg(STATUS, B, &format!("b{i}"), 200 + i, "other"))?;
             }
@@ -4118,6 +4174,10 @@ mod tests {
             posts.into_iter().map(|m| m.msg_id).collect::<Vec<_>>()
         };
         assert_eq!(ids(A), ["one", "two"]);
+        let posts = s.status_posts(A, 101).unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].reactions[0].emoji, "👍");
+        assert!(s.status_posts(A, i64::MAX).unwrap().is_empty());
         let others = ids(B);
         assert_eq!(others.len(), 1100);
         assert_eq!((&*others[0], &*others[1099]), ("b0", "b1099"));
@@ -4322,7 +4382,8 @@ mod tests {
         // Upgrade an existing populated cache.
         s.conn
             .execute_batch(
-                "DROP TRIGGER media_added;
+                "DROP INDEX status_by_sender;
+                 DROP TRIGGER media_added;
                  DROP TRIGGER media_removed;
                  DROP TRIGGER media_replaced;
                  DROP TABLE media_usage;
