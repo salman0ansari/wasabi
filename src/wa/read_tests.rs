@@ -296,7 +296,23 @@ fn an_older_database_gains_the_read_marks() {
     // Put it back the way version 23 left it.
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "DROP INDEX messages_by_id;
+        "DROP TRIGGER messages_fts_insert;
+         DROP TRIGGER messages_fts_delete;
+         DROP TRIGGER messages_fts_update;
+         DROP TABLE fts_held;
+         CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
+             INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
+         END;
+         CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+             INSERT INTO messages_fts (messages_fts, rowid, body)
+             VALUES ('delete', old.row, old.body);
+         END;
+         CREATE TRIGGER messages_fts_update AFTER UPDATE OF body ON messages BEGIN
+             INSERT INTO messages_fts (messages_fts, rowid, body)
+             VALUES ('delete', old.row, old.body);
+             INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
+         END;
+         DROP INDEX messages_by_id;
          DROP INDEX messages_by_sender;
          DROP INDEX messages_stickers;
          DROP INDEX messages_polls;
@@ -322,6 +338,11 @@ fn an_older_database_gains_the_read_marks() {
     assert_eq!(unread(&db, PN), 2);
     read_on_phone(&mut db, PN, ReceiptType::ReadSelf, &["a", "b"], 30);
     assert_eq!(unread(&db, PN), 0);
+    from_them(&mut db, &[("c", 40)]);
+    // Search finds what was there before as well as what came since.
+    for text in ["a", "c"] {
+        assert_eq!(db.search(text, None, 10).unwrap().len(), 1);
+    }
 }
 
 /// History says who in a group has read our message.

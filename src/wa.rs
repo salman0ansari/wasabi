@@ -2252,7 +2252,7 @@ fn on_event(
         }
         Event::HistorySync(lazy) => {
             if let Some(history) = lazy.get() {
-                store.write(|w| ingest_history(w, history))?;
+                store.import(|w| ingest_history(w, history))?;
                 let _ = ui.unbounded_send(Update::HistoryStored);
                 changed();
             }

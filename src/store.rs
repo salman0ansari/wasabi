@@ -435,6 +435,27 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_polls ON messages (chat_jid, msg_id) WHERE kind = 'poll';
     CREATE INDEX aliases_by_canonical ON aliases (canonical);
     ",
+    // 29: rows after `after` are not in the search index yet, see
+    // `Store::import`. There is only ever a row here inside its transaction.
+    "
+    CREATE TABLE fts_held (after INTEGER NOT NULL);
+    DROP TRIGGER messages_fts_insert;
+    DROP TRIGGER messages_fts_delete;
+    DROP TRIGGER messages_fts_update;
+    CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+    WHEN NOT EXISTS (SELECT 1 FROM fts_held WHERE new.row > after) BEGIN
+        INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
+    END;
+    CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages
+    WHEN NOT EXISTS (SELECT 1 FROM fts_held WHERE old.row > after) BEGIN
+        INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.row, old.body);
+    END;
+    CREATE TRIGGER messages_fts_update AFTER UPDATE OF body ON messages
+    WHEN NOT EXISTS (SELECT 1 FROM fts_held WHERE old.row > after) BEGIN
+        INSERT INTO messages_fts (messages_fts, rowid, body) VALUES ('delete', old.row, old.body);
+        INSERT INTO messages_fts (rowid, body) VALUES (new.row, new.body);
+    END;
+    ",
 ];
 
 /// Before every message: a page that starts here has no lower end.
@@ -757,6 +778,31 @@ impl Store {
         let out = f(&Writer { tx: &tx })?;
         tx.commit()?;
         Ok(out)
+    }
+
+    /// [`Self::write`] for many messages at once. Added one by one, each would
+    /// become a piece of the search index of its own, to be merged with the
+    /// others; here the new ones are indexed together at the end.
+    pub fn import<T>(&mut self, f: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        // Room for the pages in use, given back afterwards.
+        self.conn.execute_batch("PRAGMA cache_size = -32768")?;
+        let out = self.write(|w| {
+            w.tx.run(
+                "INSERT INTO fts_held SELECT COALESCE(MAX(row), 0) FROM messages",
+                [],
+            )?;
+            let out = f(w)?;
+            w.tx.run(
+                "INSERT INTO messages_fts (rowid, body)
+                 SELECT row, body FROM messages WHERE row > (SELECT after FROM fts_held)",
+                [],
+            )?;
+            w.tx.run("DELETE FROM fts_held", [])?;
+            Ok(out)
+        });
+        self.conn
+            .execute_batch("PRAGMA cache_size = -2000; PRAGMA shrink_memory")?;
+        out
     }
 
     // ---- reads ----
@@ -5253,23 +5299,50 @@ mod tests {
         assert_eq!(s.messages(A, None, 10).unwrap()[0].status, Status::Failed);
     }
 
+    /// What an import leaves in the search index, whatever happened to its
+    /// messages on the way.
     #[test]
-    fn a_refresh_reads_what_is_loaded_and_newer() {
+    fn an_import_is_searchable_and_keeps_the_index_sound() {
         let mut s = store();
         s.write(|w| {
-            for i in 0..700 {
-                // Several share a second: their rows order them.
-                w.insert_message(&msg(A, A, &format!("m{i}"), 1 + i / 3, "x"))?;
-                w.react(A, &format!("m{i}"), B, false, "👍", 1)?;
-            }
-            Ok(())
+            w.insert_message(&msg(A, A, "old", 1, "first words"))?;
+            w.insert_message(&msg(A, A, "last", 2, "second words"))
         })
         .unwrap();
-        let all = s.messages(A, None, 1000).unwrap();
-        for at in [0, 1, 350, 640, 699] {
-            let from = (all[at].ts, all[at].row);
-            assert_eq!(s.messages_from(A, from).unwrap(), all[at..], "{at}");
+        s.import(|w| {
+            // Its row is free again, and the next message takes it.
+            w.revoke(A, A, false, "old")?;
+            w.hide(A, A, false, "last")?;
+            w.insert_message(&msg(A, A, "n1", 3, "third words"))?;
+            w.insert_message(&msg(A, A, "n2", 4, "fourth words"))?;
+            w.insert_message(&msg(A, A, "n3", 5, "fifth words"))?;
+            w.edit(A, A, false, "n2", "changed words")?;
+            w.revoke(A, A, false, "n3")
+        })
+        .unwrap();
+        let found = |s: &Store, q: &str| s.search(q, None, 10).unwrap().len();
+        assert_eq!(found(&s, "words"), 2);
+        assert_eq!(found(&s, "changed"), 1);
+        for gone in ["first", "second", "fourth", "fifth"] {
+            assert_eq!(found(&s, gone), 0, "{gone}");
         }
+        // One that fails leaves nothing held back.
+        assert!(
+            s.import(|w| -> Result<()> {
+                w.insert_message(&msg(A, A, "n4", 6, "sixth words"))?;
+                anyhow::bail!("stop")
+            })
+            .is_err()
+        );
+        s.write(|w| w.insert_message(&msg(A, A, "n5", 7, "seventh words")))
+            .unwrap();
+        assert_eq!(found(&s, "sixth"), 0);
+        assert_eq!(found(&s, "seventh"), 1);
+        s.conn
+            .execute_batch(
+                "INSERT INTO messages_fts (messages_fts, rank) VALUES ('integrity-check', 1)",
+            )
+            .unwrap();
     }
 
     #[test]
@@ -5290,6 +5363,25 @@ mod tests {
         s.write(|w| w.set_contact(A, None, Some("Asha R"))).unwrap();
         assert_ne!(s.thread_version(A).unwrap(), before);
         assert_eq!(s.chat_name(A).unwrap(), "Asha Rao");
+    }
+
+    #[test]
+    fn a_refresh_reads_what_is_loaded_and_newer() {
+        let mut s = store();
+        s.write(|w| {
+            for i in 0..700 {
+                // Several share a second: their rows order them.
+                w.insert_message(&msg(A, A, &format!("m{i}"), 1 + i / 3, "x"))?;
+                w.react(A, &format!("m{i}"), B, false, "👍", 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let all = s.messages(A, None, 1000).unwrap();
+        for at in [0, 1, 350, 640, 699] {
+            let from = (all[at].ts, all[at].row);
+            assert_eq!(s.messages_from(A, from).unwrap(), all[at..], "{at}");
+        }
     }
 
     #[test]

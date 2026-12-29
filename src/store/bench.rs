@@ -119,7 +119,7 @@ fn an_account_of_a_real_size() {
     })
     .unwrap();
     for part in messages.chunks(5_000) {
-        db.write(|w| {
+        db.import(|w| {
             for m in part {
                 w.insert_message(m)?;
             }
