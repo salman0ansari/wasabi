@@ -217,9 +217,11 @@ pub enum Command {
     StatusAudience {
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
-    /// Post text to Status, to the audience set on the phone.
+    /// Post text to Status, or a photo or video with `text` under it, to the
+    /// audience set on the phone.
     PostStatus {
         text: String,
+        file: Option<Box<crate::media::StatusFile>>,
     },
     /// Follow the channel behind an invite link.
     FollowChannel {
@@ -1001,7 +1003,7 @@ async fn session(
                     let audience = status_audience(&store, &client).map(|a| a.describe());
                     let _ = reply.send(audience);
                 }
-                Some(Command::PostStatus { text }) => {
+                Some(Command::PostStatus { text, file }) => {
                     if !online {
                         let _ = ui.unbounded_send(Update::Problem(OFFLINE.into()));
                         continue;
@@ -1009,7 +1011,7 @@ async fn session(
                     // Worked out again at send time, never taken from the form.
                     match status_audience(&store, &client) {
                         Ok(audience) => {
-                            tokio::spawn(post_status(client.clone(), text, audience, done_tx.clone()));
+                            tokio::spawn(post_status(client.clone(), text, file, audience, done_tx.clone()));
                         }
                         Err(problem) => {
                             let _ = ui.unbounded_send(Update::Problem(problem));
@@ -1520,6 +1522,7 @@ async fn delete_status(
 async fn post_status(
     client: Arc<Client>,
     text: String,
+    file: Option<Box<crate::media::StatusFile>>,
     audience: status::Audience,
     done: UnboundedSender<Done>,
 ) {
@@ -1528,7 +1531,22 @@ async fn post_status(
         .iter()
         .filter_map(|j| j.parse().ok())
         .collect();
-    let message = status::text_post(&text);
+    let message = match file {
+        None => status::text_post(&text),
+        Some(file) => {
+            let caption = (!text.is_empty()).then_some(text);
+            match status::upload(&client, *file, caption).await {
+                Ok(message) => message,
+                Err(e) => {
+                    log::warn!("could not upload a Status post: {e:#}");
+                    let _ = done.send(Done::Failed(
+                        "Couldn't upload your Status. Try again.".into(),
+                    ));
+                    return;
+                }
+            }
+        }
+    };
     // Looking up a large audience's devices can fail once and then work;
     // nothing is sent when it fails.
     let mut retried = false;

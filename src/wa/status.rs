@@ -4,8 +4,10 @@
 //! is refused, never guessed: close friends, custom lists, or anyone on a
 //! "My contacts except…" list who can't be matched to a contact.
 
+use crate::media::StatusFile;
 use wa::sync_action_value::StatusPrivacyAction;
 use wa::sync_action_value::status_privacy_action::StatusDistributionMode as Mode;
+use wacore::download::MediaType;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 /// Who a post goes to.
@@ -125,12 +127,86 @@ pub(super) fn text_post(text: &str) -> wa::Message {
     post
 }
 
+/// A photo or video post, before its upload fills in where it is.
+fn media_post(file: &StatusFile, caption: Option<String>) -> wa::Message {
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    let mut post = wa::Message::default();
+    let length = Some(file.bytes.len() as u64);
+    if let Some(seconds) = file.seconds {
+        let mut v = wa::message::VideoMessage::default();
+        v.width = Some(file.width);
+        v.height = Some(file.height);
+        v.seconds = Some(seconds);
+        v.jpeg_thumbnail = Some(file.thumbnail.clone());
+        v.mimetype = Some("video/mp4".into());
+        v.file_length = length;
+        v.caption = caption;
+        post.video_message = MessageField::some(v);
+    } else {
+        let mut p = wa::message::ImageMessage::default();
+        p.width = Some(file.width);
+        p.height = Some(file.height);
+        p.jpeg_thumbnail = Some(file.thumbnail.clone());
+        p.mimetype = Some("image/jpeg".into());
+        p.file_length = length;
+        p.caption = caption;
+        post.image_message = MessageField::some(p);
+    }
+    post
+}
+
+/// Upload what is to be posted, and the message that posts it.
+pub(super) async fn upload(
+    client: &whatsapp_rust::Client,
+    file: StatusFile,
+    caption: Option<String>,
+) -> anyhow::Result<wa::Message> {
+    let mut post = media_post(&file, caption);
+    let kind = if file.seconds.is_some() {
+        MediaType::Video
+    } else {
+        MediaType::Image
+    };
+    let uploaded = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        client.upload(file.bytes, kind, Default::default()),
+    )
+    .await??;
+    super::upload::fill(&mut post, uploaded)?;
+    Ok(post)
+}
+
 /// wasabi's green, opaque.
 const BACKGROUND: u32 = 0xff1f_6f5c;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_post_says_what_its_file_is() {
+        use crate::model::Kind;
+        let mut file = StatusFile {
+            bytes: vec![0; 7],
+            width: 90,
+            height: 160,
+            thumbnail: vec![1],
+            seconds: None,
+        };
+        let photo = media_post(&file, Some("Hello".into()));
+        assert!(matches!(
+            super::super::classify(&photo),
+            super::super::Content::Show(Kind::Image, Some(c)) if c == "Hello"
+        ));
+        file.seconds = Some(12);
+        let video = media_post(&file, None);
+        let v = video.video_message.as_option().unwrap();
+        assert_eq!(
+            (v.seconds, v.width, v.file_length),
+            (Some(12), Some(90), Some(7))
+        );
+        assert!(v.caption.is_none() && !video.image_message.is_set());
+    }
 
     const A: &str = "111@s.whatsapp.net";
     const B: &str = "222@s.whatsapp.net";

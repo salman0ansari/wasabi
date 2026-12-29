@@ -4,7 +4,7 @@
 use super::rt::{field_box, pill_button};
 use super::*;
 use crate::wa::{ChatAction, GroupAct};
-use rune::Transition;
+use rune::{Pixels, SurfaceFit, Transition};
 
 #[derive(Clone)]
 pub(super) enum Ask {
@@ -26,6 +26,25 @@ pub(super) struct Prompt {
     pub(super) input: TextField,
     /// Who a Status post would reach, once known, or why it can't be posted.
     audience: Option<Result<String, String>>,
+    /// The photo or video a Status post carries.
+    file: Attached,
+}
+
+/// A Status post's photo or video.
+enum Attached {
+    None,
+    /// The desktop's file picker is open.
+    Choosing,
+    /// Being read; dropping the task stops it from being used.
+    Reading {
+        _task: Task,
+    },
+    Ready {
+        name: String,
+        file: Box<crate::media::StatusFile>,
+        preview: Option<Pixels>,
+    },
+    Failed(String),
 }
 
 impl Ask {
@@ -127,7 +146,144 @@ impl Wasabi {
             ask,
             input,
             audience: None,
+            file: Attached::None,
         });
+    }
+
+    /// The Status form, while it is open.
+    fn status_form(&mut self) -> Option<&mut Prompt> {
+        self.prompt
+            .as_mut()
+            .filter(|p| matches!(p.ask, Ask::Status))
+    }
+
+    fn pick_status_file(&mut self, tx: &mut Tx) {
+        let Some(form) = self.status_form() else {
+            return;
+        };
+        form.file = Attached::Choosing;
+        let options = rune::FileDialogOptions {
+            title: "Photo or video for your Status".into(),
+            confirm_label: Some("Choose".into()),
+            filters: vec![(
+                "Photos and videos".into(),
+                ["jpg", "jpeg", "png", "webp", "mp4"]
+                    .map(String::from)
+                    .into(),
+            )],
+            ..Default::default()
+        };
+        tx.open_file(options, |s: &mut Wasabi, result, tx| {
+            // Another form may have been opened while the picker was up.
+            if !matches!(s.status_form(), Some(p) if matches!(p.file, Attached::Choosing)) {
+                return;
+            }
+            let file = match result {
+                Ok(Some(path)) => s.read_status_file(path),
+                Ok(None) => Attached::None,
+                Err(_) => Attached::Failed("Could not open the desktop file picker.".into()),
+            };
+            if let Some(form) = s.status_form() {
+                form.file = file;
+                tx.focus_when_shown(form.input.key, false);
+            }
+        });
+    }
+
+    fn read_status_file(&self, path: std::path::PathBuf) -> Attached {
+        let name = path
+            .file_name()
+            .map(|n| crate::playback::filename(&n.to_string_lossy()))
+            .unwrap_or_default();
+        let task = self.work(
+            move || {
+                let file = crate::media::prepare_status(path)?;
+                let preview = crate::media::decode(&file.thumbnail)
+                    .map(|p| (p.width(), p.height(), p.into_raw()));
+                anyhow::Ok((file, preview))
+            },
+            move |this, read, _tx| {
+                let Some(form) = this.status_form() else {
+                    return;
+                };
+                form.file = match read {
+                    Ok((file, preview)) => Attached::Ready {
+                        name,
+                        file: Box::new(file),
+                        preview: preview.map(|(w, h, rgba)| Pixels::from_rgba(w, h, rgba)),
+                    },
+                    Err(e) => Attached::Failed(format!("{e:#}")),
+                };
+            },
+        );
+        Attached::Reading { _task: task }
+    }
+
+    /// The photo or video in the Status form, or the button that adds one.
+    fn status_file(&self, file: &Attached) -> El {
+        let note = |line: String, tint: u32| {
+            text(line)
+                .font(BODY)
+                .color(color(tint))
+                .wrap()
+                .grow(1.)
+                .min_w(0.)
+        };
+        let add = |label: &'static str| {
+            pill_button("status-file", label, None)
+                .on_press(|s: &mut Wasabi, tx: &mut Tx| s.pick_status_file(tx))
+        };
+        let line = row().gap(12.).center_y();
+        match file {
+            Attached::None => line.child(add("Add a photo or video")),
+            Attached::Choosing => line.child(note("Choosing a file…".into(), theme::muted())),
+            Attached::Reading { .. } => {
+                line.child(note("Preparing your file…".into(), theme::muted()))
+            }
+            Attached::Failed(why) => line
+                .child(note(why.clone(), theme::danger()))
+                .child(add("Choose another")),
+            Attached::Ready {
+                name,
+                file,
+                preview,
+            } => {
+                let kind = match file.seconds {
+                    Some(s) => format!("Video, {}:{:02}", s / 60, s % 60),
+                    None => "Photo".to_owned(),
+                };
+                line.when_some(preview.as_ref(), |d, p| {
+                    d.child(
+                        el().size(56., 56.)
+                            .radius(8.)
+                            .clip_rounded(8.)
+                            .pixels_fit(p, SurfaceFit::Fill),
+                    )
+                })
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(2.)
+                        .child(
+                            text(name.clone())
+                                .font(BODY)
+                                .color(color(theme::text()))
+                                .truncate(),
+                        )
+                        .child(text(kind).font(SMALL).color(color(theme::muted()))),
+                )
+                .child(
+                    super::rt::round_button("status-file-remove", "Remove", Icon::X).on_press(
+                        |s: &mut Wasabi| {
+                            if let Some(form) = s.status_form() {
+                                form.file = Attached::None;
+                            }
+                        },
+                    ),
+                )
+            }
+        }
     }
 
     pub(super) fn close_prompt(&mut self, tx: &mut Tx) {
@@ -136,7 +292,7 @@ impl Wasabi {
     }
 
     pub(super) fn answer(&mut self, tx: &mut Tx) {
-        let Some(prompt) = &self.prompt else {
+        let Some(prompt) = &mut self.prompt else {
             return;
         };
         let text = prompt.input.text().trim().to_owned();
@@ -163,6 +319,22 @@ impl Wasabi {
                 self.close_prompt(tx);
                 return;
             }
+            // Only once it's clear who it reaches, and with the file it was
+            // meant to carry.
+            Ask::Status => {
+                if !matches!(prompt.audience, Some(Ok(_))) {
+                    return;
+                }
+                let file = match std::mem::replace(&mut prompt.file, Attached::None) {
+                    Attached::Ready { file, .. } => Some(file),
+                    Attached::None if !text.is_empty() => None,
+                    waiting => {
+                        prompt.file = waiting;
+                        return;
+                    }
+                };
+                Command::PostStatus { text, file }
+            }
             // Every field but the description needs something in it.
             _ if text.is_empty() && !matches!(prompt.ask, Ask::Describe(_)) => return,
             Ask::NewGroup => Command::CreateGroup { name: text },
@@ -175,9 +347,6 @@ impl Wasabi {
                 chat,
                 act: GroupAct::Describe(text),
             },
-            // Only once it's clear who it reaches.
-            Ask::Status if !matches!(prompt.audience, Some(Ok(_))) => return,
-            Ask::Status => Command::PostStatus { text },
             Ask::FollowChannel => Command::FollowChannel { link: text },
         };
         let _ = self.commands.send(command);
@@ -228,7 +397,8 @@ impl Wasabi {
                     Some(Ok(who)) => (who.clone(), theme::muted()),
                     Some(Err(why)) => (why.clone(), theme::danger()),
                 };
-                d.child(text(who).font(SMALL).color(color(tint)).wrap())
+                d.child(self.status_file(&prompt.file))
+                    .child(text(who).font(SMALL).color(color(tint)).wrap())
             })
             .child(
                 row()

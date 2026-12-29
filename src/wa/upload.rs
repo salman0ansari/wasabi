@@ -172,7 +172,7 @@ pub(super) fn queue(
     Ok(())
 }
 
-fn fill(m: &mut wa::Message, upload: UploadResponse) -> Result<()> {
+pub(super) fn fill(m: &mut wa::Message, upload: UploadResponse) -> Result<()> {
     let base = if let Some(wrapper) = m.associated_child_message.as_option_mut() {
         wrapper
             .message

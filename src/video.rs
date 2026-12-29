@@ -314,6 +314,47 @@ fn probe(procs: &Arc<Procs>, file: &Private, demuxer: &str) -> Result<Info> {
         .context("This video couldn't be read")
 }
 
+/// What a video being sent says about itself.
+pub struct Glimpse {
+    pub seconds: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Its first picture, RGBA, as wide and high as the above.
+    pub picture: Vec<u8>,
+}
+
+/// Look at a video before it is sent.
+pub fn glimpse(bytes: &[u8]) -> Result<Glimpse> {
+    let file = Private::new(bytes, None).or_else(|_| {
+        // Without memory to hold it, a nameless file among the temporary ones.
+        Private::new(bytes, Some(&std::env::temp_dir()))
+    })?;
+    let demuxer = demuxer(&file.head()?).context("This isn't a video wasabi can read")?;
+    let procs = Arc::<Procs>::default();
+    let info = probe(&procs, &file, demuxer)?;
+    let mut args = video_args(demuxer, 0., false, info.fps, &info);
+    let output = args.pop().context("no output")?;
+    args.extend(["-frames:v".into(), "1".into(), output]);
+    let (out, proc) = procs.spawn("ffmpeg", args, &file)?;
+    let size = info.width as usize * info.height as usize * 4;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut picture = Vec::new();
+        let _ = out.take(size as u64).read_to_end(&mut picture);
+        let _ = tx.send(picture);
+    });
+    let picture = rx.recv_timeout(STALL);
+    drop(proc);
+    let picture = picture.context("This video couldn't be read")?;
+    ensure!(picture.len() == size, "This video couldn't be read");
+    Ok(Glimpse {
+        seconds: info.duration.round() as u32,
+        width: info.width,
+        height: info.height,
+        picture,
+    })
+}
+
 /// How loud, set from the UI and read by the sound thread.
 struct Gain {
     paused: AtomicBool,
@@ -1072,6 +1113,32 @@ mod tests {
         // Seeking starts the decoder again, part of the way in.
         playing.seek(0.5);
         assert!(frames.recv_timeout(wait).is_ok());
+    }
+
+    #[test]
+    fn a_video_is_looked_at_before_it_is_sent() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=90x160:rate=10:duration=3")
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let seen = glimpse(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((seen.seconds, seen.width, seen.height), (3, 90, 160));
+        assert_eq!(seen.picture.len(), 90 * 160 * 4);
+        // A picture, not a blank.
+        assert!(seen.picture.chunks(4).any(|p| p[..3] != seen.picture[..3]));
+
+        let ready = crate::media::prepare_status(path).unwrap();
+        assert_eq!(ready.seconds, Some(3));
+        assert!(crate::media::decode(&ready.thumbnail).is_some());
     }
 
     #[test]

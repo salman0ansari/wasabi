@@ -350,6 +350,64 @@ pub fn prepare(paths: Vec<std::path::PathBuf>, pick: Pick) -> anyhow::Result<Vec
     Ok(files)
 }
 
+/// The longest video WhatsApp takes as one Status post, in seconds.
+const STATUS_SECONDS: u32 = 90;
+
+/// A photo or video for Status, with what its message says about it. Status
+/// needs a preview picture, so a video that can't be read isn't posted.
+pub fn prepare_status(path: std::path::PathBuf) -> anyhow::Result<StatusFile> {
+    use anyhow::{Context, ensure};
+    let mut files = prepare(vec![path], Pick::Media)?;
+    let file = files.pop().context("Choose a photo or video")?;
+    Ok(match file.payload {
+        Payload::Photo {
+            width,
+            height,
+            thumbnail,
+        } => StatusFile {
+            bytes: file.bytes,
+            width,
+            height,
+            thumbnail,
+            seconds: None,
+        },
+        _ => {
+            let seen = crate::video::glimpse(&file.bytes)?;
+            ensure!(
+                seen.seconds <= STATUS_SECONDS,
+                "A Status video can be up to {STATUS_SECONDS} seconds"
+            );
+            let picture = RgbaImage::from_raw(seen.width, seen.height, seen.picture)
+                .context("This video couldn't be read")?;
+            let mut thumbnail = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(picture)
+                .thumbnail(160, 160)
+                .into_rgb8()
+                .write_to(&mut thumbnail, ImageFormat::Jpeg)?;
+            StatusFile {
+                bytes: file.bytes,
+                width: seen.width,
+                height: seen.height,
+                thumbnail: thumbnail.into_inner(),
+                // Never none: a clip shorter than a second still plays.
+                seconds: Some(seen.seconds.max(1)),
+            }
+        }
+    })
+}
+
+/// A photo or video ready to be posted to Status.
+#[derive(Debug, Clone)]
+pub struct StatusFile {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// JPEG.
+    pub thumbnail: Vec<u8>,
+    /// How long a video is; `None` for a photo.
+    pub seconds: Option<u32>,
+}
+
 /// A photo to send: a JPEG no longer than `longest` on its longer side, never
 /// enlarged, with what the message says about it.
 fn photo(bytes: &[u8], longest: u32) -> anyhow::Result<(Vec<u8>, Payload)> {
@@ -441,6 +499,23 @@ pub fn prepare_bytes(
 #[cfg(test)]
 mod prepare_tests {
     use super::*;
+
+    #[test]
+    fn a_status_photo_is_ready_and_a_broken_video_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.png");
+        RgbaImage::from_pixel(40, 20, image::Rgba([9, 90, 9, 255]))
+            .save(&photo)
+            .unwrap();
+        let ready = prepare_status(photo).unwrap();
+        assert_eq!((ready.width, ready.height, ready.seconds), (40, 20, None));
+        assert!(decode(&ready.thumbnail).is_some());
+
+        let broken = dir.path().join("b.mp4");
+        std::fs::write(&broken, b"\0\0\0\x18ftypmp42 and nothing more").unwrap();
+        assert!(prepare_status(broken).is_err());
+    }
+
     #[test]
     fn photo_sticker_and_file_have_separate_encodings() {
         let temp = tempfile::tempdir().unwrap();
