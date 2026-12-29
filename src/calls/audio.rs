@@ -4,15 +4,17 @@
 //! falls behind, the oldest sound goes.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 // Only for its channels, which the library's ports are made of.
 use whatsapp_rust::async_channel::{self, Receiver, Sender};
+
+use super::voice::{BLOCK, Cleaner, Played};
 
 /// The rate calls carry.
 pub const RATE: u32 = 16_000;
@@ -27,6 +29,8 @@ const MOST: usize = RATE as usize / 5;
 const KEPT: usize = RATE as usize / 10;
 /// Gathered before playing starts again after running dry.
 const CUSHION: usize = RATE as usize / 25;
+/// Samples told to the microphone's side at once: 4 ms.
+const HANDED: usize = 64;
 /// How long to leave a failed device before trying it again.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -105,29 +109,89 @@ impl Biquad {
     }
 }
 
+/// Whether echo and noise are taken out of what the microphone hears.
+static CLEANING: AtomicBool = AtomicBool::new(true);
+
+/// Heard at once, also by a call under way.
+pub fn set_cleaning(on: bool) {
+    CLEANING.store(on, Ordering::Relaxed);
+}
+
+/// What the two devices of a call tell each other, and who is heard.
+#[derive(Default)]
+pub struct Voices {
+    played: Mutex<Played>,
+    ours: AtomicBool,
+    theirs: AtomicBool,
+}
+
+impl Voices {
+    fn played(&self) -> MutexGuard<'_, Played> {
+        self.played.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the microphone hears someone speak, muted or not.
+    pub fn ours(&self) -> bool {
+        self.ours.load(Ordering::Relaxed)
+    }
+
+    /// Whether the call gives any sound.
+    pub fn theirs(&self) -> bool {
+        self.theirs.load(Ordering::Relaxed)
+    }
+}
+
 /// Microphone sound on its way to the call.
 pub struct Capture {
     resampler: Resampler,
+    block: Vec<f32>,
     frame: Vec<i16>,
+    cleaner: Cleaner,
+    voices: Arc<Voices>,
 }
 
 impl Capture {
-    pub fn new(rate: u32) -> Self {
+    pub fn new(rate: u32, voices: Arc<Voices>) -> Self {
         Self {
             resampler: Resampler::new(rate, RATE),
+            block: Vec::with_capacity(BLOCK),
             frame: Vec::with_capacity(MIC_FRAME),
+            cleaner: Cleaner::new(),
+            voices,
         }
     }
 
     /// One mono sample from the device; `full` gets each complete frame.
     pub fn push(&mut self, sample: f32, mut full: impl FnMut(Vec<i16>)) {
-        let frame = &mut self.frame;
-        self.resampler.push(sample, |s| {
-            frame.push((s.clamp(-1., 1.) * f32::from(i16::MAX)) as i16);
-            if frame.len() == MIC_FRAME {
-                // The library takes each frame for itself.
-                full(std::mem::replace(frame, Vec::with_capacity(MIC_FRAME)));
+        let Self {
+            resampler,
+            block,
+            frame,
+            cleaner,
+            voices,
+        } = self;
+        resampler.push(sample, |s| {
+            block.push(s);
+            if block.len() < BLOCK {
+                return;
             }
+            let (far, theirs) = {
+                let mut played = voices.played();
+                (played.take(), played.speaking())
+            };
+            // It goes on learning while it isn't wanted.
+            let wanted = CLEANING.load(Ordering::Relaxed);
+            for (near, far) in block.drain(..).zip(far) {
+                let clean = cleaner.push(near, far);
+                let s = if wanted { clean } else { near };
+                frame.push((s.clamp(-1., 1.) * f32::from(i16::MAX)) as i16);
+                if frame.len() == MIC_FRAME {
+                    // The library takes each frame for itself.
+                    full(std::mem::replace(frame, Vec::with_capacity(MIC_FRAME)));
+                }
+            }
+            voices.ours.store(cleaner.speaking(), Ordering::Relaxed);
+            voices.theirs.store(theirs, Ordering::Relaxed);
         });
     }
 }
@@ -198,6 +262,7 @@ pub struct Endpoints {
     pub audio: Audio,
     pub microphone: Receiver<Vec<i16>>,
     pub speaker: Sender<Vec<i16>>,
+    pub voices: Arc<Voices>,
 }
 
 /// Open the default microphone and speaker. `report` hears whether each can
@@ -209,9 +274,11 @@ pub fn start(report: impl Fn(bool, bool) + Send + 'static) -> Endpoints {
     let (stop, stopped) = mpsc::channel();
     let ended = Arc::new(AtomicBool::new(false));
     let flag = ended.clone();
+    let voices = Arc::new(Voices::default());
+    let heard = voices.clone();
     let spawned = std::thread::Builder::new()
         .name("wasabi-call-audio".into())
-        .spawn(move || run(&mic_tx, &speaker_rx, &stopped, &flag, report));
+        .spawn(move || run(&mic_tx, &speaker_rx, &stopped, &flag, &heard, report));
     if let Err(e) = spawned {
         log::warn!("could not start the call's sound: {e}");
     }
@@ -219,6 +286,7 @@ pub fn start(report: impl Fn(bool, bool) + Send + 'static) -> Endpoints {
         audio: Audio { stop, ended },
         microphone,
         speaker,
+        voices,
     }
 }
 
@@ -233,6 +301,7 @@ pub fn silent() -> Endpoints {
         },
         microphone: async_channel::bounded(MIC_QUEUE).1,
         speaker: async_channel::bounded(SPEAKER_QUEUE).0,
+        voices: Arc::default(),
     }
 }
 
@@ -275,6 +344,7 @@ fn run(
     speaker: &Receiver<Vec<i16>>,
     stop: &mpsc::Receiver<()>,
     ended: &Arc<AtomicBool>,
+    voices: &Arc<Voices>,
     report: impl Fn(bool, bool),
 ) {
     let (mut input, mut output) = (Device::default(), Device::default());
@@ -283,10 +353,10 @@ fn run(
     let mut silence_at = Instant::now();
     loop {
         input.keep_open("microphone", |failed| {
-            open_input(microphone.clone(), ended.clone(), failed)
+            open_input(microphone.clone(), ended.clone(), failed, voices.clone())
         });
         output.keep_open("speaker", |failed| {
-            open_output(speaker.clone(), ended.clone(), failed)
+            open_output(speaker.clone(), ended.clone(), failed, voices.clone())
         });
         let now = (input.stream.is_some(), output.stream.is_some());
         if now != told {
@@ -330,6 +400,7 @@ fn open_input(
     frames: Sender<Vec<i16>>,
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    voices: Arc<Voices>,
 ) -> Result<cpal::Stream> {
     let device = cpal::default_host()
         .default_input_device()
@@ -337,10 +408,10 @@ fn open_input(
     let supported = device.default_input_config()?;
     let config = supported.config();
     let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => input::<f32>(&device, config, frames, ended, failed),
-        cpal::SampleFormat::I16 => input::<i16>(&device, config, frames, ended, failed),
-        cpal::SampleFormat::I32 => input::<i32>(&device, config, frames, ended, failed),
-        cpal::SampleFormat::U16 => input::<u16>(&device, config, frames, ended, failed),
+        cpal::SampleFormat::F32 => input::<f32>(&device, config, frames, ended, failed, voices),
+        cpal::SampleFormat::I16 => input::<i16>(&device, config, frames, ended, failed, voices),
+        cpal::SampleFormat::I32 => input::<i32>(&device, config, frames, ended, failed, voices),
+        cpal::SampleFormat::U16 => input::<u16>(&device, config, frames, ended, failed, voices),
         other => anyhow::bail!("Microphone format {other} isn't supported"),
     }?;
     stream.play()?;
@@ -353,12 +424,13 @@ fn input<T: cpal::SizedSample>(
     frames: Sender<Vec<i16>>,
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    voices: Arc<Voices>,
 ) -> Result<cpal::Stream>
 where
     f32: cpal::FromSample<T>,
 {
     let channels = usize::from(config.channels).max(1);
-    let mut capture = Capture::new(config.sample_rate);
+    let mut capture = Capture::new(config.sample_rate, voices);
     Ok(device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -388,12 +460,17 @@ fn open_output(
     slices: Receiver<Vec<i16>>,
     ended: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    voices: Arc<Voices>,
 ) -> Result<cpal::Stream> {
     let (device, supported) = output_device()?;
     let config = supported.config();
     // What waited while there was no device is stale.
     while slices.try_recv().is_ok() {}
     let mut playout = Playout::new(config.sample_rate);
+    // Exactly what the device gets, silence too: the microphone's sound is
+    // compared with it by time.
+    let mut back = Resampler::new(config.sample_rate, RATE);
+    let mut heard = Vec::with_capacity(HANDED);
     let next = move || {
         if ended.load(Ordering::Relaxed) {
             return 0.;
@@ -401,7 +478,13 @@ fn open_output(
         while let Ok(slice) = slices.try_recv() {
             playout.feed(&slice);
         }
-        playout.next_sample()
+        let sample = playout.next_sample();
+        back.push(sample, |s| heard.push(s));
+        if heard.len() >= HANDED {
+            let mut played = voices.played();
+            heard.drain(..).for_each(|s| played.put(s));
+        }
+        sample
     };
     play_mono(&device, supported.sample_format(), config, next, failed)
 }
@@ -614,17 +697,20 @@ mod tests {
 
     #[test]
     fn the_microphone_comes_out_in_exact_frames() {
-        let mut capture = Capture::new(48_000);
+        // A tone: a steady pressure would be taken for noise.
+        let sound = tone_at(48_000, 440., 1.);
+        let mut capture = Capture::new(48_000, Arc::default());
         let mut frames = Vec::new();
         // One second, in device chunks of an awkward size.
-        for chunk in vec![0.5f32; 48_000].chunks(1234) {
+        for chunk in sound.chunks(1234) {
             for &s in chunk {
                 capture.push(s, |f| frames.push(f));
             }
         }
         assert_eq!(frames.len(), RATE as usize / MIC_FRAME);
         assert!(frames.iter().all(|f| f.len() == MIC_FRAME));
-        assert!(frames[1].iter().all(|&s| (16_000..16_700).contains(&s)));
+        let loudest = frames[1].iter().map(|s| s.abs()).max().unwrap();
+        assert!((14_000..18_000).contains(&loudest), "{loudest}");
     }
 
     #[test]

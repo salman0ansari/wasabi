@@ -307,12 +307,26 @@ impl Wasabi {
                     ),
                 ),
             )
+            .child(heading("Calls"))
+            .child(
+                setting(
+                    "Clear sound",
+                    Some("Takes echo and background noise out of your microphone"),
+                )
+                .child(
+                    switch("clean-sound", "Clear sound", s.clean_sound).on_press(
+                        |w: &mut Wasabi| {
+                            w.settings.clean_sound = !w.settings.clean_sound;
+                            w.save_settings();
+                        },
+                    ),
+                ),
+            )
             .when(self.prefs.cameras.len() > 1, |d| {
                 let cameras = &self.prefs.cameras;
                 // The one a call would use: the saved one, or the first.
                 let chosen = cameras.iter().position(|c| *c == s.camera).unwrap_or(0);
-                d.child(heading("Calls"))
-                    .child(setting("Camera", Some("For video calls")))
+                d.child(setting("Camera", Some("For video calls")))
                     .child(
                         col()
                             .px(10.)

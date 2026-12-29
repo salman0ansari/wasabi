@@ -5,6 +5,7 @@
 pub mod audio;
 pub mod camera;
 pub mod picture;
+pub mod voice;
 pub mod wall;
 
 /// How long a call may ring, or take to connect, before we give up.

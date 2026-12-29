@@ -23,6 +23,7 @@ pub(super) fn apply(settings: &Settings) {
     TEXT_SIZE.set(settings.text_size);
     crate::media::set_hd_uploads(settings.hd_uploads);
     super::media::set_animate(settings.animate_stickers);
+    crate::calls::audio::set_cleaning(settings.clean_sound);
 }
 
 pub(super) fn clock_24h() -> bool {
@@ -94,7 +95,7 @@ const SECTIONS: [Section; 7] = [
         title: "Chats",
         note: "Theme, wallpaper, text size",
         also: "dark light system appearance enter send clock time 12 24 hour photo upload \
-               quality hd standard replace text emoji smiley animate stickers calls camera video",
+               quality hd standard replace text emoji smiley animate stickers calls camera video echo noise microphone",
     },
     Section {
         sub: Sub::Notifications,
