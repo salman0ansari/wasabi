@@ -100,7 +100,7 @@ pub struct Wasabi {
     chats_refresh: rt::Refresh,
     thread_refresh: rt::Refresh,
     /// The chats the sidebar lists: the inbox or the archive.
-    inbox: Rc<Vec<ChatSummary>>,
+    inbox: chats::Inbox,
     show_archived: bool,
     page: nav::Page,
     chat_filter: nav::Filter,
@@ -398,7 +398,7 @@ impl Wasabi {
             account_generation: 0,
             chats_refresh: Default::default(),
             thread_refresh: Default::default(),
-            inbox: Rc::default(),
+            inbox: Default::default(),
             show_archived: false,
             page: Default::default(),
             chat_filter: Default::default(),

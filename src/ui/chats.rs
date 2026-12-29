@@ -3,6 +3,48 @@
 use super::*;
 use crate::wa::account::Request;
 
+/// Positions in the current snapshot, in display order. No second copy
+/// of names, previews or drafts. Count badges once per snapshot or filter
+/// change, even when only a few of the rows are on screen.
+#[derive(Default)]
+pub(super) struct Inbox {
+    pub rows: Vec<usize>,
+    pub unread: usize,
+    pub favourites: usize,
+    pub archived: Option<usize>,
+    selected: Option<usize>,
+}
+
+impl Inbox {
+    fn rebuild(
+        &mut self,
+        chats: &[ChatSummary],
+        selected: Option<&str>,
+        archive: bool,
+        filter: nav::Filter,
+    ) {
+        self.rows.clear();
+        self.unread = 0;
+        self.favourites = 0;
+        self.archived = None;
+        self.selected = None;
+        for (ix, chat) in chats.iter().enumerate() {
+            if Some(chat.jid.as_str()) == selected {
+                self.selected = Some(ix);
+            }
+            if chat.archived {
+                *self.archived.get_or_insert(0) += usize::from(chat.unread > 0);
+            } else if chat.unread > 0 {
+                self.unread += 1;
+                self.favourites += usize::from(chat.favorite);
+            }
+            if chat.archived == archive && filter.matches(chat) {
+                self.rows.push(ix);
+            }
+        }
+    }
+}
+
 /// What the chat list and the Updates page show.
 #[derive(Default)]
 pub(super) struct Loaded {
@@ -129,7 +171,7 @@ impl Wasabi {
         self.own_name = None;
         self.chats.clear();
         self.channels.clear();
-        self.inbox = Rc::default();
+        self.inbox = Default::default();
         self.updates = Default::default();
         self.status = None;
         self.starred = Rc::default();
@@ -213,18 +255,28 @@ impl Wasabi {
     }
 
     pub(super) fn rebuild_inbox(&mut self) {
+        self.inbox.rebuild(
+            &self.chats,
+            self.selected.as_deref(),
+            self.show_archived,
+            self.chat_filter,
+        );
+    }
+
+    pub(super) fn inbox_len(&self) -> usize {
         if self.page == nav::Page::Updates {
-            self.inbox = Rc::new(self.channels.clone());
-            return;
+            self.channels.len()
+        } else {
+            self.inbox.rows.len()
         }
-        let archived = self.show_archived;
-        let inbox: Vec<ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.archived == archived && self.chat_filter.matches(c))
-            .cloned()
-            .collect();
-        self.inbox = Rc::new(inbox);
+    }
+
+    pub(super) fn inbox_chat(&self, index: usize) -> Option<&ChatSummary> {
+        if self.page == nav::Page::Updates {
+            self.channels.get(index)
+        } else {
+            self.chats.get(*self.inbox.rows.get(index)?)
+        }
     }
 
     pub(super) fn toggle_archive(&mut self, tx: &mut Tx) {
@@ -291,10 +343,11 @@ impl Wasabi {
         }
         self.leave_chat();
         self.highlight = at.map(|(row, _)| row);
+        self.inbox.selected = self.chats.iter().position(|c| c.jid == jid);
         self.selected = Some(jid.clone());
         self.mentions_open(&jid);
         self.restore_draft(&jid, tx);
-        if self.chats.iter().any(|c| c.jid == jid && c.unread > 0) {
+        if self.selected_chat().is_some_and(|c| c.unread > 0) {
             let _ = self.commands.send(Command::MarkRead { chat: jid.clone() });
         }
         let paths = self.paths.clone();
@@ -1058,17 +1111,19 @@ impl Wasabi {
 
     /// Open the chat `by` places down (or up) the list from the open one.
     pub(super) fn step_chat(&mut self, by: isize, tx: &mut Tx) {
-        let here = self
-            .selected
-            .as_deref()
-            .and_then(|jid| self.inbox.iter().position(|c| c.jid == jid));
+        let here = self.selected.as_deref().and_then(|jid| {
+            (0..self.inbox_len()).position(|ix| self.inbox_chat(ix).is_some_and(|c| c.jid == jid))
+        });
         let next = match here {
             Some(ix) => ix
                 .checked_add_signed(by)
-                .filter(|&ix| ix < self.inbox.len()),
-            None => (!self.inbox.is_empty()).then_some(0),
+                .filter(|&ix| ix < self.inbox_len()),
+            None => (self.inbox_len() > 0).then_some(0),
         };
-        if let Some(chat) = next.map(|ix| self.inbox[ix].jid.clone()) {
+        if let Some(chat) = next
+            .and_then(|ix| self.inbox_chat(ix))
+            .map(|c| c.jid.clone())
+        {
             self.open_chat(chat, tx);
             tx.focus_when_shown(self.composer.key, false);
         }
@@ -1090,6 +1145,47 @@ impl Wasabi {
 
     pub(super) fn selected_chat(&self) -> Option<&ChatSummary> {
         let jid = self.selected.as_deref()?;
-        self.chats.iter().find(|c| c.jid == jid)
+        self.chats
+            .get(self.inbox.selected?)
+            .filter(|c| c.jid == jid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_keeps_order_and_counts_chats_across_filters_and_reloads() {
+        let mut chats = (0..6)
+            .map(|ix| ChatSummary {
+                jid: ix.to_string(),
+                archived: ix >= 4,
+                unread: if ix % 2 == 0 { 7 } else { 0 },
+                favorite: ix > 0,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let mut inbox = Inbox::default();
+        inbox.rebuild(&chats, Some("3"), false, nav::Filter::Unread);
+        assert_eq!(inbox.rows, [0, 2]);
+        assert_eq!(inbox.selected, Some(3));
+        assert_eq!(
+            (inbox.unread, inbox.favourites, inbox.archived),
+            (2, 1, Some(1))
+        );
+
+        chats.reverse();
+        chats[1].unread = 0;
+        inbox.rebuild(&chats, Some("3"), true, nav::Filter::All);
+        assert_eq!(inbox.rows, [0, 1]);
+        assert_eq!(inbox.selected, Some(2));
+        assert_eq!(inbox.archived, Some(0));
+
+        chats.drain(..3);
+        inbox.rebuild(&chats, Some("3"), false, nav::Filter::Favourites);
+        assert_eq!(inbox.rows, [0, 1]);
+        assert_eq!(inbox.selected, None);
+        assert_eq!(inbox.archived, None);
     }
 }

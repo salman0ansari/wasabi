@@ -155,11 +155,8 @@ impl Wasabi {
         use Filter::*;
         // How many chats wait there, where that says something.
         let waiting = |filter: Filter| match filter {
-            Unread | Favourites => self
-                .chats
-                .iter()
-                .filter(|c| !c.archived && c.unread > 0 && filter.matches(c))
-                .count(),
+            Unread => self.inbox.unread,
+            Favourites => self.inbox.favourites,
             _ => 0,
         };
         let chip = |label: &'static str, filter: Filter| {
