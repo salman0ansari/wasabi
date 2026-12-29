@@ -12,6 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 #[cfg(test)]
 mod bench;
 mod contact;
+mod expiry;
 mod sql;
 
 use sql::Sql;
@@ -489,7 +490,24 @@ const MIGRATIONS: &[&str] = &[
                         reply_preview = NULL, reply_chat = NULL
     WHERE kind = 'deleted' AND reply_id IS NOT NULL;
     ",
+    // 34: when a message disappears, and which ones someone in the chat keeps.
+    // What is deleted is wiped from the search index's pages too.
+    "
+    ALTER TABLE messages ADD COLUMN expires INTEGER;
+    CREATE INDEX messages_expiring ON messages (expires) WHERE expires IS NOT NULL;
+    CREATE TABLE kept (
+        chat_jid TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        keep INTEGER NOT NULL,
+        ts_ms INTEGER NOT NULL,
+        PRIMARY KEY (chat_jid, msg_id)
+    ) WITHOUT ROWID;
+    INSERT INTO messages_fts (messages_fts, rank) VALUES ('secure-delete', 1);
+    ",
 ];
+
+/// The migration after which saved messages learn when they disappear.
+const FIND_EXPIRIES: usize = 34;
 
 /// The page and its reactions must use the same bounds and sender filter.
 #[derive(Clone, Copy)]
@@ -791,6 +809,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA secure_delete = ON;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -838,6 +857,9 @@ impl Store {
                 .with_context(|| format!("migration {}", i + 1))?;
             if i + 1 == JOIN_TWINS {
                 Writer { tx: &tx }.join_twins()?;
+            }
+            if i + 1 == FIND_EXPIRIES {
+                Writer { tx: &tx }.find_expiries()?;
             }
             if i + 1 == RECONCILE_DELETIONS {
                 let writer = Writer { tx: &tx };
@@ -2306,6 +2328,7 @@ impl Writer<'_> {
     }
 
     fn merge_chat(&self, from: &str, to: &str) -> Result<()> {
+        self.merge_kept(from, to)?;
         let exists: bool = self.tx.one(
             "SELECT EXISTS (SELECT 1 FROM chats WHERE jid = ?1)",
             [from],
@@ -2431,7 +2454,11 @@ impl Writer<'_> {
             params![chat, m.ts],
             |r| r.get(0),
         )?;
-        if hidden || cleared {
+        let expires = self.expiry_of(&chat, m.ts, m.raw.as_deref())?;
+        // The phone may send again what has disappeared.
+        let gone = expires.is_some_and(|at| at <= chrono::Utc::now().timestamp())
+            && !self.is_kept(&chat, &m.msg_id)?;
+        if hidden || cleared || gone {
             return Ok(false);
         }
         if m.kind == Kind::Call && self.has_call_line(&chat, m)? {
@@ -2472,8 +2499,8 @@ impl Writer<'_> {
         let inserted = self.tx.run(
             "INSERT INTO messages (chat_jid, sender_jid, msg_id, from_me, ts, kind, body, status, raw,
                                    reply_id, reply_sender, reply_preview, forwarded, twin_of,
-                                   reply_chat)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                                   reply_chat, expires)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (chat_jid, sender_jid, msg_id) DO NOTHING",
             params![
                 chat,
@@ -2491,6 +2518,7 @@ impl Writer<'_> {
                 m.forwarded,
                 twin.as_ref().map(|(parent, _)| parent),
                 quote.and_then(|q| q.chat.as_ref()).filter(|c| **c != chat),
+                expires,
             ],
         )? == 1;
         if !inserted && !revoked && kind == Kind::ViewOnce {
@@ -2507,12 +2535,13 @@ impl Writer<'_> {
             // stored copy lacks, and upgrade a type wasabi couldn't read before.
             self.tx.run(
                 "UPDATE messages SET
+                     expires = COALESCE(expires, ?7),
                      raw = COALESCE(raw, ?4),
                      kind = CASE WHEN kind = 'unsupported' THEN ?5 ELSE kind END,
                      body = CASE WHEN kind = 'unsupported' THEN ?6 ELSE body END
                  WHERE chat_jid = ?1 AND sender_jid = ?2 AND msg_id = ?3 AND kind NOT IN ('deleted', 'view_once')
                      AND (raw IS NULL AND ?4 IS NOT NULL OR kind = 'unsupported')",
-                params![chat, sender, m.msg_id, raw, kind.as_str(), body],
+                params![chat, sender, m.msg_id, raw, kind.as_str(), body, expires],
             )?;
         }
         if inserted {
@@ -3518,7 +3547,7 @@ impl Writer<'_> {
     pub fn mark_attempted(&self, row: i64) -> Result<()> {
         self.tx
             .run("UPDATE outbox SET attempted = 1 WHERE row = ?1", [row])?;
-        Ok(())
+        self.start_timer(row)
     }
 
     /// The server accepted (`ok`) or rejected one of our messages. True if
@@ -3807,7 +3836,26 @@ impl Writer<'_> {
             "DELETE FROM security_changes WHERE chat_jid = ?1 AND ts <= ?2",
             params![chat, upto],
         )?;
-        // What hung off those messages goes with them.
+        self.forget_dangling(&chat)?;
+        let empty: bool = self.tx.one(
+            "SELECT NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1)",
+            [&chat],
+            |r| r.get(0),
+        )?;
+        if remove && empty {
+            self.tx.run(
+                "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, draft = NULL
+                 WHERE jid = ?1",
+                [&chat],
+            )?;
+            self.set_favorites(&self.favorites_with(&chat, false)?)?;
+        }
+        Ok(())
+    }
+
+    /// Remove what hung off messages of this chat that are gone, and stop
+    /// counting them.
+    fn forget_dangling(&self, chat: &str) -> Result<()> {
         for (table, id) in [
             ("reactions", "msg_id"),
             ("receipts", "msg_id"),
@@ -3823,31 +3871,18 @@ impl Writer<'_> {
                      AND NOT EXISTS (SELECT 1 FROM messages
                          WHERE chat_jid = ?1 AND msg_id = {table}.{id})"
                 ),
-                [&chat],
+                [chat],
             )?;
         }
         let left: i64 = self.tx.one(
             "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND NOT from_me",
-            [&chat],
+            [chat],
             |r| r.get(0),
         )?;
         self.tx.run(
             "UPDATE chats SET unread = MIN(unread, ?2) WHERE jid = ?1",
             params![chat, left],
         )?;
-        let empty: bool = self.tx.one(
-            "SELECT NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1)",
-            [&chat],
-            |r| r.get(0),
-        )?;
-        if remove && empty {
-            self.tx.run(
-                "UPDATE chats SET last_ts = 0, unread = 0, pinned = 0, archived = 0, draft = NULL
-                 WHERE jid = ?1",
-                [&chat],
-            )?;
-            self.set_favorites(&self.favorites_with(&chat, false)?)?;
-        }
         Ok(())
     }
 

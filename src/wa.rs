@@ -12,6 +12,7 @@ pub mod compose;
 mod contact;
 mod details;
 mod ears;
+mod expiry;
 mod files;
 mod interactive;
 mod media;
@@ -26,6 +27,7 @@ mod vcard;
 
 pub use call::{CallCommand, Screens};
 pub use details::{business_body, details};
+pub use expiry::timer_of;
 pub use portrait::FullPhotoError;
 pub use sticker::{fresh_sticker, sticker_hash};
 pub use twins::twin_of;
@@ -468,6 +470,8 @@ async fn session(
     paths.create_private()?;
     let mut store = Store::open(&paths.app_db)?;
     store.write(|w| w.trim_media(cache_cap))?;
+    // Before the window shows anything.
+    expiry::sweep(&mut store, ui);
     // The window reads nothing from a database still being brought up to date,
     // and may have looked before this one was.
     let _ = ui.unbounded_send(Update::DataChanged);
@@ -535,9 +539,12 @@ async fn session(
             available = now_available;
             let _ = ui.unbounded_send(Update::OnceAvailable(available.clone()));
         }
+        let expiring = expiry::sweep(&mut store, ui);
         media.start(&mut store, &client, online);
         files.pump(&mut store, online.then(|| client.clone()), cache_cap);
         tokio::select! {
+            // The next turn removes it.
+            () = tokio::time::sleep(expiring.unwrap_or_default()), if expiring.is_some() => {}
             Some(step) = uploads.recv() => step.run(&mut store,cache_cap),
             result = files.next() => {
                 if let Some(completed) = result {files.finish(completed,&mut store, cache_cap);}
@@ -2561,6 +2568,13 @@ fn ingest_history(w: &Writer<'_>, h: &wa::HistorySync) -> Result<()> {
                 w.set_contact(&sender, None, Some(name))?;
             }
             let ts = info.message_timestamp.unwrap_or(0) as i64;
+            // Before the message, which may be past its time.
+            if let Some(kept) = info.keep_in_chat.as_option()
+                && let Some(keep) = expiry::keeps(kept.keep_type)
+            {
+                let at = kept.server_timestamp_ms.or(kept.client_timestamp_ms);
+                w.keep(&chat, id, keep, at.unwrap_or(ts * 1000))?;
+            }
             apply_content(
                 w,
                 &chat,
@@ -2778,6 +2792,10 @@ fn apply_content(
             let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
             let until = secs.map(|s| ts_ms / 1000 + i64::from(s));
             w.set_pin(chat, &id, ts_ms, until)?;
+        }
+        Content::Keep { id, keep, ts_ms } => {
+            let ts_ms = if ts_ms > 0 { ts_ms } else { ts * 1000 };
+            w.keep(chat, &id, keep, ts_ms)?;
         }
         Content::React { id, emoji, ts_ms } => {
             // Reactions without a time sort by when the message was sent.
@@ -3078,6 +3096,12 @@ enum Content {
         emoji: String,
         ts_ms: i64,
     },
+    /// Someone keeps a message that would disappear, or no longer does.
+    Keep {
+        id: String,
+        keep: bool,
+        ts_ms: i64,
+    },
     /// An encrypted vote on the poll with this id.
     Vote {
         poll_id: String,
@@ -3267,6 +3291,17 @@ fn classify(message: &wa::Message) -> Content {
             _ => Content::Skip,
         };
     }
+    if let Some(k) = base.keep_in_chat_message.as_option() {
+        let id = k.key.as_option().and_then(|k| k.id.clone());
+        return match (id, expiry::keeps(k.keep_type)) {
+            (Some(id), Some(keep)) => Content::Keep {
+                id,
+                keep,
+                ts_ms: k.timestamp_ms.unwrap_or(0),
+            },
+            _ => Content::Skip,
+        };
+    }
     if let Some(r) = base.reaction_message.as_option() {
         let id = r.key.as_option().and_then(|k| k.id.clone());
         return match id {
@@ -3299,12 +3334,11 @@ fn classify(message: &wa::Message) -> Content {
         };
     }
     // Bookkeeping that isn't a message of its own: encrypted reactions (from
-    // announcement groups), poll votes, pins, keep-in-chat, album headers,
+    // announcement groups), poll votes, pins, album headers,
     // encrypted edits and key material.
     if base.enc_reaction_message.is_set()
         || base.poll_update_message.is_set()
         || base.pin_in_chat_message.is_set()
-        || base.keep_in_chat_message.is_set()
         || base.album_message.is_set()
         || base.secret_encrypted_message.is_set()
         || base.enc_event_response_message.is_set()
