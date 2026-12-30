@@ -56,6 +56,9 @@ pub struct Settings {
     /// Things appear where they belong instead of moving there, even if the
     /// system doesn't ask for it.
     pub reduce_motion: bool,
+    /// Build a GPU device for the window. Takes effect on the next launch.
+    #[cfg(target_os = "linux")]
+    pub hardware_acceleration: bool,
     /// Muted in a call unless Space is held.
     pub push_to_talk: bool,
     /// A call goes on in a small window above the others while wasabi's own
@@ -184,6 +187,8 @@ impl Default for Settings {
             noise_suppression: None,
             compact: false,
             reduce_motion: false,
+            #[cfg(target_os = "linux")]
+            hardware_acceleration: false,
             push_to_talk: false,
             float_calls: true,
             camera: String::new(),
@@ -244,6 +249,17 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn graphics_acceleration_is_opt_in_and_survives_a_restart() {
+        let mut settings: Settings = toml::from_str("dark_mode = true").unwrap();
+        assert!(!settings.hardware_acceleration);
+        settings.hardware_acceleration = true;
+        let saved = toml::to_string(&settings).unwrap();
+        let restored: Settings = toml::from_str(&saved).unwrap();
+        assert!(restored.hardware_acceleration && restored.dark_mode);
+    }
 
     #[test]
     fn missing_keys_take_defaults() {

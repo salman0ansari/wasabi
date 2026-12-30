@@ -193,6 +193,29 @@ impl Wasabi {
     }
 
     pub(super) fn chats_page(&self) -> El {
+        let page = self.chat_options();
+        #[cfg(target_os = "linux")]
+        let page = page.child(heading("Performance")).child(
+            setting(
+                "Hardware acceleration",
+                Some("Use the GPU to draw the window after restarting. Uses more memory."),
+            )
+            .child(
+                switch(
+                    "hardware-acceleration",
+                    "Hardware acceleration",
+                    self.settings.hardware_acceleration,
+                )
+                .on_press(|w: &mut Wasabi| {
+                    w.settings.hardware_acceleration = !w.settings.hardware_acceleration;
+                    w.save_settings();
+                }),
+            ),
+        );
+        page
+    }
+
+    fn chat_options(&self) -> El {
         let s = &self.settings;
         let dark = self.dark();
         let system = s.follow_system;

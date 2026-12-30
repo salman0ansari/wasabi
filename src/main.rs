@@ -107,6 +107,11 @@ fn main() {
         poll: Some(ui::Wasabi::poll),
         ..rune::AppSpec::without_init("wasabi", placement.size(), |s: &ui::Wasabi, cx| s.view(cx))
     };
+    // On Linux, keep using the first frame's software renderer unless GPU
+    // acceleration was requested. Even an idle Vulkan device keeps the
+    // driver, shader compiler and their worker threads resident.
+    #[cfg(target_os = "linux")]
+    let software = !settings.hardware_acceleration;
     let init = move || {
         let app: &rune::AppHandle<ui::Wasabi> = slot.get().expect("set before the app runs");
         ui::Wasabi::new(
@@ -134,6 +139,10 @@ fn main() {
         .on_focus(ui::Wasabi::set_looking)
         .on_placement(ui::Wasabi::moved)
         .on_close(ui::Wasabi::closed);
+    #[cfg(target_os = "linux")]
+    if software {
+        app = app.cpu_first(rune::CpuFirst::Only);
+    }
     app = ui::frame::window(tray::attach(app, tray_events));
     // macOS ends the process itself on Cmd+Q: `run` doesn't return.
     #[cfg(target_os = "macos")]

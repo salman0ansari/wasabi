@@ -78,6 +78,17 @@ struct Section {
     also: &'static str,
 }
 
+impl Section {
+    fn matches(&self, query: &str) -> bool {
+        let extra = if cfg!(target_os = "linux") && self.sub == Sub::Chats {
+            "performance hardware acceleration graphics gpu memory"
+        } else {
+            ""
+        };
+        found(query, &[self.title, self.note, self.also, extra])
+    }
+}
+
 const SECTIONS: [Section; 7] = [
     Section {
         sub: Sub::Account,
@@ -367,10 +378,7 @@ impl Wasabi {
         let query = self.prefs.search.text().trim().to_owned();
         let name = self.own_name.clone().unwrap_or_else(|| "You".into());
         let you = found(&query, &[&name, "profile name about photo number"]);
-        let rows: Vec<&Section> = SECTIONS
-            .iter()
-            .filter(|s| found(&query, &[s.title, s.note, s.also]))
-            .collect();
+        let rows: Vec<&Section> = SECTIONS.iter().filter(|s| s.matches(&query)).collect();
         let nothing = !you && rows.is_empty();
         col()
             .when(you, |d| d.child(self.you_row(name)))
@@ -607,7 +615,7 @@ mod tests {
         let hits = |query: &str| -> Vec<&str> {
             SECTIONS
                 .iter()
-                .filter(|s| found(query, &[s.title, s.note, s.also]))
+                .filter(|s| s.matches(query))
                 .map(|s| s.title)
                 .collect()
         };
@@ -615,6 +623,11 @@ mod tests {
         assert_eq!(hits("Theme"), ["Chats"]);
         assert_eq!(hits("blocked contacts"), ["Privacy"]);
         assert_eq!(hits("tray"), ["Notifications"]);
+        if cfg!(target_os = "linux") {
+            assert_eq!(hits("chats GPU"), ["Chats"]);
+        } else {
+            assert!(hits("GPU").is_empty());
+        }
         assert!(hits("fly").is_empty());
     }
 }
