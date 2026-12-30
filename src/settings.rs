@@ -59,6 +59,9 @@ pub struct Settings {
     /// Build a GPU device for the window. Takes effect on the next launch.
     #[cfg(target_os = "linux")]
     pub hardware_acceleration: bool,
+    /// Ease discrete mouse-wheel steps. Touchpads already supply smooth deltas.
+    #[cfg(target_os = "linux")]
+    pub smooth_scrolling: bool,
     /// Muted in a call unless Space is held.
     pub push_to_talk: bool,
     /// A call goes on in a small window above the others while wasabi's own
@@ -189,6 +192,8 @@ impl Default for Settings {
             reduce_motion: false,
             #[cfg(target_os = "linux")]
             hardware_acceleration: false,
+            #[cfg(target_os = "linux")]
+            smooth_scrolling: false,
             push_to_talk: false,
             float_calls: true,
             camera: String::new(),
@@ -252,13 +257,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn graphics_acceleration_is_opt_in_and_survives_a_restart() {
+    fn graphics_and_scrolling_preferences_survive_a_restart() {
         let mut settings: Settings = toml::from_str("dark_mode = true").unwrap();
         assert!(!settings.hardware_acceleration);
+        assert!(!settings.smooth_scrolling);
         settings.hardware_acceleration = true;
+        settings.smooth_scrolling = true;
         let saved = toml::to_string(&settings).unwrap();
         let restored: Settings = toml::from_str(&saved).unwrap();
-        assert!(restored.hardware_acceleration && restored.dark_mode);
+        assert!(restored.hardware_acceleration && restored.smooth_scrolling && restored.dark_mode);
     }
 
     #[test]

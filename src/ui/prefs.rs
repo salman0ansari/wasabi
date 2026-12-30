@@ -81,7 +81,7 @@ struct Section {
 impl Section {
     fn matches(&self, query: &str) -> bool {
         let extra = if cfg!(target_os = "linux") && self.sub == Sub::Chats {
-            "performance hardware acceleration graphics gpu memory"
+            "performance hardware acceleration graphics gpu memory smooth scrolling mouse wheel"
         } else {
             ""
         };
@@ -625,6 +625,7 @@ mod tests {
         assert_eq!(hits("tray"), ["Notifications"]);
         if cfg!(target_os = "linux") {
             assert_eq!(hits("chats GPU"), ["Chats"]);
+            assert_eq!(hits("mouse wheel"), ["Chats"]);
         } else {
             assert!(hits("GPU").is_empty());
         }

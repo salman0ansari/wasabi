@@ -111,7 +111,7 @@ fn main() {
     // acceleration was requested. Even an idle Vulkan device keeps the
     // driver, shader compiler and their worker threads resident.
     #[cfg(target_os = "linux")]
-    let software = !settings.hardware_acceleration;
+    let (software, glide) = (!settings.hardware_acceleration, settings.smooth_scrolling);
     let init = move || {
         let app: &rune::AppHandle<ui::Wasabi> = slot.get().expect("set before the app runs");
         ui::Wasabi::new(
@@ -140,8 +140,13 @@ fn main() {
         .on_placement(ui::Wasabi::moved)
         .on_close(ui::Wasabi::closed);
     #[cfg(target_os = "linux")]
-    if software {
-        app = app.cpu_first(rune::CpuFirst::Only);
+    {
+        if software {
+            app = app.cpu_first(rune::CpuFirst::Only);
+        }
+        // Deliver wheel steps as they arrive instead of waiting for the
+        // next animation tick. Continuous trackpad deltas are unchanged.
+        app = app.wheel_glide(glide);
     }
     app = ui::frame::window(tray::attach(app, tray_events));
     // macOS ends the process itself on Cmd+Q: `run` doesn't return.
