@@ -135,7 +135,7 @@ impl Window {
         let app = rune::App::new_with(spec, move || {
             let app = slot.get().unwrap().clone();
             let chats = chats::load(&paths).unwrap();
-            let mut this = Wasabi::empty(app, paths, commands, settings, false, opener);
+            let mut this = Wasabi::empty(app, paths, commands, settings, opener);
             this.placement = frame::Placement::default();
             this.link = Link::Online;
             this.show_chats(chats);

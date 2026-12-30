@@ -1084,9 +1084,9 @@ impl Wasabi {
         crate::wa::hang_up(&self.commands);
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub fn tray_failed(&mut self) {
-        self.has_tray = false;
+    /// A slow or absent tray must never leave a hidden, unreachable window.
+    pub fn set_tray_available(&mut self, available: bool) {
+        self.has_tray = available;
     }
 
     pub(super) fn toggle_close_to_tray(&mut self, _tx: &mut Tx) {
@@ -1309,12 +1309,28 @@ mod tests {
                 paths,
                 tokio::sync::mpsc::unbounded_channel().0,
                 Settings::default(),
-                false,
                 futures::channel::mpsc::unbounded().0,
             )
         });
         let _ = handle.set(app.handle());
         app
+    }
+
+    #[test]
+    fn closing_only_hides_the_window_while_the_tray_is_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut rt = app.headless_runtime((800., 600.), rune::Env::new(false, 1.));
+        rt.update(|state, _| {
+            assert!(!state.keeps_running_when_closed());
+            state.set_tray_available(true);
+            assert!(state.keeps_running_when_closed());
+            state.set_tray_available(false);
+            assert!(!state.keeps_running_when_closed());
+            state.settings.close_to_tray = false;
+            state.set_tray_available(true);
+            assert!(!state.keeps_running_when_closed());
+        });
     }
 
     #[test]

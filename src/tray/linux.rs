@@ -27,6 +27,15 @@ impl ksni::Tray for Tray {
         let _ = self.events.unbounded_send(AppEvent::Open);
     }
 
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        let _ = self.events.unbounded_send(AppEvent::TrayAvailable(false));
+        true // Keep listening for the desktop to bring its tray back.
+    }
+
+    fn watcher_online(&self) {
+        let _ = self.events.unbounded_send(AppEvent::TrayAvailable(true));
+    }
+
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
         vec![
@@ -51,11 +60,10 @@ impl ksni::Tray for Tray {
     }
 }
 
-/// Show the tray icon. Returns false if the desktop has no tray to show it
-/// in; closing the window must then quit, or wasabi would be unreachable.
-pub fn start(events: UnboundedSender<AppEvent>) -> bool {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
+/// Tray registration can take seconds if D-Bus is busy. Let the window
+/// open independently and report readiness through the normal event queue.
+pub fn attach(app: rune::App<Wasabi>, events: UnboundedSender<AppEvent>) -> rune::App<Wasabi> {
+    if let Err(e) = std::thread::Builder::new()
         .name("wasabi-tray".into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -65,32 +73,25 @@ pub fn start(events: UnboundedSender<AppEvent>) -> bool {
                 Ok(rt) => rt,
                 Err(e) => {
                     log::warn!("tray: no runtime: {e}");
-                    let _ = ready_tx.send(false);
                     return;
                 }
             };
             rt.block_on(async move {
-                match (Tray { events }).spawn().await {
+                let tray = Tray {
+                    events: events.clone(),
+                };
+                match tray.spawn().await {
                     Ok(_handle) => {
-                        let _ = ready_tx.send(true);
-                        // Keep the tray (and this thread) alive for the app's lifetime.
+                        let _ = events.unbounded_send(AppEvent::TrayAvailable(true));
                         std::future::pending::<()>().await;
                     }
-                    Err(e) => {
-                        log::warn!("no tray available: {e}");
-                        let _ = ready_tx.send(false);
-                    }
+                    Err(e) => log::warn!("no tray available: {e}"),
                 }
             });
-        });
-    spawned.is_ok()
-        && ready_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .unwrap_or(false)
-}
-
-/// Nothing to add to the app: the tray runs on its own.
-pub fn attach(app: rune::App<Wasabi>, _events: UnboundedSender<AppEvent>) -> rune::App<Wasabi> {
+        })
+    {
+        log::warn!("could not start the tray: {e}");
+    }
     app
 }
 
@@ -109,6 +110,18 @@ fn icon(size: u32) -> Option<ksni::Icon> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_can_remove_and_restore_its_tray() {
+        use super::{AppEvent, Tray};
+        use ksni::Tray as _;
+        let (events, mut rx) = futures::channel::mpsc::unbounded();
+        let tray = Tray { events };
+        assert!(tray.watcher_offline(ksni::OfflineReason::No));
+        tray.watcher_online();
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::TrayAvailable(false))));
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::TrayAvailable(true))));
+    }
+
     #[test]
     fn the_icon_is_opaque_inside_and_clear_at_the_corners() {
         let icon = super::icon(32).unwrap();

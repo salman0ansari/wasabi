@@ -6,11 +6,6 @@ use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use crate::AppEvent;
 use crate::ui::Wasabi;
 
-/// Both systems have a tray. Should it fail to appear, [`attach`] says so.
-pub fn start(_events: UnboundedSender<AppEvent>) -> bool {
-    true
-}
-
 /// Show the icon once the window is up: macOS wants a running application.
 pub fn attach(app: rune::App<Wasabi>, events: UnboundedSender<AppEvent>) -> rune::App<Wasabi> {
     // The icon goes when this is dropped, with the app.
@@ -18,11 +13,10 @@ pub fn attach(app: rune::App<Wasabi>, events: UnboundedSender<AppEvent>) -> rune
     app.on_ready(move |_| {
         shown.get_or_insert_with(|| {
             show(events.clone())
-                .inspect_err(|e| {
-                    log::warn!("no tray available: {e}");
-                    // Closing the window must then quit.
-                    let _ = events.unbounded_send(AppEvent::NoTray);
+                .inspect(|_| {
+                    let _ = events.unbounded_send(AppEvent::TrayAvailable(true));
                 })
+                .inspect_err(|e| log::warn!("no tray available: {e}"))
                 .ok()
         });
     })

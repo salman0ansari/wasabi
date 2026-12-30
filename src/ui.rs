@@ -355,7 +355,6 @@ fn background() -> &'static tokio::runtime::Runtime {
 }
 
 impl Wasabi {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: rune::AppHandle<Wasabi>,
         paths: Paths,
@@ -363,7 +362,6 @@ impl Wasabi {
         mut updates: UnboundedReceiver<Update>,
         inbox: InitialInbox,
         settings: Settings,
-        has_tray: bool,
         opener: notify::Opener,
     ) -> Self {
         // Apply updates from the WhatsApp thread on the UI thread, in order.
@@ -381,7 +379,7 @@ impl Wasabi {
 
         theme::apply(theme::load(settings.dark_mode));
         prefs::apply(&settings);
-        let mut this = Self::empty(app, paths, commands, settings, has_tray, opener);
+        let mut this = Self::empty(app, paths, commands, settings, opener);
         this.watch_config();
         inbox.show(&mut this);
         this
@@ -392,7 +390,6 @@ impl Wasabi {
         paths: Paths,
         commands: UnboundedSender<Command>,
         settings: Settings,
-        has_tray: bool,
         opener: notify::Opener,
     ) -> Self {
         Wasabi {
@@ -441,7 +438,7 @@ impl Wasabi {
             draft_seq: 0,
             settings,
             prefs: Default::default(),
-            has_tray,
+            has_tray: false,
             phone: Default::default(),
             opener,
             float: None,
@@ -860,7 +857,6 @@ mod tests {
             paths,
             commands,
             Settings::default(),
-            false,
             futures::channel::mpsc::unbounded().0,
         );
         state.selected = Some("chat".into());

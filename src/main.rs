@@ -43,9 +43,8 @@ pub enum AppEvent {
     DeclineCall(u64),
     /// Open the Updates page.
     Updates,
-    /// The tray icon couldn't be shown after all.
-    #[cfg(not(target_os = "linux"))]
-    NoTray,
+    /// Whether the window can be reopened from the tray.
+    TrayAvailable(bool),
     Quit,
 }
 
@@ -90,8 +89,6 @@ fn main() {
     });
     let quitting = commands.clone();
     let tray_events = app_tx.clone();
-    let has_tray = tray::start(app_tx.clone());
-    log::info!("tray {}", if has_tray { "shown" } else { "not available" });
 
     // The state lives as long as the app, not the window: closing the window
     // to the tray keeps chats, scroll positions and drafts.
@@ -114,16 +111,7 @@ fn main() {
     let (software, glide) = (!settings.hardware_acceleration, settings.smooth_scrolling);
     let init = move || {
         let app: &rune::AppHandle<ui::Wasabi> = slot.get().expect("set before the app runs");
-        ui::Wasabi::new(
-            app.clone(),
-            paths,
-            commands,
-            ui_rx,
-            inbox,
-            settings,
-            has_tray,
-            app_tx,
-        )
+        ui::Wasabi::new(app.clone(), paths, commands, ui_rx, inbox, settings, app_tx)
     };
     // Rune loads its layer effects once something asks for them. Fading dialogs
     // need them without asking, which stops debug builds.
@@ -185,8 +173,9 @@ fn main() {
                         window.open();
                         window.update(|s, tx| s.show_updates(tx));
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    AppEvent::NoTray => window.update(|s, _| s.tray_failed()),
+                    AppEvent::TrayAvailable(available) => {
+                        window.update(move |s, _| s.set_tray_available(available));
+                    }
                     AppEvent::Quit => window.quit(),
                 }
             }
