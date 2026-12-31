@@ -154,6 +154,7 @@ pub struct Wasabi {
     new_chat: new_chat::State,
     /// Selected result in the search sidebar.
     highlight: Option<i64>,
+    arrival: Option<(i64, std::time::Instant)>,
     /// The message just jumped to, tinted for a moment.
     flash: Option<i64>,
     popup: Option<popup::Popup>,
@@ -450,6 +451,7 @@ impl Wasabi {
             search: Default::default(),
             new_chat: Default::default(),
             highlight: None,
+            arrival: None,
             flash: None,
             popup: None,
             selecting: None,

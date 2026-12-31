@@ -352,3 +352,31 @@ fn every_page_looks_as_it_did() {
     }
     assert!(changed.is_empty(), "These look different:\n{changed}");
 }
+
+#[test]
+fn only_live_appends_animate_and_reduce_motion_suppresses_them() {
+    let mut window = Window::open(USUAL, false);
+    window.go(|s, tx| {
+        s.settings.reduce_motion = false;
+        s.open_chat_at(MIA.into(), None, tx);
+    });
+    assert!(window.rt.state.arrival.is_none());
+    let mut store = Store::open(&window.rt.state.paths.app_db).unwrap();
+    for (id, minute, reduced) in [("live1", 1, false), ("live2", 2, true)] {
+        window.go(|s, _| {
+            s.settings.reduce_motion = reduced;
+            s.arrival = None;
+        });
+        store
+            .write(|w| {
+                w.insert_message(&says(MIA, MIA, id, at(6, 12, minute), "Hello"))?;
+                Ok(())
+            })
+            .unwrap();
+        window.go(|s, _| s.refresh_thread());
+        let state = &window.rt.state;
+        let last = state.thread.as_ref().unwrap().messages.last().unwrap();
+        assert_eq!(last.msg_id, id);
+        assert_eq!(state.arrival.map(|a| a.0), (!reduced).then_some(last.row));
+    }
+}

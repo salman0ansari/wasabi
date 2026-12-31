@@ -654,6 +654,19 @@ impl Wasabi {
             && !updates::is_channel(&m.chat_jid)
             && !matches!(m.kind, Kind::Call | Kind::Deleted);
         let bubble = col()
+            .key(format!("bubble-{id}"))
+            .when(
+                !self.reduced_motion.get()
+                    && self.arrival.is_some_and(|(row, at)| {
+                        row == id && at.elapsed() < Duration::from_millis(350)
+                    }),
+                |d| {
+                    d.transition(Transition::asymmetric(
+                        Transition::offset(0., 5.).combined(Transition::opacity()),
+                        Transition::none(),
+                    ))
+                },
+            )
             .when(can_reply, |d| {
                 d.on_double_press(move |s: &mut Wasabi, tx: &mut Tx| s.reply_to_row(id, tx))
             })

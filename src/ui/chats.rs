@@ -367,6 +367,7 @@ impl Wasabi {
         }
         self.selected = None;
         self.opening = None;
+        self.arrival = None;
         self.thread = None;
         self.selecting = None;
         self.popup = None;
@@ -720,6 +721,19 @@ impl Wasabi {
                 }
                 if this.video.as_ref().is_some_and(|(key, _)| removed(key)) {
                     this.video = None;
+                }
+                // Only animate the new tail of an open conversation. A history
+                // page, receipt, reaction or edit must not replay an entrance.
+                if thread.at_bottom
+                    && !this.reduced_motion.get()
+                    && let Some(last) = fresh.last()
+                    && thread
+                        .messages
+                        .last()
+                        .is_none_or(|old| (old.ts, old.row) < (last.ts, last.row))
+                    && !thread.messages.iter().any(|old| old.row == last.row)
+                {
+                    this.arrival = Some((last.row, std::time::Instant::now()));
                 }
                 thread.messages = Rc::new(fresh);
                 true
