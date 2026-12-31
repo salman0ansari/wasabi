@@ -111,7 +111,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::MessageSquare,
         title: "Chats",
         note: "Theme, wallpaper, text size",
-        also: "dark light system appearance compact dense reduce motion animation background colour enter send clock time 12 24 hour photo upload \
+        also: "catppuccin nord gruvbox dracula tokyo night amoled high contrast dark light system appearance compact dense reduce motion animation background colour enter send clock time 12 24 hour photo upload \
                quality hd standard replace text emoji smiley animate stickers calls camera video echo noise microphone push hold space talk floating window",
     },
     Section {
@@ -179,6 +179,7 @@ pub(super) enum Confirm {
 /// Where the page is and what it has read.
 pub(super) struct State {
     pub sub: Option<Sub>,
+    pub show_themes: bool,
     pub search: TextField,
     pub confirm: Option<Confirm>,
     pub profile: profile::State,
@@ -194,6 +195,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             sub: None,
+            show_themes: false,
             search: TextField::new("settings-search", "Search settings"),
             confirm: None,
             profile: Default::default(),
@@ -294,7 +296,7 @@ impl Wasabi {
     pub(super) fn follow_system(&self, dark: bool) {
         let changed = self.prefs.system_dark.replace(Some(dark)) != Some(dark);
         if changed && self.settings.follow_system {
-            theme::apply(theme::load(dark));
+            theme::apply(theme::load(dark, None));
         }
     }
 

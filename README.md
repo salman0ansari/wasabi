@@ -31,7 +31,7 @@ Native and GPU-drawn. No browser, no Electron.
 | **Media** | Photos, stickers, videos and documents. Voice notes recorded and played in the app. |
 | **Groups** | Create, join by link, rename, and see members. |
 | **Status & Channels** | Post and view Status, following your phone's privacy. Read the Channels you follow. |
-| **Desktop** | Notifications you can reply from, a tray icon, a command palette, and light and dark themes. |
+| **Desktop** | Notifications you can reply from, a tray icon, a command palette, and seven colour presets alongside Light, Dark and System. |
 | **Plugins** | Sandboxed WebAssembly plugins that get only the permissions you grant. |
 
 wasabi links to your phone like WhatsApp Web does, using
@@ -133,7 +133,7 @@ archive_chat = []
 
 ### Theme
 
-Override any colour in `theme.toml`. Changes apply live.
+Choose **Settings → Chats → More themes** for Catppuccin, Tokyo Night, Nord, Gruvbox, Dracula, AMOLED black and High contrast. Override any colour in `theme.toml`. Changes apply live.
 
 ```toml
 accent = "#e0a458"

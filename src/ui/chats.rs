@@ -1199,7 +1199,10 @@ impl Wasabi {
                 let plugins_changed = paths.iter().any(|p| p.starts_with(&plugins));
                 app.update(move |this, _tx| {
                     if theme_changed {
-                        this.set_theme(theme::load(this.dark()));
+                        this.set_theme(theme::load(
+                            this.dark(),
+                            this.settings.theme_preset.as_deref(),
+                        ));
                     }
                     if plugins_changed {
                         crate::plugins::request(crate::plugins::Request::Reload);

@@ -14,6 +14,7 @@ pub struct Settings {
     /// receiving messages. When false, closing the window quits.
     pub close_to_tray: bool,
     pub dark_mode: bool,
+    pub theme_preset: Option<String>,
     /// Follow the desktop's light or dark choice instead of `dark_mode`.
     pub follow_system: bool,
     /// The doodles behind an open chat.
@@ -169,6 +170,7 @@ impl Default for Settings {
         Settings {
             close_to_tray: true,
             dark_mode: false,
+            theme_preset: None,
             follow_system: false,
             wallpaper: true,
             chat_colour: ChatColour::Default,

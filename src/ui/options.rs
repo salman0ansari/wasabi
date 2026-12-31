@@ -239,14 +239,46 @@ impl Wasabi {
         let s = &self.settings;
         let dark = self.dark();
         let system = s.follow_system;
+        let preset = s.theme_preset.as_deref();
         col()
             .child(heading("Appearance"))
-            .child(setting("Theme", None))
+            .child(
+                setting("Theme", None).child(
+                    super::rt::pill_button(
+                        "more-themes",
+                        if self.prefs.show_themes {
+                            "Close"
+                        } else {
+                            "More themes"
+                        },
+                        None,
+                    )
+                    .on_press(|w: &mut Wasabi| w.prefs.show_themes = !w.prefs.show_themes),
+                ),
+            )
+            .when(self.prefs.show_themes || preset.is_some(), |d| {
+                d.children(
+                    theme::PRESETS
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (name, _))| self.prefs.show_themes || preset == Some(*name))
+                        .map(|(i, &(name, palette))| {
+                            radio(format!("theme-preset-{i}"), name, preset == Some(name))
+                                .child(
+                                    el().size(20., 20.)
+                                        .radius(10.)
+                                        .fill(color(palette.accent))
+                                        .border(2., color(palette.panel)),
+                                )
+                                .on_press(move |w: &mut Wasabi| w.choose_theme(i + 3))
+                        }),
+                )
+            })
             .child(row().px(20.).pb(8.).child(segmented(
                 "theme",
                 [
-                    ("Light", !system && !dark),
-                    ("Dark", !system && dark),
+                    ("Light", preset.is_none() && !system && !dark),
+                    ("Dark", preset.is_none() && !system && dark),
                     ("System", system),
                 ],
                 |this, i, _tx| this.choose_theme(i),
@@ -477,13 +509,21 @@ impl Wasabi {
             })
     }
 
-    /// Light, Dark or System.
+    /// Light, Dark, System, then the named presets.
     fn choose_theme(&mut self, i: usize) {
+        self.prefs.show_themes = false;
+        self.settings.theme_preset = i
+            .checked_sub(3)
+            .and_then(|index| theme::PRESETS.get(index))
+            .map(|(name, _)| name.to_string());
         self.settings.follow_system = i == 2;
         if i < 2 {
             self.settings.dark_mode = i == 1;
         }
-        self.set_theme(theme::load(self.dark()));
+        self.set_theme(theme::load(
+            self.dark(),
+            self.settings.theme_preset.as_deref(),
+        ));
         self.save_settings();
     }
 

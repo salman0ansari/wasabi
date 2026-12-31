@@ -12,36 +12,36 @@ fill 64 0 336 560 r0 #ffffff/100
 icon 87 22 20 20
 text 125 39 #0a0a0a/100 "Chats"
 text 85 89 #636261/100 "Appearance"
-text 85 131 #0a0a0a/100 "Theme"
-fill 88 150 58 30 r15 #d9fdd3/100
-text 100 170 #15603e/100 "Light"
-text 160 170 #636261/100 "Dark"
-text 218 170 #636261/100 "System"
-text 85 218 #0a0a0a/100 "Wallpaper pattern"
-text 85 239 #636261/100 "The doodles behind a chat"
-fill 339 210 40 24 r12 #187a4c/100
-fill 358 213 18 18 r9 #ffffff/100
-text 85 281 #0a0a0a/100 "Chat background"
-text 85 302 #636261/100 "Default"
-fill 85 317 32 32 r16 #f5f1eb/100
-icon 92 324 18 18
-fill 125 317 32 32 r16 #dcebd9/100
-fill 165 317 32 32 r16 #d3e9e6/100
-fill 205 317 32 32 r16 #d9e6f2/100
-fill 245 317 32 32 r16 #e5dff1/100
-fill 285 317 32 32 r16 #f3dfe2/100
-fill 325 317 32 32 r16 #f5e7cb/100
-fill 85 357 32 32 r16 #e4e6e8/100
-text 85 428 #0a0a0a/100 "Compact"
-text 85 448 #636261/100 "Smaller rows, more on the screen"
-fill 339 420 40 24 r12 #636261/100
-fill 342 423 18 18 r9 #ffffff/100
-text 85 490 #0a0a0a/100 "Reduce motion"
-text 85 511 #636261/100 "Always on when your system asks "
-text 85 531 #636261/100 "for it"
-fill 339 493 40 24 r12 #187a4c/100
-fill 358 496 18 18 r9 #ffffff/100
-text 85 573 #0a0a0a/100 "Message text size"
+text 85 140 #0a0a0a/100 "Theme"
+text 266 139 #187a4c/100 "More themes"
+fill 88 167 58 30 r15 #d9fdd3/100
+text 100 187 #15603e/100 "Light"
+text 160 187 #636261/100 "Dark"
+text 218 187 #636261/100 "System"
+text 85 235 #0a0a0a/100 "Wallpaper pattern"
+text 85 256 #636261/100 "The doodles behind a chat"
+fill 339 227 40 24 r12 #187a4c/100
+fill 358 230 18 18 r9 #ffffff/100
+text 85 298 #0a0a0a/100 "Chat background"
+text 85 319 #636261/100 "Default"
+fill 85 334 32 32 r16 #f5f1eb/100
+icon 92 341 18 18
+fill 125 334 32 32 r16 #dcebd9/100
+fill 165 334 32 32 r16 #d3e9e6/100
+fill 205 334 32 32 r16 #d9e6f2/100
+fill 245 334 32 32 r16 #e5dff1/100
+fill 285 334 32 32 r16 #f3dfe2/100
+fill 325 334 32 32 r16 #f5e7cb/100
+fill 85 374 32 32 r16 #e4e6e8/100
+text 85 445 #0a0a0a/100 "Compact"
+text 85 466 #636261/100 "Smaller rows, more on the screen"
+fill 339 437 40 24 r12 #636261/100
+fill 342 440 18 18 r9 #ffffff/100
+text 85 508 #0a0a0a/100 "Reduce motion"
+text 85 528 #636261/100 "Always on when your system asks "
+text 85 548 #636261/100 "for it"
+fill 339 510 40 24 r12 #187a4c/100
+fill 358 513 18 18 r9 #ffffff/100
 fill 400 0 360 560 r0 #f7f5f3/100
 icon 556 161 48 48
 text 547 238 #0a0a0a/100 "wasabi"

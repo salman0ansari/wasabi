@@ -379,7 +379,10 @@ impl Wasabi {
             }
         });
 
-        theme::apply(theme::load(settings.dark_mode));
+        theme::apply(theme::load(
+            settings.dark_mode,
+            settings.theme_preset.as_deref(),
+        ));
         prefs::apply(&settings);
         let mut this = Self::empty(app, paths, commands, settings, opener);
         this.watch_config();

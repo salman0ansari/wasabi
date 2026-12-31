@@ -380,3 +380,15 @@ fn only_live_appends_animate_and_reduce_motion_suppresses_them() {
         assert_eq!(state.arrival.map(|a| a.0), (!reduced).then_some(last.row));
     }
 }
+
+#[test]
+fn the_theme_picker_exposes_all_presets() {
+    let mut window = Window::open(LARGE, false);
+    window.go(|s, tx| settings(s, Sub::Chats, tx));
+    window.rt.click("more-themes");
+    window.settle();
+    let look = window.look();
+    for &(name, _) in theme::PRESETS {
+        assert!(look.contains(name), "missing {name}");
+    }
+}
