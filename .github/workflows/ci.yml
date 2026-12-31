@@ -91,23 +91,36 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The system's ffmpeg, so that the video and call tests really run.
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES ffmpeg nasm
-      - if: runner.os == 'macOS'
-        run: brew install ffmpeg
+      - name: Install Rust and native dependencies in parallel
+        shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-      # Chocolatey's `ffmpeg` on PATH is a stand-in that starts the real one:
-      # stopping it would leave the real one running. Put that first.
-      - if: runner.os == 'Windows'
-        shell: bash
         run: |
-          choco install ffmpeg -y --no-progress
-          printf '%s\n' 'C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin' >>"$GITHUB_PATH"
-      - run: |
-          rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
-          rustup default stable
+          (
+            rustup toolchain install stable --profile minimal -c clippy -t wasm32-wasip2
+            rustup default stable
+          ) &
+          rust=$!
+          (
+            case "$RUNNER_OS" in
+              Linux)
+                sudo apt-get update
+                sudo apt-get install -y --no-install-recommends $PACKAGES ffmpeg nasm
+                ;;
+              macOS) brew install ffmpeg ;;
+              Windows)
+                choco install ffmpeg -y --no-progress
+                # Stop the actual ffmpeg process, not Chocolatey's shim.
+                printf '%s\n' 'C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin' >>"$GITHUB_PATH"
+                ;;
+              *) exit 1 ;;
+            esac
+          ) &
+          native=$!
+          failed=0
+          wait "$rust" || { echo "::error::Rust setup failed"; failed=1; }
+          wait "$native" || { echo "::error::Native setup failed"; failed=1; }
+          exit "$failed"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: check
@@ -128,15 +141,24 @@ jobs:
         with:
           path: target/ffmpeg
           key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg.sh') }}
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      # The plugin host's tests are skipped unless the plugins are built.
-      - shell: bash
+      # Separate target directories let these Cargo processes build concurrently.
+      # Keep plugins together so they reuse the same WASI dependencies.
+      - name: Check native code and compile plugins
+        shell: bash
         run: |
-          for plugin in plugins/*/; do
-            (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
-          done
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/plugins
+          cargo clippy --locked --all-targets -- -D warnings &
+          lint=$!
+          (
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/plugins"
+            for plugin in plugins/*/; do
+              (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
+            done
+          ) &
+          plugins=$!
+          failed=0
+          wait "$lint" || { echo "::error::Clippy failed"; failed=1; }
+          wait "$plugins" || { echo "::error::Plugin build failed"; failed=1; }
+          exit "$failed"
       - run: cargo test --locked
       # Video and calls once more, with the small ffmpeg that is shipped.
       - if: runner.os == 'Linux'
