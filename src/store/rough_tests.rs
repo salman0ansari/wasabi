@@ -128,11 +128,12 @@ fn a_full_disk_leaves_everything_as_it_was() {
     assert_eq!(s.messages(A, None, 999).unwrap().len(), 400);
 }
 
-/// Messages written while the connection comes and goes and wasabi is killed
-/// at any moment.
-#[test]
-fn no_message_is_lost_or_sent_twice() {
-    for seed in 0..60 {
+// Messages written while the connection comes and goes and wasabi is killed
+// at any moment.
+parallel_cases!(no_message_is_lost_or_sent_twice, 0..60, check_seeds);
+
+fn check_seeds(cases: impl Iterator<Item = u64>) {
+    for seed in cases {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.db");
         let mut dice = Dice::new(seed);

@@ -524,6 +524,32 @@ pub fn display_jid(jid: &str) -> String {
     }
 }
 
+// Let libtest schedule independent on-disk cases across its existing workers.
+// Interleave versions so the most expensive upgrades don't all run together.
+#[cfg(test)]
+macro_rules! parallel_cases {
+    ($name:ident, $cases:expr, $check:ident) => {
+        mod $name {
+            use super::*;
+
+            macro_rules! batch {
+                ($test:ident, $offset:literal) => {
+                    #[test]
+                    fn $test() {
+                        $check(($cases).skip($offset).step_by(6));
+                    }
+                };
+            }
+            batch!(part_1, 0);
+            batch!(part_2, 1);
+            batch!(part_3, 2);
+            batch!(part_4, 3);
+            batch!(part_5, 4);
+            batch!(part_6, 5);
+        }
+    };
+}
+
 #[cfg(test)]
 pub(crate) mod migration_tests;
 #[cfg(test)]

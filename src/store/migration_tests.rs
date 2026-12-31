@@ -87,11 +87,16 @@ fn fill(conn: &Connection, version: usize) {
     }
 }
 
-#[test]
-fn every_version_upgrades_without_losing_anything() {
+parallel_cases!(
+    every_version_upgrades_without_losing_anything,
+    1..=MIGRATIONS.len(),
+    check_versions
+);
+
+fn check_versions(cases: impl Iterator<Item = usize>) {
     let dir = tempfile::tempdir().unwrap();
     let fresh = Store::open(&dir.path().join("fresh.db")).unwrap();
-    for version in 1..=MIGRATIONS.len() {
+    for version in cases {
         let path = dir.path().join(format!("{version}.db"));
         let old = as_of(&path, version);
         fill(&old, version);
