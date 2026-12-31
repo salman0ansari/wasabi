@@ -1376,17 +1376,23 @@ mod tests {
         ));
     }
 
-    /// Load the example plugin, when it has been built, and run it the way
-    /// wasabi does. Build it with
-    /// `cargo build --release --target wasm32-wasip2` in plugins/echo.
+    fn plugin_wasm(id: &str) -> std::path::PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/plugins/wasm32-wasip2/release/wasabi_{}.wasm",
+            id.replace('-', "_")
+        ));
+        assert!(
+            path.is_file(),
+            "missing {}. From the repo root run cargo build --manifest-path plugins/{id}/Cargo.toml --locked --release --target wasm32-wasip2 --target-dir target/plugins",
+            path.display()
+        );
+        path
+    }
+
+    /// Load the example plugin and run it the way wasabi does.
     #[test]
     fn the_echo_plugin_runs_in_its_sandbox() {
-        let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/plugins/wasm32-wasip2/release/wasabi_echo.wasm");
-        if !wasm.is_file() {
-            eprintln!("skipped: example plugin not built");
-            return;
-        }
+        let wasm = plugin_wasm("echo");
         let manifest = Manifest::parse(
             &std::fs::read_to_string(
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/echo/plugin.toml"),
@@ -1508,12 +1514,7 @@ mod tests {
     /// off, and the user is told.
     #[test]
     fn a_stalled_plugin_is_turned_off() {
-        let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/plugins/wasm32-wasip2/release/wasabi_echo.wasm");
-        if !wasm.is_file() {
-            eprintln!("skipped: example plugin not built");
-            return;
-        }
+        let wasm = plugin_wasm("echo");
         let manifest =
             Manifest::parse("id = \"echo\"\nname = \"Echo\"\npermissions = [\"messages\"]")
                 .unwrap();
@@ -1600,16 +1601,12 @@ mod tests {
         assert!(!entries[0].offered_in("2@s.whatsapp.net"));
     }
 
-    /// The real keep-deleted plugin, when built, notes what was deleted and
+    /// The real keep-deleted plugin notes what was deleted and
     /// leaves everything else alone.
     #[test]
     fn the_keep_deleted_plugin_notes_what_was_deleted() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let wasm = root.join("target/plugins/wasm32-wasip2/release/wasabi_keep_deleted.wasm");
-        if !wasm.is_file() {
-            eprintln!("skipped: keep-deleted plugin not built");
-            return;
-        }
+        let wasm = plugin_wasm("keep-deleted");
         let manifest = Manifest::parse(
             &std::fs::read_to_string(root.join("plugins/keep-deleted/plugin.toml")).unwrap(),
         )
@@ -1697,16 +1694,12 @@ mod tests {
         assert_eq!(data::get(&file, "kept", "k"), Ok(Some("2".into())));
     }
 
-    /// The compose plugin, when built, adds its entries and takes them away
+    /// The compose plugin adds its entries and takes them away
     /// again when it stops.
     #[test]
     fn the_compose_plugin_adds_menu_entries() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let wasm = root.join("target/plugins/wasm32-wasip2/release/wasabi_compose.wasm");
-        if !wasm.is_file() {
-            eprintln!("skipped: compose plugin not built");
-            return;
-        }
+        let wasm = plugin_wasm("compose");
         let manifest = Manifest::parse(
             &std::fs::read_to_string(root.join("plugins/compose/plugin.toml")).unwrap(),
         )
@@ -1747,24 +1740,17 @@ mod tests {
         assert!(wa_rx.try_recv().is_err(), "it sends nothing by itself");
     }
 
-    /// A built plugin running on data in `dir`, or None if it isn't built.
+    /// A built plugin running on data in `dir`, with its command and UI channels.
     fn built(
         dir: &Path,
         id: &str,
-    ) -> Option<(
+    ) -> (
         Host,
         tokio::sync::mpsc::UnboundedReceiver<Command>,
         futures::channel::mpsc::UnboundedReceiver<Update>,
-    )> {
+    ) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let wasm = root.join(format!(
-            "target/plugins/wasm32-wasip2/release/wasabi_{}.wasm",
-            id.replace('-', "_")
-        ));
-        if !wasm.is_file() {
-            eprintln!("skipped: {id} plugin not built");
-            return None;
-        }
+        let wasm = plugin_wasm(id);
         let manifest = Manifest::parse(
             &std::fs::read_to_string(root.join(format!("plugins/{id}/plugin.toml"))).unwrap(),
         )
@@ -1788,7 +1774,7 @@ mod tests {
         };
         let running = host.load(&Found { manifest, wasm }, &grant).unwrap();
         host.running.push(running);
-        Some((host, wa_rx, ui_rx))
+        (host, wa_rx, ui_rx)
     }
 
     fn said(from_me: bool, text: &str) -> NewMessage {
@@ -1821,9 +1807,7 @@ mod tests {
     #[test]
     fn the_ghost_mode_plugin_holds_back_what_is_switched_on() {
         let dir = tempfile::tempdir().unwrap();
-        let Some((mut host, _wa, mut ui)) = built(dir.path(), "ghost-mode") else {
-            return;
-        };
+        let (mut host, _wa, mut ui) = built(dir.path(), "ghost-mode");
         let signals = |host: &mut Host| {
             [
                 Signal::Read("status@broadcast".into()),
@@ -1841,22 +1825,20 @@ mod tests {
         assert!(matches!(ui.try_recv(), Ok(Update::PluginPanel { .. })));
         assert_eq!(signals(&mut host), [false, true, false]);
 
-        let (mut host, _wa, _ui) = built(dir.path(), "ghost-mode").unwrap();
+        let (mut host, _wa, _ui) = built(dir.path(), "ghost-mode");
         assert_eq!(signals(&mut host), [false, true, false]);
         host.run("ghost-mode", "all", None);
         assert_eq!(signals(&mut host), [false, false, false]);
         host.run("ghost-mode", "all", None);
         assert_eq!(signals(&mut host), [true, true, true]);
-        let (mut host, _wa, _ui) = built(dir.path(), "ghost-mode").unwrap();
+        let (mut host, _wa, _ui) = built(dir.path(), "ghost-mode");
         assert_eq!(signals(&mut host), [true, true, true]);
     }
 
     #[test]
     fn the_clean_links_plugin_strips_trackers() {
         let dir = tempfile::tempdir().unwrap();
-        let Some((mut host, mut wa, _ui)) = built(dir.path(), "clean-links") else {
-            return;
-        };
+        let (mut host, mut wa, _ui) = built(dir.path(), "clean-links");
         let text = "see https://youtu.be/a?si=x&t=3, ok?";
         assert_eq!(
             answer(&mut host, &mut wa, said(false, text)),
@@ -1876,9 +1858,7 @@ mod tests {
     #[test]
     fn the_word_filter_plugin_hides_and_remembers() {
         let dir = tempfile::tempdir().unwrap();
-        let Some((mut host, mut wa, mut ui)) = built(dir.path(), "word-filter") else {
-            return;
-        };
+        let (mut host, mut wa, mut ui) = built(dir.path(), "word-filter");
         assert_eq!(answer(&mut host, &mut wa, said(false, "spam")), None);
         host.panel(
             "word-filter",
@@ -1887,7 +1867,7 @@ mod tests {
         );
         assert!(matches!(ui.try_recv(), Ok(Update::PluginPanel { .. })));
 
-        let (mut host, mut wa, _ui) = built(dir.path(), "word-filter").unwrap();
+        let (mut host, mut wa, _ui) = built(dir.path(), "word-filter");
         assert_eq!(
             answer(&mut host, &mut wa, said(false, "SPAM!")),
             Some(Shown::Hide)
@@ -1895,7 +1875,7 @@ mod tests {
         assert_eq!(answer(&mut host, &mut wa, said(false, "spammer")), None);
         assert_eq!(answer(&mut host, &mut wa, said(true, "spam")), None);
         host.panel("word-filter", None, Some(PanelEvent::Click("clear".into())));
-        let (mut host, mut wa, _ui) = built(dir.path(), "word-filter").unwrap();
+        let (mut host, mut wa, _ui) = built(dir.path(), "word-filter");
         assert_eq!(answer(&mut host, &mut wa, said(false, "spam")), None);
     }
 }

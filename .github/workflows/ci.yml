@@ -129,7 +129,7 @@ jobs:
           path: target/ffmpeg
           key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/ffmpeg.sh') }}
       - run: cargo clippy --locked --all-targets -- -D warnings
-      # The plugin host's tests are skipped unless the plugins are built.
+      # The plugin host tests require the built WASM components.
       - shell: bash
         run: |
           for plugin in plugins/*/; do
