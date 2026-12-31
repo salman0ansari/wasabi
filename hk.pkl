@@ -1,0 +1,50 @@
+amends "hk:/Config.pkl"
+
+// hk 2.19.0. Install for this checkout with `hk install`.
+// Keep partial commits isolated and don't follow mod declarations into unstaged files.
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps {
+            ["rustfmt"] {
+                glob = "**/*.rs"
+                check = "rustfmt --edition 2024 --config skip_children=true --check {{files}}"
+                fix = "rustfmt --edition 2024 --config skip_children=true {{files}}"
+                stage = "**/*.rs"
+            }
+            ["clippy"] {
+                glob = List("src/**/*.rs", "Cargo.toml", "Cargo.lock")
+                depends = List("rustfmt")
+                check = "cargo clippy --locked --all-targets -- -D warnings"
+            }
+            ["shellcheck"] {
+                glob = List("packaging/*.sh", "site/install")
+                check = "shellcheck {{files}}"
+            }
+            ["actionlint"] {
+                glob = ".github/workflows/*.yml"
+                check = "SHELLCHECK_OPTS=--exclude=SC2086 actionlint"
+            }
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ["fmt"] { check = "cargo fmt --check" }
+            ["shellcheck"] { check = "shellcheck packaging/*.sh site/install" }
+            ["actionlint"] { check = "SHELLCHECK_OPTS=--exclude=SC2086 actionlint" }
+            ["clippy"] { check = "cargo clippy --locked --all-targets -- -D warnings" }
+            ["tests"] {
+                check = """
+                    set -eu
+                    export CARGO_TARGET_DIR="$PWD/target/plugins"
+                    for plugin in plugins/*/; do
+                        (cd "$plugin" && cargo build --locked --release --target wasm32-wasip2)
+                    done
+                    unset CARGO_TARGET_DIR
+                    cargo test --locked
+                    """
+            }
+        }
+    }
+}
