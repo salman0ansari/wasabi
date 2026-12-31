@@ -84,6 +84,7 @@ pub struct Wasabi {
     /// The window's size when last drawn, in points.
     window: Cell<(f32, f32)>,
     maximized: Cell<bool>,
+    reduced_motion: Cell<bool>,
     /// The window has the keyboard.
     focused: bool,
     keys: keys::Keys,
@@ -396,6 +397,7 @@ impl Wasabi {
             app,
             window: Cell::new((1360., 920.)),
             maximized: Cell::new(false),
+            reduced_motion: Cell::new(false),
             focused: false,
             keys: keys::Keys::load(&[]),
             calls: Default::default(),
@@ -574,7 +576,15 @@ impl Wasabi {
         self.window.set((width, height));
         self.maximized.set(cx.is_maximized());
         self.follow_system(cx.system_dark());
-        cx.reduced_motion(self.settings.reduce_motion || cx.system_reduced_motion());
+        let reduced = self.settings.reduce_motion || cx.system_reduced_motion();
+        cx.reduced_motion(reduced);
+        media::set_animate(self.settings.animate_stickers && !reduced);
+        if self.reduced_motion.replace(reduced) && !reduced {
+            self.app.update_if(|this, _| {
+                this.start_gifs();
+                false
+            });
+        }
         // Named, or Rune takes one screen for another and slides its parts over.
         // A call put away sits above the app, which gets what is left.
         let bar = self.call_bar(width);

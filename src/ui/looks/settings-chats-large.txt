@@ -56,7 +56,7 @@ fill 88 766 85 30 r15 #d9fdd3/100
 text 100 786 #15603e/100 "Standard"
 text 187 786 #636261/100 "HD"
 text 85 834 #0a0a0a/100 "Animate stickers and GIFs"
-text 85 855 #636261/100 "They move by themselves"
+text 85 855 #636261/100 "Autoplay paused by Reduce motion"
 fill 423 826 40 24 r12 #187a4c/100
 fill 442 829 18 18 r9 #ffffff/100
 text 85 895 #636261/100 "Typing"

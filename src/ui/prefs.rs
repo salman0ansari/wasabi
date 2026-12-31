@@ -24,7 +24,6 @@ pub(super) fn apply(settings: &Settings) {
     TEXT_SIZE.set(settings.text_size);
     COMPACT.set(settings.compact);
     crate::media::set_hd_uploads(settings.hd_uploads);
-    super::media::set_animate(settings.animate_stickers);
     crate::calls::audio::set_cleaning(settings.clean_sound, settings.noise());
 }
 

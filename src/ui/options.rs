@@ -333,7 +333,9 @@ impl Wasabi {
             .child(
                 setting(
                     "Animate stickers and GIFs",
-                    Some(if s.animate_stickers {
+                    Some(if self.reduced_motion.get() {
+                        "Autoplay paused by Reduce motion"
+                    } else if s.animate_stickers {
                         "They move by themselves"
                     } else {
                         "Stickers move under the pointer"

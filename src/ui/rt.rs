@@ -31,8 +31,7 @@ pub(crate) fn spinner(size: f32, tint: Color) -> El {
         .child(
             icon(Icon::LoaderCircle, size)
                 .color(tint)
-                // It says work is going on, so it turns under Reduce Motion too.
-                .looping(rune::LoopSpec::rotation(0.9).essential(true)),
+                .looping(rune::LoopSpec::rotation(0.9)),
         )
 }
 

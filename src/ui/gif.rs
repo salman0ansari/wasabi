@@ -75,14 +75,20 @@ impl Gifs {
 impl Wasabi {
     /// Whether GIFs load and move without being asked.
     fn gifs_move(&self) -> bool {
-        self.settings.animate_stickers && self.settings.auto_photos
+        !self.reduced_motion.get() && self.settings.animate_stickers && self.settings.auto_photos
     }
 
     /// How a GIF looks now. Also stops the ones nobody is watching.
     pub(super) fn gif(&self, message: &Message) -> Look {
-        let Some(gif) = self.gifs.0.get(&message.row).filter(|_| self.gifs_move()) else {
+        let Some(gif) = self.gifs.0.get(&message.row) else {
             return Look::Still;
         };
+        if !self.gifs_move() {
+            if let State::Playing { playback, .. } = &gif.state {
+                playback.set_paused(true);
+            }
+            return Look::Still;
+        }
         match &gif.state {
             State::Playing { playback, ready } => {
                 let hidden =
