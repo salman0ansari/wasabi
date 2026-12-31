@@ -16,6 +16,10 @@ on:
       - .github/workflows/release.yml
   pull_request:
     paths: *packaging
+  # Build every package on the queued commit. Only tags and explicit
+  # dispatches can set the draft output.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       draft:

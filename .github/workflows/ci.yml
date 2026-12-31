@@ -3,9 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "LICENSE-*"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE-*"]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   # A release is tested with the same jobs before it is drafted.
   workflow_call:
