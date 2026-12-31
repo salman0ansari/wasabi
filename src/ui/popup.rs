@@ -754,7 +754,7 @@ impl Wasabi {
             ),
         };
         row()
-            .key("quick-reactions")
+            .key(format!("quick-reactions-{}", m.row))
             .absolute(left, top)
             .size(width, 54.)
             .radius(27.)
@@ -763,7 +763,14 @@ impl Wasabi {
             .center()
             .hit()
             .on_press(|_: &mut Wasabi| {})
-            .transition(Transition::opacity().combined(Transition::offset(0., 8.)))
+            .transition(if self.reduced_motion.get() {
+                Transition::none()
+            } else {
+                Transition::asymmetric(
+                    Transition::scale(0.92).combined(Transition::offset(0., 5.)),
+                    Transition::opacity(),
+                )
+            })
             .children(
                 QUICK_REACTIONS
                     .into_iter()
@@ -777,6 +784,10 @@ impl Wasabi {
                             theme::text()
                         };
                         el().key(format!("quick-{ix}"))
+                            .when(!self.reduced_motion.get(), |d| {
+                                d.transition(Transition::scale(0.72).allow_small_scale())
+                                    .enter_delay(ix as f32 * 0.012)
+                            })
                             .role("button")
                             .label(if ix < QUICK_REACTIONS.len() {
                                 emoji
