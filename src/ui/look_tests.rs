@@ -219,6 +219,31 @@ impl Window {
     }
 }
 
+#[test]
+fn double_click_replies_to_the_message_under_the_pointer() {
+    let mut window = Window::open(USUAL, false);
+    window.go(|s, tx| s.open_chat_at(MIA.into(), None, tx));
+    let look = window.look();
+    let line = look.lines().find(|line| line.contains("Perfect!")).unwrap();
+    let mut coords = line
+        .split_whitespace()
+        .skip(1)
+        .map(|s| s.parse::<f32>().unwrap());
+    let x = coords.next().unwrap() + 6.;
+    let y = coords.next().unwrap() - 5.;
+    let rt = &mut window.rt;
+    rt.pointer_move(x, y);
+    for click in 1..=2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        if click == 1 {
+            assert!(rt.state.replying_to.is_none());
+        }
+    }
+    assert_eq!(rt.state.replying_to.as_ref().unwrap().msg_id, "a3");
+}
+
 /// Opens a page.
 type Opens = fn(&mut Wasabi, &mut Tx);
 

@@ -649,7 +649,14 @@ impl Wasabi {
         };
         // The bubble with its reactions hanging off the bottom edge.
         let id = m.row;
+        let can_reply = self.selecting.is_none()
+            && self.attachment.is_none()
+            && !updates::is_channel(&m.chat_jid)
+            && !matches!(m.kind, Kind::Call | Kind::Deleted);
         let bubble = col()
+            .when(can_reply, |d| {
+                d.on_double_press(move |s: &mut Wasabi, tx: &mut Tx| s.reply_to_row(id, tx))
+            })
             .on_secondary_press(move |s: &mut Wasabi, p, tx| {
                 s.show_popup(popup::Target::Message(id), p.x, p.y, tx)
             })

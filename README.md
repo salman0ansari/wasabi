@@ -27,7 +27,7 @@ Native and GPU-drawn. No browser, no Electron.
 
 | | |
 | --- | --- |
-| **Chats** | Replies, edits, deletes, reactions, polls, mentions, forwarding and drafts. Pin, archive, mute, and search every message. |
+| **Chats** | Double-click a message to reply. Edits, deletes, reactions, polls, mentions, forwarding and drafts. Pin, archive, mute, and search every message. |
 | **Media** | Photos, stickers, videos and documents. Voice notes recorded and played in the app. |
 | **Groups** | Create, join by link, rename, and see members. |
 | **Status & Channels** | Post and view Status, following your phone's privacy. Read the Channels you follow. |
