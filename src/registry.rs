@@ -81,7 +81,8 @@ pub fn location() -> String {
 /// The plugins on offer. Entries that don't make a valid manifest are
 /// left out.
 pub fn fetch(location: &str) -> Result<Vec<Entry>> {
-    let text = String::from_utf8(get(location, INDEX_LIMIT)?).context("index isn't text")?;
+    let text =
+        String::from_utf8(get(location, INDEX_LIMIT, &mut |_| {})?).context("index isn't text")?;
     parse(&text)
 }
 
@@ -117,14 +118,20 @@ fn manifest_text(e: &Entry) -> Result<String> {
 
 /// Download, check and install a plugin, replacing an older copy. It
 /// starts off: turning it on grants what it asks for.
-pub fn install(location: &str, entry: &Entry) -> Result<()> {
-    install_into(&plugins_dir(), location, entry)
+pub fn install(location: &str, entry: &Entry, progress: impl FnMut(String)) -> Result<()> {
+    install_into(&plugins_dir(), location, entry, progress)
 }
 
-fn install_into(root: &Path, location: &str, entry: &Entry) -> Result<()> {
+fn install_into(
+    root: &Path,
+    location: &str,
+    entry: &Entry,
+    mut progress: impl FnMut(String),
+) -> Result<()> {
     let manifest = manifest_text(entry)?;
     Manifest::parse(&manifest)?;
-    let wasm = get(&beside(location, &entry.wasm), WASM_LIMIT)?;
+    let wasm = get(&beside(location, &entry.wasm), WASM_LIMIT, &mut progress)?;
+    progress("Verifying checksum…".into());
     let digest: String = Sha256::digest(&wasm)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -133,6 +140,7 @@ fn install_into(root: &Path, location: &str, entry: &Entry) -> Result<()> {
         digest.eq_ignore_ascii_case(entry.sha256.trim()),
         "the download doesn't match the registry's checksum"
     );
+    progress("Installing files…".into());
     std::fs::create_dir_all(root)?;
     // Write beside the final folder, then swap it in.
     let staging = root.join(format!(".{}.installing", entry.id));
@@ -181,7 +189,7 @@ fn beside(location: &str, wasm: &str) -> String {
 }
 
 /// Read a URL (https only) or a local file, up to `limit` bytes.
-fn get(location: &str, limit: u64) -> Result<Vec<u8>> {
+fn get(location: &str, limit: u64, progress: &mut impl FnMut(String)) -> Result<Vec<u8>> {
     if location.starts_with("http://") {
         bail!("the registry must use https");
     }
@@ -191,7 +199,7 @@ fn get(location: &str, limit: u64) -> Result<Vec<u8>> {
             .with_context(|| format!("can't read {}", path.display()))?
             .len();
         ensure!(len <= limit, "{} is too large", path.display());
-        return Ok(std::fs::read(path)?);
+        return download(std::fs::File::open(path)?, Some(len), limit, progress);
     }
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -204,12 +212,47 @@ fn get(location: &str, limit: u64) -> Result<Vec<u8>> {
         .get(location)
         .call()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    let total = response.body().content_length();
+    download(response.body_mut().as_reader(), total, limit, progress)
+}
+
+fn download(
+    mut input: impl std::io::Read,
+    total: Option<u64>,
+    limit: u64,
+    progress: &mut impl FnMut(String),
+) -> Result<Vec<u8>> {
+    ensure!(total.is_none_or(|n| n <= limit), "Download too large");
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let mut last = None;
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        let size = (data.len() + n) as u64;
+        ensure!(size <= limit, "Download too large");
+        data.extend_from_slice(&chunk[..n]);
+        // Limit redraws even if the server sends many small chunks.
+        let step = match total {
+            Some(len) if len > 0 => size * 100 / len,
+            _ => size / (128 * 1024),
+        };
+        if last != Some(step) {
+            last = Some(step);
+            progress(if total.is_some() {
+                format!("Downloading… {}%", step.min(100))
+            } else {
+                format!("Downloading… {} KiB", size.div_ceil(1024))
+            });
+        }
+    }
+    ensure!(
+        total.is_none_or(|n| n == data.len() as u64),
+        "Incomplete download"
+    );
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -239,6 +282,19 @@ mod tests {
     }
 
     #[test]
+    fn streams_without_a_length_still_obey_the_limit() {
+        let mut status = String::new();
+        let bytes = &b"demo"[..];
+        assert_eq!(
+            download(bytes, None, 4, &mut |s| status = s).unwrap(),
+            bytes
+        );
+        assert_eq!(status, "Downloading… 1 KiB");
+        assert!(download(bytes, None, 3, &mut |_| {}).is_err());
+        assert!(download(bytes, Some(5), 5, &mut |_| {}).is_err());
+    }
+
+    #[test]
     fn installs_only_what_matches_its_checksum() {
         let dir = tempfile::tempdir().unwrap();
         let wasm = b"not really wasm";
@@ -254,7 +310,16 @@ mod tests {
         let entries = fetch(&location).unwrap();
         assert_eq!(entries.len(), 1, "the broken entry is skipped");
         let root = dir.path().join("plugins");
-        install_into(&root, &location, &entries[0]).unwrap();
+        let mut stages = Vec::new();
+        install_into(&root, &location, &entries[0], |s| stages.push(s)).unwrap();
+        assert_eq!(
+            stages,
+            [
+                "Downloading… 100%",
+                "Verifying checksum…",
+                "Installing files…"
+            ]
+        );
         assert_eq!(std::fs::read(root.join("demo/plugin.wasm")).unwrap(), wasm);
         let manifest =
             Manifest::parse(&std::fs::read_to_string(root.join("demo/plugin.toml")).unwrap())
@@ -265,7 +330,7 @@ mod tests {
         // A tampered download is refused and the installed copy stays.
         let mut tampered = entries[0].clone();
         tampered.sha256 = "00".repeat(32);
-        assert!(install_into(&root, &location, &tampered).is_err());
+        assert!(install_into(&root, &location, &tampered, |_| {}).is_err());
         assert_eq!(std::fs::read(root.join("demo/plugin.wasm")).unwrap(), wasm);
     }
 
@@ -289,7 +354,7 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         for entry in &entries {
-            install_into(dir.path(), &location, entry).unwrap();
+            install_into(dir.path(), &location, entry, |_| {}).unwrap();
         }
         let compose = std::fs::read_to_string(dir.path().join("compose/plugin.toml")).unwrap();
         assert_eq!(Manifest::parse(&compose).unwrap().compose.len(), 3);
@@ -310,6 +375,6 @@ mod tests {
             beside("/home/a/index.toml", "https://cdn.example.com/x.wasm"),
             "https://cdn.example.com/x.wasm"
         );
-        assert!(get("http://example.com/index.toml", 10).is_err());
+        assert!(get("http://example.com/index.toml", 10, &mut |_| {}).is_err());
     }
 }

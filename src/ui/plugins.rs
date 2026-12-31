@@ -20,6 +20,8 @@ pub(super) struct PluginsView {
     panel: Option<OpenPanel>,
     /// The registry, when browsing it instead of what's installed.
     browse: Option<Browse>,
+    // Keep downloads visible after leaving and reopening the registry.
+    installing: std::collections::HashMap<String, String>,
     /// The plugin whose Remove was clicked once.
     remove_armed: Option<String>,
 }
@@ -27,8 +29,6 @@ pub(super) struct PluginsView {
 struct Browse {
     location: String,
     entries: Result<Option<Vec<crate::registry::Entry>>, String>,
-    /// Plugins being downloaded.
-    busy: std::collections::HashSet<String>,
 }
 
 struct OpenPanel {
@@ -292,7 +292,6 @@ impl Wasabi {
         self.plugins.browse = Some(Browse {
             location: location.clone(),
             entries: Ok(None),
-            busy: Default::default(),
         });
         self.work(
             move || crate::registry::fetch(&location),
@@ -309,18 +308,29 @@ impl Wasabi {
         let Some(b) = self.plugins.browse.as_mut() else {
             return;
         };
-        if !b.busy.insert(entry.id.clone()) {
+        if self.plugins.installing.contains_key(&entry.id) {
             return;
         }
         let location = b.location.clone();
         let id = entry.id.clone();
         let name = entry.name.clone();
+        self.plugins
+            .installing
+            .insert(id.clone(), "Connecting…".into());
+        let app = self.app.clone();
         self.work(
-            move || crate::registry::install(&location, &entry),
+            move || {
+                crate::registry::install(&location, &entry, |status| {
+                    let key = entry.id.clone();
+                    app.update(move |this, _| {
+                        if let Some(message) = this.plugins.installing.get_mut(&key) {
+                            *message = status;
+                        }
+                    });
+                })
+            },
             move |this, done, _| {
-                if let Some(b) = this.plugins.browse.as_mut() {
-                    b.busy.remove(&id);
-                }
+                this.plugins.installing.remove(&id);
                 if let Err(e) = done {
                     this.problem = Some(format!("Couldn't install {name}: {e:#}").into());
                 }
@@ -361,7 +371,8 @@ impl Wasabi {
                         .iter()
                         .find(|f| f.manifest.id == e.id)
                         .map(|f| f.manifest.version.clone());
-                    let busy = b.busy.contains(&e.id);
+                    let progress = self.plugins.installing.get(&e.id);
+                    let busy = progress.is_some();
                     let label = match (&installed, busy) {
                         (_, true) => "Installing…",
                         (Some(v), _) if *v == e.version => "Installed",
@@ -385,6 +396,13 @@ impl Wasabi {
                         })
                         .when(!e.description.is_empty(), |d| {
                             d.child(line(e.description.clone(), BODY))
+                        })
+                        .when_some(progress, |d, status| {
+                            d.child(
+                                fine(status.clone())
+                                    .role("progressbar")
+                                    .label(status.clone()),
+                            )
                         })
                         .children(e.permissions.iter().map(|p| {
                             fine(if *p == crate::plugins::Permission::Network {
