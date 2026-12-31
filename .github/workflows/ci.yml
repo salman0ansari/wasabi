@@ -66,21 +66,37 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           command -v busybox >/dev/null || sudo apt-get install -y --no-install-recommends busybox
-          sh packaging/test-install.sh dash
-          sh packaging/test-install.sh bash
-          sh packaging/test-install.sh "busybox sh"
-      - if: runner.os == 'macOS'
+      # Each harness owns its temporary directory and loopback port.
+      - name: Test all installer shells
+        shell: bash
         run: |
-          sh packaging/test-install.sh sh
-          sh packaging/test-install.sh bash
-          sh packaging/test-install.sh dash
-      # Windows PowerShell 5.1, which every PC has, and PowerShell 7.
-      - if: runner.os == 'Windows'
-        shell: powershell
-        run: .\packaging\test-install.ps1
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: .\packaging\test-install.ps1
+          case "$RUNNER_OS" in
+            Linux) shells=(dash bash "busybox sh") ;;
+            macOS) shells=(sh bash dash) ;;
+            Windows) shells=(powershell pwsh) ;;
+            *) exit 1 ;;
+          esac
+          pids=()
+          for shell in "${shells[@]}"; do
+            if [[ $RUNNER_OS == Windows ]]; then
+              "$shell" -NoProfile -NonInteractive -File packaging/test-install.ps1 >"$RUNNER_TEMP/$shell.log" 2>&1 &
+            else
+              sh packaging/test-install.sh "$shell" >"$RUNNER_TEMP/$shell.log" 2>&1 &
+            fi
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!shells[@]}"; do
+            shell=${shells[i]}
+            echo "::group::$shell"
+            if ! wait "${pids[i]}"; then
+              echo "::error::$shell installer tests failed"
+              failed=1
+            fi
+            cat "$RUNNER_TEMP/$shell.log"
+            echo "::endgroup::"
+          done
+          exit "$failed"
 
   test:
     strategy:
