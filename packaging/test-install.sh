@@ -155,6 +155,9 @@ publish 1.0.0 1.0.0
 new_home
 installer
 expect "fresh install" ok 1.0.0 "is installed"
+steps=$(sed -n 's/^\[\([1-5]\)\/5\].*/\1/p' "$work/out" | tr -d '\n')
+[ "$steps" = 12345 ] || fail "install steps out of order"
+if grep -q "$(printf '\r')" "$work/out"; then fail "download meter in redirected output"; fi
 if [ "$os" = linux ]; then
     [ -x "$work/the home/.local/lib/wasabi/ffmpeg" ] || fail "ffmpeg wasn't installed"
     grep "Exec=\"$work/the home/.local/bin/wasabi\"" "$work/the home/.local/share/applications/wasabi.desktop" >/dev/null ||
@@ -199,6 +202,7 @@ file=wasabi-1.1.0-$arch-$os.tar.gz
 echo tampered >>"$site/download/v1.1.0/$file"
 installer
 expect "a changed download is refused" no "" "doesn't match its checksum"
+if grep -Fq '[4/5]' "$work/out"; then fail "unpacking reported after checksum failure"; fi
 rm "${site:?}/download/v1.1.0/$file"
 installer
 expect "a missing download is refused" no "" "is missing"

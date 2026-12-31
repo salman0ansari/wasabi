@@ -107,6 +107,8 @@ try {
     Publish 1.0.0 1.0.0
     Install
     Expect 'fresh install' $true 1.0.0 'is installed'
+    $steps = [regex]::Matches($script:output, '\[([1-5])/5\]') | ForEach-Object { $_.Groups[1].Value }
+    if (($steps -join '') -ne '12345') { Write-Host 'FAIL: install steps out of order'; $script:failures++ }
     if (-not (Test-Path "$env:WASABI_MENU\wasabi.lnk")) { Write-Host 'FAIL: no Start menu entry'; $script:failures++ }
 
     New-Release 1.1.0
@@ -142,6 +144,7 @@ try {
     Add-Content $zip tampered
     Install
     Expect 'a changed download is refused' $false '' "doesn't match its checksum"
+    if ($script:output.Contains('[4/5]')) { Write-Host 'FAIL: unpacking reported after checksum failure'; $script:failures++ }
     Remove-Item $zip
     Install
     Expect 'a missing download is refused' $false '' 'is missing'

@@ -15,7 +15,7 @@ param([string]$Version, [switch]$Pre, [switch]$Uninstall, [switch]$Help)
 function Install-Wasabi {
     param([string]$Version, [switch]$Pre, [switch]$Uninstall, [switch]$Help)
     $ErrorActionPreference = 'Stop'
-    # The progress bar makes downloads many times slower.
+    # Windows PowerShell's per-block progress slows down Invoke-WebRequest.
     $ProgressPreference = 'SilentlyContinue'
 
     if ($Help) {
@@ -45,13 +45,13 @@ function Install-Wasabi {
     $work = Join-Path ([IO.Path]::GetTempPath()) ('wasabi-' + [Guid]::NewGuid())
     New-Item -ItemType Directory $work | Out-Null
     try {
+        Write-Host '[1/5] Checking release information for Windows (x86_64)...'
         $Version = $Version -replace '^v', ''
         if (-not $Version) { $Version = Find-Version $api $downloads $work -Pre:$Pre }
         if ($Version -notmatch '^[0-9A-Za-z._+-]+$') { throw "That isn't a version number: $Version" }
 
         $name = "wasabi-$Version-x86_64-windows"
         $sums = Join-Path $work 'SHA256SUMS'
-        Write-Host "Downloading wasabi $Version"
         if (-not (Get-File "$downloads/v$Version/SHA256SUMS" $sums)) {
             throw "Version $Version has no SHA256SUMS, so it can't be checked. Nothing was installed."
         }
@@ -62,18 +62,22 @@ function Install-Wasabi {
         }
         if (-not $want) { throw "Version $Version has no Windows download. Nothing was installed." }
         $zip = Join-Path $work "$name.zip"
-        if (-not (Get-File "$downloads/v$Version/$name.zip" $zip)) {
+        Write-Host "[2/5] Downloading wasabi $Version for Windows (x86_64)..."
+        if (-not (Get-File "$downloads/v$Version/$name.zip" $zip -ShowProgress)) {
             throw "$name.zip is missing from version $Version. Nothing was installed."
         }
+        Write-Host '[3/5] Verifying SHA-256 checksum...'
         if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $want) {
             throw "$name.zip doesn't match its checksum. Nothing was installed."
         }
+        Write-Host '[4/5] Unpacking wasabi...'
         $unpacked = Join-Path $work 'unpacked'
         Expand-Archive $zip $unpacked
         $new = Join-Path $unpacked $name
         if (-not (Test-Path "$new\wasabi.exe")) {
             throw "The download doesn't hold what was expected. Nothing was installed."
         }
+        Write-Host "[5/5] Installing wasabi $Version..."
         Copy-App $new $folder
         New-Shortcut "$menu\wasabi.lnk" "$folder\wasabi.exe"
         Write-Host "wasabi $Version is installed. Start it from the Start menu."
@@ -88,21 +92,32 @@ function Get-Setting([string]$chosen, [string]$usual) {
 
 # Download $url to $path. False if there is no such file, so that a missing one
 # and a broken connection aren't taken for each other.
-function Get-File([string]$url, [string]$path) {
+function Get-File([string]$url, [string]$path, [switch]$ShowProgress) {
     $local = $url -match '^http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)'
     if (-not $local -and $url -notmatch '^https://') { throw "Only https addresses are allowed, not $url" }
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
-        return $true
-    } catch {
-        $status = 0
-        if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-        if ($status -eq 404) { return $false }
-        if ($status -eq 403 -or $status -eq 429) {
-            throw 'GitHub is turning requests away for now. Try again later, or use -Version.'
+    # Use the system curl meter when available. Older Windows builds lack curl.
+    $curl = "$env:SystemRoot\System32\curl.exe"
+    if ($ShowProgress -and -not [Console]::IsErrorRedirected -and (Test-Path $curl)) {
+        $protocol = if ($local) { '=http' } else { '=https' }
+        $status = & $curl -q --progress-bar -L --proto $protocol --proto-redir $protocol -w '%{http_code}' -o $path $url
+        if ($LASTEXITCODE -ne 0) { throw "Couldn't download $url." }
+        if ($status -eq '200') { return $true }
+        $reason = "HTTP $status"
+    } else {
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $path
+            return $true
+        } catch {
+            $status = 0
+            if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+            $reason = $_.Exception.Message
         }
-        throw "Couldn't download $url. $($_.Exception.Message)"
     }
+    if ($status -eq 404) { return $false }
+    if ($status -eq 403 -or $status -eq 429) {
+        throw 'GitHub is turning requests away for now. Try again later, or use -Version.'
+    }
+    throw "Couldn't download $url. $reason"
 }
 
 # The newest release with checksums: a full one, or an early one if there is no

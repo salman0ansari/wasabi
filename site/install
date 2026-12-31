@@ -60,7 +60,11 @@ fetch() {
     else
         case $1 in https://*) ;; *) die "Only https addresses are allowed, not $1" ;; esac
     fi
-    status=$(curl -sSL --proto "$protocols" --proto-redir "$protocols" --retry 2 \
+    meter=--silent
+    if [ "${3:-}" = progress ] && [ -t 2 ] && [ "${TERM:-}" != dumb ]; then
+        meter=--progress-bar
+    fi
+    status=$(curl "$meter" -SL --proto "$protocols" --proto-redir "$protocols" --retry 2 \
         -w '%{http_code}' -o "$2" "$1") || die "Couldn't download $1"
     case $status in
     200) return 0 ;;
@@ -136,16 +140,18 @@ checksum() {
 # Download the archive of $version into $tmp, check it, and unpack it.
 download() {
     name=$(archive_name "$version")
-    say "Downloading wasabi $version for $os ($arch)"
     fetch "$downloads/v$version/SHA256SUMS" "$tmp/SHA256SUMS" ||
         die "Version $version has no SHA256SUMS, so it can't be checked. Nothing was installed."
     want=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp/SHA256SUMS")
     [ -n "$want" ] ||
         die "Version $version has no download for this system ($name). Nothing was installed."
-    fetch "$downloads/v$version/$name" "$tmp/$name" ||
+    say "[2/5] Downloading wasabi $version for $os ($arch)..."
+    fetch "$downloads/v$version/$name" "$tmp/$name" progress ||
         die "$name is missing from version $version. Nothing was installed."
+    say "[3/5] Verifying SHA-256 checksum..."
     [ "$(checksum "$tmp/$name")" = "$want" ] ||
         die "$name doesn't match its checksum. Nothing was installed."
+    say "[4/5] Unpacking wasabi..."
     mkdir "$tmp/unpacked"
     tar -C "$tmp/unpacked" -xzf "$tmp/$name" || die "Couldn't unpack $name."
 }
@@ -292,8 +298,10 @@ main() {
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/wasabi.XXXXXX") || die "Couldn't make a temporary folder."
+    say "[1/5] Checking release information for $os ($arch)..."
     if [ -z "$version" ]; then newest; fi
     download
+    say "[5/5] Installing wasabi $version..."
     "install_$os"
 }
 
