@@ -8,6 +8,11 @@ use super::*;
 use crate::calls::picture;
 use crate::calls::picture::tests::{Random, units};
 
+// Restarting an encoder is timed below. Other camera tests deliberately
+// suspend, kill and restart encoders. Let them overlap with one another,
+// but keep their encoder probes and captures out of the timed test.
+static ENCODERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn can_encode() -> bool {
     tools(None).is_some()
 }
@@ -132,6 +137,7 @@ fn lists_capture_devices_without_opening_them() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_camera_that_is_not_there_is_said_in_plain_words() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -149,6 +155,7 @@ fn a_camera_that_is_not_there_is_said_in_plain_words() {
 
 #[test]
 fn turned_off_while_opening_it_leaves_nothing_behind() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -167,6 +174,7 @@ fn turned_off_while_opening_it_leaves_nothing_behind() {
 
 #[test]
 fn sends_what_the_library_wants_and_it_decodes() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -230,27 +238,33 @@ fn sends_what_the_library_wants_and_it_decodes() {
 
 #[test]
 fn a_keyframe_comes_when_asked_for() {
-    if !can_encode() {
-        return;
-    }
+    let _exclusive = ENCODERS.write().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        can_encode(),
+        "keyframe test requires a working video encoder"
+    );
     let (capture, source, _seen) = test_camera();
     let units = source.timed_frames().unwrap();
     for _ in 0..5 {
         unit(&units);
     }
+    let before = capture.shared.epoch.load(Relaxed);
     let asked = Instant::now();
     capture.keyframe();
     while !au_has_idr(&unit(&units).data) {}
-    // Before the periodic one, two seconds after the first.
-    assert!(
-        asked.elapsed() < Duration::from_millis(1500),
-        "{:?}",
-        asked.elapsed()
+    let elapsed = asked.elapsed();
+    assert_ne!(
+        capture.shared.epoch.load(Relaxed),
+        before,
+        "periodic keyframe"
     );
+    // Before the periodic one, two seconds after the first.
+    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
 }
 
 #[test]
 fn units_nobody_takes_are_dropped_until_a_keyframe() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -272,6 +286,7 @@ fn units_nobody_takes_are_dropped_until_a_keyframe() {
 
 #[test]
 fn dropping_it_releases_the_camera_before_returning() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -293,6 +308,7 @@ fn dropping_it_releases_the_camera_before_returning() {
 
 #[test]
 fn an_encoder_that_dies_is_replaced_starting_from_a_keyframe() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -312,6 +328,7 @@ fn an_encoder_that_dies_is_replaced_starting_from_a_keyframe() {
 
 #[test]
 fn a_call_letting_go_of_the_source_turns_the_camera_off() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
@@ -641,6 +658,7 @@ fn report(line: &str) {
 
 #[test]
 fn every_encoder_that_works_here_gives_units_we_can_send() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     let mut worked = 0;
     for program in programs() {
         for &encoder in system::ENCODERS {
@@ -740,6 +758,7 @@ fn keeps_every_part_of_a_picture_together() {
 /// leave the camera on.
 #[test]
 fn the_camera_ends_when_its_pipe_closes() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     let Some((program, encoder)) = tools(None) else {
         return;
     };
@@ -1022,6 +1041,7 @@ fn a_child_that_does_not_end_is_not_waited_for() {
 #[cfg(unix)]
 #[test]
 fn an_encoder_that_gives_nothing_is_replaced() {
+    let _encoders = ENCODERS.read().unwrap_or_else(|e| e.into_inner());
     if !can_encode() {
         return;
     }
