@@ -144,7 +144,7 @@ const SECTIONS: [Section; 7] = [
         icon: Icon::Info,
         title: "Help",
         note: "Version, licence, about wasabi",
-        also: "unofficial",
+        also: "unofficial application automatic updates release",
     },
 ];
 
@@ -359,7 +359,7 @@ impl Wasabi {
             Some(Sub::Notifications) => self.notifications_page(),
             Some(Sub::Storage) => self.storage_page(),
             Some(Sub::Shortcuts) => self.shortcuts_page(),
-            Some(Sub::Help) => help_page(),
+            Some(Sub::Help) => help_page().child(self.update_controls()),
         };
         col().grow(1.).min_h(0.).child(header(back, title)).child(
             col()

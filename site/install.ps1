@@ -10,10 +10,10 @@
 #
 # Everything is in functions and the last line starts them. It changes no
 # policy of Windows, and never closes your window: a failure is an error.
-param([string]$Version, [switch]$Pre, [switch]$Uninstall, [switch]$Help)
+param([string]$Version, [switch]$Pre, [switch]$Uninstall, [switch]$Help, [int]$WaitForPid)
 
 function Install-Wasabi {
-    param([string]$Version, [switch]$Pre, [switch]$Uninstall, [switch]$Help)
+    param([string]$Version, [switch]$Pre, [switch]$Uninstall, [switch]$Help, [int]$WaitForPid)
     $ErrorActionPreference = 'Stop'
     # Windows PowerShell's per-block progress slows down Invoke-WebRequest.
     $ProgressPreference = 'SilentlyContinue'
@@ -76,6 +76,12 @@ function Install-Wasabi {
         $new = Join-Path $unpacked $name
         if (-not (Test-Path "$new\wasabi.exe")) {
             throw "The download doesn't hold what was expected. Nothing was installed."
+        }
+        # A running Windows executable cannot be replaced. Only the embedded
+        # updater supplies a PID. Wait after verification, just before copying.
+        if ($WaitForPid -gt 0) {
+            $parent = Get-Process -Id $WaitForPid -ErrorAction SilentlyContinue
+            if ($parent) { $parent.WaitForExit() }
         }
         Write-Host "[5/5] Installing wasabi $Version..."
         Copy-App $new $folder
@@ -193,4 +199,4 @@ function Remove-Wasabi([string]$folder, [string]$menu) {
 }
 
 # Braces, so that half of this line is an error and not a command.
-& { Install-Wasabi -Version $Version -Pre:$Pre -Uninstall:$Uninstall -Help:$Help }
+& { Install-Wasabi -Version $Version -WaitForPid $WaitForPid -Pre:$Pre -Uninstall:$Uninstall -Help:$Help }

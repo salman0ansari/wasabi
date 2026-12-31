@@ -24,6 +24,7 @@ mod store;
 mod stretch;
 mod tray;
 mod ui;
+mod updater;
 mod video;
 mod voice;
 mod wa;

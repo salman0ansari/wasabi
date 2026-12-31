@@ -49,6 +49,7 @@ mod sound_check;
 mod storage;
 mod theme;
 mod thread;
+mod updater;
 mod updates;
 mod vcard;
 mod video;
@@ -84,6 +85,8 @@ pub struct Wasabi {
     /// The window's size when last drawn, in points.
     window: Cell<(f32, f32)>,
     maximized: Cell<bool>,
+    release: updater::State,
+    can_update: bool,
     reduced_motion: Cell<bool>,
     /// The window has the keyboard.
     focused: bool,
@@ -386,6 +389,7 @@ impl Wasabi {
         prefs::apply(&settings);
         let mut this = Self::empty(app, paths, commands, settings, opener);
         this.watch_config();
+        this.start_updater();
         inbox.show(&mut this);
         this
     }
@@ -401,6 +405,8 @@ impl Wasabi {
             app,
             window: Cell::new((1360., 920.)),
             maximized: Cell::new(false),
+            release: updater::State::Idle,
+            can_update: false,
             reduced_motion: Cell::new(false),
             focused: false,
             keys: keys::Keys::load(&[]),

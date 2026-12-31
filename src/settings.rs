@@ -13,6 +13,7 @@ pub struct Settings {
     /// Closing the window keeps wasabi running in the tray, connected and
     /// receiving messages. When false, closing the window quits.
     pub close_to_tray: bool,
+    pub auto_update: bool,
     pub dark_mode: bool,
     pub theme_preset: Option<String>,
     /// Follow the desktop's light or dark choice instead of `dark_mode`.
@@ -169,6 +170,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             close_to_tray: true,
+            auto_update: false,
             dark_mode: false,
             theme_preset: None,
             follow_system: false,
@@ -274,6 +276,7 @@ mod tests {
     fn missing_keys_take_defaults() {
         let s: Settings = toml::from_str("").unwrap();
         assert!(s.close_to_tray);
+        assert!(!s.auto_update);
         assert_eq!(s.media_cache_mib, 256);
         let s: Settings = toml::from_str("media_cache_mib = 0").unwrap();
         assert_eq!(s.media_cache_mib, 0);

@@ -52,7 +52,15 @@ curl -fsSL https://wasabi.hisalman.in/install | sh
 irm https://wasabi.hisalman.in/install.ps1 | iex
 ```
 
-Run the same command again to update. To remove wasabi, keeping your chats:
+To update, run the same command again or open **Settings → Help → Check for updates**.
+Standard per-user installs can opt into **Automatic updates** there. Wasabi checks
+GitHub for stable releases at startup and daily, downloads the archive and checks
+it against the release's SHA256SUMS before installing. Quit fully (including the
+tray) and reopen to use the new version. On Windows the installer waits for you
+to quit before replacing files. For portable, source and package-managed copies,
+use your original installation method.
+
+To remove wasabi, keeping your chats:
 
 ```sh
 curl -fsSL https://wasabi.hisalman.in/install | sh -s -- --uninstall
